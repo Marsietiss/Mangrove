@@ -13,7 +13,7 @@ upstream repositories linked below.
 - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
   the NVIDIA line this fork tracks. Ported PRs: #1038 (watch_large_xmem),
   #1095, #1118, #1062, #1161, #1184 (lazy landing; with urielbeaupre),
-  #1193 (swap buffers), #1242, #1243, #1264, #1343, #1348, #1356 (native mouse
+  #1193 (swap buffers), #1242, #1243, #1343, #1348, #1356 (native mouse
   and vehicle controls), #1373, #1345, #548, #753, #501, #1005, #1007, #1041,
   #423, #45, #72, and others.
 - **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** (cool_fox): base
