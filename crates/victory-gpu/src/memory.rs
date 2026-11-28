@@ -348,14 +348,14 @@ impl Memory {
                     let entry = self.entry(at / PAGE);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
-                        close(entry, n, at - first);
+                        close(entry, n, shadow.directory_offset(at));
                     }
                     at += PAGE;
                 }
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+                close(self.entry(page), n, shadow.directory_offset(start));
             }
             return true;
         }

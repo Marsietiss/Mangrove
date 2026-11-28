@@ -111,6 +111,8 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// This heap belongs to the section import, not the private-memory budget.
+    pub(crate) port: bool,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +129,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, port: false })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -167,13 +169,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
-pub(crate) fn counted(window: bool, bytes: u64) {
-    let at = if window { 0 } else { 2 };
-    STATS[at].fetch_add(1, Ordering::Relaxed);
-    STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
-}
-
-/// What [`place_for`] gave is gone.
+/// What the private-memory [`place_for`] gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_sub(1, Ordering::Relaxed);

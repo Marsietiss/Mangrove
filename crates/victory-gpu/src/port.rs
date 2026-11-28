@@ -37,6 +37,9 @@ fn low(at: u64, len: u64) -> bool {
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static PLACE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static PENDING_RETRIES: AtomicU64 = AtomicU64::new(0);
+static COPIES_BEFORE_OPEN: AtomicU64 = AtomicU64::new(0);
+static COPIES_WHILE_OPEN: AtomicU64 = AtomicU64::new(0);
 static SAID: OnceLock<()> = OnceLock::new();
 
 fn packed(at: u64, len: u64) -> u64 {
@@ -67,7 +70,7 @@ impl Region {
         let bias = start - at;
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
-        Ok(Placed { buffer, heap: self.heap.clone(), gpu, bias })
+        Ok(Placed { buffer, heap: self.heap.clone(), gpu, bias, port: true })
     }
 }
 
@@ -141,70 +144,63 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         }
         return None;
     };
-    // A mapping writer can be about to take the caller's shadow-table lock.
-    // Never wait for it from here. Pin the entire reservation, not just the
-    // shadow, until the secondary view is mapped and the import published.
-    let reading = crate::watch::reading_range_now(at, bytes);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let result = if reading.is_none() {
-        // A racing change is already responsible for invalidating an open
-        // import. Do not destroy it while another mapping may still use it.
-        if matches!(*state, State::Pending) {
-            refuse(&mut state, "title mappings are changing during placement");
-        }
-        return None;
-    } else {
-        match &*state {
-            State::Open(region) => {
-                let device = &crate::host::host()?.device;
-                match region.at(device, start, len) {
-                    Ok(placed) => Ok(placed),
-                    Err(_) => {
-                        PLACE_REFUSALS.fetch_add(1, Ordering::Relaxed);
-                        return None;
-                    }
-                }
-            }
-            State::Pending => {
-                #[cfg(feature = "diagnostics")]
-                if crate::replay::record::on() {
-                    refuse(&mut state, "capture cannot recreate a heap opened from title memory");
+    let result = match &*state {
+        State::Open(region) => {
+            // Placement uses our view only. The caller still holds its
+            // shadow table through insertion; forget retires this state
+            // before taking either table to remove the placed shadows.
+            match crate::host::host().and_then(|host| region.at(&host.device, start, len).ok()) {
+                Some(placed) => Ok(placed),
+                None => {
+                    PLACE_REFUSALS.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
-                let make = crate::host::host().ok_or_else(|| "no host device".to_owned()).and_then(|host| {
-                    let (region, view, ms) = open_region(&host.device, at as u64, bytes as u64)?;
-                    match region.at(&host.device, start, len) {
-                        // Keep the successful view for the process: lists and
-                        // descriptors can outlive the region.
-                        Ok(placed) => Ok((region, placed, ms)),
-                        Err(error) => {
-                            drop(region);
-                            unmap(view);
-                            Err(error)
-                        }
-                    }
-                });
-                match make {
-                    Ok((region, placed, ms)) => {
-                        *state = State::Open(region);
-                        ACTIVE.store(packed(at as u64, bytes as u64), Ordering::Release);
-                        SAID.get_or_init(|| {
-                            let mib = bytes as f64 / (1 << 20) as f64;
-                            tracing::info!(target: "victory_gpu::host", "port 1: the title's low graphics reservation {at:#x}+{bytes:#x} is in place ({mib:.1} MiB, heap opened in {ms:.2} ms)");
-                        });
-                        Ok(placed)
-                    }
-                    Err(reason) => Err(reason),
-                }
             }
-            _ => return None,
         }
+        State::Pending => {
+            // A mapping writer can be waiting for the caller's table or
+            // STATE. Try only; if busy this lookup copies, but a later one
+            // may still import. Hold the permit through ACTIVE publication.
+            let Some(_reading) = crate::watch::reading_range_now(at, bytes) else {
+                PENDING_RETRIES.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            #[cfg(feature = "diagnostics")]
+            if crate::replay::record::on() {
+                refuse(&mut state, "capture cannot recreate a heap opened from title memory");
+                return None;
+            }
+            let make = crate::host::host().ok_or_else(|| "no host device".to_owned()).and_then(|host| {
+                let (region, view, ms) = open_region(&host.device, at as u64, bytes as u64)?;
+                match region.at(&host.device, start, len) {
+                    // Keep the successful view for the process: lists and
+                    // descriptors can outlive the region.
+                    Ok(placed) => Ok((region, placed, ms)),
+                    Err(error) => {
+                        drop(region);
+                        unmap(view);
+                        Err(error)
+                    }
+                }
+            });
+            match make {
+                Ok((region, placed, ms)) => {
+                    *state = State::Open(region);
+                    ACTIVE.store(packed(at as u64, bytes as u64), Ordering::Release);
+                    SAID.get_or_init(|| {
+                        let mib = bytes as f64 / (1 << 20) as f64;
+                        tracing::info!(target: "victory_gpu::host", "port 1: the title's low graphics reservation {at:#x}+{bytes:#x} is in place ({mib:.1} MiB, heap opened in {ms:.2} ms)");
+                    });
+                    Ok(placed)
+                }
+                Err(reason) => Err(reason),
+            }
+        }
+        _ => return None,
     };
     match result {
-        Ok(placed) => {
-            crate::inplace::counted(window, len);
-            Some(placed)
-        }
+        Ok(placed) => Some(placed),
         Err(reason) => {
             refuse(&mut state, &reason);
             None
@@ -259,6 +255,21 @@ fn committed(at: usize, len: usize) -> bool {
 fn overlaps(p: u64, at: usize, len: usize) -> bool {
     let (first, end) = bounds(p);
     len != 0 && (at as u64) < end && (at as u64).saturating_add(len as u64) > first
+}
+
+/// Called by the shadow table just before publishing a copied backing.
+/// Count successful fallback allocations, not cache hits or refused copies.
+/// Only fully contained ranges count; a loose window at an edge is separate.
+pub(crate) fn copied(start: u64, len: u64) {
+    if port_constants_range(start as usize, len as usize).is_none() {
+        return;
+    }
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match &*state {
+        State::Pending => COPIES_BEFORE_OPEN.fetch_add(1, Ordering::Relaxed),
+        State::Open(_) => COPIES_WHILE_OPEN.fetch_add(1, Ordering::Relaxed),
+        _ => 0,
+    };
 }
 
 /// Card-step and placed-copy planners must not pick another backing for
@@ -336,7 +347,10 @@ mod stats {
         let reads = READS.swap(0, Ordering::Relaxed);
         let submits = SUBMISSIONS.swap(0, Ordering::Relaxed);
         let refused = PLACE_REFUSALS.load(Ordering::Relaxed);
-        tracing::info!(target: "victory_gpu::host", "port 1 per frame: shared={used}, shared backing bytes sent up=0 fetched back=0, CPU read attempts={:.1}, submissions with a CPU read={:.2}, subsequent placement refusals={refused}", reads as f64 / frames, submits as f64 / frames);
+        let retries = PENDING_RETRIES.load(Ordering::Relaxed);
+        let before = COPIES_BEFORE_OPEN.load(Ordering::Relaxed);
+        let mixed = COPIES_WHILE_OPEN.load(Ordering::Relaxed);
+        tracing::info!(target: "victory_gpu::host", "port 1 per frame: shared={used}, shared backing bytes sent up=0 fetched back=0, CPU read attempts={:.1}, submissions with a CPU read={:.2}; since start: subsequent placement refusals={refused}, pending retries={retries}, copies made before the import opened={before}, copies made over imported bytes={mixed}", reads as f64 / frames, submits as f64 / frames);
     }
 }
 

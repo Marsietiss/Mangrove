@@ -113,7 +113,7 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, bool)>,
     /// With `crate::lazy`: 0 not known yet, 1 not lazy, else its slot + 2.
     lazy: std::sync::atomic::AtomicUsize,
 }
@@ -3132,9 +3132,12 @@ impl Drop for Shadow {
             crate::lazy::release(slot, self.id);
         }
         crate::lazy::copy_gone(self.id, self.start as usize);
-        if self.place.is_some() {
-            // Never counted with the copies (`Shadow::placed`).
-            crate::inplace::gone(self.window, self.len);
+        if let Some((_, _, port)) = &self.place {
+            // Never counted with the copies (`Shadow::placed`). The
+            // section import also stays out of the private-memory budget.
+            if !*port {
+                crate::inplace::gone(self.window, self.len);
+            }
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3763,6 +3766,16 @@ impl Shadow {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
     }
 
+    /// The directory used offsets relative to the copy's title span.
+    /// Preserve that path except for the imported heap's placed buffers.
+    pub(crate) fn directory_offset(&self, address: u64) -> u64 {
+        if self.place.as_ref().is_some_and(|place| place.2) {
+            self.offset(address)
+        } else {
+            address - self.start
+        }
+    }
+
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what
@@ -3776,7 +3789,7 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some((placed.heap, placed.bias, placed.port));
         shadow
     }
 
@@ -7066,6 +7079,7 @@ fn copied_buffer(start: u64, len: u64, size: u64, buffer: ID3D12Resource, data: 
     if shadow.card.is_some() {
         note_carded(&shadow);
     }
+    crate::port::copied(start, len);
     shadow
 }
 
@@ -7342,6 +7356,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
         note(&shadow);
+        crate::port::copied(start, len);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
@@ -7380,6 +7395,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note_carded(&shadow);
     }
     note(&shadow);
+    crate::port::copied(start, len);
     map.insert((start, len), shadow.clone());
     Some(shadow)
 }
