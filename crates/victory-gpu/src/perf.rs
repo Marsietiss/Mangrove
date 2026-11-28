@@ -556,6 +556,36 @@ pub(crate) fn refresh_from_writers_mode() -> u8 {
     }
 }
 
+/// Fill and copy steps that read title bytes under other copies' in-flight
+/// writes wait for those writers (`VICTORY_CARD_FILL_COPY`, default 1; 0: as
+/// before). Only with `VICTORY_REFRESH_FROM_WRITERS` on.
+pub(crate) static CARD_FILL_COPY: Live = Live::new(
+    "card_fill_copy",
+    "VICTORY_CARD_FILL_COPY",
+    &["1", "0"],
+    "Fills/copies under other copies' flights wait for those writers (VICTORY_CARD_FILL_COPY)",
+);
+
+/// Whole resends of a refresh leave in-flight bytes of other copies alone
+/// (`VICTORY_RESEND_SPLIT`, default 1; 0: as before). Only with
+/// `VICTORY_REFRESH_FROM_WRITERS` on.
+pub(crate) static RESEND_SPLIT: Live = Live::new(
+    "resend_split",
+    "VICTORY_RESEND_SPLIT",
+    &["1", "0"],
+    "Resends split around bytes other copies' flights write (VICTORY_RESEND_SPLIT)",
+);
+
+/// [`CARD_FILL_COPY`] on now.
+pub(crate) fn card_fill_copy() -> bool {
+    CARD_FILL_COPY.now() == 0
+}
+
+/// [`RESEND_SPLIT`] on now.
+pub(crate) fn resend_split() -> bool {
+    RESEND_SPLIT.now() == 0
+}
+
 /// The choices of an on/off switch.
 pub(crate) const ON_OFF_ALT: &[&str] = &["0", "1", "alt"];
 
@@ -628,7 +658,7 @@ pub(crate) fn texture_held_cap() -> i32 {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 24] = [
+pub(crate) static ALL: [&Live; 26] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -653,6 +683,8 @@ pub(crate) static ALL: [&Live; 24] = [
     &WIDE_EACH_INLINE,
     &WATCH_LARGE_XMEM,
     &TEXTURE_HELD_CAP,
+    &CARD_FILL_COPY,
+    &RESEND_SPLIT,
 ];
 
 /// The switch named `name`.
@@ -810,6 +842,8 @@ mod tests {
         assert_eq!(UPLOAD_POOL.choices[0], "0");
         assert_eq!(REFRESH_FROM_WRITERS.choices[0], "0");
         assert_eq!(KEEP_AHEAD.choices[0], "0");
+        assert_eq!(CARD_FILL_COPY.choices[0], "1");
+        assert_eq!(RESEND_SPLIT.choices[0], "1");
         assert_eq!(HOST_TEXTURE_SCOPE.choices[0], "0");
         assert_eq!(BAKE_PASS_SKIP.choices[0], "0");
         assert_eq!(WIDE_EACH_INLINE.choices[0], "0");
