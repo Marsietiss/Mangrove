@@ -1270,7 +1270,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         .min(if srv { limit } else { 1 << 16 });
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
-        shadow.refresh(list, address, len);
+        shadow.refresh_as(list, address, len, 1);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         return Some(gpu);
@@ -2046,7 +2046,7 @@ impl State {
                 }
                 continue;
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            shadow.refresh_as(list, v.address, u64::from(v.size), 1);
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -2076,7 +2076,7 @@ impl State {
                 self.flicker_skip(epoch, crate::flicker::C::SkipIndexShadow);
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            shadow.refresh_as(list, v.address, u64::from(v.size), 1);
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -2464,7 +2464,7 @@ impl State {
         let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
-            s.refresh(list, a, len);
+            s.refresh_as(list, a, len, 1);
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
@@ -2610,7 +2610,7 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+            s.refresh_as(list, *a, s.left(*a), 1);
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -2683,7 +2683,7 @@ impl State {
             });
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
+                shadow.refresh_as(list, from, to - from, 2);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -5829,7 +5829,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
-        shadow.refresh(list, address, len);
+        shadow.refresh_as(list, address, len, 1);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
