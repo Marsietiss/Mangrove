@@ -57,21 +57,24 @@ cargo build --release -p victory --features diagnostics
 ## Run
 
 Point the launcher at your own dump (`VICTORY_GAME_DIR`, or `CF_GAME_DIR` for
-the scripts in `scripts/coolfox-play`). Release zips contain the ready-made
-launchers (`play-coolfox\`); scripts/coolfox-play holds the base launcher and
-test rig ([README](scripts/coolfox-play/README.md)). Nothing from the game is
+the scripts in `scripts/coolfox-play`). The ready-made launchers are in
+[`play-coolfox/`](play-coolfox): put the built `victory.exe` next to them and
+the title in `game\` beside that folder, or set `VICTORY_GAME_DIR`. Start with
+`Play-mangrove.cmd s`; `-16gb`, `-sweep` (8 GB cards), `-fg` (frame
+generation; run `Get-DLSS.cmd` once) and `-rt` (ray tracing) are variants.
+`Warm-mangrove.cmd all` builds the shader cache once. scripts/coolfox-play
+holds the base launcher and test rig ([README](scripts/coolfox-play/README.md)). Nothing from the game is
 ever committed ([docs/asset-policy.md](docs/asset-policy.md)).
 
 ## Reporting problems
 
-Run `Report-Log` (from the release zip, next to the launchers) after a session.
+Run `play-coolfox\Report-Log.cmd` after a session.
 It writes a short `victory-report.txt` from the newest run's log (hardware
 names, frame times, memory lines; no personal data) to attach to an issue.
 
 ## Credits
 
-See [CREDITS.md](CREDITS.md). [XCL](https://github.com/ivall/xcl)
-(GPL-2.0-only) was only read for behaviour; no code of it is here.
+See [CREDITS.md](CREDITS.md).
 
 ## License
 
