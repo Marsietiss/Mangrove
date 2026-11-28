@@ -419,7 +419,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 42] = [
+pub(crate) const SWITCHES: [Switch; 44] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -468,6 +468,8 @@ pub(crate) const SWITCHES: [Switch; 42] = [
     Switch { name: "wide_each_inline", var: "VICTORY_WIDE_EACH_INLINE", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "watch_large_xmem", var: "VICTORY_WATCH_LARGE_XMEM", choices: &["0", "1"] },
     Switch { name: "texture_held_cap", var: "VICTORY_TEXTURE_HELD_CAP", choices: &["1024", "128", "256"] },
+    Switch { name: "card_fill_copy", var: "VICTORY_CARD_FILL_COPY", choices: &["1", "0"] },
+    Switch { name: "resend_split", var: "VICTORY_RESEND_SPLIT", choices: &["1", "0"] },
 ];
 
 /// Where `now` (a [`switch_value`]) stands in `choices`: the choice itself,

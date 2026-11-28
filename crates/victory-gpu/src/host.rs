@@ -4233,6 +4233,38 @@ fn under_others(by: &[CopyWrites], copy: u64, from: usize, to: usize) -> (usize,
     (bytes, writers)
 }
 
+/// For [`Shadow::update`] of `[from, to)` of host copy `copy`, `busy` already left alone: the
+/// parts that flights in the air write through other copies, to be left to the card plan or
+/// the landing instead of being sent whole from title memory (`split`, `VICTORY_RESEND_SPLIT`;
+/// off, none, only counted for the frame line). Nothing if the line is busy being changed.
+pub(crate) fn resend_cut(copy: u64, from: usize, to: usize, busy: &[(usize, usize)], split: bool) -> Vec<(usize, usize)> {
+    let Ok(line) = LINE.try_lock() else {
+        return Vec::new();
+    };
+    if line.by_copy.is_empty() {
+        return Vec::new();
+    }
+    let cut = hazard::resend_cut(&line.by_copy, copy, from, to, busy);
+    drop(line);
+    #[cfg(feature = "diagnostics")]
+    if !cut.is_empty() {
+        let bytes = hazard::total(&cut) as usize;
+        if split { hazard::resend(cut.len(), bytes, 0) } else { hazard::resend(0, 0, bytes) }
+    }
+    if split { cut } else { Vec::new() }
+}
+
+/// Reads (title address, bytes) of fills and copies that lie under other
+/// copies' writes in `by`, as refreshes of no copy (for the wait of
+/// [`Host::wait_for_other_writers`]).
+fn fill_copy_reads(by: &[CopyWrites], reads: impl IntoIterator<Item = (usize, usize)>) -> Vec<Refreshed> {
+    reads
+        .into_iter()
+        .filter(|&(src, len)| len > 0 && !hazard::under_ranges(by, u64::MAX, src, src + len).is_empty())
+        .map(|(src, len)| (u64::MAX, (0, 0), src, src + len))
+        .collect()
+}
+
 /// A refresh as [`refreshes_under_others`] looks at it: the copy's number,
 /// its span (start, bytes), from, to.
 type Refreshed = (u64, (u64, u64), usize, usize);
@@ -4718,9 +4750,12 @@ fn line_then_floor(
 /// A window's mark (copy done at fence value `done`) taken whole by a
 /// refresh: counted if only the look before the refreshes let it go
 /// ([`FENCE_FIRST`] would have held it).
-pub(crate) fn fence_let_go(done: u64) {
+pub(crate) fn fence_let_go(done: u64, bytes: usize) {
     if refresh_from_writers() && done > FENCE_FIRST.load(Ordering::Acquire) {
         FENCE_LOOKS[2].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        hazard::dropped(bytes);
+        let _ = bytes;
     }
 }
 
@@ -6051,6 +6086,8 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     crate::picked::log(frames);
     log_under_others(frames);
+    #[cfg(feature = "diagnostics")]
+    hazard::log(frames);
     log_from_writers(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -6065,6 +6102,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+pub(crate) mod hazard;
 pub(crate) mod awake;
 mod title_stock;
 pub(crate) mod card_steps;
@@ -9173,6 +9211,36 @@ impl Host {
             FENCE_FIRST.store(completed, Ordering::Release);
             FENCE_SEEN.store(completed, Ordering::Release);
         }
+        // Fills and copies that read title bytes other copies' flights still
+        // write, and that the card does not do: with a card plan not
+        // expressible for them (their destination is CPU upload memory), the
+        // wait for exactly those writers (VICTORY_CARD_FILL_COPY).
+        if behind && refresh_from_writers() && crate::perf::card_fill_copy() {
+            let by = line().by_copy.clone();
+            if !by.is_empty() {
+                let mut reads: Vec<(usize, usize)> = Vec::new();
+                for list in runs {
+                    for (i, step) in list.deferred().copies.iter().enumerate() {
+                        match *step {
+                            Step::Copy(_, src, len) | Step::Fill(_, src, len, _) if !own.as_ref().is_some_and(|o| o.takes(list, i)) => {
+                                if !(matches!(step, Step::Fill(..)) && fill_is_titles(src, len)) {
+                                    reads.push((src, len));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let reads = fill_copy_reads(&by, reads);
+                if !reads.is_empty() {
+                    #[cfg(feature = "diagnostics")]
+                    hazard::fill_copy_wait(reads.len());
+                    self.wait_for_other_writers(&mut submitted, &reads);
+                    // The landings wrote title memory: the asking is made again.
+                    redo = true;
+                }
+            }
+        }
         if behind && looks_under_others(refresh_waits_writers() || refresh_from_writers(), under_others_counted()) {
             let refreshes = refreshes_for_submit(runs, &parts);
             let found = count_under_others(&refreshes);
@@ -9187,7 +9255,19 @@ impl Host {
                         note_sent_under(&by, &flights, &refreshes);
                     }
                 }
-                UnderOthersDo::Card(plan) => from_writers = plan,
+                UnderOthersDo::Card(plan) => {
+                    // (Counted as for `Nothing`, for what the plan leaves to title memory.)
+                    if found && under_others_counted() {
+                        let planned: Vec<(u64, usize, usize)> =
+                            plan.as_ref().map(|p| p.0.iter().map(|(to, _, at, len)| (to.id(), *at, *at + *len)).collect()).unwrap_or_default();
+                        let (by, flights) = {
+                            let line = line();
+                            (line.by_copy.clone(), line_writes(&line))
+                        };
+                        note_sent_under(&by, &flights, &hazard::leftover(&refreshes, &planned));
+                    }
+                    from_writers = plan;
+                }
                 UnderOthersDo::Wait(why) => {
                     if let Some(why) = why {
                         from_writers_refused(why);
@@ -9290,6 +9370,10 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
+        #[cfg(feature = "diagnostics")]
+        if refresh_from_writers() && behind {
+            hazard::scan(runs, from_writers.as_ref().map(|p| p.0.as_slice()).unwrap_or(&[]), |list, i| own.as_ref().is_some_and(|o| o.takes(list, i)));
+        }
         stage.next("submit: refreshes ahead of writes");
         // After every wait of this submission (for writers, stale ranges, a
         // settle): what the refreshes leave alone is decided by the fence as
@@ -9351,6 +9435,10 @@ impl Host {
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
+        #[cfg(feature = "diagnostics")]
+        if refresh_from_writers() && late {
+            hazard::picked(&picked);
+        }
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
@@ -9360,6 +9448,8 @@ impl Host {
         // of the lists: the writers' bytes over what the refreshes sent.
         _planned_ahead.clear();
         if let Some(plan) = from_writers.take() {
+            #[cfg(feature = "diagnostics")]
+            hazard::at_send(&plan);
             self.send_from_writers(plan, *submitted + 1, this_submission);
             if refresh_from_writers_mode() == 2 && late {
                 crate::shadow::record_ahead_frame(crate::frame::current(), this_submission);
