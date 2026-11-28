@@ -3845,6 +3845,14 @@ impl Shadow {
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
+    /// [`Shadow::refresh`], the path of the asker noted for the hazard line (diagnostics).
+    pub(crate) fn refresh_as(self: &Arc<Self>, list: &HostList, address: u64, len: u64, path: u8) {
+        #[cfg(feature = "diagnostics")]
+        crate::host::hazard::tag(self.id, address as usize, len.min(self.start + self.len - address) as usize, path);
+        let _ = path;
+        self.refresh(list, address, len);
+    }
+
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
@@ -4481,14 +4489,17 @@ impl Shadow {
     /// Of [`Shadow::card_ahead`]'s ranges of a copy, the parts in `[from, to)`
     /// a refresh leaves alone (`crate::host::from_writers_held`).
     fn held_in(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        self.held_in_with(crate::host::refresh_from_writers_mode() == 2, from, to)
+        let mode = crate::host::refresh_from_writers_mode();
+        self.held_in_with(mode == 2, mode != 0 && crate::perf::resend_split(), from, to)
     }
 
-    fn held_in_with(&self, mode2: bool, from: usize, to: usize) -> Vec<(usize, usize)> {
+    /// `split` (`VICTORY_RESEND_SPLIT`): in mode 1 too, a copy on the card keeps the marks that
+    /// older unlanded flights still write (by == 1) out of a whole resend from title memory.
+    fn held_in_with(&self, mode2: bool, split: bool, from: usize, to: usize) -> Vec<(usize, usize)> {
         let has_ahead = self.ahead.load(Ordering::Relaxed);
         let on_card = self.card.is_some();
         if !mode2 {
-            if !has_ahead || on_card {
+            if !has_ahead || (on_card && !split) {
                 return Vec::new();
             }
         } else if !has_ahead && on_card {
@@ -4550,7 +4561,7 @@ impl Shadow {
             for (a, e, done, number) in std::mem::take(&mut ahead[at].1) {
                 let (took, kept) = take_ahead(&[(a, e)], from, to, busy);
                 if !took.is_empty() && self.card.is_none() {
-                    crate::host::fence_let_go(done);
+                    crate::host::fence_let_go(done, took.iter().map(|r| r.1 - r.0).sum());
                 }
                 taken.extend(took);
                 left.extend(kept.into_iter().map(|(a, e)| (a, e, done, number)));
@@ -4924,6 +4935,19 @@ impl Shadow {
         // Bytes another copy's flights still write that the card copied in
         // ([`Shadow::card_ahead`]): left alone as these are.
         busy.extend(self.held_in(from, to));
+        // Bytes other copies' flights in the air write (title memory holds the older ones
+        // until they land): left to the card plan / the landing, marked to be sent whole
+        // after it (`VICTORY_RESEND_SPLIT`).
+        if crate::host::refresh_from_writers() && self.place.is_none() {
+            let cut = crate::host::resend_cut(self.id, from, to, &busy, crate::perf::resend_split());
+            if !cut.is_empty() {
+                let now = PREPARED.load(Ordering::Relaxed);
+                for &(a, e) in &cut {
+                    self.card_ahead(a, e - a, 0, now);
+                }
+                busy.extend(cut);
+            }
+        }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -6314,20 +6338,21 @@ mod land_tests {
         super::record_ahead_frame(500, 42);
         super::extend_ahead_for_frame(501, 25); // different frame: untouched
         crate::host::fence_seen_for_tests(10);
-        assert!(window.held_in_with(true, at, at + n).is_empty(), "done=10 released before extend");
+        assert!(window.held_in_with(true, false, at, at + n).is_empty(), "done=10 released before extend");
 
         super::extend_ahead_for_frame(500, 20);
-        assert_eq!(window.held_in_with(true, at, at + n), vec![(at, at + n)], "extended done=20 holds across later frame lists");
+        assert_eq!(window.held_in_with(true, false, at, at + n), vec![(at, at + n)], "extended done=20 holds across later frame lists");
 
         // Card copy: mode 1 never holds; mode 2 holds only for by==1 (older writes), not by==0 (fence).
         card.card_ahead(at, n, 20, 42);
-        assert!(card.held_in_with(false, at, at + n).is_empty());
-        assert!(card.held_in_with(true, at, at + n).is_empty(), "by==0 (fence only) does not hold card copy");
+        assert!(card.held_in_with(false, false, at, at + n).is_empty());
+        assert!(card.held_in_with(true, false, at, at + n).is_empty(), "by==0 (fence only) does not hold card copy");
 
         crate::host::fence_seen_for_tests(20);
         crate::host::landing_floor_for_tests(41);
-        assert!(card.held_in_with(false, at, at + n).is_empty(), "mode 1 skips card copy even under older writes");
-        assert_eq!(card.held_in_with(true, at, at + n), vec![(at, at + n)], "mode 2 holds card copy under unlanded older writes");
+        assert!(card.held_in_with(false, false, at, at + n).is_empty(), "mode 1 skips card copy even under older writes");
+        assert_eq!(card.held_in_with(false, true, at, at + n), vec![(at, at + n)], "mode 1 with the resend split holds it");
+        assert_eq!(card.held_in_with(true, false, at, at + n), vec![(at, at + n)], "mode 2 holds card copy under unlanded older writes");
 
         // Clear up marks so later tests see a clean state.
         crate::host::landing_floor_for_tests(u64::MAX);
