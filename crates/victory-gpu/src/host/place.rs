@@ -393,7 +393,7 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
-        if !on() {
+        if !on() || crate::port::copy_intersects(dst, src, len) {
             return false;
         }
         let Some(host) = host() else {
@@ -482,6 +482,9 @@ impl HostList {
         }
         let address = usize::try_from(address).ok()?;
         let len = size as usize;
+        if crate::port::intersects(address, len) {
+            return None;
+        }
         let end = address.checked_add(len)?;
         let key = (address, len);
         let (source, version, cached, gaps) = {

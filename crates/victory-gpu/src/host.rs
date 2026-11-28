@@ -9078,6 +9078,8 @@ impl Host {
         preplan: Option<card_steps::Preplan>,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
+        let _port = crate::port::submission();
+        #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -12633,6 +12635,8 @@ fn zero_between(dst: &mut [u8], start: usize, runs: &[(usize, usize)]) {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    #[cfg(feature = "diagnostics")]
+    crate::port::cpu_read(src as usize, len);
     // Pages a lazy copy holds ahead of title memory (`crate::lazy`) would
     // fault into its handler, but a read that fails elsewhere is looked at
     // again by asking Windows, which takes them for pages not there.
@@ -13011,6 +13015,8 @@ impl Meter {
             tracing::info!("{line}");
         }
         late_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::port::log(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         card_clock_line(frames, ms);

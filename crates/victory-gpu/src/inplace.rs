@@ -167,6 +167,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
+pub(crate) fn counted(window: bool, bytes: u64) {
+    let at = if window { 0 } else { 2 };
+    STATS[at].fetch_add(1, Ordering::Relaxed);
+    STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// What [`place_for`] gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
@@ -181,10 +187,12 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
 pub fn title_memory_freeing(at: usize, len: usize) {
-    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+    let port = crate::port::forget(at, len);
+    if port.is_none() && STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
-    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+    let (at, len) = port.unwrap_or((at, len));
+    let gone = crate::shadow::in_place_let_go(at as u64, len as u64, port.is_some());
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
@@ -296,6 +304,49 @@ fn views() -> std::sync::RwLockReadGuard<'static, Views> {
 
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Finds the section handle and starting offset only if every byte lies
+/// in views that follow each other in address and section order.
+fn section_span(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Option<(usize, u64)> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let end = at.checked_add(len)?;
+    let (&first, &(n, section, off)) = views.range(..=at).next_back()?;
+    let mut next = first.checked_add(n)?;
+    if len == 0 || next <= at {
+        return None;
+    }
+    let start_offset = off.checked_add((at - first) as u64)?;
+    if end <= next {
+        return Some((section, start_offset));
+    }
+    for (&va, &(n, handle, offset)) in views.range((Excluded(first), Unbounded)) {
+        if va != next || handle != section || offset != start_offset.checked_add((va - at) as u64)? {
+            return None;
+        }
+        next = va.checked_add(n)?;
+        if end <= next {
+            return Some((section, start_offset));
+        }
+    }
+    None
+}
+
+pub(crate) fn map_port_view(at: usize, len: usize) -> Result<mem::MEMORY_MAPPED_VIEW_ADDRESS, String> {
+    // Keep the view table held: Section::drop announces the closing handle
+    // under its writer before CloseHandle can run.
+    let views = views();
+    let (section, offset) = section_span(&views.views, at, len)
+        .ok_or_else(|| "reservation is not one contiguous run of section slices".to_owned())?;
+    if offset != 0 {
+        return Err("reservation does not start at its arranged section offset".into());
+    }
+    // SAFETY: a section named by the view table, with this extent mapped.
+    let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, len) };
+    if view.Value.is_null() {
+        return Err(format!("MapViewOfFile refused: {}", std::io::Error::last_os_error()));
+    }
+    Ok(view)
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
@@ -637,7 +688,7 @@ fn hr<T>(result: &windows::core::Result<T>) -> String {
 
 /// A queue, a list and a fence of the probe's own on `device`: nothing of
 /// the host's submissions is touched.
-struct Rig {
+pub(crate) struct Rig {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
@@ -657,7 +708,7 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
+    pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
         // SAFETY: plain creation of objects of our own.
         unsafe {
             let queue: ID3D12CommandQueue =
@@ -702,7 +753,7 @@ impl Rig {
     }
 
     /// What the GPU reads of `size` bytes of `resource` from `offset`.
-    fn fetch(&mut self, resource: &ID3D12Resource, offset: u64, size: usize) -> windows::core::Result<Vec<u8>> {
+    pub(crate) fn fetch(&mut self, resource: &ID3D12Resource, offset: u64, size: usize) -> windows::core::Result<Vec<u8>> {
         let back = self.committed(D3D12_HEAP_TYPE_READBACK, size as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
         // SAFETY: two live buffers, the range inside both.
         self.run(|list| unsafe { list.CopyBufferRegion(&back, 0, resource, offset, size as u64) })?;
@@ -717,7 +768,7 @@ impl Rig {
     }
 
     /// The GPU writes `bytes` at `offset` of `resource` (a copy).
-    fn store(&mut self, resource: &ID3D12Resource, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
+    pub(crate) fn store(&mut self, resource: &ID3D12Resource, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
         let up = self.committed(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let mut data = std::ptr::null_mut();
         // SAFETY: the mapping holds the buffer's bytes until unmapped.
@@ -1284,12 +1335,25 @@ pub(crate) fn tick() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
     /// views from elsewhere it is scattered; over a gap it has holes.
+    #[test]
+    fn port_requires_coverage_by_adjacent_views_in_section_order() {
+        let mut map = BTreeMap::from([(K64, (K64, 7, 0)), (2 * K64, (2 * K64, 7, K64 as u64))]);
+        assert_eq!(section_span(&map, K64, 3 * K64), Some((7, 0)));
+        assert_eq!(section_span(&map, 2 * K64, K64), Some((7, K64 as u64)));
+        map.get_mut(&(2 * K64)).unwrap().2 = 0;
+        assert_eq!(section_span(&map, K64, 3 * K64), None);
+        map.insert(2 * K64, (K64, 8, K64 as u64));
+        assert_eq!(section_span(&map, K64, 2 * K64), None);
+        map.remove(&(2 * K64));
+        assert_eq!(section_span(&map, K64, 2 * K64), None);
+    }
+
     #[test]
     fn the_views_say_how_much_of_a_range_is_there() {
         const K64: usize = 64 << 10;

@@ -65,6 +65,12 @@ const HOST_PROTECTION: u32 = 0x1ff;
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
+fn low_graphics_placeholder(kind: u32, flags: u64) -> bool {
+    flags & (GRAPHICS | ADDRESS_32BIT) == GRAPHICS | ADDRESS_32BIT
+        && kind & MEM_COMMIT == 0
+        && (kind & MEM_RESERVE_PLACEHOLDER != 0 || kind & PAGES_64K == PAGES_64K)
+}
+
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// The last address bit the GPU's by-address directory reaches
@@ -189,6 +195,10 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    // A native placeholder kind need not have the console's 64 KiB bits.
+    if !at.is_null() && constrained && low_graphics_placeholder(asked_kind, flags) {
+        victory_gpu::port_constants_register(at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
     if !at.is_null() && base.is_null() {
@@ -577,6 +587,8 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Slices handed to a physical writer; even a not-yet-mapped slice may be in use.
+    issued: Box<[AtomicU64]>,
 }
 
 impl Section {
@@ -822,6 +834,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    allocate_physical(flags, count, pages, victory_gpu::port_constants_enabled())
+}
+
+fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, track_issued: bool) -> BOOL {
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -863,12 +879,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    let issued = if track_issued { (0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect() } else { Box::default() };
     let section = Arc::new(Section {
         handle,
         pages: n,
         flags,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        issued,
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -988,6 +1006,11 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
             tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
             return None;
         };
+        // Mark this slice under the table read lock, before issuing it to
+        // a worker that may use a view without Section::commit_shown.
+        if let Some(word) = slice.section.issued.get(slice.index / 64) {
+            word.fetch_or(1 << (slice.index % 64), Ordering::Relaxed);
+        }
         match runs.last_mut() {
             Some((first, n))
                 if Arc::ptr_eq(&first.section, &slice.section)
@@ -1297,6 +1320,64 @@ fn changing_ranges(views: &Physical, ranges: impl IntoIterator<Item = (usize, us
     out
 }
 
+/// Give fresh numbers the section slices in reservation address order. The
+/// title can map pieces in a different order: swapping only untouched slices
+/// keeps every page number's bytes and old aliases unchanged. Plan the whole
+/// permutation before publishing any changes.
+fn arrange_low(
+    enabled: bool,
+    (first, bytes): (usize, usize),
+    base: usize,
+    pages: &[usize],
+    table: &mut Pages,
+) -> Result<(), &'static str> {
+    if !enabled || pages.is_empty() {
+        return Ok(());
+    }
+    let section = pages.first().and_then(|p| table.pages.get(p)).ok_or("unknown physical page")?.section.clone();
+    if section.pages < bytes / PAGE {
+        return Err("physical section smaller than the reservation");
+    }
+    let from = (base - first) / PAGE;
+    let mut seen = std::collections::HashSet::new();
+    if !pages.iter().all(|p| seen.insert(*p) && table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section))) {
+        return Err("duplicate, unknown or mixed-section physical pages");
+    }
+    if pages.iter().enumerate().all(|(i, p)| table.pages[p].index == from + i) {
+        return Ok(());
+    }
+    let fresh = |index: usize| {
+        let bit = 1 << (index % 64);
+        section.committed[index / 64].load(Ordering::Acquire) & bit == 0
+            && section.issued.get(index / 64).is_some_and(|word| word.load(Ordering::Relaxed) & bit == 0)
+    };
+    let mut owner: Vec<Option<usize>> = vec![None; section.pages];
+    for (&number, slice) in &table.pages {
+        if Arc::ptr_eq(&slice.section, &section) {
+            owner[slice.index] = Some(number);
+        }
+    }
+    let mut changed = HashMap::new();
+    for (i, number) in pages.iter().copied().enumerate() {
+        let want = from + i;
+        let have = changed.get(&number).copied().unwrap_or(table.pages[&number].index);
+        if have == want {
+            continue;
+        }
+        let other = owner.get(want).copied().flatten().ok_or("section slice has no owner")?;
+        if !fresh(have) || !fresh(want) {
+            return Err("a section slice was already mapped or issued to a physical writer");
+        }
+        owner.swap(have, want);
+        changed.insert(other, have);
+        changed.insert(number, want);
+    }
+    for (number, index) in changed {
+        table.pages.get_mut(&number).unwrap().index = index;
+    }
+    Ok(())
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1326,7 +1407,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     let Some(pages) = pages else {
         return address;
     };
-    let slices: Vec<Option<Slice>> = {
+    let slices: Vec<Option<Slice>> = if let Some(reservation) = victory_gpu::port_constants_range(base, n.saturating_mul(PAGE)) {
+        let mut table = page_table_mut();
+        if let Err(reason) = arrange_low(true, reservation, base, &pages, &mut table) {
+            victory_gpu::port_constants_refuse(reason);
+        }
+        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    } else {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
@@ -2858,6 +2945,35 @@ mod tests {
             );
         }
         assert_eq!(XMemFreePhysicalPages(1024, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn xmem_port_orders_fresh_slices_but_off_keeps_the_original_backing() {
+        assert!(low_graphics_placeholder(0x42000, 7));
+        assert!(low_graphics_placeholder(MEM_RESERVE | PAGES_64K, 7));
+        assert!(!low_graphics_placeholder(MEM_RESERVE, 7));
+        assert!(!low_graphics_placeholder(0x42000, GRAPHICS));
+        let (mut pages, mut given) = ([0; 4], 4);
+        assert_eq!(allocate_physical(0, &mut given, pages.as_mut_ptr(), true), 1);
+        let first = 0x3000_0000;
+        let mut table = page_table_mut();
+        let indices = |table: &Pages| pages.iter().map(|p| table.pages[p].index).collect::<Vec<_>>();
+        let range = (first, 4 * PAGE);
+        assert_eq!(indices(&table), [0, 1, 2, 3]);
+        arrange_low(false, range, first + 2 * PAGE, &pages[..2], &mut table).unwrap();
+        assert_eq!(indices(&table), [0, 1, 2, 3]);
+        arrange_low(true, range, first + 2 * PAGE, &pages[..2], &mut table).unwrap();
+        assert_eq!(indices(&table), [2, 3, 0, 1]);
+        arrange_low(true, range, first, &pages[2..], &mut table).unwrap();
+        assert_eq!(indices(&table), [2, 3, 0, 1]);
+        assert!(arrange_low(true, range, first, &[pages[0]; 2], &mut table).is_err());
+        drop(table);
+        drop(runs(&pages, 0, PAGE).unwrap());
+        let mut table = page_table_mut();
+        assert!(arrange_low(true, range, first, &pages[..2], &mut table).is_err(), "an issued slice cannot move");
+        assert_eq!(indices(&table), [2, 3, 0, 1], "refusal must not change any backing");
+        drop(table);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
     /// `n` pages of one new allocation.

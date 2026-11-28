@@ -49,6 +49,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod port;
+#[cfg(windows)]
 mod land;
 #[cfg(windows)]
 mod lazy;
@@ -143,6 +145,9 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(windows)]
+#[doc(hidden)]
+pub use port::{port_constants_enabled, port_constants_range, port_constants_refuse, port_constants_register};
 #[cfg(windows)]
 pub use lazy::title_memory_private;
 #[cfg(windows)]

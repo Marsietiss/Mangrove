@@ -886,6 +886,9 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    if crate::port::intersects(from, to - from) {
+        return Err("a card step touches imported title memory");
+    }
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
         match (&w.shadow, found) {
@@ -1598,6 +1601,9 @@ impl Host {
                 return Err("nothing to read");
             }
             let read_src = redirect.map_or(src, |redirect| redirect.address);
+            if redirect.is_some() && crate::port::intersects(src, len) {
+                return Err("a redirected fill reads imported title memory");
+            }
             let from = match held.get(&(read_src, len)) {
                 Some(from) => from.clone(),
                 None => {
