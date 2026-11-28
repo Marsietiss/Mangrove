@@ -574,7 +574,7 @@ def handle(message):
             result = {"protocolVersion": asked if isinstance(asked, str) else PROTOCOL,
                       "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": SERVER,
-                      "instructions": "Drive a VIctory (GTA VI emulator) session: launch_session Play-mod1.cmd, "
+                      "instructions": "Drive a VIctory (console emulator) session: launch_session Play-mod1.cmd, "
                                       "get_stats, set_switch, press_keys, screenshot, stop_session; Play-mod2.cmd adds "
                                       "read_memory/scan_memory/write_memory. One game at a time."}
         elif method == "ping":
