@@ -1,0 +1,818 @@
+//! Live switches of the CPU-preparing work (PERFBIG, 2026-11-27): each is
+//! a runtime value, read first from its launch variable and set while the
+//! title runs by the mod menu and the control port (`set_switch`,
+//! `list_switches`), so that one session measures both sides in the same
+//! scene.
+//!
+//! The first choice of each is its launch default: what the code did
+//! before the switch, or (PERF7's descriptor-copy switches, whose tests
+//! prove the same slots either way) the faster way, `1`. A switch whose choices end in `alt` takes its first two
+//! choices in turn, [`ALT_SECONDS`] each, from the moment `alt` was chosen
+//! (the first of them first); [`line`], on the frame lines, says which one
+//! the frames of that line ran under, or that they ran under both.
+
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+
+/// How long each half of an `alt` lasts.
+pub(crate) const ALT_SECONDS: u64 = 20;
+
+/// A live switch.
+pub(crate) struct Live {
+    /// The control port's and the menu's name.
+    pub name: &'static str,
+    /// The launch variable.
+    pub var: &'static str,
+    /// The values it takes, as text; the first is what the code did before
+    /// the switch, and the launch default.
+    pub choices: &'static [&'static str],
+    /// What it does, for the menu.
+    pub what: &'static str,
+    /// 0: not read yet; else one more than the choice.
+    state: AtomicU8,
+}
+
+impl Live {
+    const fn new(name: &'static str, var: &'static str, choices: &'static [&'static str], what: &'static str) -> Self {
+        Self { name, var, choices, what, state: AtomicU8::new(0) }
+    }
+
+    /// The choice made (`alt` itself, if that is it).
+    pub(crate) fn chosen(&self) -> usize {
+        match self.state.load(Relaxed) {
+            0 => {
+                let at = parse(self.choices, std::env::var(self.var).ok().as_deref()).unwrap_or(0);
+                // A value set meanwhile (the menu, the port) is kept.
+                if self.state.compare_exchange(0, at as u8 + 1, Relaxed, Relaxed).is_ok() && self.is_alt(at) {
+                    alt_begin();
+                }
+                usize::from(self.state.load(Relaxed)).saturating_sub(1)
+            }
+            s => usize::from(s) - 1,
+        }
+    }
+
+    fn is_alt(&self, at: usize) -> bool {
+        self.choices.get(at) == Some(&"alt")
+    }
+
+    /// The choice in effect now: with `alt`, the first or the second.
+    pub(crate) fn now(&self) -> usize {
+        let at = self.chosen();
+        if self.is_alt(at) { usize::from(alt_second()) } else { at }
+    }
+
+    /// [`Live::now`] as its text.
+    pub(crate) fn now_text(&self) -> &'static str {
+        self.choices[self.now()]
+    }
+
+    /// Whether the choice in effect is not the first (for on/off switches:
+    /// on).
+    pub(crate) fn on(&self) -> bool {
+        self.now() != 0
+    }
+
+    /// Sets the switch from `value` (one of its choices), or says why not.
+    pub(crate) fn set(&self, value: &str) -> Result<(), String> {
+        let Some(at) = parse(self.choices, Some(value)) else {
+            return Err(format!("{}: {value:?} is not one of {}", self.name, self.choices.join(", ")));
+        };
+        if self.is_alt(at) {
+            alt_begin();
+        }
+        self.state.store(at as u8 + 1, Relaxed);
+        Ok(())
+    }
+
+    /// What `list_switches` shows: the choice, and with `alt` the half now.
+    pub(crate) fn text(&self) -> String {
+        let at = self.chosen();
+        if self.is_alt(at) { format!("alt (now {})", self.now_text()) } else { self.choices[at].to_string() }
+    }
+
+    /// The choice after the one made, for the menu's button.
+    pub(crate) fn next(&self) -> &'static str {
+        self.choices[(self.chosen() + 1) % self.choices.len()]
+    }
+}
+
+/// `value` as one of `choices`: the choice itself; for a switch of `0` and
+/// `1`, also `off`/`on`/`false`/`true`.
+fn parse(choices: &[&str], value: Option<&str>) -> Option<usize> {
+    let v = value?.trim();
+    choices.iter().position(|c| *c == v).or_else(|| {
+        let flag = match v {
+            "off" | "false" => "0",
+            "on" | "true" => "1",
+            _ => return None,
+        };
+        choices.iter().position(|c| *c == flag)
+    })
+}
+
+/// When the `alt` halves began ([`crate::host::coarse_ms`]); `u64::MAX`: no
+/// switch has been `alt`.
+static ALT_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The halves begin again from now, the first first.
+fn alt_begin() {
+    ALT_FROM.store(alt_clock(), Relaxed);
+}
+
+/// [`crate::host::coarse_ms`] an hour on: a moment before it (a test's) is
+/// a plain subtraction away even in a process's first seconds.
+fn alt_clock() -> u64 {
+    crate::host::coarse_ms() + 3_600_000
+}
+
+/// The number of the `alt` half under way (0, 1, 2 ...: even ones are the
+/// first choice), if any switch has been `alt`. A few nanoseconds: the
+/// system's tick.
+fn alt_half() -> Option<u64> {
+    let from = ALT_FROM.load(Relaxed);
+    (from != u64::MAX).then(|| alt_clock().saturating_sub(from) / (ALT_SECONDS * 1000))
+}
+
+/// Whether an `alt` switch takes its second choice now.
+fn alt_second() -> bool {
+    alt_half().is_some_and(|h| h % 2 == 1)
+}
+
+/// How many frames after a draw last read a title slot through a table the
+/// heaps' records pass and the buffer pass leave what the title copies
+/// there to the draws (`VICTORY_TABLED_FRAMES`; FX #1414's
+/// `VICTORY_TABLED_ALL_FRAMES`, on this tree's own table stamps). 8: as
+/// before. A longer window leaves more of the title's per-draw table records
+/// unmirrored (the title makes its tables in a ring of slots that comes
+/// round some frames later); a slot it leaves is looked at again when its
+/// window ends, whether or not anything writes its page again
+/// (`descriptor::host::Retries`, after Filip722's fix of #1414's expiry).
+pub(crate) static TABLED_FRAMES: Live = Live::new(
+    "tabled_frames",
+    "VICTORY_TABLED_FRAMES",
+    TABLED_CHOICES,
+    "Table slots left to their draws, frames (VICTORY_TABLED_FRAMES)",
+);
+
+/// Whether the title memory a submission's texture read-backs (`backs`, a
+/// texture copied to a buffer, then into title memory when its flight lands)
+/// fill counts as written by that flight in the air, as its texture
+/// copy-backs do (`VICTORY_READBACK_PENDING=1`; off: as before). Then a
+/// later CPU copy of those bytes waits for the flight instead of reading what
+/// was there before it landed (gomeaw, avatarmanz/VIctory#150, picked in
+/// notquiteog/victory-nvidia f99ea56b).
+pub(crate) static READBACK_PENDING: Live = Live::new(
+    "readback_pending",
+    "VICTORY_READBACK_PENDING",
+    ON_OFF_ALT,
+    "Texture read-backs count as in the air (VICTORY_READBACK_PENDING)",
+);
+
+/// Whether a draw's table fill gathers its listed views' descriptor copies
+/// into one `CopyDescriptors` call (`VICTORY_LIST_COPY_BATCH`, default 1;
+/// 0: one `CopyDescriptorsSimple` each, as before). PERF7's own take of
+/// TaynanGT/Vice-Tay#272 (3caeac1f): `descriptor::host::ListCopies`.
+pub(crate) static LIST_COPY_BATCH: Live = Live::new(
+    "list_copy_batch",
+    "VICTORY_LIST_COPY_BATCH",
+    ON_FIRST_ALT,
+    "Table fills: one descriptor-copy call per table (VICTORY_LIST_COPY_BATCH)",
+);
+
+/// Whether the title's contiguous descriptor copies (`CopyDescriptorsSimple`
+/// of `n`, and each range of `CopyDescriptors`) are mirrored to the host
+/// under one look-up of their heap (`VICTORY_COPY_RUN_MIRROR`, default 1;
+/// 0: a look-up per slot, as before). After Marvisak/VIctory#3265
+/// (6c8fc754), on this tree's own mirroring: `descriptor::mirror_run`.
+pub(crate) static COPY_RUN_MIRROR: Live = Live::new(
+    "copy_run_mirror",
+    "VICTORY_COPY_RUN_MIRROR",
+    ON_FIRST_ALT,
+    "Title descriptor copies mirrored per run (VICTORY_COPY_RUN_MIRROR)",
+);
+
+/// Whether a new arena of lists' upload memory is reserved (and its shadow
+/// registered) with the arenas' lock let go (`VICTORY_UPLOAD_RESERVE_UNLOCKED`,
+/// default 1; 0: under it, as before). After whiteh4cker-tr/foxhound_sm86
+/// 6efeeee1, without its smaller reservations: the same arenas, made while
+/// other threads take and free blocks.
+pub(crate) static UPLOAD_RESERVE_UNLOCKED: Live = Live::new(
+    "upload_reserve_unlocked",
+    "VICTORY_UPLOAD_RESERVE_UNLOCKED",
+    ON_FIRST_ALT,
+    "Upload arenas reserved outside their lock (VICTORY_UPLOAD_RESERVE_UNLOCKED)",
+);
+
+/// Whether a submission's sends to the card's memory are laid out in one
+/// pass over each copy's ranges (`VICTORY_SEND_ONE_PASS`, default 0: the
+/// three passes as before; 1: one pass). After TaynanGT/Vice-Tay#286 (a9b49046, PREP8):
+/// `host::send::laid_out`, whose test proves the same places.
+pub(crate) static SEND_ONE_PASS: Live = Live::new(
+    "send_one_pass",
+    "VICTORY_SEND_ONE_PASS",
+    ON_OFF_ALT,
+    "Card sends laid out in one pass (VICTORY_SEND_ONE_PASS)",
+);
+
+/// Whether the host lists of landed flights are reset and given back by
+/// the thread that settles flights (`victory-late-wait`) instead of by the
+/// submitting thread after each flight it sends (`VICTORY_LAND_ON_HELPER=1`;
+/// 0: as before). After TaynanGT/Vice-Tay#284 fc5c64bd (PREP8).
+pub(crate) static LAND_ON_HELPER: Live = Live::new(
+    "land_on_helper",
+    "VICTORY_LAND_ON_HELPER",
+    ON_OFF_ALT,
+    "Landed lists reset on the helper thread (VICTORY_LAND_ON_HELPER)",
+);
+
+/// Whether resources let go on threads other than the submitting one wait
+/// in a batch of the thread's own before they join the retired list, which
+/// every recording thread locks (`VICTORY_BATCH_RETIRE=1`; 0: one lock a
+/// resource, as before). After TaynanGT/Vice-Tay#295 (3e83d9d1, f31478fc;
+/// PREP8): `host::RetiredBatch`.
+pub(crate) static BATCH_RETIRE: Live = Live::new(
+    "batch_retire",
+    "VICTORY_BATCH_RETIRE",
+    ON_OFF_ALT,
+    "Retired resources batched per thread (VICTORY_BATCH_RETIRE)",
+);
+
+/// Whether a texture's refresh first reads its memory through the kernel
+/// with no lock on the runtime's mappings, kept only if no change of
+/// mapping began or ended meanwhile (`crate::watch::changes`), and takes
+/// the lock (as before) only if that read failed or a level on demand
+/// changed (`VICTORY_REFRESH_LOCKLESS=1`; 0: as before). After
+/// trustno1-coder/VIctory-NVIDIA#59 (9d7eda84): `texture::Staging::refresh_lockless`.
+pub(crate) static REFRESH_LOCKLESS: Live = Live::new(
+    "refresh_lockless",
+    "VICTORY_REFRESH_LOCKLESS",
+    ON_OFF_ALT,
+    "Texture refreshes read without the mapping lock (VICTORY_REFRESH_LOCKLESS)",
+);
+
+/// Whether the textures due are refreshed in groups of
+/// [`REFRESH_GROUP`], a group under one take of the mapping lock
+/// (`VICTORY_REFRESH_BATCH=1`; 0: one take each, as before). After
+/// trustno1-coder/VIctory-NVIDIA#59 (0c6a6364): `texture::refresh_group`.
+pub(crate) static REFRESH_BATCH: Live = Live::new(
+    "refresh_batch",
+    "VICTORY_REFRESH_BATCH",
+    ON_OFF_ALT,
+    "Texture refreshes grouped under one mapping lock (VICTORY_REFRESH_BATCH)",
+);
+
+/// Of [`REFRESH_BATCH`]: textures a group.
+pub(crate) const REFRESH_GROUP: usize = 8;
+
+/// Whether a write-watch asking about a range with a block known to be
+/// view memory (`crate::watch` `VIEWS`, from the kernel's own word) is not
+/// made: the kernel refuses such a range (`VICTORY_SKIP_VIEW_ASK=1`; 0: asked
+/// and refused, as before). After TaynanGT/Vice-Tay#294 (2349734c).
+pub(crate) static SKIP_VIEW_ASK: Live = Live::new(
+    "skip_view_ask",
+    "VICTORY_SKIP_VIEW_ASK",
+    ON_OFF_ALT,
+    "Write-watch askings of known views skipped (VICTORY_SKIP_VIEW_ASK)",
+);
+
+/// [`REFRESH_LOCKLESS`] in effect now.
+pub(crate) fn refresh_lockless() -> bool {
+    REFRESH_LOCKLESS.now_text() == "1"
+}
+
+/// Textures a refresh group: [`REFRESH_GROUP`] with [`REFRESH_BATCH`] on, else 1.
+pub(crate) fn refresh_group() -> usize {
+    if REFRESH_BATCH.now_text() == "1" { REFRESH_GROUP } else { 1 }
+}
+
+/// [`SKIP_VIEW_ASK`] in effect now.
+pub(crate) fn skip_view_ask() -> bool {
+    SKIP_VIEW_ASK.now_text() == "1"
+}
+
+/// [`SEND_ONE_PASS`] in effect now.
+pub(crate) fn send_one_pass() -> bool {
+    SEND_ONE_PASS.now_text() == "1"
+}
+
+/// [`LAND_ON_HELPER`] in effect now.
+pub(crate) fn land_on_helper() -> bool {
+    LAND_ON_HELPER.now_text() == "1"
+}
+
+/// [`BATCH_RETIRE`] in effect now.
+pub(crate) fn batch_retire() -> bool {
+    BATCH_RETIRE.now_text() == "1"
+}
+
+/// [`UPLOAD_RESERVE_UNLOCKED`] in effect now.
+pub(crate) fn upload_reserve_unlocked() -> bool {
+    UPLOAD_RESERVE_UNLOCKED.now_text() == "1"
+}
+
+/// [`LIST_COPY_BATCH`] in effect now.
+pub(crate) fn list_copy_batch() -> bool {
+    LIST_COPY_BATCH.now_text() == "1"
+}
+
+/// [`COPY_RUN_MIRROR`] in effect now.
+pub(crate) fn copy_run_mirror() -> bool {
+    COPY_RUN_MIRROR.now_text() == "1"
+}
+
+/// The choices of an on/off switch that is on by default.
+pub(crate) const ON_FIRST_ALT: &[&str] = &["1", "0", "alt"];
+
+/// Of [`copied`]: the descriptor copies of table fills' listed views
+/// (`ListCopies`).
+pub(crate) const COPY_LISTED: usize = 0;
+/// Of [`copied`]: the host's other single copies (`HostHeap::copy_to`: views
+/// made in its staging slots).
+pub(crate) const COPY_MADE: usize = 1;
+
+/// Per kind of copy: driver calls, descriptors, time-stamp ticks in them.
+static COPIES: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+thread_local! {
+    /// This thread's [`COPIES`] not added yet (added each 64 calls: a
+    /// shared counter per call would cost more than it measures).
+    static COPIES_HERE: std::cell::Cell<[[u64; 3]; 2]> = const { std::cell::Cell::new([[0; 3]; 2]) };
+}
+
+/// The processor's time stamp (a few nanoseconds to read).
+#[inline]
+pub(crate) fn ticks() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: every x86-64 processor has the time-stamp counter.
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
+
+/// A driver descriptor-copy call of kind `kind` made `descriptors`, begun at
+/// [`ticks`] `from`.
+#[inline]
+pub(crate) fn copied(kind: usize, descriptors: u64, from: u64) {
+    let spent = ticks().wrapping_sub(from);
+    let _ = COPIES_HERE.try_with(|here| {
+        let mut all = here.get();
+        let mine = &mut all[kind];
+        mine[0] += 1;
+        mine[1] += descriptors;
+        mine[2] += spent;
+        if mine[0] >= 64 {
+            for (to, n) in COPIES[kind].iter().zip(*mine) {
+                to.fetch_add(n, Relaxed);
+            }
+            *mine = [0; 3];
+        }
+        here.set(all);
+    });
+}
+
+/// The last frame line's copies a frame: of [`COPY_LISTED`] and
+/// [`COPY_MADE`], ms, calls, descriptors (as `f64` bits), for `get_stats`.
+static COPY_LINE: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// [`COPY_LINE`]: per kind, ms, calls and descriptors a frame.
+pub(crate) fn copy_line() -> [[f64; 3]; 2] {
+    COPY_LINE.each_ref().map(|k| k.each_ref().map(|v| f64::from_bits(v.load(Relaxed))))
+}
+
+/// Since the last call: per kind, ms, calls and descriptors a frame (time
+/// stamps turned into time against the clock since then).
+fn copies_per_frame(frames: f64) -> Option<[[f64; 3]; 2]> {
+    static LAST: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+    let (now_ticks, now) = (ticks(), std::time::Instant::now());
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now_ticks, now));
+    let taken = COPIES.each_ref().map(|k| k.each_ref().map(|v| v.swap(0, Relaxed)));
+    let (from_ticks, from) = last?;
+    let ns = now.duration_since(from).as_nanos() as f64;
+    let per_ns = now_ticks.wrapping_sub(from_ticks) as f64 / ns.max(1.0);
+    if frames <= 0.0 || per_ns <= 0.0 {
+        return None;
+    }
+    Some(taken.map(|[calls, descriptors, spent]| {
+        [spent as f64 / per_ns / 1e6 / frames, calls as f64 / frames, descriptors as f64 / frames]
+    }))
+}
+
+/// The names (for `get_stats`) of the last frame line's split of the
+/// preparing, a frame: the release frame line's copies, textures and
+/// copying back, then the diagnostics split of the submitting thread
+/// (`host::split_line`, 0 in a plain release build), then the descriptor
+/// heaps' sync and the GPU-direct sync engine (`VICTORY_GPU_SYNC`).
+pub(crate) const PREP_NAMES: [&str; 30] = [
+    "prep_copies_ms",
+    "prep_copies_mb",
+    "prep_textures_ms",
+    "prep_textures_mb",
+    "copy_back_ms",
+    "copy_back_mb",
+    "split_write_watch_ms",
+    "split_write_watch_finding_ms",
+    "split_under_writes_ms",
+    "split_list_steps_ms",
+    "split_refreshes_ms",
+    "split_copies_fills_ms",
+    "split_snapshots_ms",
+    "split_card_copies_ms",
+    "split_sending_ms",
+    "split_lock_wait_ms",
+    "split_card_planning_ms",
+    "split_flight_wait_ms",
+    "split_heaps_records_ms",
+    "split_heaps_end_ms",
+    "heap_sync_ms",
+    "gpu_sync_prepare_ms",
+    "gpu_sync_finish_ms",
+    "gpu_sync_mb",
+    "copy_back_wait_ms",
+    "copy_back_fetch_mb",
+    "host_buffers_made_per_s",
+    "host_buffers_reused_per_s",
+    "new_memory_wait_ms",
+    "mapping_lock_wait_ms",
+];
+
+/// Indices into [`PREP_NAMES`].
+pub(crate) mod prep {
+    pub(crate) const COPIES_MS: usize = 0;
+    pub(crate) const SPLIT: usize = 6;
+    pub(crate) const HEAP_SYNC_MS: usize = 20;
+    pub(crate) const GPU_SYNC: usize = 21;
+    pub(crate) const COPY_BACK_WAIT_MS: usize = 24;
+    pub(crate) const BUFFERS: usize = 26;
+}
+
+/// [`PREP_NAMES`]' values (`f64` bits), stored when the frame line is made.
+static PREP: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
+
+/// Stores `values` from [`PREP_NAMES`] index `at` on.
+pub(crate) fn set_prep(at: usize, values: &[f64]) {
+    for (to, v) in PREP.iter().skip(at).zip(values) {
+        to.store(v.to_bits(), Relaxed);
+    }
+}
+
+/// The last frame line's split of the preparing, as named by [`PREP_NAMES`].
+pub(crate) fn prep_line() -> [f64; 30] {
+    PREP.each_ref().map(|v| f64::from_bits(v.load(Relaxed)))
+}
+
+/// [`TABLED_FRAMES`]'s choices.
+pub(crate) const TABLED_CHOICES: &[&str] = &["8", "60", "240", "alt"];
+
+pub(crate) static ASK_FIRST: Live = Live::new(
+    "ask_first",
+    "VICTORY_ASK_FIRST",
+    ON_OFF_ALT,
+    "Overlap the submission's write-watch queries with planning (VICTORY_ASK_FIRST)",
+);
+
+pub(crate) static CARD_PASS_BATCH: Live = Live::new(
+    "card_pass_batch",
+    "VICTORY_CARD_PASS_BATCH",
+    ON_OFF_ALT,
+    "Batch card hash and compare passes (VICTORY_CARD_PASS_BATCH)",
+);
+
+pub(crate) static CHANGED_RUNS: Live = Live::new(
+    "changed_runs",
+    "VICTORY_CHANGED_RUNS",
+    ON_OFF_ALT,
+    "Find changed byte runs with SSE2 (VICTORY_CHANGED_RUNS)",
+);
+
+/// Host lists pooled deeper, and new ones taken from the pool
+/// (`VICTORY_LIST_POOL_BIG=1`; 0: as before). After RAZDA4A-XEN 659d074 and
+/// 4e6f7ed (GPL-3.0-or-later): idle lists may hold 512 MiB of scratch (256),
+/// idle preludes up to 512 (128), and `list::boxed` takes an idle list
+/// through `fresh_list` instead of always making one.
+pub(crate) static LIST_POOL_BIG: Live = Live::new(
+    "list_pool_big",
+    "VICTORY_LIST_POOL_BIG",
+    ON_OFF_ALT,
+    "Deeper idle host-list pool, new lists taken from it (VICTORY_LIST_POOL_BIG)",
+);
+
+/// [`LIST_POOL_BIG`] in effect now.
+pub(crate) fn list_pool_big() -> bool {
+    LIST_POOL_BIG.now_text() == "1"
+}
+
+/// Readable-span look-ups of the card copies' places kept between
+/// submissions (`VICTORY_MAPPED_CACHE=1`; 0: a kernel read of each page per
+/// submission, as before). After RAZDA4A-XEN 98beb49 / 3609aa7:
+/// `host::card_steps::MappedCache`.
+pub(crate) static MAPPED_CACHE: Live = Live::new(
+    "mapped_cache",
+    "VICTORY_MAPPED_CACHE",
+    ON_OFF_ALT,
+    "Readable-span cache across submissions (VICTORY_MAPPED_CACHE)",
+);
+
+/// [`MAPPED_CACHE`] in effect now.
+pub(crate) fn mapped_cache() -> bool {
+    MAPPED_CACHE.now_text() == "1"
+}
+
+/// Mapped upload/shared buffers of `HostList::upload` kept at `HostList::reset`
+/// for later lists (`VICTORY_UPLOAD_POOL=1`; 0: freed at reset, as before).
+/// After RAZDA4A-XEN 659d074 / 98beb49 (GPL-3.0-or-later): `host::UPLOAD_POOL`.
+pub(crate) static UPLOAD_POOL: Live = Live::new(
+    "upload_pool",
+    "VICTORY_UPLOAD_POOL",
+    ON_OFF_ALT,
+    "Reuse mapped list upload buffers after reset (VICTORY_UPLOAD_POOL)",
+);
+
+/// [`UPLOAD_POOL`] in effect now.
+pub(crate) fn upload_pool() -> bool {
+    UPLOAD_POOL.now_text() == "1"
+}
+
+/// Modes of [`REFRESH_FROM_WRITERS`]: off, PR #7 exact, or PR #7 with the
+/// three-part cap-512 hold and front-refresh fix.
+pub(crate) const FROM_WRITERS_CHOICES: &[&str] = &["0", "1", "2"];
+
+/// Refreshes under other copies' writes served via card-to-card copy from
+/// the writer (`VICTORY_REFRESH_FROM_WRITERS`: `0` off, `1` PR #7, `2` fixed).
+pub(crate) static REFRESH_FROM_WRITERS: Live = Live::new(
+    "refresh_from_writers",
+    "VICTORY_REFRESH_FROM_WRITERS",
+    FROM_WRITERS_CHOICES,
+    "Serve refreshes under other writers on card (VICTORY_REFRESH_FROM_WRITERS)",
+);
+
+/// [`REFRESH_FROM_WRITERS`] mode in effect now: `0` off, `1` PR #7, `2` fixed.
+pub(crate) fn refresh_from_writers_mode() -> u8 {
+    match REFRESH_FROM_WRITERS.now_text().trim() {
+        "1" => 1,
+        "2" => 2,
+        _ => 0,
+    }
+}
+
+/// The choices of an on/off switch.
+pub(crate) const ON_OFF_ALT: &[&str] = &["0", "1", "alt"];
+
+/// Keep refreshes that a narrow title-memory write leaves untouched (Vice-Tay #388).
+pub(crate) static KEEP_AHEAD: Live = Live::new(
+    "keep_ahead",
+    "VICTORY_KEEP_AHEAD",
+    ON_OFF_ALT,
+    "Keep unaffected refreshes after title writes (VICTORY_KEEP_AHEAD)",
+);
+
+/// Limit short-timeout host-pressure reclaim to unmapped placed textures (trustno1 #394).
+pub(crate) static HOST_TEXTURE_SCOPE: Live = Live::new(
+    "host_texture_scope",
+    "VICTORY_HOST_TEXTURE_SCOPE",
+    &["0", "1"],
+    "Limit host-pressure reclaim to unmapped placed textures (VICTORY_HOST_TEXTURE_SCOPE)",
+);
+
+/// Skip the synchronous full-heap texture pass before a decoration bake draw
+/// (`VICTORY_BAKE_PASS_SKIP`, default 0: the pass runs, up to
+/// `VICTORY_BAKE_TEXTURES_MS`, as before; 1: skipped, the draw uploads only
+/// its own sources, `VICTORY_BAKE_SOURCES`). After trustno1 #423 (ec2fac516).
+/// An explicit `VICTORY_BAKE_TEXTURES_MS` still wins.
+pub(crate) static BAKE_PASS_SKIP: Live = Live::new(
+    "bake_pass_skip",
+    "VICTORY_BAKE_PASS_SKIP",
+    ON_OFF_ALT,
+    "Skip the ~1.5 s full-heap texture pass before bakes (VICTORY_BAKE_PASS_SKIP)",
+);
+
+/// Run a refresh `wide_each` of fewer than two pieces on the calling thread
+/// instead of handing it to the workers (`VICTORY_WIDE_EACH_INLINE`, default
+/// 0: as before; 1: inline). After TaynanGT/Vice-Tay#396 (3d840dbdc); its
+/// page-scan half needs that tree's populated-page bitmap, not ported.
+pub(crate) static WIDE_EACH_INLINE: Live = Live::new(
+    "wide_each_inline",
+    "VICTORY_WIDE_EACH_INLINE",
+    ON_OFF_ALT,
+    "Refresh jobs of 0-1 pieces run inline, no worker hand-off (VICTORY_WIDE_EACH_INLINE)",
+);
+
+/// Route `XMemAllocDefault` blocks of 1 MiB or more to a reservation with
+/// `MEM_WRITE_WATCH`, so the GPU side copies only the pages the title wrote
+/// (`VICTORY_WATCH_LARGE_XMEM`, default 0: the host heap, as before; 1:
+/// watched). Read at each allocation: a change holds for later blocks (a
+/// block frees the way it was made). After trustno1 #1038 (783242121).
+pub(crate) static WATCH_LARGE_XMEM: Live = Live::new(
+    "watch_large_xmem",
+    "VICTORY_WATCH_LARGE_XMEM",
+    &["0", "1"],
+    "Write-watch large XMemAllocDefault blocks, later blocks only (VICTORY_WATCH_LARGE_XMEM)",
+);
+
+/// Slots one texture pass looks at and can only hold back for room before
+/// it stops (`VICTORY_TEXTURE_HELD_CAP`, default 1024: as before; 128: each
+/// such look costs the recording thread 15-20 us and makes nothing, 150-550
+/// ms/s in a cutscene at the texture line; the slots not reached stay due).
+/// After trustno1 #1095 (17e656855), which made 128 the default.
+pub(crate) static TEXTURE_HELD_CAP: Live = Live::new(
+    "texture_held_cap",
+    "VICTORY_TEXTURE_HELD_CAP",
+    &["1024", "128", "256"],
+    "Texture pass stops after this many slots held back for room (VICTORY_TEXTURE_HELD_CAP)",
+);
+
+/// [`TEXTURE_HELD_CAP`] in effect now.
+pub(crate) fn texture_held_cap() -> i32 {
+    TEXTURE_HELD_CAP.now_text().trim().parse().unwrap_or(1024)
+}
+
+/// Every live switch of this module, in the menu's order.
+pub(crate) static ALL: [&Live; 24] = [
+    &TABLED_FRAMES,
+    &READBACK_PENDING,
+    &LIST_COPY_BATCH,
+    &COPY_RUN_MIRROR,
+    &UPLOAD_RESERVE_UNLOCKED,
+    &SEND_ONE_PASS,
+    &LAND_ON_HELPER,
+    &BATCH_RETIRE,
+    &REFRESH_LOCKLESS,
+    &REFRESH_BATCH,
+    &SKIP_VIEW_ASK,
+    &ASK_FIRST,
+    &CARD_PASS_BATCH,
+    &CHANGED_RUNS,
+    &LIST_POOL_BIG,
+    &MAPPED_CACHE,
+    &UPLOAD_POOL,
+    &REFRESH_FROM_WRITERS,
+    &KEEP_AHEAD,
+    &HOST_TEXTURE_SCOPE,
+    &BAKE_PASS_SKIP,
+    &WIDE_EACH_INLINE,
+    &WATCH_LARGE_XMEM,
+    &TEXTURE_HELD_CAP,
+];
+
+/// The switch named `name`.
+pub(crate) fn find(name: &str) -> Option<&'static Live> {
+    ALL.iter().copied().find(|l| l.name == name)
+}
+
+/// [`TABLED_FRAMES`]'s window in effect now.
+pub(crate) fn tabled_frames() -> u32 {
+    TABLED_FRAMES.now_text().parse().unwrap_or(8)
+}
+
+/// [`tabled_frames`]'s value as before the switch.
+pub(crate) const TABLED_FRAMES_BEFORE: u32 = 8;
+
+/// Since the last frame line, of [`TABLED_FRAMES`]'s retries: slots
+/// scheduled to be looked at again when their window ends, slots looked at
+/// again and left again (bound again meanwhile), slots looked at again and
+/// mirrored.
+pub(crate) static TABLED_RETRIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The `alt` half the last frame line ended in.
+static LINE_HALF: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// For the frame line: the live switches not at their first choice, their
+/// values now, and with `alt` which half the line's frames ran under
+/// (`mixed`: a half began during them). None while every switch is at its
+/// first choice and none has been `alt`.
+pub(crate) fn line(frames: f64) -> Option<String> {
+    let [scheduled, again, mirrored] = [0, 1, 2].map(|i| TABLED_RETRIES[i].swap(0, Relaxed));
+    let half = alt_half();
+    let before = half.map_or(u64::MAX, |h| LINE_HALF.swap(h, Relaxed));
+    let copies = copies_per_frame(frames);
+    if let Some(c) = copies {
+        for (to, from) in COPY_LINE.iter().zip(c) {
+            for (t, f) in to.iter().zip(from) {
+                t.store(f.to_bits(), Relaxed);
+            }
+        }
+    }
+    let changed: Vec<&Live> = ALL.iter().copied().filter(|l| l.chosen() != 0).collect();
+    let copied = copies.filter(|c| c[0][1] + c[1][1] > 0.0);
+    if changed.is_empty() && scheduled + again + mirrored == 0 && copied.is_none() {
+        return None;
+    }
+    let mut out = String::from("live perf switches (PERFBIG/PERF7):");
+    for l in ALL {
+        out.push_str(&format!(" {}={}", l.name, l.text()));
+    }
+    if let Some(h) = half.filter(|_| ALL.iter().any(|l| l.is_alt(l.chosen()))) {
+        let which = if h % 2 == 1 { "second" } else { "first" };
+        let mixed = before != h && before != u64::MAX;
+        out.push_str(&format!(
+            "; alt half {h} ({which} choice{})",
+            if mixed { ", MIXED: a half began during this line's frames" } else { ", the whole line" }
+        ));
+    }
+    if let Some([listed, made]) = copied {
+        out.push_str(&format!(
+            "; descriptor copies per frame: table fills {:.2} ms in {:.0} calls of {:.0}, others {:.2} ms in {:.0} calls",
+            listed[0], listed[1], listed[2], made[0], made[1]
+        ));
+    }
+    if scheduled + again + mirrored > 0 {
+        out.push_str(&format!(
+            "; table-slot retries per frame: {:.0} scheduled, {:.0} looked at again and left, {:.0} mirrored",
+            scheduled as f64 / frames,
+            again as f64 / frames,
+            mirrored as f64 / frames
+        ));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prep_split_is_stored_by_name_for_get_stats() {
+        assert_eq!(PREP_NAMES.len(), PREP.len());
+        assert_eq!(PREP_NAMES[prep::COPIES_MS], "prep_copies_ms");
+        assert_eq!(PREP_NAMES[prep::SPLIT], "split_write_watch_ms");
+        assert_eq!(PREP_NAMES[prep::HEAP_SYNC_MS], "heap_sync_ms");
+        assert_eq!(PREP_NAMES[prep::GPU_SYNC], "gpu_sync_prepare_ms");
+        assert_eq!(prep::SPLIT + 14, prep::HEAP_SYNC_MS, "host::split_line stores 14 parts");
+        set_prep(prep::COPIES_MS, &[16.7, 2.0, 3.5, 1.0, 10.0, 4.0]);
+        set_prep(prep::HEAP_SYNC_MS, &[1.25]);
+        let line = prep_line();
+        assert_eq!(&line[..6], &[16.7, 2.0, 3.5, 1.0, 10.0, 4.0]);
+        assert_eq!(line[prep::HEAP_SYNC_MS], 1.25);
+        // Past the end: ignored, not a panic.
+        set_prep(PREP.len() - 1, &[7.0, 8.0]);
+        assert_eq!(prep_line()[PREP.len() - 1], 7.0);
+    }
+
+    #[test]
+    fn values_are_read_as_their_choices() {
+        let c = ["8", "60", "240", "alt"];
+        assert_eq!(parse(&c, Some(" 60 ")), Some(1));
+        assert_eq!(parse(&c, Some("alt")), Some(3));
+        assert_eq!(parse(&c, Some("61")), None);
+        assert_eq!(parse(&c, None), None);
+        let b = ["0", "1", "alt"];
+        assert_eq!(parse(&b, Some("on")), Some(1));
+        assert_eq!(parse(&b, Some("false")), Some(0));
+        assert_eq!(parse(&c, Some("on")), None, "no on/off for a number");
+    }
+
+    #[test]
+    fn a_switch_is_set_checked_and_alt_takes_the_first_two_in_turn() {
+        static S: Live = Live::new("test_switch", "VICTORY_TEST_SWITCH_NONE_SUCH", &["8", "60", "alt"], "test");
+        assert_eq!((S.chosen(), S.now_text(), S.on()), (0, "8", false));
+        assert!(S.set("61").is_err());
+        assert_eq!(S.now(), 0, "a refused value changes nothing");
+        S.set("60").unwrap();
+        assert_eq!((S.text(), S.on(), S.next()), ("60".to_string(), true, "alt"));
+        S.set("alt").unwrap();
+        // The first half first (well inside it: the tick is 16 ms).
+        assert_eq!(S.now_text(), "8");
+        assert_eq!(S.text(), "alt (now 8)");
+        assert_eq!(S.next(), "8");
+        // Half the second ago: the second half.
+        ALT_FROM.store(alt_clock().saturating_sub(ALT_SECONDS * 1000 + 500), Relaxed);
+        assert_eq!(S.now_text(), "60");
+        ALT_FROM.store(alt_clock().saturating_sub(2 * ALT_SECONDS * 1000 + 500), Relaxed);
+        assert_eq!(S.now_text(), "8");
+        S.set("8").unwrap();
+        assert_eq!(S.now_text(), "8");
+    }
+
+    #[test]
+    fn the_registry_names_every_switch_once_with_its_old_behaviour_first() {
+        for (i, l) in ALL.iter().enumerate() {
+            assert_eq!(find(l.name).map(|f| f.var), Some(l.var));
+            assert!(ALL[..i].iter().all(|o| o.name != l.name));
+            assert!(l.var.starts_with("VICTORY_"));
+            assert!(l.choices.len() >= 2);
+            assert!(l.choices.iter().position(|c| *c == "alt").is_none_or(|a| a == l.choices.len() - 1 && a >= 2));
+        }
+        assert_eq!(TABLED_FRAMES.choices[0].parse::<u32>(), Ok(TABLED_FRAMES_BEFORE));
+        assert_eq!(READBACK_PENDING.choices[0], "0");
+        assert_eq!(LIST_COPY_BATCH.choices[0], "1", "on by default: the same slots (descriptor::host tests)");
+        assert_eq!(COPY_RUN_MIRROR.choices[0], "1", "on by default: the same mirroring (descriptor tests)");
+        assert_eq!(UPLOAD_RESERVE_UNLOCKED.choices[0], "1", "on by default: the same arenas (upload tests)");
+        assert_eq!(SEND_ONE_PASS.choices[0], "0", "off by default; 1 lays out the same (host::send tests)");
+        assert_eq!(LAND_ON_HELPER.choices[0], "0");
+        assert_eq!(BATCH_RETIRE.choices[0], "0");
+        assert_eq!(REFRESH_LOCKLESS.choices[0], "0");
+        assert_eq!(REFRESH_BATCH.choices[0], "0");
+        assert_eq!(SKIP_VIEW_ASK.choices[0], "0");
+        assert_eq!(ASK_FIRST.choices[0], "0");
+        assert_eq!(CARD_PASS_BATCH.choices[0], "0");
+        assert_eq!(CHANGED_RUNS.choices[0], "0");
+        assert_eq!(UPLOAD_POOL.choices[0], "0");
+        assert_eq!(REFRESH_FROM_WRITERS.choices[0], "0");
+        assert_eq!(KEEP_AHEAD.choices[0], "0");
+        assert_eq!(HOST_TEXTURE_SCOPE.choices[0], "0");
+        assert_eq!(BAKE_PASS_SKIP.choices[0], "0");
+        assert_eq!(WIDE_EACH_INLINE.choices[0], "0");
+        assert!(find("late_wait_lists").is_none());
+    }
+}
