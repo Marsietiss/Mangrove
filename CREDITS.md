@@ -1,0 +1,51 @@
+# Credits
+
+Mangrove is other people's work with more on top. Names are public GitHub
+handles as they appear in repository URLs, PR metadata and commit authors. The
+history of this repository starts fresh; per-commit authorship lives in the
+upstream repositories linked below.
+
+## Upstream
+
+- **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** and its
+  contributors: loader, runtime services, Direct3D 12 back end, shader
+  recompiler. Everything here is built on it.
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
+  the NVIDIA line this fork tracks. Ported PRs: #1038 (watch_large_xmem),
+  #1095, #1118, #1062, #1161, #1184 (lazy landing; with urielbeaupre),
+  #1193 (swap buffers), #1242, #1243, #1264, #1343, #1348, #1356 (native mouse
+  and vehicle controls), #1373, #1345, #548, #753, #501, #1005, #1007, #1041,
+  #423, #45, #72, and others.
+- **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** (cool_fox): base
+  settings and fixes, e.g. #136; and **DoubleGhosty/cool_fox** memory ports.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: many
+  ports (copy-back, rainbow and water fixes, perf switches).
+- **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)** (Vice-Tay):
+  #396, #397 and related work.
+- **[fever308/victory-corgi](https://github.com/fever308/victory-corgi)**
+  (fever308): card-to-card work, wave64 mask copy, water list, retire/guard ports.
+- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**:
+  frame uncap and AMD-line fixes.
+- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
+  sparse textures.
+- **[dkdknight/victory-fork](https://github.com/dkdknight/victory-fork)**: wide
+  card compare.
+- **[ad3lre/victory-nvidia-8gb](https://github.com/ad3lre/victory-nvidia-8gb)**:
+  8 GB VRAM ideas.
+- **[realblastex/flamingo](https://github.com/realblastex/flamingo)** and
+  **spy0eye-beep/flamingo**, **[HumanlyDev/HUMAN](https://github.com/HumanlyDev/HUMAN)**,
+  **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)**,
+  **[maren-halv/VIctory-DXR](https://github.com/maren-halv/VIctory-DXR)**,
+  **[Nereziel/Vertex](https://github.com/Nereziel/Vertex)**,
+  **[Xeltax/VIcky](https://github.com/Xeltax/VIcky)**,
+  **[PiloteCode/PiloteBox](https://github.com/PiloteCode/PiloteBox)**,
+  **[Peppacodes/playablegames-peppa](https://github.com/Peppacodes/playablegames-peppa)**:
+  ideas and ports referenced in code comments by PR number.
+- The F8 mod menu and its PRs (#17-#19) came from Codex-assisted work.
+- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only): read for behaviour
+  only; no code copied.
+- Third-party notices stay in the files that carry them (e.g. the AMD MIT
+  header in `crates/victory-formats/src/texture.rs`, the Valve notice in
+  `crates/victory-shader/src/gfx10/opcodes.rs`).
+
+Changes in this fork were made with the help of Claude Code.
