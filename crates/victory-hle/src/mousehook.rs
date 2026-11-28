@@ -429,7 +429,7 @@ pub fn is_menu_or_paused() -> bool {
 
 /// Resolves an entity's ECS component pointer from a `(stride, map, pools)` table.
 ///
-/// Matches the title v1.0.2.1 (`0x144e63d10` / `0x14529f640` / `0x140adfb80` / `0x144fc0920`).
+/// Matches title v1.0.2.1 (`0x144e63d10` / `0x14529f640` / `0x140adfb80` / `0x144fc0920`).
 unsafe fn ecs_slot_ptr(
     ent_idx: usize,
     stride: usize,
