@@ -82,10 +82,10 @@ impl OfferCounts {
 }
 
 pub(in crate::host) fn log_offer(frames: f64) {
+    let total = std::mem::take(&mut *TOTALS.lock().unwrap_or_else(|e| e.into_inner()));
     if crate::perf::FILL_ON_CARD.chosen() != 1 {
         return;
     }
-    let total = std::mem::take(&mut *TOTALS.lock().unwrap_or_else(|e| e.into_inner()));
     let refused: usize = total.refused.values().sum();
     let reasons: Vec<_> = total.refused.into_iter().map(|(why, n)| format!("{why}: {:.2}", n as f64 / frames)).collect();
     let reasons = if reasons.is_empty() { "none".into() } else { reasons.join("; ") };
