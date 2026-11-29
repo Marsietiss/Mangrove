@@ -838,8 +838,34 @@ pub(crate) fn stream_notice() -> bool {
 /// those take (the host maps, commits and unmaps under it).
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
 
-fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn physical() -> Noted<MutexGuard<'static, Physical>> {
+    use victory_gpu::holders::{Lock, holding, waiting};
+    let site = std::panic::Location::caller();
+    let waiter = waiting(Lock::Views, true, site);
+    let g = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    drop(waiter);
+    Noted { g, _holder: holding(Lock::Views, true, site) }
+}
+
+/// A lock guard and, with `VICTORY_FREEZE_HOLDER=1`, this thread noted as
+/// its holder (`victory_gpu::holders`); the guard is let go first.
+struct Noted<G> {
+    g: G,
+    _holder: victory_gpu::holders::Token,
+}
+
+impl<G: std::ops::Deref> std::ops::Deref for Noted<G> {
+    type Target = G::Target;
+    fn deref(&self) -> &G::Target {
+        &self.g
+    }
+}
+
+impl<G: std::ops::DerefMut> std::ops::DerefMut for Noted<G> {
+    fn deref_mut(&mut self) -> &mut G::Target {
+        &mut self.g
+    }
 }
 
 /// The title's pages. Apart from the views: DirectStorage looks pages up at
@@ -855,12 +881,24 @@ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     })
 });
 
-fn page_table() -> RwLockReadGuard<'static, Pages> {
-    PAGES.read().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn page_table() -> Noted<RwLockReadGuard<'static, Pages>> {
+    use victory_gpu::holders::{Lock, holding, waiting};
+    let site = std::panic::Location::caller();
+    let waiter = waiting(Lock::Pages, false, site);
+    let g = PAGES.read().unwrap_or_else(|e| e.into_inner());
+    drop(waiter);
+    Noted { g, _holder: holding(Lock::Pages, false, site) }
 }
 
-fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
-    PAGES.write().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn page_table_mut() -> Noted<RwLockWriteGuard<'static, Pages>> {
+    use victory_gpu::holders::{Lock, holding, waiting};
+    let site = std::panic::Location::caller();
+    let waiter = waiting(Lock::Pages, true, site);
+    let g = PAGES.write().unwrap_or_else(|e| e.into_inner());
+    drop(waiter);
+    Noted { g, _holder: holding(Lock::Pages, true, site) }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.

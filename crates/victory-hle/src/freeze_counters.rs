@@ -17,11 +17,11 @@ unsafe extern "system" {
 
 /// One process's numbers in the list.
 #[derive(Debug, Default)]
-struct Sample {
-    hard_faults: u32,
-    faults: u32,
+pub(crate) struct Sample {
+    pub(crate) hard_faults: u32,
+    pub(crate) faults: u32,
     /// By thread id: state, wait reason, context switches.
-    threads: HashMap<usize, (u32, u32, u32)>,
+    pub(crate) threads: HashMap<usize, (u32, u32, u32)>,
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
@@ -52,7 +52,7 @@ fn parse(b: &[u8], pid: usize) -> Option<Sample> {
     }
 }
 
-fn sample(buf: &mut Vec<u8>) -> Option<Sample> {
+pub(crate) fn sample(buf: &mut Vec<u8>) -> Option<Sample> {
     loop {
         let mut need = 0u32;
         // SAFETY: our buffer and its length; the system fills it.
@@ -68,7 +68,7 @@ fn sample(buf: &mut Vec<u8>) -> Option<Sample> {
     }
 }
 
-fn reason(r: u32) -> String {
+pub(crate) fn reason(r: u32) -> String {
     let name = match r {
         1 | 8 => "free_page",
         2 | 9 => "page_in",

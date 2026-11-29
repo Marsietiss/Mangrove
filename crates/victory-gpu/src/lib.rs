@@ -50,6 +50,7 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+pub mod holders;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]

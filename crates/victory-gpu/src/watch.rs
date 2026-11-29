@@ -2127,27 +2127,31 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 
 #[track_caller]
 fn guards() -> Held {
+    let site = std::panic::Location::caller();
     if !lock_profile() {
         if let Ok(g) = GUARDS.try_lock() {
-            return Held::new(g, None);
+            return Held::new(g, None).noted(site);
         }
         let began = std::time::Instant::now();
+        let waiting = crate::holders::waiting(crate::holders::Lock::Guards, true, site);
         let g = waited(3, || take_spinning(&GUARDS, lock_spin()));
+        drop(waiting);
         split_note(SPLIT_WAITS, began);
-        return Held::new(g, None);
+        return Held::new(g, None).noted(site);
     }
-    let site = std::panic::Location::caller();
     let asked = std::time::Instant::now();
     let (g, contended) = match GUARDS.try_lock() {
         Ok(g) => (g, false),
         Err(_) => {
+            let waiting = crate::holders::waiting(crate::holders::Lock::Guards, true, site);
             let g = waited(3, || take_spinning(&GUARDS, lock_spin()));
+            drop(waiting);
             split_note(SPLIT_WAITS, asked);
             (g, true)
         }
     };
     let took = std::time::Instant::now();
-    Held::new(g, Some((site, took, (took - asked).as_nanos() as u64, contended)))
+    Held::new(g, Some((site, took, (took - asked).as_nanos() as u64, contended))).noted(site)
 }
 
 /// `m`, taken; if another thread holds it, tried again for up to `spin`
@@ -2274,6 +2278,9 @@ fn parse_lock_profile(value: Option<&str>) -> bool {
 struct Held {
     g: std::mem::ManuallyDrop<std::sync::MutexGuard<'static, Guards>>,
     since: Option<Since>,
+    /// With `VICTORY_FREEZE_HOLDER=1`: this thread as the holder, and where
+    /// it took the lock ([`crate::holders`]).
+    holder: (crate::holders::Token, Option<&'static std::panic::Location<'static>>),
 }
 
 /// With [`lock_profile`], of a take of the guards' lock: where it was taken,
@@ -2282,7 +2289,15 @@ type Since = (&'static std::panic::Location<'static>, std::time::Instant, u64, b
 
 impl Held {
     fn new(g: std::sync::MutexGuard<'static, Guards>, since: Option<Since>) -> Self {
-        Self { g: std::mem::ManuallyDrop::new(g), since }
+        Self { g: std::mem::ManuallyDrop::new(g), since, holder: (crate::holders::Token::none(), None) }
+    }
+
+    /// Noted as this thread's, taken at `site` (`VICTORY_FREEZE_HOLDER=1`; off: nothing).
+    fn noted(mut self, site: &'static std::panic::Location<'static>) -> Self {
+        if crate::holders::on() {
+            self.holder = (crate::holders::holding(crate::holders::Lock::Guards, true, site), Some(site));
+        }
+        self
     }
 
     /// Waits on `cv` with the lock let go meanwhile, as `Condvar::wait`: the
@@ -2295,9 +2310,17 @@ impl Held {
         // SAFETY: taken once; `self` is forgotten below, so it is not
         // dropped again.
         let g = unsafe { std::mem::ManuallyDrop::take(&mut self.g) };
+        // Not held while waiting: the holder noted goes now, and comes again
+        // with the lock (forgetting `self` would keep its slot).
+        let (holder, noted_at) = std::mem::replace(&mut self.holder, (crate::holders::Token::none(), None));
+        drop(holder);
         std::mem::forget(self);
         let g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
-        Held::new(g, since.map(|(site, ..)| (site, std::time::Instant::now(), 0, false)))
+        let again = Held::new(g, since.map(|(site, ..)| (site, std::time::Instant::now(), 0, false)));
+        match noted_at {
+            Some(site) => again.noted(site),
+            None => again,
+        }
     }
 }
 
@@ -3844,6 +3867,8 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 pub struct Remapping {
     legacy: Option<std::sync::RwLockWriteGuard<'static, ()>>,
     stripes: Vec<mapping::Permit>,
+    /// `VICTORY_FREEZE_HOLDER=1`: this thread noted as the holder.
+    holder: crate::holders::Token,
 }
 mod mapping;
 pub use mapping::{MappingRanges, mapping_stripes};
@@ -3993,8 +4018,11 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// memory: until what it returns is dropped, no read of title memory in
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
+#[track_caller]
 pub fn title_memory_remapping() -> Remapping {
+    let site = std::panic::Location::caller();
     prepare_remapping();
+    let waiting = crate::holders::waiting(crate::holders::Lock::Mapping, true, site);
     let (legacy, stripes) = if mapping_stripes() == 1 {
         let started = std::time::Instant::now();
         let guard = MAPPING.write().unwrap_or_else(|e| e.into_inner());
@@ -4003,7 +4031,8 @@ pub fn title_memory_remapping() -> Remapping {
     } else {
         (None, mapping::take(MappingRanges::all(), true, false).unwrap())
     };
-    begin_remapping(legacy, stripes)
+    drop(waiting);
+    begin_remapping(legacy, stripes, crate::holders::holding(crate::holders::Lock::Mapping, true, site))
 }
 
 /// [`title_memory_remapping`] for a change that touches only `needed`'s
@@ -4011,15 +4040,20 @@ pub fn title_memory_remapping() -> Remapping {
 /// they cover are taken, so reads elsewhere go on. One stripe: the global lock
 /// (`needed` is not called). The caller holds the view table, so the ranges
 /// cannot change while the stripes are taken.
+#[track_caller]
 pub fn title_memory_remapping_in(needed: impl FnOnce() -> MappingRanges) -> Remapping {
     if mapping_stripes() == 1 {
         return title_memory_remapping();
     }
+    let site = std::panic::Location::caller();
     prepare_remapping();
     let started = std::time::Instant::now();
-    let pins = mapping::take(needed().nonempty(), true, false).unwrap();
+    let ranges = needed().nonempty();
+    let waiting = crate::holders::waiting(crate::holders::Lock::Mapping, true, site);
+    let pins = mapping::take(ranges, true, false).unwrap();
+    drop(waiting);
     mapping::waited(started);
-    begin_remapping(None, pins)
+    begin_remapping(None, pins, crate::holders::holding(crate::holders::Lock::Mapping, true, site))
 }
 
 fn prepare_remapping() {
@@ -4035,10 +4069,14 @@ fn prepare_remapping() {
     }
 }
 
-fn begin_remapping(legacy: Option<std::sync::RwLockWriteGuard<'static, ()>>, stripes: Vec<mapping::Permit>) -> Remapping {
+fn begin_remapping(
+    legacy: Option<std::sync::RwLockWriteGuard<'static, ()>>,
+    stripes: Vec<mapping::Permit>,
+    holder: crate::holders::Token,
+) -> Remapping {
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping { legacy, stripes }
+    Remapping { legacy, stripes, holder }
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
@@ -4048,6 +4086,9 @@ pub struct Reading {
     #[allow(dead_code)]
     stripes: Vec<mapping::Permit>,
     ranges: MappingRanges,
+    /// `VICTORY_FREEZE_HOLDER=1`: this thread noted as a reader.
+    #[allow(dead_code)]
+    holder: crate::holders::Token,
 }
 
 impl Reading {
@@ -4060,28 +4101,37 @@ impl Reading {
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
+#[track_caller]
 pub fn title_memory_reading() -> Reading {
     read_mapping(MappingRanges::all(), false).unwrap()
 }
 
+#[track_caller]
 pub(crate) fn reading_range(at: usize, len: usize) -> Reading {
     read_mapping(MappingRanges::of(at, len), false).unwrap()
 }
 
+#[track_caller]
 pub(crate) fn reading_range_now(at: usize, len: usize) -> Option<Reading> {
     read_mapping(MappingRanges::of(at, len), true)
 }
 
+#[track_caller]
 pub fn title_memory_reading_now() -> Option<Reading> {
     read_mapping(MappingRanges::all(), true)
 }
 
+#[track_caller]
 fn read_mapping(ranges: MappingRanges, now: bool) -> Option<Reading> {
+    use crate::holders::{Lock, Token, holding, waiting};
+    let site = std::panic::Location::caller();
     if mapping_stripes() != 1 {
         let started = std::time::Instant::now();
+        let waiter = if now { Token::none() } else { waiting(Lock::Mapping, false, site) };
         let stripes = mapping::take(ranges, false, now)?;
+        drop(waiter);
         mapping::waited(started);
-        return Some(Reading { stripes, legacy: None, ranges });
+        return Some(Reading { stripes, legacy: None, ranges, holder: holding(Lock::Mapping, false, site) });
     }
     let guard = if now {
         match MAPPING.try_read() {
@@ -4091,11 +4141,13 @@ fn read_mapping(ranges: MappingRanges, now: bool) -> Option<Reading> {
         }
     } else {
         let started = std::time::Instant::now();
+        let waiter = waiting(Lock::Mapping, false, site);
         let guard = MAPPING.read().unwrap_or_else(|e| e.into_inner());
+        drop(waiter);
         mapping::waited(started);
         guard
     };
-    Some(Reading { legacy: Some(guard), stripes: Vec::new(), ranges })
+    Some(Reading { legacy: Some(guard), stripes: Vec::new(), ranges, holder: holding(Lock::Mapping, false, site) })
 }
 
 /// Bumped whenever title memory is unmapped, freed or remapped (RAZDA4A-XEN 98beb49's

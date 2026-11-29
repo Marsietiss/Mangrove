@@ -13,6 +13,8 @@
 
 #[cfg(windows)]
 mod freeze_counters;
+#[cfg(windows)]
+mod freeze_holder;
 mod host;
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]

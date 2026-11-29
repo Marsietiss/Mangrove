@@ -129,6 +129,30 @@ pub fn dump_stacks() {
     }
 }
 
+/// Thread `id`'s unwound stack (return addresses, the innermost first, at
+/// most `max`) and its name; `None` for the calling thread or one that is
+/// gone. As in [`dump_stacks`], the thread is suspended only while its
+/// context is read and unwound into a buffer allocated beforehand.
+pub fn stack_of(id: u32, max: usize) -> Option<(Vec<u64>, String)> {
+    // SAFETY: a plain query.
+    if id == unsafe { GetCurrentThreadId() } {
+        return None;
+    }
+    // SAFETY: opens a thread of our own process.
+    let thread = unsafe {
+        OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id)
+    };
+    if thread.is_null() {
+        return None;
+    }
+    let (mut frames, _) = frames_of(thread);
+    let name = name_of(thread);
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(thread) };
+    frames.truncate(max);
+    Some((frames, name))
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
