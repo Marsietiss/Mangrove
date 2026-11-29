@@ -139,6 +139,50 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     crate::residency::memory_status().map(|m| m.ullAvailPhys)
 }
 
+/// Logs the memory line ([`memory_line`]) of this moment. In every build,
+/// with the frame-rate line: the card's own budget is the only one the
+/// layer checks, and without this line a run that ran out of the PC's
+/// shared memory or of Windows commit left nothing in the log to show it.
+/// (After flamingo 87afcb05b.)
+pub(crate) fn log_memory_line() {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data the call fills in.
+    let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    unsafe { GlobalMemoryStatusEx(&mut m) };
+    let card = host().and_then(|h| h.video_memory()).unwrap_or_default();
+    tracing::info!(
+        "{}",
+        memory_line(
+            [c.PagefileUsage as u64, c.WorkingSetSize as u64, m.ullTotalPageFile, m.ullAvailPageFile, m.ullAvailPhys],
+            u64::from(c.PageFaultCount),
+            card
+        )
+    );
+}
+
+/// The memory line: the process's private bytes and working set, the PC's
+/// commit limit, commit left and free physical memory (`bytes`, in that
+/// order), the process's page faults so far, and the card's own and the
+/// PC's shared memory as [`Host::video_memory`] gives them. In MiB, one
+/// line shape for log tools to read.
+fn memory_line(bytes: [u64; 5], faults: u64, card: [u64; 4]) -> String {
+    let [private, working, limit, left, free] = bytes.map(|b| b >> 20);
+    let [own_budget, own_use, shared_budget, shared_use] = card.map(|b| b >> 20);
+    format!(
+        "memory limits: process {private} MB private, {working} MB working set, {faults} page faults; commit {} of {limit} MB, {free} MB physical free; card's own {own_use} of {own_budget} MB; shared with the card {shared_use} of {shared_budget} MB",
+        limit.saturating_sub(left)
+    )
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -1303,6 +1347,26 @@ fn create() -> windows::core::Result<Host> {
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+        }
+        // What later work depends on, in every run's log (tiers as the API
+        // numbers them: 10 is 1.0; 0 where a query fails). After flamingo
+        // 87afcb05b.
+        {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32);
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32);
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32);
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32);
+            tracing::info!(
+                ray_tracing = o5.RaytracingTier.0,
+                binding = o.ResourceBindingTier.0,
+                mesh = o7.MeshShaderTier.0,
+                upload_heaps = o16.GPUUploadHeapSupported.as_bool(),
+                "host capabilities"
+            );
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -3329,6 +3393,14 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// A0-RIGHT (`crate::indirect`): whether this recording's budget words
+    /// were zeroed with the counts of `a0_count` (it counted then); only
+    /// then are count slots given out and the counts copied back.
+    a0_zeroed: bool,
+    /// The pipelines of the count slots (`crate::indirect::a0_slot_in`) of
+    /// the recording that counted last: kept through the reset, taken when
+    /// the next recording zeroes the budget and reads that run's counts.
+    a0_slots: Vec<(u64, u64)>,
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
@@ -3415,6 +3487,7 @@ impl Deferred {
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
+        self.a0_zeroed = false;
         self.indirect_readable = 0;
     }
 
@@ -8382,11 +8455,25 @@ impl Host {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            // The old one, too small, is let go first: its memory may be
+            // what the new one needs (the last fetch on it was waited for).
+            f.buffer = None;
+            f.buffer = self.fetch_buffer(total);
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
-            fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+            if !crate::fetchmem::on() {
+                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+            }
+            // Not fatal: the pieces stay as they were in title memory until
+            // a later fetch of them, and the sends so far are older than that
+            // fetch, as when there is nothing to fetch.
+            crate::fetchmem::skipped("relay", total, pieces.len());
+            let after = match f.queue.is_some() {
+                true => behind,
+                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+            };
+            crate::shadow::relay_fetched(after);
+            return;
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
@@ -8738,11 +8825,17 @@ impl Host {
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                work.fetched = None;
+                work.fetched = self.fetch_buffer(total);
             }
             let Some((fetched, data, _)) = &work.fetched else {
-                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                if !crate::fetchmem::on() {
+                    fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                }
+                // Not fatal: nothing is merged, and the pieces stay as they
+                // were in title memory until a later fetch of them.
+                crate::fetchmem::skipped("card back", total, pieces.len());
+                return;
             };
             let waiting = std::time::Instant::now();
             let (allocator, list) = &work.fetch;
@@ -11308,6 +11401,12 @@ impl HostList {
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
+            // A0-RIGHT: the counts of the run before are those of its
+            // slots; this recording counts (and zeroes its count words)
+            // only if `a0_count` is on now.
+            let a0_before = std::mem::take(&mut deferred.a0_slots);
+            let a0 = crate::perf::a0_counting();
+            deferred.a0_zeroed = a0;
             let at = *data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
@@ -11326,11 +11425,20 @@ impl HostList {
                 for k in 0..5 {
                     words.add(k).write_volatile(0);
                 }
+                if !a0_before.is_empty() || a0 {
+                    let first = (crate::indirect::A0_ADDED / 4) as usize;
+                    let end = (crate::indirect::A0_END / 4) as usize;
+                    let counts: Vec<u32> = (0..end).map(|k| if k < first { 0 } else { words.add(k).read_volatile() }).collect();
+                    crate::indirect::a0_note(&a0_before, &counts);
+                    for k in first..end {
+                        words.add(k).write_volatile(0);
+                    }
+                }
             });
             deferred.copies.push(Step::Host(notes, (0, 0)));
             drop(deferred);
             if let Some(card) = card {
-                self.zero_card_budget(card);
+                self.zero_card_budget(card, a0);
             }
         }
         // SAFETY: a live buffer.
@@ -11352,16 +11460,23 @@ impl HostList {
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
-    fn zero_card_budget(&self, card: &ID3D12Resource) {
+    fn zero_card_budget(&self, card: &ID3D12Resource, a0: bool) {
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
-            Value: 0,
-        });
+        let mut zeros: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = [0u64, 4, 8, 12, 16]
+            .map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + offset, Value: 0 })
+            .to_vec();
+        // A0-RIGHT: the count words too, while `a0_count` counts.
+        if a0 {
+            zeros.extend(
+                (crate::indirect::A0_ADDED..crate::indirect::A0_END)
+                    .step_by(4)
+                    .map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + u64::from(offset), Value: 0 }),
+            );
+        }
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -11383,9 +11498,15 @@ impl HostList {
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
+        let (zeroed, a0) = {
+            let d = self.deferred();
+            (d.budget_zeroed, d.a0_zeroed)
+        };
+        if !zeroed {
             return;
         }
+        // A0-RIGHT: with the counts of `a0_count` when this recording counted.
+        let bytes = if a0 { u64::from(crate::indirect::A0_END) - 4 } else { 16 };
         let (Some(Some(card)), Some(Some((mapped, _)))) =
             (self.card_budget.get(), self.budget.get())
         else {
@@ -11399,13 +11520,29 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, bytes);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
         }
+    }
+
+    /// A0-RIGHT: the count slot of the mesh pipeline `key` in this
+    /// recording (`crate::indirect::mesh_flags`), 0 if the recording does
+    /// not count (`a0_count` was off when it zeroed its budget) or has no
+    /// budget. The budget is zeroed first, so the slots of the run before
+    /// are taken before this one's are given out.
+    pub(crate) fn a0_slot(&self, key: (u64, u64)) -> u32 {
+        if self.budget().is_none() {
+            return 0;
+        }
+        let mut d = self.deferred();
+        if !d.a0_zeroed {
+            return 0;
+        }
+        crate::indirect::a0_slot_in(&mut d.a0_slots, key)
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -13174,17 +13311,28 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
+        let create = |buffer: &mut Option<ID3D12Resource>| {
+            // SAFETY: plain creation of a read-back buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    buffer,
+                )
+            }
         };
+        let mut made = create(&mut buffer);
+        if made.is_err() && crate::fetchmem::on() {
+            // A small buffer must not cost the title its life: one more try
+            // after a moment, while the card retires what it holds; the
+            // caller goes on without a read back.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            buffer = None;
+            made = create(&mut buffer);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -13487,12 +13635,16 @@ impl Meter {
         tracing::info!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^{shift}), the largest cost of one {biggest} (0: under 2^22)"
         );
+        crate::indirect::a0_line();
         crate::shadow::exact_line(frames);
         crate::bufpool::line(frames);
         crate::descriptor::sync_line(frames);
         // (Here, under this module's name: the launchers' log keeps the
         // host's frame lines.)
         if let Some(line) = crate::perf::line(frames) {
+            tracing::info!("{line}");
+        }
+        if let Some(line) = crate::tile_lists::line(frames) {
             tracing::info!("{line}");
         }
         late_line(frames);
@@ -13698,6 +13850,7 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            log_memory_line();
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -14371,6 +14524,22 @@ impl Host {
             shared[2] >> 20,
             shared[3] >> 20
         );
+    }
+
+    /// A buffer to fetch `total` bytes into: the usual size (16 MiB steps)
+    /// while the PC has room, smaller ones when host memory pressure is on or
+    /// the system turns it down, and one more try of the least after a
+    /// moment (the card retires what it holds meanwhile). `None` only when
+    /// not even the least fits: the caller skips the fetch
+    /// (`crate::fetchmem::skipped`). The buffer, its mapping and its size.
+    fn fetch_buffer(&self, total: u64) -> Option<(ID3D12Resource, usize, u64)> {
+        crate::fetchmem::buffer(
+            total,
+            crate::residency::pressured(),
+            |size| self.shared_buffer(size),
+            || std::thread::sleep(std::time::Duration::from_millis(5)),
+        )
+        .map(|((buffer, data), size)| (buffer, data as usize, size))
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading
@@ -16035,6 +16204,23 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    /// The memory line keeps its shape: log tools read it by these words.
+    #[test]
+    fn memory_line_shape() {
+        let mib = 1 << 20;
+        let line = super::memory_line(
+            [18_000 * mib, 9_000 * mib, 51_100 * mib, 20_100 * mib, 3_000 * mib],
+            123_456,
+            [10_300 * mib, 10_400 * mib, 15_900 * mib, 6_200 * mib],
+        );
+        assert_eq!(
+            line,
+            "memory limits: process 18000 MB private, 9000 MB working set, 123456 page faults; commit 31000 of 51100 MB, 3000 MB physical free; card's own 10400 of 10300 MB; shared with the card 6200 of 15900 MB"
+        );
+        // No adapter: the card's part reads zero, and commit never goes below zero.
+        assert!(super::memory_line([0, 0, 1, 2 * mib, 0], 0, [0; 4]).contains("commit 0 of 0 MB"));
     }
 }
 

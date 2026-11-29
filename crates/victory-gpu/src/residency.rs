@@ -462,9 +462,43 @@ static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static AVAILABLE_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
+/// Back off on every out-of-memory code, not only `E_OUTOFMEMORY`
+/// (`VICTORY_OOM_BACKOFF_ALL`, default 1; 0 = as before). ad3lre run 11-27
+/// 08:02: 38,079 refusals with "Not enough memory resources are available"
+/// in two minutes, then the driver crashed.
+fn backoff_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OOM_BACKOFF_ALL").is_none_or(|v| v != "0"))
+}
+
+static OOM_SEEN: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn allocation_error(error: &windows::core::Error) {
-    if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+    let code = error.code();
+    // ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, ERROR_NO_SYSTEM_RESOURCES
+    // and ERROR_COMMITMENT_LIMIT as HRESULTs, besides E_OUTOFMEMORY.
+    let other_oom = matches!(code.0 as u32, 0x8007_0008 | 0x8007_000E | 0x8007_05AA | 0x8007_05AD);
+    if code == windows::Win32::Foundation::E_OUTOFMEMORY || (backoff_all() && other_oom) {
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+    }
+    // Which memory ran out: said at the first refusal and every 2,000th after.
+    let n = OOM_SEEN.fetch_add(1, Ordering::Relaxed);
+    if n % 2000 == 0 {
+        let pc = memory_status();
+        let card = crate::host::host().and_then(|h| h.video_memory_groups());
+        tracing::warn!(
+            refusals = n + 1,
+            code = format_args!("{:#010x}", code.0 as u32),
+            "out of memory: PC commit free {} of {} MB, RAM free {} of {} MB; card own: budget {} MB, in use {} MB; PC shared with the card: budget {} MB, in use {} MB",
+            pc.map_or(0, |s| s.ullAvailPageFile / MIB),
+            pc.map_or(0, |s| s.ullTotalPageFile / MIB),
+            pc.map_or(0, |s| s.ullAvailPhys / MIB),
+            pc.map_or(0, |s| s.ullTotalPhys / MIB),
+            card.map_or(0, |c| c[0][0] >> 20),
+            card.map_or(0, |c| c[0][1] >> 20),
+            card.map_or(0, |c| c[1][0] >> 20),
+            card.map_or(0, |c| c[1][1] >> 20),
+        );
     }
 }
 

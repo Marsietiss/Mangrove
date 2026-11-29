@@ -5901,10 +5901,21 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let at = self.begin_guarded(guard);
-        let r = match rmw {
-            Some(op) => self.s.m.atomic(self.cur, op, p, v0),
+        // NVIDIA's compiler refuses a pipeline that adds a negated value to
+        // group-shared memory (E_OUTOFMEMORY, RTX 5080; `CS_BeginUpdate`
+        // 7f61193d2c0e5f22: `v_sub_nc_u32 v1, 0, v1` then `ds_add_rtn_u32`),
+        // as `atomicrmw add (0 - x)`, `sub x`, `add (~x + 1)` or `add (x * -1)`
+        // alike. A compare-exchange loop subtracting `x` stores and returns
+        // the same; only on 32-lane hosts, where the refusal was seen.
+        let negated = match rmw {
+            Some(super::bitcode::Rmw::Add) if host_max_wave() == 32 => self.s.m.negated(v0),
+            _ => None,
+        };
+        let r = match (rmw, negated) {
+            (Some(_), Some(x)) => self.lds_sub_loop(p, x),
+            (Some(op), None) => self.s.m.atomic(self.cur, op, p, v0),
             // Compare with data0, store data1.
-            None => self
+            (None, _) => self
                 .s
                 .m
                 .cmpxchg(self.cur, p, v0, v1.ok_or("an LDS compare")?),
@@ -5936,6 +5947,25 @@ impl<'a> Lower<'a> {
         let old = self.s.m.phi(lp, i32t);
         self.cur = lp;
         let new = self.lds_float_pick(old, data, max);
+        let prev = self.s.m.cmpxchg(lp, p, old, new);
+        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.cur = exit;
+        old
+    }
+
+    /// `ds_add_u32` of `0 - x` on the LDS dword at `p` as a compare-exchange
+    /// loop storing `old - x`; the old value returns (see the caller).
+    fn lds_sub_loop(&mut self, p: V, x: V) -> V {
+        let pre = self.cur;
+        let init = self.s.m.load(pre, p);
+        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(lp));
+        let i32t = self.s.t.i32;
+        let old = self.s.m.phi(lp, i32t);
+        self.cur = lp;
+        let new = self.s.m.bin(lp, Bin::Sub, old, x);
         let prev = self.s.m.cmpxchg(lp, p, old, new);
         let done = self.s.m.cmp(lp, pred::EQ, prev, old);
         self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);

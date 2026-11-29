@@ -94,15 +94,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
+            // The console supplies only X for mesh dispatches.
             if (record[0] > 65535u) {
                 record[0] = 0;
                 record[1] = 0;
                 record[2] = 0;
+            } else {
+                // A record of no groups stays (0,0,0) (Xeltax 456c9101).
+                record[1] = record[0] != 0u ? 1u : 0u;
+                record[2] = record[1];
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
-            cost = record[0] * record[1] * record[2] * 128u;
+            cost = record[0] * 128u;
         }
         cost *= job.x >> 16;
     }
@@ -225,13 +228,21 @@ impl Table {
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        self.place_with(id, offset, kind, 0)
+    }
+
+    /// [`Table::place`] for a record with A0-RIGHT's `flags`
+    /// (`super::mesh_flags`; the job's fourth word, 0 before): a record
+    /// read with other flags is another job.
+    pub(crate) fn place_with(&mut self, id: u64, offset: u64, kind: u32, flags: u32) -> Option<u64> {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
         // The key packs the bits that tell records apart into one word: the
-        // offset in words (30), the kind (4), the source (2). `offset` is a
-        // multiple of 4, so `offset >> 2` never loses a record's identity.
-        let key = (u64::from(offset >> 2) << 6) | (u64::from(kind) << 2) | u64::from(source);
+        // offset in words (30), the kind (4), the source (2), and the flags
+        // from bit 40 on. `offset` is a multiple of 4, so `offset >> 2`
+        // never loses a record's identity.
+        let key = (u64::from(flags) << 40) | (u64::from(offset >> 2) << 6) | (u64::from(kind) << 2) | u64::from(source);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
         if let Some(&i) = self.known.get(&key)
@@ -254,7 +265,7 @@ impl Table {
             to.write_volatile(job(source, kind, 1));
             to.add(1).write_volatile(offset);
             to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
+            to.add(3).write_volatile(flags);
             table.write_volatile(i + 1);
         }
         Some(place(i))

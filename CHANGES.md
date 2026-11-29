@@ -1,5 +1,144 @@
 # Changes
 
+## 0.3.0-dev.1 (since 0.2.0-dev.22)
+
+### Run it
+
+Put `victory.exe` in `play-coolfox\` (it is already there in this zip), your own
+copy of the title in `game\` next to `play-coolfox\` (or set `VICTORY_GAME_DIR`
+to its folder before starting), and start
+`play-coolfox\Play-mangrove.cmd` (`s` = Series S, the default; `x` = Series X;
+`rt` as 2nd argument = ray tracing; `30` as 3rd = capped at 30 fps). Saves,
+caches and logs go to `bvh-runs\` next to it. The exe keeps the same name on
+every start, so the graphics driver's shader cache is reused from the second
+start on. 16 GB of RAM: start `Play-mangrove-16gb.cmd` instead.
+
+### Fewer dropped draws on a first start
+
+With an empty cache, draws are dropped while their pipelines are still being
+made, and objects (heads and faces too) can be missing. This version makes more
+of them sooner. One run each, with a new save, an empty cache and an executable
+name not used before. Menu time differed and the driver cache was not checked,
+so these are rough:
+
+| | Dropped draws |
+|---|---|
+| Switches off | 76,472 |
+| Workers, order, seed, and a wait of up to 4 s a frame (about 28 s in all) | 4,914 |
+| Development build with this launcher's pipeline switches (up to 250 ms a frame) | 8,456 |
+
+This release waits less at world entry, so it drops more than the 4 s version.
+Most of the drops come in the first seconds in the world. It does not remove
+them.
+
+- More pipeline workers, adapting to your CPU (logical processors minus 4, or
+  two thirds of them if that is more, 4 to 20), with several slow compiles at
+  once (`VICTORY_PIPELINE_WORKERS`, `VICTORY_PIPELINE_SLOW`) and the extra
+  workers helping with the prewarm (`VICTORY_PSO_EXTRA_PREWARM`).
+- Prewarm order: compute first, then one pipeline per shader set, then the
+  state variants (`VICTORY_PSO_BASE_FIRST`).
+- A bundled early-seed list (`early-seed-0.2.0.bin`, hash-only: no shader code
+  and no game data) so a fresh cache already knows which pipelines the title
+  builds first (`VICTORY_EARLY_SEED`; `victory early-seed` makes one from your
+  own cache). The idea is ScarlettPort's (#154, with the seed-and-fill
+  follow-up in #254).
+- Prefetch at the title's first pipeline (`VICTORY_PIPELINE_PREFETCH`, with
+  `VICTORY_PREFETCH_SLOW=0`; idea: trustno1-coder #1268). It needs a pipeline
+  book with its shaders, recorded on your own PC. **On an empty cache it starts
+  nothing.** The launcher records a book; whether it helps later starts has not
+  been measured. Books hold the title's own code: do not share them. The bundled
+  `first-use-0.2.0.txt` (`VICTORY_PREFETCH_ORDER`, keys only) orders the work.
+- A gentle world-entry gate: for the first minute, draws whose pipeline is still
+  being made wait up to 250 ms a frame instead of being dropped, but only those
+  whose drop would leave a hole (compute, depth, opaque; blending ones drop at
+  once), and the gate closes once the first-scene set is made
+  (`VICTORY_FIRST_FRAMES_WAIT=60,250,64`, `VICTORY_GATE_HOLES`,
+  `VICTORY_GATE_UNTIL_SCENE`). The log says how many first-scene pipelines
+  were ready at world entry (`VICTORY_WORLD_ENTRY_LINE`).
+
+### Shadow and cloud tile lists
+
+The title builds lists of screen tiles on the card for cascade shadows, fog
+and clouds. Our copy-back could put a frame-old list, count or flag over the
+card's own bytes. Those ranges
+are now left alone and a wait is placed before each pass of the chain
+(`VICTORY_TILE_LISTS=both`, set in `Play-mangrove.cmd`; live switch
+`tile_lists` in the F8 menu: `off`, `keep`, `fence`, `both`). A kept range is
+let go as soon as the title frees, unmaps, remaps or reserves its memory anew
+(and taken again when the chain binds it again), so it can never keep the
+title's own CPU data from being refreshed later in the session.
+
+### 16 GB RAM
+
+- Low-RAM shedding from 0.2.0-dev.22 (`VICTORY_LOW_RAM`, off unless set;
+  `auto` = on at 20 GB RAM or less): under a free-RAM floor, idle host copies
+  (title memory windows, texture copies) are let go, least lately used first,
+  until free RAM is back above it (`VICTORY_LOW_RAM_FLOOR_MB`, `_TARGET_MB`,
+  `_SHED_MB`, `_WINDOWS_MB`, `_TEXTURES_MB`; `VICTORY_LOW_RAM_PIPELINES=1` also
+  slows pipeline making, off). Nothing is refused: past the caps copies are
+  still made and counted.
+- `Play-mangrove-16gb.cmd`: `Play-mangrove.cmd` plus `VICTORY_LOW_RAM=1`, the
+  0.2.0-dev.22 16 GB preset (smaller host-memory pools, unmapped placed copies
+  freed, double buffering) and at most 8 pipeline workers. Untested on a 16 GB
+  PC.
+
+### Diagnostics
+
+- The launchers set `VICTORY_MEMORY_MAP=0`: no address-space walk for the
+  memory map line, which in diagnostics builds held up other threads' memory
+  calls and caused frame spikes (trustno1-coder #2783).
+- `Report-Log.cmd` also reports the pipeline start-up (early seed and first-use
+  order loaded or missing, prefetch, worker count, world-entry gate and the
+  pipelines ready at world entry, pipeline drops and their waits), the
+  tile-list counters (ranges held, taken and let go), frame pacing, the
+  memory-map setting, the low-RAM settings and events, and the exe name.
+
+### Fixes and ports carried from 0.2.0-dev.23
+
+- Black squares along the shore gone: mesh indirect records hold only X (#996,
+  trustno1-coder) and small UAV-only textures get host copies with their views
+  (#1183, seabed-dev).
+- Crash and out-of-memory guards: a small allocation failure no longer ends the
+  title (#1624, mizzied); back off on every out-of-memory code and say which
+  memory ran out (ad3lre fork, BvtterFvcker); validate pipeline stream
+  subobjects (Vice-Tay #350) and leave mapped views alone when removing an empty
+  range (Vice-Tay #351, Ahmet BAGCI); an unknown topology is drawn as a triangle
+  list (gurvancampion/VIctory-NVIDIA); a 512-entry tile fill no longer writes
+  past its table (Marvisak/VIctory #3787, shaneth4312).
+- A copy let go leaves the looks until used again (long-session slowdown;
+  readmet3xt-lab via gurvancampion/VIctory-NVIDIA); `HOST_WRITTEN` read under a
+  shared lock (trustno1-coder #2226); a placed view's four console words no
+  longer tell views apart (flamingo, realblastex).
+- Copy destinations kept is on by default (`VICTORY_COPY_DEST_KEEP=0` turns it
+  off; Xeltax/VIcky).
+- `VICTORY_RT_CLEAR_UNUSED`, `VICTORY_STREAM_DEPTH_DEFAULT` (#2531, #2535,
+  fuzeofficlal), `VICTORY_LIST_TWIN_MOVE` (#2248, RB-404), rectangle vertex
+  ranges checked with wide arithmetic (#2547) and `VICTORY_BOUND_KEEP`
+  (#2542, fuzeofficlal), all off unless set.
+- A compute shader the RTX 5080 driver refused (a group-shared subtract)
+  is now made, so its effect (weather particles) is no longer missing.
+- Logs start with the build's commit and the `VICTORY_` switches, and each
+  frame-rate line carries the memory limits; the log says why the card has no
+  room for a texture (flamingo, realblastex).
+- Diagnostics: `VICTORY_SHAPE_DUMP`, per-pipeline count of mesh records drawn
+  only because of the (X,1,1) rule (`VICTORY_A0_COUNT`), live switches that
+  bring back 0.2.0-dev.21 behaviour for single changes (`mesh_yz_old`,
+  `view_words_kept`, `unordered_now_off`, `let_go_stamp_kept`; all off).
+
+### Known issues
+
+- The first seconds of a brand-new start can still be uneven while the
+  remaining pipelines build in the background.
+- Blocks missing in clouds and some flicker of leaves and power lines against
+  the sky (cloud ray-tile binning on 32-lane hosts; a fix is in testing).
+- NPCs can stretch if the number of command lists in flight is raised above 32
+  (`VICTORY_LATE_WAIT_LISTS`); 32 is the tested value.
+- 16 GB RAM machines can run out of shared GPU memory; use
+  `Play-mangrove-16gb.cmd` (not yet tried on such a PC).
+- Behaviour is judged on one machine (RTX 5080 16 GB, Series S mode); expect
+  rough edges elsewhere.
+- This is a first 0.3.0 preview build.
+
 ## 0.2.0-dev.22
 
 Low-RAM shedding (`VICTORY_LOW_RAM`): when free RAM drops under a floor, the

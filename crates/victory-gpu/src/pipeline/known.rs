@@ -514,9 +514,337 @@ impl GraphicsState {
     }
 }
 
+/// PIPE-SPEED-1 (`VICTORY_EARLY_SEED=<file>`): the early list as hashes
+/// only, so that a cache with no early list of its own (a new user, or a
+/// cache made fresh) starts these pipelines at the title's creation as one
+/// that has run before does. Each entry: the pipeline's key (as the early
+/// list has it), how long it took to make if it took long (the slow list),
+/// whether it has graphics state, and its shaders' stages and hashes. No
+/// shader code, no graphics state: the containers come from the user's own
+/// game files when the title creates the pipeline.
+///
+/// File: `VSEED` 1 0 0, a little-endian u32 count, then per entry the key
+/// (16 bytes), the ms (u32), the graphics flag (u8), the shader count (u8)
+/// and per shader its stage number (u8, as in `known-pipelines.bin`) and
+/// hash (32 bytes). A torn end is not read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedEntry {
+    pub key: [u8; 16],
+    pub slow_ms: u32,
+    pub graphics: bool,
+    pub shaders: Vec<(u8, [u8; 32])>,
+}
+
+const SEED_MAGIC: &[u8; 8] = b"VSEED\x01\0\0";
+
+impl SeedEntry {
+    /// The key as the early list has it.
+    pub fn key_hex(&self) -> String {
+        self.key.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// A key of the early list as its 16 bytes.
+fn key_bytes(key: &str) -> Option<[u8; 16]> {
+    let key = key.trim();
+    if key.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (at, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(key.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
+/// The seed file's bytes.
+pub fn encode_seed(entries: &[SeedEntry]) -> Vec<u8> {
+    let mut out = SEED_MAGIC.to_vec();
+    out.extend((entries.len() as u32).to_le_bytes());
+    for e in entries {
+        out.extend(e.key);
+        out.extend(e.slow_ms.to_le_bytes());
+        out.push(u8::from(e.graphics));
+        let n = e.shaders.len().min(255);
+        out.push(n as u8);
+        for (stage, hash) in &e.shaders[..n] {
+            out.push(*stage);
+            out.extend(hash);
+        }
+    }
+    out
+}
+
+/// The entries of a seed file (`None`: not one); a torn end is left out.
+pub fn decode_seed(bytes: &[u8]) -> Option<Vec<SeedEntry>> {
+    if bytes.get(..8)? != SEED_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
+    let mut at = 12;
+    let mut out = Vec::with_capacity(count.min(1 << 20));
+    for _ in 0..count {
+        let Some(head) = bytes.get(at..at + 22) else { break };
+        let n = usize::from(head[21]);
+        let Some(shaders) = bytes.get(at + 22..at + 22 + 33 * n) else { break };
+        out.push(SeedEntry {
+            key: head[..16].try_into().ok()?,
+            slow_ms: u32::from_le_bytes(head[16..20].try_into().ok()?),
+            graphics: head[20] != 0,
+            shaders: shaders
+                .chunks_exact(33)
+                .map(|c| (c[0], c[1..].try_into().unwrap_or([0; 32])))
+                .collect(),
+        });
+        at += 22 + 33 * n;
+    }
+    Some(out)
+}
+
+/// The hashes of a book entry (`known-pipelines.bin`): its shaders' stages
+/// and hashes and whether it has graphics state; the state itself is not
+/// read.
+fn entry_hashes(entry: &[u8]) -> Option<(Vec<(u8, [u8; 32])>, bool)> {
+    let n = usize::from(*entry.get(16)?);
+    let mut shaders = Vec::with_capacity(n);
+    for i in 0..n {
+        let at = 17 + 33 * i;
+        let s = entry.get(at..at + 33)?;
+        shaders.push((s[0], s[1..].try_into().ok()?));
+    }
+    Some((shaders, *entry.get(17 + 33 * n)? != 0))
+}
+
+/// The seed of the early list `early` (a key a line) and the slow list
+/// `slow` (`key ms` a line), with the shaders the book in `dir` has for
+/// each key (none for a key it does not have); and how many keys the book
+/// did not have. In the early list's order.
+pub fn seed_from(dir: &Path, early: &str, slow: &str) -> (Vec<SeedEntry>, usize) {
+    let mut slow_ms: HashMap<[u8; 16], u32> = HashMap::new();
+    for (key, ms) in slow.lines().filter_map(|l| l.split_once(' ')) {
+        if let (Some(key), Ok(ms)) = (key_bytes(key), ms.trim().parse::<u64>()) {
+            let ms = ms.min(u64::from(u32::MAX)) as u32;
+            let known = slow_ms.entry(key).or_insert(0);
+            *known = (*known).max(ms);
+        }
+    }
+    let mut book: HashMap<[u8; 16], (Vec<(u8, [u8; 32])>, bool)> = HashMap::new();
+    walk_pipelines(dir, |_, e| {
+        if let (Some(key), Some(h)) = (e.first_chunk::<16>(), entry_hashes(e)) {
+            book.entry(*key).or_insert(h);
+        }
+    });
+    let mut seen = HashSet::new();
+    let mut missing = 0;
+    let entries = early
+        .lines()
+        .filter_map(key_bytes)
+        .filter(|k| seen.insert(*k))
+        .map(|key| {
+            let (shaders, graphics) = book.get(&key).cloned().unwrap_or_else(|| {
+                missing += 1;
+                (Vec::new(), true)
+            });
+            SeedEntry { key, slow_ms: slow_ms.get(&key).copied().unwrap_or(0), graphics, shaders }
+        })
+        .collect();
+    (entries, missing)
+}
+
+/// The entries of `VICTORY_EARLY_SEED`'s file, read once (none unset or
+/// unreadable, said once).
+pub(crate) fn seed() -> &'static [SeedEntry] {
+    static SEED: OnceLock<Vec<SeedEntry>> = OnceLock::new();
+    SEED.get_or_init(|| {
+        let Some(path) = std::env::var_os("VICTORY_EARLY_SEED").filter(|p| !p.is_empty()) else {
+            return Vec::new();
+        };
+        let path = PathBuf::from(path);
+        match std::fs::read(&path).ok().as_deref().and_then(decode_seed) {
+            Some(entries) => {
+                tracing::info!(
+                    file = %path.display(),
+                    pipelines = entries.len(),
+                    slow = entries.iter().filter(|e| e.slow_ms > 0).count(),
+                    compute = entries.iter().filter(|e| !e.graphics).count(),
+                    "early list seed read (VICTORY_EARLY_SEED)"
+                );
+                entries
+            }
+            None => {
+                tracing::warn!(file = %path.display(), "early list seed not read: no such file, or not a seed (VICTORY_EARLY_SEED)");
+                Vec::new()
+            }
+        }
+    })
+}
+
+/// One pipeline of the books for the prefetch (PIPE-SPEED-2): the key the
+/// book has for it, and what it is made from.
+pub(super) struct Recipe {
+    pub(super) key: String,
+    pub(super) shaders: Vec<Arc<Shader>>,
+    pub(super) graphics: Option<Box<GraphicsState>>,
+}
+
+/// What [`recipes`] found: the books read, the wanted keys they had, those
+/// whose shaders no book had, and those that did not parse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RecipeCount {
+    pub(super) books: usize,
+    pub(super) found: usize,
+    pub(super) no_shader: usize,
+    pub(super) bad: usize,
+}
+
+/// PIPE-SPEED-2 (trustno1 #1268's prefetch, on several books): the pipelines
+/// of the books in `dirs` (each a folder with `known-pipelines.bin` and
+/// `known-shaders.bin`; read only) whose keys `wanted` holds, once each (the
+/// first book that has a key gives it), in the books' order. A shader may
+/// come from any of the books. Shaders are the shared containers
+/// ([`super::shader`]), so a container met in several pipelines is one.
+pub(super) fn recipes(dirs: &[PathBuf], wanted: &HashSet<String>) -> (Vec<Recipe>, RecipeCount) {
+    let mut count = RecipeCount::default();
+    let mut places: HashMap<[u8; 32], (usize, u64, u32)> = HashMap::new();
+    for (n, dir) in dirs.iter().enumerate() {
+        walk_shaders(dir, |_, hash, at, len| {
+            places.entry(hash).or_insert((n, at, len));
+        });
+    }
+    let mut files: Vec<Option<std::fs::File>> = dirs.iter().map(|d| std::fs::File::open(d.join(SHADERS)).ok()).collect();
+    let mut read = |hash: &[u8; 32]| {
+        let &(n, at, len) = places.get(hash)?;
+        let file = files.get_mut(n)?.as_mut()?;
+        let mut bytes = vec![0; len as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let mut entries = Vec::new();
+        let end = walk_pipelines(dir, |_, bytes| {
+            let key = recipe_key(bytes);
+            if wanted.contains(&key) && !seen.contains(&key) {
+                seen.insert(key.clone());
+                entries.push((key, bytes.to_vec()));
+            }
+        });
+        count.books += usize::from(end > 0);
+        for (key, entry) in entries {
+            count.found += 1;
+            if entry_hashes(&entry).is_some_and(|(shaders, _)| shaders.iter().any(|(_, h)| !places.contains_key(h))) {
+                count.no_shader += 1;
+                continue;
+            }
+            match parse(&entry, &mut read) {
+                Some((shaders, graphics)) => out.push(Recipe { key, shaders, graphics }),
+                None => count.bad += 1,
+            }
+        }
+    }
+    (out, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PIPE-SPEED-2: the prefetch reads the wanted pipelines of two books
+    /// once each (the first book's), shaders from either book; a pipeline
+    /// whose shader no book has is counted and left out.
+    #[test]
+    fn recipes_come_from_several_books_once_each() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let shader_file = |items: &[(u8, u8, &[u8])]| {
+            let mut out = Vec::new();
+            for &(stage, h, code) in items {
+                out.push(stage);
+                out.extend([h; 32]);
+                out.extend((code.len() as u32).to_le_bytes());
+                out.extend(code);
+            }
+            out
+        };
+        let entry = |key: u8, shaders: &[(u8, u8)]| {
+            let mut e = vec![key; 16];
+            e.push(shaders.len() as u8);
+            for &(stage, h) in shaders {
+                e.push(stage);
+                e.extend([h; 32]);
+            }
+            e.push(1);
+            GraphicsState { sample_mask: u32::from(key), ..Default::default() }.put(&mut e);
+            let mut out = (e.len() as u32).to_le_bytes().to_vec();
+            out.extend(e);
+            out
+        };
+        std::fs::write(one.path().join(SHADERS), shader_file(&[(1, 1, b"pipespeed2-ps-one")])).unwrap();
+        std::fs::write(two.path().join(SHADERS), shader_file(&[(0, 2, b"pipespeed2-vs-two")])).unwrap();
+        let mut book = entry(0xa1, &[(0, 2), (1, 1)]);
+        book.extend(entry(0xa2, &[(1, 7)]));
+        book.extend(entry(0xa3, &[(1, 1)]));
+        std::fs::write(one.path().join(PIPELINES), &book).unwrap();
+        let mut other = entry(0xa1, &[(1, 1)]);
+        other.extend(entry(0xa4, &[(0, 2)]));
+        std::fs::write(two.path().join(PIPELINES), &other).unwrap();
+        let wanted: HashSet<String> = [0xa1u8, 0xa2, 0xa4, 0xa5].iter().map(|b| format!("{b:02x}").repeat(16)).collect();
+        let dirs = [one.path().to_path_buf(), two.path().to_path_buf()];
+        let (got, count) = recipes(&dirs, &wanted);
+        assert_eq!(count, RecipeCount { books: 2, found: 3, no_shader: 1, bad: 0 });
+        let keys: Vec<&str> = got.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["a1".repeat(16), "a4".repeat(16)]);
+        assert_eq!(got[0].shaders.len(), 2, "the first book's recipe, shaders from both books");
+        assert_eq!(got[0].shaders[0].stage, "vertex");
+        assert_eq!(got[0].graphics.as_ref().unwrap().sample_mask, 0xa1);
+        assert!(Arc::ptr_eq(&got[0].shaders[0], &got[1].shaders[0]), "one shared container");
+        assert_eq!(recipes(&[], &wanted).1, RecipeCount::default());
+    }
+
+    /// PIPE-SPEED-1: a seed made from the early and slow lists and the book
+    /// holds the keys in the list's order, once each, with the book's
+    /// hashes and the slowest time, and comes back from its bytes as it
+    /// was; a torn end or another file is not read.
+    #[test]
+    fn a_seed_is_made_from_the_lists_and_the_book_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |key: u8, shaders: &[(u8, u8)], graphics: bool| {
+            let mut e = vec![key; 16];
+            e.push(shaders.len() as u8);
+            for &(stage, h) in shaders {
+                e.push(stage);
+                e.extend([h; 32]);
+            }
+            e.push(u8::from(graphics));
+            if graphics {
+                e.extend([0xee; 40]); // the state: not read
+            }
+            let mut out = (e.len() as u32).to_le_bytes().to_vec();
+            out.extend(e);
+            out
+        };
+        let mut book = entry(0xaa, &[(0, 1), (1, 2)], true);
+        book.extend(entry(0xbb, &[(5, 3)], false));
+        std::fs::write(dir.path().join(PIPELINES), &book).unwrap();
+        let (a, b, c) = ("aa".repeat(16), "bb".repeat(16), "cc".repeat(16));
+        let early = format!("{b}\n{a}\n\nnot a key\n{c}\n{b}\n");
+        let slow = format!("{b} 1200\n{b} 6100\n{a} x\n");
+        let (entries, missing) = seed_from(dir.path(), &early, &slow);
+        assert_eq!(missing, 1);
+        assert_eq!(entries.iter().map(SeedEntry::key_hex).collect::<Vec<_>>(), [b.clone(), a.clone(), c.clone()]);
+        assert_eq!(entries[0], SeedEntry { key: [0xbb; 16], slow_ms: 6100, graphics: false, shaders: vec![(5, [3; 32])] });
+        assert_eq!(entries[1].shaders, vec![(0, [1; 32]), (1, [2; 32])]);
+        assert!(entries[1].graphics && entries[1].slow_ms == 0);
+        assert!(entries[2].shaders.is_empty());
+        let bytes = encode_seed(&entries);
+        assert_eq!(decode_seed(&bytes).unwrap(), entries);
+        assert_eq!(decode_seed(&bytes[..bytes.len() - 1]).unwrap(), entries[..2]);
+        assert!(decode_seed(b"VSEED\x02\0\0\0\0\0\0").is_none());
+        assert!(decode_seed(&[]).is_none());
+        assert_eq!(key_bytes(&a), Some([0xaa; 16]));
+        assert!(key_bytes("aa").is_none() && key_bytes(&"zz".repeat(16)).is_none());
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

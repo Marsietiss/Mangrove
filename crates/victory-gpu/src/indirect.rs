@@ -134,19 +134,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = src_args.Load3(src_at);
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (the title leaves all ones there): empty,
-        // and not counted below either. (65,535 groups of meshlets read
-        // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
+        // The console supplies only X for mesh dispatches. Unfilled slots can have X above 65535.
+        uint x = src_args.Load(src_at);
+        if (x <= 65535u) {
+            asked = x;
+            cost = x * 128u;
+            // A record of no groups stays (0,0,0) (Xeltax 456c9101).
+            uint one = x != 0u ? 1u : 0u;
+            groups = uint3(x, one, one);
         }
-        asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
-        groups = g;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -269,6 +265,420 @@ fn make() -> windows::core::Result<Clamp> {
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
+}
+
+/// The mesh rule of [`SOURCE`] since #996 (6326642c4): only X is read.
+const MESH_X_ONLY: &str = "        // The console supplies only X for mesh dispatches. Unfilled slots can have X above 65535.
+        uint x = src_args.Load(src_at);
+        if (x <= 65535u) {
+            asked = x;
+            cost = x * 128u;
+            // A record of no groups stays (0,0,0) (Xeltax 456c9101).
+            uint one = x != 0u ? 1u : 0u;
+            groups = uint3(x, one, one);
+        }
+";
+/// The mesh rule of [`SOURCE`] in dev.21 (28810ce13): (x, min(y,1),
+/// min(z,1)), so a record with Y or Z of 0 runs no groups.
+const MESH_YZ_OLD: &str = "        uint3 g = src_args.Load3(src_at);
+        if (g.x > 65535u) {
+            g = uint3(0, 0, 0);
+        }
+        asked = g.x;
+        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        cost = g.x * g.y * g.z * 128u;
+        groups = g;
+";
+/// The same two rules in [`batch::SOURCE`].
+const BATCH_MESH_X_ONLY: &str = "            // The console supplies only X for mesh dispatches.
+            if (record[0] > 65535u) {
+                record[0] = 0;
+                record[1] = 0;
+                record[2] = 0;
+            } else {
+                // A record of no groups stays (0,0,0) (Xeltax 456c9101).
+                record[1] = record[0] != 0u ? 1u : 0u;
+                record[2] = record[1];
+            }
+            asked = record[0];
+            cost = record[0] * 128u;
+";
+const BATCH_MESH_YZ_OLD: &str = "            if (record[0] > 65535u) {
+                record[0] = 0;
+                record[1] = 0;
+                record[2] = 0;
+            }
+            asked = record[0];
+            record[1] = min(record[1], 1u);
+            record[2] = min(record[2], 1u);
+            cost = record[0] * record[1] * record[2] * 128u;
+";
+
+/// `source` (the clamp of one, or the batched one) with dev.21's mesh rule
+/// (`mesh_yz_old`, FLICKER-REGRESS-3). Unchanged if it has neither rule.
+fn with_mesh_yz_old(source: &str) -> String {
+    source.replace(MESH_X_ONLY, MESH_YZ_OLD).replace(BATCH_MESH_X_ONLY, BATCH_MESH_YZ_OLD)
+}
+
+// --- A0-RIGHT ------------------------------------------------------------
+//
+// Two tools to look into the (X,1,1) mesh rule (#996) against dev.21's
+// rule. A live comparison showed no difference in leaf and wire flicker.
+// Both are off by default (the clamps then are the
+// ones before, byte for byte, and no record carries a flag):
+// - `a0_count` (crate::perf): per mesh pipeline, the records drawn only
+//   because of (X,1,1) (X in 1..=65535 with word 1 or word 2 of 0), and those
+//   with 65535 < X < 0xFFFFFFFF (legal on the console, empty here). Counted
+//   by the clamps in spare words of the list's budget buffer; logged every
+//   5 s ([`a0_line`]).
+// - `mesh_yz_old_only` / VICTORY_MESH_YZ_OLD_ONLY=<hashes>: dev.21's rule for
+//   the mesh pipelines whose mesh (or pixel) shader is listed, (X,1,1) for
+//   the rest.
+// Both need to know the pipeline of each record, which the clamps do not:
+// the CPU sets it per record, in the clamp of one's flags (`has_count`) and
+// in a batch job's fourth word, and those clamps are their own pipelines
+// ([`with_a0`]). While either is on, mesh records are not clamped in windows
+// ahead of their draws (whose pipelines are not known yet).
+
+/// Count slots of one list's recording; the last is for every pipeline
+/// past the others.
+pub(crate) const A0_SLOTS: u32 = 24;
+/// Byte offset in the budget buffer of slot 1's count of records drawn
+/// only because of (X,1,1); slot `s` is at `A0_ADDED + 4 * (s - 1)`.
+pub(crate) const A0_ADDED: u32 = 32;
+/// Likewise for records with 65535 < X < 0xFFFFFFFF.
+pub(crate) const A0_OVER: u32 = A0_ADDED + 4 * A0_SLOTS;
+/// The end of the counts (the budget buffer is 256 bytes).
+pub(crate) const A0_END: u32 = A0_OVER + 4 * A0_SLOTS;
+/// A record's flag: dev.21's rule (Y or Z of 0 runs nothing).
+pub(crate) const A0_OLD: u32 = 32;
+/// Where a record's count slot (1..=[`A0_SLOTS`], 0: not counted) is.
+const A0_SLOT_SHIFT: u32 = 8;
+
+/// The mesh rule of [`SOURCE`] for [`with_a0`]: per record, from its flags
+/// in `has_count`.
+fn a0_mesh_rule() -> String {
+    format!(
+        "        // A0-RIGHT: dev.21's rule if the record's flags say so (bit 5), and
+        // the counts of `a0_count` into its slot (bits 8-15; 0: none).
+        uint3 r = src_args.Load3(src_at);
+        uint x = r.x;
+        uint slot = (has_count >> {A0_SLOT_SHIFT}u) & 255u;
+        uint was_a0;
+        if (x <= 65535u) {{
+            asked = x;
+            if ((has_count & {A0_OLD}u) != 0) {{
+                uint3 g = uint3(x, min(r.y, 1u), min(r.z, 1u));
+                cost = g.x * g.y * g.z * 128u;
+                groups = g;
+            }} else {{
+                cost = x * 128u;
+                uint one = x != 0u ? 1u : 0u;
+                groups = uint3(x, one, one);
+            }}
+            if (slot != 0u && x != 0u && (r.y == 0u || r.z == 0u)) {{
+                budget.InterlockedAdd({A0_ADDED}u - 4u + slot * 4u, 1u, was_a0);
+            }}
+        }} else if (slot != 0u && x != 0xFFFFFFFFu) {{
+            budget.InterlockedAdd({A0_OVER}u - 4u + slot * 4u, 1u, was_a0);
+        }}
+"
+    )
+}
+
+/// The mesh rule of [`batch::SOURCE`] for [`with_a0`]: per job, from its
+/// fourth word; counted as often as executions read the record.
+fn a0_batch_mesh_rule() -> String {
+    format!(
+        "            // A0-RIGHT: the job's fourth word: dev.21's rule (bit 5), the
+            // slot of the counts of `a0_count` (bits 8-15; 0: none).
+            uint slot = (job.w >> {A0_SLOT_SHIFT}u) & 255u;
+            uint x = record[0];
+            uint was_a0;
+            if (x > 65535u) {{
+                record[0] = 0;
+                record[1] = 0;
+                record[2] = 0;
+                if (slot != 0u && x != 0xFFFFFFFFu) {{
+                    budget.InterlockedAdd({A0_OVER}u - 4u + slot * 4u, job.x >> 16, was_a0);
+                }}
+            }} else {{
+                if (slot != 0u && x != 0u && (record[1] == 0u || record[2] == 0u)) {{
+                    budget.InterlockedAdd({A0_ADDED}u - 4u + slot * 4u, job.x >> 16, was_a0);
+                }}
+                if ((job.w & {A0_OLD}u) != 0) {{
+                    record[1] = min(record[1], 1u);
+                    record[2] = min(record[2], 1u);
+                }} else {{
+                    record[1] = x != 0u ? 1u : 0u;
+                    record[2] = record[1];
+                }}
+            }}
+            asked = record[0];
+            cost = record[0] * record[1] * record[2] * 128u;
+"
+    )
+}
+
+/// `source` (the clamp of one, or the batched one) with the per-record mesh
+/// rule and counts of A0-RIGHT. Unchanged if it has neither current rule.
+fn with_a0(source: &str) -> String {
+    source.replace(MESH_X_ONLY, &a0_mesh_rule()).replace(BATCH_MESH_X_ONLY, &a0_batch_mesh_rule())
+}
+
+/// The A0-RIGHT clamp made from `source` in `cell`, on first use.
+fn a0_made(cell: &'static std::sync::OnceLock<Option<Clamp>>, source: &str) -> Option<&'static Clamp> {
+    cell.get_or_init(|| {
+        let made = host()
+            .ok_or_else(windows::core::Error::empty)
+            .and_then(|h| make_from(&h.device, &with_a0(source)));
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "a0: no clamp with per-record mesh rules; the one before is used");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Whether the clamps take A0-RIGHT's per-record flags ([`with_a0`]).
+pub(crate) fn a0_variant() -> bool {
+    crate::perf::a0_counting() || mesh_yz_old_only_any()
+}
+
+/// The shaders of a host pipeline, from its name (`[mesh <16 hex>, pixel
+/// <16 hex>]`): mesh, then pixel; 0 for one not there.
+pub(crate) fn mesh_key(name: &str) -> (u64, u64) {
+    let hash = |stage: &str| {
+        let at = name.find(stage)? + stage.len();
+        u64::from_str_radix(name.get(at..at + 16)?, 16).ok()
+    };
+    (hash("mesh ").unwrap_or(0), hash("pixel ").unwrap_or(0))
+}
+
+/// The flags of a mesh record of the pipeline named `name`, recorded in
+/// `list`: dev.21's rule ([`A0_OLD`]) for one `mesh_yz_old_only` lists (or
+/// all, with `mesh_yz_old`), and its count slot (`a0_count`). 0 while
+/// neither is on.
+pub(crate) fn mesh_flags(list: &HostList, name: &str) -> u32 {
+    let counting = crate::perf::a0_counting();
+    if !counting && !mesh_yz_old_only_any() {
+        return 0;
+    }
+    let key = mesh_key(name);
+    let old = crate::perf::mesh_yz_old() || mesh_yz_old_only_has(key);
+    let slot = if counting { list.a0_slot(key) } else { 0 };
+    (if old { A0_OLD } else { 0 }) | (slot << A0_SLOT_SHIFT)
+}
+
+/// The slot of `key` among a recording's `slots` (taken, or added): 1 on;
+/// [`A0_SLOTS`] for every pipeline past the first `A0_SLOTS - 1` (kept as
+/// key (0, 0)).
+pub(crate) fn a0_slot_in(slots: &mut Vec<(u64, u64)>, key: (u64, u64)) -> u32 {
+    let last = A0_SLOTS as usize - 1;
+    if let Some(i) = slots.iter().take(last).position(|k| *k == key) {
+        return i as u32 + 1;
+    }
+    if slots.len() < last {
+        slots.push(key);
+        return slots.len() as u32;
+    }
+    if slots.len() == last {
+        slots.push((0, 0));
+    }
+    A0_SLOTS
+}
+
+/// What the counts of the lists' runs added up to since the last line, by
+/// pipeline: records drawn only because of (X,1,1), records over 64K.
+static A0_TALLY: std::sync::Mutex<Vec<((u64, u64), u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds the counts of one list's run: `words` are the budget buffer's
+/// (at least [`A0_END`] bytes), `slots` the pipelines of its slots.
+pub(crate) fn a0_note(slots: &[(u64, u64)], words: &[u32]) {
+    let mut tally = A0_TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    for (i, key) in slots.iter().enumerate().take(A0_SLOTS as usize) {
+        let added = u64::from(words[(A0_ADDED / 4) as usize + i]);
+        let over = u64::from(words[(A0_OVER / 4) as usize + i]);
+        if added == 0 && over == 0 {
+            continue;
+        }
+        match tally.iter_mut().find(|t| t.0 == *key) {
+            Some(t) => {
+                t.1 += added;
+                t.2 += over;
+            }
+            None => tally.push((*key, added, over)),
+        }
+    }
+}
+
+/// The `a0 added` line from `tally` over `frames`: the ten pipelines with
+/// the most records drawn only because of (X,1,1), a frame.
+pub(crate) fn a0_text(tally: &mut [((u64, u64), u64, u64)], frames: f64) -> String {
+    let frames = frames.max(1.0);
+    tally.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    let added: u64 = tally.iter().map(|t| t.1).sum();
+    let over: u64 = tally.iter().map(|t| t.2).sum();
+    let mut out = String::from("a0 added:");
+    for ((mesh, pixel), a, o) in tally.iter().take(10) {
+        if (*mesh, *pixel) == (0, 0) {
+            out.push_str(&format!(" others {:.1}", *a as f64 / frames));
+        } else {
+            out.push_str(&format!(" {mesh:016x} {:.1} (ps {pixel:016x}", *a as f64 / frames));
+            if *o > 0 {
+                out.push_str(&format!(", over-64K {:.1}", *o as f64 / frames));
+            }
+            out.push(')');
+        }
+        out.push(',');
+    }
+    if out.ends_with(',') {
+        out.pop();
+    } else {
+        out.push_str(" none");
+    }
+    out.push_str(&format!(
+        " | records/frame drawn only because of (X,1,1): {:.1} in all, over-64K (emptied here) {:.1}, {} pipelines, {frames:.0} frames; mesh_yz_old_only {}",
+        added as f64 / frames,
+        over as f64 / frames,
+        tally.len(),
+        mesh_yz_old_only_text()
+    ));
+    out
+}
+
+/// Logs the `a0 added` line at most every 5 s while `a0_count` is on
+/// (called with the frame lines).
+pub(crate) fn a0_line() {
+    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::perf::a0_counting() {
+        *since = None;
+        A0_TALLY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        return;
+    }
+    let frame = crate::frame::current();
+    let Some((at, from)) = *since else {
+        *since = Some((std::time::Instant::now(), frame));
+        return;
+    };
+    if at.elapsed() < std::time::Duration::from_secs(5) {
+        return;
+    }
+    *since = Some((std::time::Instant::now(), frame));
+    let mut tally = std::mem::take(&mut *A0_TALLY.lock().unwrap_or_else(|e| e.into_inner()));
+    tracing::info!("{}", a0_text(&mut tally, frame.saturating_sub(from) as f64));
+}
+
+/// The mesh shaders (or pixel shaders) dev.21's rule is kept for
+/// (`mesh_yz_old_only`); read from VICTORY_MESH_YZ_OLD_ONLY first.
+static OLD_ONLY: std::sync::RwLock<Vec<u64>> = std::sync::RwLock::new(Vec::new());
+static OLD_ONLY_READ: std::sync::Once = std::sync::Once::new();
+/// Whether [`OLD_ONLY`] lists any (a load, on every execution).
+static OLD_ONLY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The most hashes `mesh_yz_old_only` takes.
+pub(crate) const OLD_ONLY_MOST: usize = 16;
+
+fn old_only_launch() {
+    OLD_ONLY_READ.call_once(|| {
+        let Ok(value) = std::env::var("VICTORY_MESH_YZ_OLD_ONLY") else {
+            return;
+        };
+        match parse_hashes(&value) {
+            Ok(list) => {
+                OLD_ONLY_ANY.store(!list.is_empty(), std::sync::atomic::Ordering::Relaxed);
+                *OLD_ONLY.write().unwrap_or_else(|e| e.into_inner()) = list;
+            }
+            Err(e) => tracing::warn!("VICTORY_MESH_YZ_OLD_ONLY ignored: {e}"),
+        }
+    });
+}
+
+/// `value` as `mesh_yz_old_only` takes it: 16-digit hex hashes split by
+/// commas or spaces (at most [`OLD_ONLY_MOST`]); `none`, `0` or nothing for
+/// none.
+pub(crate) fn parse_hashes(value: &str) -> Result<Vec<u64>, String> {
+    let v = value.trim();
+    if v.is_empty() || v == "none" || v == "0" || v == "off" {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in v.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()) {
+        let hex = part.strip_prefix("0x").unwrap_or(part);
+        if hex.len() != 16 {
+            return Err(format!("mesh_yz_old_only: {part:?} is not a 16-digit shader hash"));
+        }
+        let h = u64::from_str_radix(hex, 16).map_err(|_| format!("mesh_yz_old_only: {part:?} is not hex"))?;
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    if out.len() > OLD_ONLY_MOST {
+        return Err(format!("mesh_yz_old_only: {} hashes, at most {OLD_ONLY_MOST}", out.len()));
+    }
+    Ok(out)
+}
+
+/// Sets `mesh_yz_old_only` (live; empty: none).
+pub(crate) fn set_mesh_yz_old_only(list: &[u64]) {
+    old_only_launch();
+    *OLD_ONLY.write().unwrap_or_else(|e| e.into_inner()) = list.to_vec();
+    OLD_ONLY_ANY.store(!list.is_empty(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `mesh_yz_old_only` lists any pipeline.
+pub(crate) fn mesh_yz_old_only_any() -> bool {
+    old_only_launch();
+    OLD_ONLY_ANY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `mesh_yz_old_only` lists the mesh or the pixel shader of `key`.
+pub(crate) fn mesh_yz_old_only_has((mesh, pixel): (u64, u64)) -> bool {
+    old_only_launch();
+    let list = OLD_ONLY.read().unwrap_or_else(|e| e.into_inner());
+    list.iter().any(|h| (*h == mesh && mesh != 0) || (*h == pixel && pixel != 0))
+}
+
+/// `mesh_yz_old_only` as text: `none`, or the hashes.
+pub(crate) fn mesh_yz_old_only_text() -> String {
+    old_only_launch();
+    let list = OLD_ONLY.read().unwrap_or_else(|e| e.into_inner());
+    if list.is_empty() {
+        "none".into()
+    } else {
+        list.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
+    }
+}
+
+/// The clamp in effect now: dev.21's mesh rule while the live switch
+/// `mesh_yz_old` is 1 (its own pipeline, made on first use), else
+/// [`clamp`] as before.
+fn clamp_now() -> Option<&'static Clamp> {
+    if a0_variant() {
+        static A0: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+        return a0_made(&A0, SOURCE).or_else(clamp);
+    }
+    if !crate::perf::mesh_yz_old() {
+        return clamp();
+    }
+    static OLD: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    OLD.get_or_init(|| {
+        let made = host()
+            .ok_or_else(windows::core::Error::empty)
+            .and_then(|h| make_from(&h.device, &with_mesh_yz_old(SOURCE)));
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "mesh_yz_old: no clamp with the old mesh rule; the current one is used");
+                None
+            }
+        }
+    })
+    .as_ref()
+    .or_else(clamp)
 }
 
 /// The most groups in x that an indirect dispatch runs as the title asks:
@@ -443,9 +853,21 @@ pub(crate) fn bound(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
+    bound_with(list, src, count, spec, 0)
+}
+
+/// [`bound`] with A0-RIGHT's flags for the records ([`mesh_flags`]; 0:
+/// none, as [`bound`]).
+pub(crate) fn bound_with(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    flags: u32,
+) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, 0).then_some(dst)
+    let (c, budget, dst) = (clamp_now()?, list.budget()?, list.indirect_scratch(bytes)?);
+    clamp_into(list, c, &dst, budget, src, count, spec, flags).then_some(dst)
 }
 
 /// [`bound`] for dispatch records of a program whose console group runs as
@@ -460,7 +882,7 @@ pub(crate) fn bound_split_console_groups(
 ) -> Option<ID3D12Resource> {
     let spec = (2, stride, records);
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let (c, budget, dst) = (clamp_now()?, list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, count, spec, SPLIT_CONSOLE_GROUPS).then_some(dst)
 }
 
@@ -484,7 +906,7 @@ pub(crate) fn bound_ahead(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let (c, budget, dst) = (clamp_now()?, list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, None, spec, 2).then_some(dst)
 }
 
@@ -649,6 +1071,33 @@ fn batch_clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// The batched clamp in effect now: with dev.21's mesh rule while
+/// `mesh_yz_old` is 1 ([`clamp_now`]), else [`batch_clamp`].
+fn batch_clamp_now() -> Option<&'static Clamp> {
+    if a0_variant() {
+        static A0: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+        return a0_made(&A0, batch::SOURCE).or_else(batch_clamp);
+    }
+    if !crate::perf::mesh_yz_old() {
+        return batch_clamp();
+    }
+    static OLD: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    OLD.get_or_init(|| {
+        let made = host()
+            .ok_or_else(windows::core::Error::empty)
+            .and_then(|h| make_from(&h.device, &with_mesh_yz_old(batch::SOURCE)));
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "mesh_yz_old: no batched clamp with the old mesh rule; the current one is used");
+                None
+            }
+        }
+    })
+    .as_ref()
+    .or_else(batch_clamp)
+}
+
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
 /// the executions recorded after it, of `source` (a host copy's number and
 /// buffer) and of the `recent` ones after it. The table to add them to,
@@ -660,7 +1109,7 @@ pub(crate) fn open_batch(
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
-    let c = batch_clamp()?;
+    let c = batch_clamp_now()?;
     let budget = list.budget()?;
     let (jobs, at) = list.scratch(batch::TABLE)?;
     let (dst, base, before) = list.batch_place()?;
@@ -711,6 +1160,304 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `mesh_yz_old` (FLICKER-REGRESS-3): each clamp holds the current mesh
+    /// rule exactly once, and the old rule replaces it and nothing else.
+    #[test]
+    fn mesh_yz_old_swaps_only_the_mesh_rule() {
+        assert_eq!(SOURCE.matches(MESH_X_ONLY).count(), 1);
+        assert_eq!(batch::SOURCE.matches(BATCH_MESH_X_ONLY).count(), 1);
+        for (source, new, old) in
+            [(SOURCE, MESH_X_ONLY, MESH_YZ_OLD), (batch::SOURCE, BATCH_MESH_X_ONLY, BATCH_MESH_YZ_OLD)]
+        {
+            let swapped = with_mesh_yz_old(source);
+            assert!(!swapped.contains(new));
+            assert_eq!(swapped.matches(old).count(), 1);
+            assert_eq!(swapped.replace(old, new), source, "nothing else changes");
+        }
+        assert!(MESH_YZ_OLD.contains("min(g.y, 1u), min(g.z, 1u)"));
+        assert!(!crate::perf::mesh_yz_old(), "off by default: the current rule");
+    }
+
+    /// Both old-rule clamps compile and make pipelines (WARP).
+    #[test]
+    fn mesh_yz_old_clamps_compile() {
+        let Some(warp) = WarpHarness::new() else {
+            eprintln!("SKIPPED mesh_yz_old_clamps_compile: no WARP adapter");
+            return;
+        };
+        make_from(&warp.device, &with_mesh_yz_old(SOURCE)).expect("old-rule clamp");
+        make_from(&warp.device, &with_mesh_yz_old(batch::SOURCE)).expect("old-rule batched clamp");
+    }
+
+    /// A0-RIGHT: each A0 clamp swaps the current mesh rule for the
+    /// per-record one and nothing else; the default sources are untouched,
+    /// and the counts fit the budget buffer's 256 bytes after its notes.
+    #[test]
+    fn a0_swaps_only_the_mesh_rule() {
+        for (source, new, rule) in
+            [(SOURCE, MESH_X_ONLY, a0_mesh_rule()), (batch::SOURCE, BATCH_MESH_X_ONLY, a0_batch_mesh_rule())]
+        {
+            let swapped = with_a0(source);
+            assert!(!swapped.contains(new));
+            assert_eq!(swapped.matches(rule.as_str()).count(), 1);
+            assert_eq!(swapped.replace(rule.as_str(), new), source, "nothing else changes");
+        }
+        assert!(A0_ADDED >= 20 && A0_END <= 256, "after the notes (words 0-4), inside the buffer");
+        assert_eq!(A0_OVER - A0_ADDED, 4 * A0_SLOTS);
+        // Flags clear of the clamp of one's own bits (1, 2, 16).
+        assert_eq!((A0_OLD | (255 << A0_SLOT_SHIFT)) & (1 | 2 | 16), 0);
+        assert!(!crate::perf::a0_counting(), "off by default (no log target in tests)");
+    }
+
+    /// The records of one test: (5,1,1) ran before; (1593,0,0) and (7,0,9)
+    /// run only because of (X,1,1); (70000,0,0) is over 64K (the console
+    /// runs it, here it is empty); X = 0 and all ones are neither.
+    const A0_RECORDS: [[u32; 3]; 6] =
+        [[5, 1, 1], [1593, 0, 0], [7, 0, 9], [70_000, 0, 0], [0, 0, 0], [u32::MAX, u32::MAX, u32::MAX]];
+
+    /// Runs `records` (5 words each, 32 bytes apart) of `kind` through the
+    /// clamp of one `c` in one pass with `flags`, or (`pass`) through a
+    /// batch, a job a record with `flags` and read `times[i]` times. The
+    /// clamped records (8 words each) and the budget buffer's 64 words.
+    fn a0_run(
+        warp: &mut WarpHarness,
+        c: &Clamp,
+        batched: bool,
+        records: &[[u32; 5]],
+        kind: u32,
+        flags: u32,
+        times: &[u32],
+    ) -> (Vec<u32>, Vec<u32>) {
+        let bytes = records.len() * 32;
+        let (src, src_ptr, src_gpu) = warp.shared_buffer(bytes as u64);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(bytes as u64);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let dst = warp.default_uav(bytes as u64);
+        // SAFETY: mapped buffers of these sizes; nothing runs yet.
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0xEE, bytes);
+            for (i, r) in records.iter().enumerate() {
+                for (w, word) in r.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(*word);
+                }
+            }
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(back_ptr, 0, bytes);
+        }
+        if batched {
+            batch::record(c, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu);
+            // SAFETY: the mapped table; the list has not run.
+            let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+            for i in 0..records.len() {
+                for _ in 0..times.get(i).copied().unwrap_or(1) {
+                    assert_eq!(table.place_with(1, i as u64 * 32, kind, flags), Some(i as u64 * 32));
+                }
+            }
+        } else {
+            assert!(record_clamp_flags(
+                c,
+                &warp.list,
+                (&dst, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src, 0),
+                None,
+                (kind, 32, records.len() as u32),
+                flags,
+            ));
+        }
+        // SAFETY: an open list; the clamp left the records readable as arguments.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, bytes as u64);
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        warp.submit_and_wait();
+        // SAFETY: the list has run; mapped words.
+        unsafe {
+            (
+                (0..bytes / 4).map(|k| back_ptr.cast::<u32>().add(k).read_volatile()).collect(),
+                (0..64).map(|k| budget_ptr.cast::<u32>().add(k).read_volatile()).collect(),
+            )
+        }
+    }
+
+    /// A0-RIGHT on the software adapter: records (5,1,1), (1593,0,0),
+    /// (7,0,9) count 2 drawn only because of (X,1,1) and (70000,0,0) 1 over
+    /// 64K, in the slot the flags name, by the clamp of one and by a batch
+    /// (where a record read twice counts twice); the rule is (X,1,1)
+    /// unless the flags ask for dev.21's.
+    #[test]
+    fn warp_a0_counts_and_rules() {
+        let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("SKIPPED warp_a0_counts_and_rules: no WARP adapter");
+            return;
+        };
+        let one = make_from(&warp.device, &with_a0(SOURCE)).expect("A0 clamp");
+        let pass = make_from(&warp.device, &with_a0(batch::SOURCE)).expect("A0 batched clamp");
+        let records: Vec<[u32; 5]> = A0_RECORDS.iter().map(|r| [r[0], r[1], r[2], 0xAB, 0xCD]).collect();
+        let added = |b: &[u32], slot: u32| b[(A0_ADDED / 4 + slot - 1) as usize];
+        let over = |b: &[u32], slot: u32| b[(A0_OVER / 4 + slot - 1) as usize];
+        let groups = |out: &[u32]| (0..records.len()).map(|i| [out[i * 8], out[i * 8 + 1], out[i * 8 + 2]]).collect::<Vec<_>>();
+        let now = [[5, 1, 1], [1593, 1, 1], [7, 1, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+        let dev21 = [[5, 1, 1], [1593, 0, 0], [7, 0, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+        for batched in [false, true] {
+            let c = if batched { &pass } else { &one };
+            // Counted in slot 1, the rule as now.
+            let (out, b) = a0_run(&mut warp, c, batched, &records, 10, 1 << A0_SLOT_SHIFT, &[]);
+            assert_eq!(groups(&out), now, "batched {batched}");
+            assert_eq!((added(&b, 1), over(&b, 1)), (2, 1), "batched {batched}");
+            assert_eq!(b[0], (5 + 1593 + 7) * 128);
+            assert!((A0_ADDED / 4 + 1..A0_END / 4).all(|k| k == A0_OVER / 4 || b[k as usize] == 0), "only slot 1");
+            // Slot 3 with dev.21's rule: the same counts, the old groups.
+            let (out, b) = a0_run(&mut warp, c, batched, &records, 10, A0_OLD | (3 << A0_SLOT_SHIFT), &[]);
+            assert_eq!(groups(&out), dev21, "batched {batched}");
+            assert_eq!((added(&b, 3), over(&b, 3), added(&b, 1)), (2, 1, 0), "batched {batched}");
+            assert_eq!(b[0], 5 * 128, "dev.21's rule charges only what runs");
+            // No slot: nothing counted.
+            let (out, b) = a0_run(&mut warp, c, batched, &records, 10, 0, &[]);
+            assert_eq!(groups(&out), now);
+            assert!(b[(A0_ADDED / 4) as usize..(A0_END / 4) as usize].iter().all(|&w| w == 0));
+        }
+        // A batch charges and counts each execution that reads a record.
+        let (_, b) = a0_run(&mut warp, &pass, true, &records, 10, 2 << A0_SLOT_SHIFT, &[1, 2, 1, 3]);
+        assert_eq!((added(&b, 2), over(&b, 2)), (3, 3));
+        // Other kinds are not counted.
+        let (_, b) = a0_run(&mut warp, &one, false, &records, 2, 1 << A0_SLOT_SHIFT, &[]);
+        assert_eq!((added(&b, 1), over(&b, 1)), (0, 0));
+    }
+
+    /// A0-RIGHT's clamps with no flags clamp and charge every kind exactly as
+    /// the clamps before; with dev.21's flag, mesh records as `mesh_yz_old`'s.
+    #[test]
+    fn warp_a0_clamps_as_before() {
+        let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("SKIPPED warp_a0_clamps_as_before: no WARP adapter");
+            return;
+        };
+        let values = [0u32, 1, 3, 100, 65_535, 65_536, 70_000, (1 << 23) - 1, 1 << 23, (1 << 26) + 1, u32::MAX];
+        let mut records: Vec<[u32; 5]> = Vec::new();
+        for (i, a) in values.into_iter().enumerate() {
+            for (k, b) in values.into_iter().enumerate() {
+                records.push([a, b, values[(i * 3 + k) % values.len()], 77, 0xABCD]);
+            }
+        }
+        let made = |s: &str| make_from(&warp.device, s).expect("clamp");
+        let (one, one_a0, one_old) = (made(SOURCE), made(&with_a0(SOURCE)), made(&with_mesh_yz_old(SOURCE)));
+        let (pass, pass_a0, pass_old) =
+            (made(batch::SOURCE), made(&with_a0(batch::SOURCE)), made(&with_mesh_yz_old(batch::SOURCE)));
+        // In passes of one group (64 records): groups of one pass charge
+        // the budget in no fixed order, so which records of a pass past it
+        // run empty is fixed only within a group.
+        for chunk in records.chunks(64) {
+            for batched in [false, true] {
+                let (before, a0, old) = if batched { (&pass, &pass_a0, &pass_old) } else { (&one, &one_a0, &one_old) };
+                for kind in [0u32, 1, 2, 10] {
+                    let want = a0_run(&mut warp, before, batched, chunk, kind, 0, &[]);
+                    let got = a0_run(&mut warp, a0, batched, chunk, kind, 0, &[]);
+                    assert_eq!(got, want, "kind {kind}, batched {batched}, no flags");
+                }
+                let want = a0_run(&mut warp, old, batched, chunk, 10, 0, &[]);
+                let got = a0_run(&mut warp, a0, batched, chunk, 10, A0_OLD, &[]);
+                assert_eq!(got, want, "mesh, batched {batched}, dev.21's flag");
+            }
+        }
+    }
+
+    /// A0-RIGHT's slots: one per pipeline of a recording, the last for all
+    /// past them; the pipelines from their names; the line's top hashes.
+    #[test]
+    fn a0_slots_keys_and_line() {
+        let mut slots = Vec::new();
+        for k in 1..=(A0_SLOTS as u64 - 1) {
+            assert_eq!(a0_slot_in(&mut slots, (k, 0)), k as u32);
+        }
+        assert_eq!(a0_slot_in(&mut slots, (5, 0)), 5, "the same pipeline, the same slot");
+        assert_eq!(a0_slot_in(&mut slots, (100, 0)), A0_SLOTS);
+        assert_eq!(a0_slot_in(&mut slots, (101, 1)), A0_SLOTS);
+        assert_eq!(slots.len(), A0_SLOTS as usize);
+        assert_eq!(slots[A0_SLOTS as usize - 1], (0, 0));
+        assert_eq!(
+            mesh_key("[mesh 0123456789abcdef, pixel fedcba9876543210]"),
+            (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210)
+        );
+        assert_eq!(mesh_key("[mesh 0123456789abcdef]"), (0x0123_4567_89ab_cdef, 0));
+        assert_eq!(mesh_key("[vertex 0123456789abcdef]"), (0, 0));
+        let mut words = vec![0u32; (A0_END / 4) as usize];
+        words[(A0_ADDED / 4) as usize] = 30;
+        words[(A0_ADDED / 4) as usize + 1] = 90;
+        words[(A0_OVER / 4) as usize + 1] = 6;
+        A0_TALLY.lock().unwrap().clear();
+        // Two runs: the second's slot 1 is the first's slot 2.
+        a0_note(&[(0xaa, 0xbb), (0xcc, 0xdd)], &words);
+        a0_note(&[(0xcc, 0xdd)], &words);
+        let mut tally = std::mem::take(&mut *A0_TALLY.lock().unwrap());
+        assert_eq!(tally.len(), 2);
+        let line = a0_text(&mut tally, 30.0);
+        assert!(
+            line.starts_with("a0 added: 00000000000000cc 4.0 (ps 00000000000000dd, over-64K 0.2), 00000000000000aa 1.0 (ps 00000000000000bb) | "),
+            "{line}"
+        );
+        assert!(line.contains("5.0 in all, over-64K (emptied here) 0.2, 2 pipelines, 30 frames"), "{line}");
+        let mut others = vec![((0, 0), 60, 0)];
+        assert!(a0_text(&mut others, 30.0).starts_with("a0 added: others 2.0 | "));
+    }
+
+    /// `mesh_yz_old_only` (VICTORY_MESH_YZ_OLD_ONLY): 16-digit hashes by
+    /// comma; dev.21's rule for the pipelines whose mesh or pixel shader is
+    /// listed; `none` clears it.
+    #[test]
+    fn mesh_yz_old_only_takes_hashes() {
+        assert_eq!(parse_hashes("none"), Ok(vec![]));
+        assert_eq!(parse_hashes(""), Ok(vec![]));
+        assert_eq!(
+            parse_hashes(" 0123456789abcdef,0x00000000000000ff  0123456789ABCDEF"),
+            Ok(vec![0x0123_4567_89ab_cdef, 0xff])
+        );
+        assert!(parse_hashes("1234").is_err());
+        assert!(parse_hashes("0123456789abcdeg").is_err());
+        let many: Vec<String> = (0..=OLD_ONLY_MOST as u64).map(|h| format!("{h:016x}")).collect();
+        assert!(parse_hashes(&many.join(",")).is_err());
+        assert!(!mesh_yz_old_only_any(), "none by default");
+        set_mesh_yz_old_only(&[0x0123_4567_89ab_cdef, 0xff]);
+        assert!(mesh_yz_old_only_any());
+        assert!(mesh_yz_old_only_has((0x0123_4567_89ab_cdef, 7)));
+        assert!(mesh_yz_old_only_has((7, 0xff)), "a pixel shader's hash names its pipelines too");
+        assert!(!mesh_yz_old_only_has((7, 8)));
+        assert!(!mesh_yz_old_only_has((0, 0)));
+        assert_eq!(mesh_yz_old_only_text(), "0123456789abcdef,00000000000000ff");
+        set_mesh_yz_old_only(&[]);
+        assert!(!mesh_yz_old_only_any());
+        assert_eq!(mesh_yz_old_only_text(), "none");
+        // As the control port sets it (`set_switch mesh_yz_old_only`).
+        use crate::host::modmenu::{apply, parse_change, switch_value};
+        assert!(parse_change("mesh_yz_old_only", "12").is_err());
+        apply(parse_change("mesh_yz_old_only", "fedcba9876543210, 0123456789abcdef").unwrap()).unwrap();
+        assert!(mesh_yz_old_only_has((0xfedc_ba98_7654_3210, 0)) && mesh_yz_old_only_has((0x0123_4567_89ab_cdef, 0)));
+        assert_eq!(switch_value("mesh_yz_old_only").as_deref(), Some("fedcba9876543210,0123456789abcdef"));
+        apply(parse_change("mesh_yz_old_only", "none").unwrap()).unwrap();
+        assert_eq!(switch_value("mesh_yz_old_only").as_deref(), Some("none"));
+        assert!(!mesh_yz_old_only_any());
+    }
+
+    /// A batch's job of a record with A0-RIGHT's flags is another job than
+    /// the same record's with none, and holds the flags in its fourth word.
+    #[test]
+    fn a0_flags_make_their_own_jobs() {
+        let mut memory = vec![0u32; batch::TABLE as usize / 4];
+        // SAFETY: the vector holds the table and outlives its use.
+        let mut t = unsafe { batch::Table::new(memory.as_mut_ptr().cast(), 0, [7, 0, 0, 0]) };
+        let slot = u64::from(batch::SLOT);
+        assert_eq!(t.place(7, 64, 10), Some(0));
+        assert_eq!(t.place_with(7, 64, 10, 0), Some(0), "no flags: the job before");
+        assert_eq!(t.place_with(7, 64, 10, A0_OLD | (1 << A0_SLOT_SHIFT)), Some(slot));
+        assert_eq!(t.place_with(7, 64, 10, A0_OLD | (1 << A0_SLOT_SHIFT)), Some(slot));
+        assert_eq!(t.place_with(7, 64, 10, 2 << A0_SLOT_SHIFT), Some(2 * slot));
+        assert_eq!(memory[0], 3);
+        assert_eq!([memory[4 + 3], memory[8 + 3], memory[12 + 3]], [0, A0_OLD | (1 << A0_SLOT_SHIFT), 2 << A0_SLOT_SHIFT]);
+        assert_eq!(memory[4] >> 16, 2, "read twice");
+    }
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -2533,15 +3280,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_ne!(clamped_words[21], 0xDEAD_BEEF);
     }
 
-    /// WARP D3D12 test proving `BUDGET` saturates without 32-bit unsigned
-    /// wraparound across >64 huge indexed-draw records (`count = None`), while
-    /// preserving `StartIndexLocation`, `BaseVertexLocation`,
-    /// `StartInstanceLocation`, and custom stride padding, and leaving
-    /// `src_args` untouched.
-    /// A window of mesh records clamped ahead: the filled ones come out as
-    /// they are and are charged, the slots of all ones come out empty and
-    /// charge nothing; clamped as single records the same slots are clamped
-    /// to the most and spend the budget.
+    /// Filled mesh records with only X set must run, and unused slots must
+    /// remain empty without charging the budget.
     #[test]
     fn warp_window_leaves_unfilled_slots_empty_and_uncharged() {
         let Some(mut warp) = WarpHarness::new() else {
@@ -2550,11 +3290,11 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         const KIND_MESH: u32 = 10;
         const STRIDE: u32 = 32;
         const RECORDS: u32 = 16;
-        let filled = [5u32, 0, 519];
+        let filled = [[1593u32, 0, 0], [0, 1, 1], [519, u32::MAX, 0]];
         let total = (STRIDE * RECORDS) as usize;
         let mut src = vec![0xffu8; total];
-        for (i, groups) in filled.into_iter().enumerate() {
-            let words = [groups, 1, 1, 0xAB00 + i as u32];
+        for (i, [x, y, z]) in filled.into_iter().enumerate() {
+            let words = [x, y, z, 0xAB00 + i as u32];
             for (w, word) in words.into_iter().enumerate() {
                 let at = i * STRIDE as usize + w * 4;
                 src[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -2600,18 +3340,19 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), total / 4).to_vec(),
                 )
             };
-            for (i, groups) in filled.into_iter().enumerate() {
+            for (i, [groups, ..]) in filled.into_iter().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
-                assert_eq!(rec, [groups, u32::from(groups > 0).max(1).min(1), 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
+                let one = u32::from(groups != 0);
+                assert_eq!(rec, [groups, one, one, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
             }
-            let charged_filled = (5 + 519) * 128;
+            let charged_filled = (1593 + 519) * 128;
             // As one window ahead of its draws and one by one alike.
             for i in filled.len()..RECORDS as usize {
                 assert_eq!(out[i * 8..i * 8 + 3], [0, 0, 0], "unfilled slot {i} must come out empty");
                 assert_eq!(out[i * 8 + 3], u32::MAX, "the words after the record are copied as they are");
             }
             assert_eq!(spent, charged_filled, "unfilled slots charge nothing");
-            assert_eq!(largest, 519, "and are not counted as asked for");
+            assert_eq!(largest, 1593, "and are not counted as asked for");
         }
     }
 
@@ -3389,7 +4130,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
         let dst = warp.default_uav(64 << 10);
         let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
-        for (i, (kind, _)) in records.iter().enumerate().step_by(3) {
+        for (i, (kind, input)) in records.iter().enumerate().step_by(3) {
             let offset = i as u64 * 32;
             let words = batch::words(*kind).unwrap();
             let stride = words * 4;
@@ -3429,8 +4170,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let budget: Vec<u32> = (0..3).map(|k| unsafe { budget_ptr.cast::<u32>().add(k).read_volatile() }).collect();
                 seen.push((read(back_ptr), budget));
             }
-            // (A mesh record that asks for nothing notes nothing.)
-            assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+            if *kind == 10 && input[0] <= 65535 {
+                let one = u32::from(input[0] != 0);
+                assert_eq!(seen[1].0, [input[0], one, one]);
+                assert_eq!(seen[1].1[0], input[0] * 128);
+            }
+            assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {input:?}");
         }
     }
 

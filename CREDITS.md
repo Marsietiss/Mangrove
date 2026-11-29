@@ -21,7 +21,9 @@ upstream repositories linked below.
   copies), #1392 (Card::before part only), #1802, #1728, #1714 (101Leafy; texture
   read-back and copy-back work), #1891 (Melow-code; shader fix), #1860
   (cloph-dsp; shader fix with the upstream quad guard), #2072 (ArturoWolff;
-  per-key shader-cache gate). #1969 was looked at and
+  per-key shader-cache gate). In 0.3.0-dev.1: #996 (mesh records), #1183
+  (seabed-dev), #1268 (prefetch idea), #1624 (mizzied), #2226, #2248 (RB-404),
+  #2531, #2535 and #2542 (fuzeofficlal), #2547, and #2783 (memory-map walk). #1969 was looked at and
   not ported.
 - **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** (cool_fox): base
   settings and fixes, e.g. #136; and **DoubleGhosty/cool_fox** memory ports.
@@ -50,6 +52,12 @@ upstream repositories linked below.
   **[PiloteCode/PiloteBox](https://github.com/PiloteCode/PiloteBox)**,
   **[Peppacodes/playablegames-peppa](https://github.com/Peppacodes/playablegames-peppa)**:
   ideas and ports referenced in code comments by PR number.
+- **ScarlettPort** #154 and #254: the hash-only early pipeline list.
+- In 0.3.0-dev.1 also: **gurvancampion/VIctory-NVIDIA** (topology fallback, and
+  readmet3xt-lab's look-up fix through it), Vice-Tay #350 and #351 (Ahmet
+  BAGCI), ad3lre (BvtterFvcker; out-of-memory back-off), flamingo
+  (realblastex; view words, logs), and Marvisak/VIctory #3787 (shaneth4312).
+- **fever308**: Mangrove PR #7 (the NPC stretch findings).
 - The F8 mod menu and its PRs (#17-#19) came from Codex-assisted work.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only): read for behaviour
   only; no code copied.

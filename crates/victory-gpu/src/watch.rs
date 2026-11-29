@@ -1761,6 +1761,8 @@ fn placeholder(block: usize) -> bool {
 pub fn title_memory_allocated(at: usize, len: usize) {
     if len != 0 {
         views_forget(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        // Reserved anew: no tile list of before is kept there.
+        crate::tile_lists::let_go(at, at.saturating_add(len));
     }
     if len == 0 || !known_holes() {
         return;
@@ -4035,6 +4037,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     remap_invalidate(at, len);
+    // Tile lists kept there go with the memory (with no length: the whole
+    // allocation, asked of the system only while any is kept; at least the
+    // byte at `at` should the system not know it as one).
+    if crate::tile_lists::held() {
+        let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at).max(at.saturating_add(1)) };
+        crate::tile_lists::let_go(at, end);
+    }
     if len != 0 {
         views_forget(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -4099,6 +4108,9 @@ fn title_memory_changed(at: usize, len: usize) -> Held {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
+    // Unmapped or mapped anew: tile lists kept there go (the makers' next
+    // bind takes them again if they are still there).
+    crate::tile_lists::let_go(at, at.saturating_add(len));
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.

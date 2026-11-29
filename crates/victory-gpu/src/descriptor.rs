@@ -1195,6 +1195,15 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        // `VICTORY_SHAPE_DUMP=1`: each new shape, to see which words vary.
+        #[cfg(feature = "diagnostics")]
+        {
+            static DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DUMP.get_or_init(|| std::env::var_os("VICTORY_SHAPE_DUMP").is_some_and(|v| v == "1")) {
+                let (unordered, resource, rest) = shape;
+                tracing::info!("new placed view shape {at}: unordered={unordered} resource={resource:08x?} view={rest:08x?}");
+            }
+        }
         Some(at)
     }
 
@@ -1388,7 +1397,22 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    // A small texture written through unordered access alone may be taken
+    // from the heap by index only, by the programs that write it and those
+    // that read it: no list would ever name it, and the slot would wait for
+    // ever (`crate::resource::made_with_its_view`).
+    static UNORDERED_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = !many && crate::resource::made_with_its_view(resource as This);
+    if now {
+        let n = UNORDERED_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "host copies made for small unordered-access textures when their views were written into the view heap, since the start (VICTORY_UNORDERED_NOW_KB)"
+            );
+        }
+    }
+    if many || now {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
@@ -1606,13 +1630,17 @@ fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
 /// dimension and the union's eight words. Each dimension uses only the head
 /// of the union, and the title leaves the rest unwritten: run vt-shapes saw
 /// 131,392 values in word 3 and 36,413 in word 9 of a million shapes, each
-/// a new shape for the same view. Words 10 and on (the address and the
-/// console's own fields) are kept; an unknown dimension keeps all.
+/// a new shape for the same view. Words 10 and 11 (the address) are kept;
+/// the console's own four words (12 to 15) are set to zero, as nothing here
+/// reads them and the title leaves stack values there (flamingo c1a23288f:
+/// shapes 288k -> 35.9k after 6.5 min). An unknown dimension keeps all of
+/// its first ten words.
 fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
     let mut d = words(desc)?;
     if !placed_padding_left_out() {
         return Some(d);
     }
+    console_words(&mut d, crate::perf::view_words_kept());
     // Words of the union each dimension uses (D3D12_BUFFER_SRV and the like).
     let (start, used) = if unordered {
         // D3D12_UAV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
@@ -1632,6 +1660,15 @@ fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16
         d[start + used..10].fill(0);
     }
     Some(d)
+}
+
+/// A placed view's console words (12 to 15): set to zero, or with `kept`
+/// (live switch `view_words_kept`, FLICKER-REGRESS-3) left as the title
+/// wrote them, as in dev.21 (28810ce13), where they told views apart.
+fn console_words(d: &mut [u32; 16], kept: bool) {
+    if !kept {
+        d[12..].fill(0);
+    }
 }
 
 /// Device methods 0x230 and 0x238: shader resource and unordered access
@@ -2183,6 +2220,49 @@ mod tests {
         assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
     }
 
+    /// The console's four words after a placed view's address (12 to 15)
+    /// do not tell views apart; the address (10 and 11) does.
+    #[test]
+    fn placed_views_ignore_console_words() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let resource = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
+        let desc = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, 0x2000, 0x6, 0, 0, 0, 0];
+        for (unordered, create) in [
+            (false, create_placed_srv as extern "system" fn(_, _, _, _)),
+            (true, create_placed_uav),
+        ] {
+            create(null, &resource, &desc, handle);
+            let first = slot;
+            let mut noisy = desc;
+            noisy[12..].copy_from_slice(&[0xdead_beef, 1, 0x7fff_0000, u32::MAX]);
+            create(null, &resource, &noisy, handle);
+            assert_eq!(slot, first, "console words left out");
+            let Some(View::Placed(_, _, kept)) = view(handle) else { panic!("a placed view") };
+            assert_eq!(kept[10..], [0x2000, 0x6, 0, 0, 0, 0]);
+            let mut moved = desc;
+            moved[10] += 0x1000;
+            create(null, &resource, &moved, handle);
+            assert_ne!(slot, first, "the address counts");
+        }
+    }
+
+    /// `view_words_kept` (FLICKER-REGRESS-3): off, the console words are
+    /// zero (dev.23); on, the title's words stay (dev.21). Off by default.
+    #[test]
+    fn console_words_kept_only_with_the_switch() {
+        let desc: [u32; 16] = std::array::from_fn(|k| 0x100 + k as u32);
+        let mut off = desc;
+        console_words(&mut off, false);
+        assert_eq!(off[..12], desc[..12]);
+        assert_eq!(off[12..], [0; 4]);
+        let mut on = desc;
+        console_words(&mut on, true);
+        assert_eq!(on, desc);
+        assert!(!crate::perf::view_words_kept());
+    }
+
     #[test]
     fn placed_views_share_resources_across_description_padding() {
         let mut slot = [0u32; 8];
@@ -2280,8 +2360,11 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
-        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // (Its padding words, which placed views leave out, are 0 already:
+        // resource words 1 and 13, the view's console words 12 to 15.)
+        let resource: [u32; 14] =
+            std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee0_0000 + k as u32 });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| if k >= 12 { 0 } else { 0x7a70_0000 + k as u32 });
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,

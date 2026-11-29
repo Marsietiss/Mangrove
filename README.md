@@ -31,12 +31,21 @@ name and artwork use no third-party trademarks or logos.
   journal batching, a staging limit, a sweep for 8 GB cards, and
   `WATCH_LARGE_XMEM` off by default (it caused ground flicker).
 
+- **Cold-start pipeline work** (0.3.0-dev.1): more workers, a better order, a
+  hash-only early list and a short wait at world entry. Fewer draws are dropped
+  on a first start, but not none; see [CHANGES.md](CHANGES.md).
+- **Shadow and cloud tile lists** made on the card are kept from older title
+  bytes (`VICTORY_TILE_LISTS=both`, set by the launchers `Play-mangrove.cmd`
+  and `Play-mangrove-16gb.cmd`).
+
 ## Known issues
 
+- On a first start, objects can be missing for a while as pipelines are made.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
 - Rectangles in the sky (stuck cloud tiles).
 - Far trees fade with a wrong tint.
-- PCs with 16 GB of RAM can run out of shared GPU memory; a fix is in progress.
+- PCs with 16 GB of RAM can run out of shared GPU memory. Use
+  `Play-mangrove-16gb.cmd` (not tried on a 16 GB PC yet).
 - Behaviour is judged on one machine; expect rough edges elsewhere.
 
 ## Requirements and tested hardware
@@ -62,6 +71,8 @@ the scripts in `scripts/coolfox-play`). The ready-made launchers are in
 the title in `game\` beside that folder, or set `VICTORY_GAME_DIR`. Start with
 `Play-mangrove.cmd s`; `-16gb`, `-sweep` (8 GB cards), `-fg` (frame
 generation; run `Get-DLSS.cmd` once) and `-rt` (ray tracing) are variants.
+The early list and first-use order (`early-seed-0.2.0.bin`,
+`first-use-0.2.0.txt`) are in the release ZIP, not in this repository.
 `Warm-mangrove.cmd all` builds the shader cache once. scripts/coolfox-play
 holds the base launcher and test rig ([README](scripts/coolfox-play/README.md)). Nothing from the game is
 ever committed ([docs/asset-policy.md](docs/asset-policy.md)).

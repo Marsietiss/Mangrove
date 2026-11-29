@@ -786,6 +786,41 @@ pub(crate) fn pso_dedupe() -> bool {
     PSO_DEDUPE.now_text() == "1"
 }
 
+/// PIPE-SPEED-1: the extra pipeline workers (`pso_extra_workers`) also take
+/// the speculative prewarm (early list, slow lane) when no draw is waiting
+/// (`VICTORY_PSO_EXTRA_PREWARM`, default 0: draw-asked pipelines only, as
+/// before). On a cold start the base workers were saturated while the
+/// extra ones sat idle (PIPELINE-SPEED-MEASURE section 3). `pipeline::make`.
+pub(crate) static PSO_EXTRA_PREWARM: Live = Live::new(
+    "pso_extra_prewarm",
+    "VICTORY_PSO_EXTRA_PREWARM",
+    &["0", "1"],
+    "Extra pipeline workers also prewarm the early list (VICTORY_PSO_EXTRA_PREWARM)",
+);
+
+pub(crate) fn pso_extra_prewarm() -> bool {
+    PSO_EXTRA_PREWARM.now_text() == "1"
+}
+
+/// PIPE-SPEED-1: the order of the prewarm (pipelines started at the title's
+/// creation): compute pipelines first, then one pipeline per shader set
+/// (its stages' hashes), then the state-only variants of sets already
+/// queued; the slow lane runs beside them from the start (bounded by
+/// `VICTORY_PIPELINE_SLOW`) instead of after the early list
+/// (`VICTORY_PSO_BASE_FIRST`, default 0: creation order, slow lane last, as
+/// before). The driver's cost goes with the code, not the variant
+/// (measured). `pipeline::make`.
+pub(crate) static PSO_BASE_FIRST: Live = Live::new(
+    "pso_base_first",
+    "VICTORY_PSO_BASE_FIRST",
+    &["0", "1"],
+    "Prewarm order: compute, then one per shader set, then variants (VICTORY_PSO_BASE_FIRST)",
+);
+
+pub(crate) fn pso_base_first() -> bool {
+    PSO_BASE_FIRST.now_text() == "1"
+}
+
 pub(crate) fn settle_unlocked() -> bool {
     SETTLE_UNLOCKED.now_text() == "1"
 }
@@ -798,8 +833,117 @@ pub(crate) fn texback_same() -> bool {
     TEXBACK_SAME.now_text() == "1"
 }
 
+/// FLICKER-REGRESS-3 (leaf and power-line flicker since dev.22): live
+/// switches that each bring back dev.21's (28810ce13) behaviour for one
+/// change in dev.23. All 0 by default: dev.23's behaviour, as before.
+pub(crate) const DEV21_CHOICES: &[&str] = &["0", "1"];
+
+/// A0, #996 (6326642c4): 1 = mesh indirect records clamped to
+/// (x, min(y,1), min(z,1)) as in dev.21, so a record with Y or Z of 0 runs
+/// nothing; 0 = (x,1,1) as now (`crate::indirect::clamp_now`).
+pub(crate) static MESH_YZ_OLD: Live = Live::new(
+    "mesh_yz_old",
+    "VICTORY_MESH_YZ_OLD",
+    DEV21_CHOICES,
+    "dev.21 mesh indirect rule: Y or Z of 0 runs nothing (VICTORY_MESH_YZ_OLD)",
+);
+
+/// D1, c21cd6dbf: 1 = a placed view keeps its console words 12 to 15 (they
+/// tell views apart again), as in dev.21; 0 = set to zero, as now.
+pub(crate) static VIEW_WORDS_KEPT: Live = Live::new(
+    "view_words_kept",
+    "VICTORY_VIEW_WORDS_KEPT",
+    DEV21_CHOICES,
+    "dev.21 placed views: console words 12-15 kept (VICTORY_VIEW_WORDS_KEPT)",
+);
+
+/// A1, #1183 (6326642c4): 1 = no small unordered-access texture gets its
+/// host copy when its view is written (dev.21; as VICTORY_UNORDERED_NOW_KB=0);
+/// 0 = by VICTORY_UNORDERED_NOW_KB, as now.
+pub(crate) static UNORDERED_NOW_OFF: Live = Live::new(
+    "unordered_now_off",
+    "VICTORY_UNORDERED_NOW_OFF",
+    DEV21_CHOICES,
+    "dev.21: small UAV textures not made with their views (VICTORY_UNORDERED_NOW_OFF)",
+);
+
+/// D2, 38f8c6366: 1 = a copy the sweep lets go keeps its `used` stamp, as
+/// in dev.21; 0 = the stamp is cleared, as now.
+pub(crate) static LET_GO_STAMP_KEPT: Live = Live::new(
+    "let_go_stamp_kept",
+    "VICTORY_LET_GO_STAMP_KEPT",
+    DEV21_CHOICES,
+    "dev.21 sweep: a copy let go keeps its used stamp (VICTORY_LET_GO_STAMP_KEPT)",
+);
+
+/// A0-RIGHT's counter choices: `log` (the launch default) counts while the
+/// log takes `victory_gpu::indirect=info`, where its line goes.
+pub(crate) const A0_COUNT_CHOICES: &[&str] = &["log", "0", "1"];
+
+/// A0-RIGHT: per mesh pipeline, the indirect records drawn only because of
+/// the (X,1,1) rule (X in 1..=65535 with word 1 or 2 of 0) and those of
+/// 65535 < X < 0xFFFFFFFF, logged every 5 s as `a0 added:`
+/// (`crate::indirect::a0_line`).
+pub(crate) static A0_COUNT: Live = Live::new(
+    "a0_count",
+    "VICTORY_A0_COUNT",
+    A0_COUNT_CHOICES,
+    "A0-RIGHT: count mesh records drawn only because of (X,1,1), per pipeline (log: with victory_gpu::indirect=info)",
+);
+
+/// Whether [`A0_COUNT`] counts now.
+pub(crate) fn a0_counting() -> bool {
+    match A0_COUNT.now_text() {
+        "1" => true,
+        "0" => false,
+        _ => {
+            static LOGGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *LOGGED.get_or_init(|| tracing::enabled!(target: "victory_gpu::indirect", tracing::Level::INFO))
+        }
+    }
+}
+
+/// The choices of [`TILE_LISTS`].
+pub(crate) const TILE_LISTS_CHOICES: &[&str] = &["off", "keep", "fence", "both"];
+
+/// SHADOW-TILES-1: the title's GPU-made tile lists, per-tile flags and
+/// their indirect arguments (the cascade shadow tiles of
+/// CS_ShadowTileClassify and the passes after it, the fog and cloud ray
+/// tiles of CS_ResetRayTileArgs / CS_GenerateRayCoords;
+/// `crate::tile_lists`). `off`: as before (counted only); `keep`: once
+/// shaders wrote their host copy, title bytes never go into those ranges
+/// (no refresh, nothing put in under flights' writes): the card's bytes
+/// stay; `fence`: a wait for every earlier shader write before each pass
+/// of the chains; `both`.
+pub(crate) static TILE_LISTS: Live = Live::new(
+    "tile_lists",
+    "VICTORY_TILE_LISTS",
+    TILE_LISTS_CHOICES,
+    "GPU tile lists kept from title bytes / fenced (VICTORY_TILE_LISTS)",
+);
+
+/// [`MESH_YZ_OLD`] in effect now.
+pub(crate) fn mesh_yz_old() -> bool {
+    MESH_YZ_OLD.now_text() == "1"
+}
+
+/// [`VIEW_WORDS_KEPT`] in effect now.
+pub(crate) fn view_words_kept() -> bool {
+    VIEW_WORDS_KEPT.now_text() == "1"
+}
+
+/// [`UNORDERED_NOW_OFF`] in effect now.
+pub(crate) fn unordered_now_off() -> bool {
+    UNORDERED_NOW_OFF.now_text() == "1"
+}
+
+/// [`LET_GO_STAMP_KEPT`] in effect now.
+pub(crate) fn let_go_stamp_kept() -> bool {
+    LET_GO_STAMP_KEPT.now_text() == "1"
+}
+
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 35] = [
+pub(crate) static ALL: [&Live; 43] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -835,6 +979,14 @@ pub(crate) static ALL: [&Live; 35] = [
     &PSO_BOOST,
     &PSO_DEMAND_MOST,
     &PSO_DEDUPE,
+    &PSO_EXTRA_PREWARM,
+    &PSO_BASE_FIRST,
+    &MESH_YZ_OLD,
+    &VIEW_WORDS_KEPT,
+    &UNORDERED_NOW_OFF,
+    &LET_GO_STAMP_KEPT,
+    &A0_COUNT,
+    &TILE_LISTS,
 ];
 
 /// The switch named `name`.
@@ -931,6 +1083,19 @@ mod tests {
         assert_eq!(prep_line()[PREP.len() - 1], 7.0);
     }
 
+    /// FLICKER-REGRESS-3: off by default (dev.23), set live to 1 (dev.21)
+    /// and back.
+    #[test]
+    fn dev21_switches_are_off_until_set() {
+        assert!(!mesh_yz_old() && !view_words_kept() && !unordered_now_off() && !let_go_stamp_kept());
+        LET_GO_STAMP_KEPT.set("1").unwrap();
+        assert!(let_go_stamp_kept());
+        LET_GO_STAMP_KEPT.set("off").unwrap();
+        assert!(!let_go_stamp_kept());
+        assert!(MESH_YZ_OLD.set("2").is_err());
+        assert!(!mesh_yz_old());
+    }
+
     #[test]
     fn values_are_read_as_their_choices() {
         let c = ["8", "60", "240", "alt"];
@@ -1005,6 +1170,11 @@ mod tests {
         assert_eq!(PSO_BOOST.choices[0], "0");
         assert_eq!(PSO_DEMAND_MOST.choices[0], "0");
         assert_eq!(PSO_DEDUPE.choices[0], "0");
+        assert_eq!(PSO_EXTRA_PREWARM.choices[0], "0");
+        assert_eq!(PSO_BASE_FIRST.choices[0], "0");
+        for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
+            assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
+        }
         assert!(find("late_wait_lists").is_none());
     }
 }

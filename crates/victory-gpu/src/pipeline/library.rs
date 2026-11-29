@@ -50,7 +50,7 @@
 //! A save holds the library alone while it asks the size of and writes out
 //! all of it (1.3 to 1.5 GB), and a pipeline made meanwhile waited to be
 //! stored before it was handed out: 270 to 660 s of a run had frames over
-//! 200 ms, nearly all while pipelines were being made (`docs/findings.md`).
+//! 200 ms, nearly all while pipelines were being made.
 //! `VICTORY_LIBRARY_STORE_LATER=1` hands such a pipeline out at once and
 //! stores it with the save ([`store_later`]); `VICTORY_LIBRARY=0` keeps no
 //! library at all ([`library`]); `VICTORY_LIBRARY_SAVE_S` sets how often a
@@ -1074,13 +1074,13 @@ fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMa
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
         let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
-        *slow = Some(
-            listed
-                .lines()
-                .filter_map(|l| l.split_once(' '))
-                .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
-                .collect(),
-        );
+        let mut map: std::collections::HashMap<String, u64> = listed
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
+            .collect();
+        seed_slow(&mut map, super::known::seed());
+        *slow = Some(map);
     }
     slow
 }
@@ -1116,11 +1116,36 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .get()
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        let mut set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        seed_used(&mut set, super::known::seed());
         *used = Some(set);
     }
     used
+}
+
+/// PIPE-SPEED-1 (`VICTORY_EARLY_SEED`): the seed's keys join the early list
+/// (up to [`EARLY_MAX`]); they are written with it at its next save. Nothing
+/// without a seed.
+fn seed_used(set: &mut HashSet<String>, seed: &[super::known::SeedEntry]) {
+    if seed.is_empty() {
+        return;
+    }
+    let listed = set.len();
+    for e in seed {
+        if set.len() >= EARLY_MAX {
+            break;
+        }
+        set.insert(e.key_hex());
+    }
+    tracing::info!(listed, seeded = set.len() - listed, pipelines = set.len(), "title pipelines to start early, with the seed (VICTORY_EARLY_SEED)");
+}
+
+/// PIPE-SPEED-1: the seed's slow times for keys the slow list does not have.
+fn seed_slow(slow: &mut std::collections::HashMap<String, u64>, seed: &[super::known::SeedEntry]) {
+    for e in seed.iter().filter(|e| e.slow_ms > 0) {
+        slow.entry(e.key_hex()).or_insert(u64::from(e.slow_ms));
+    }
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
@@ -1134,6 +1159,11 @@ pub(crate) fn wanted_early(key: &str) -> bool {
         return true;
     }
     used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// PIPE-SPEED-2: the keys of the early list (with the seed) now.
+pub(crate) fn early_keys() -> HashSet<String> {
+    used().clone().unwrap_or_default()
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
@@ -1454,5 +1484,28 @@ mod tests {
         assert!(!dir.join(LIBRARY_FILE).exists() && !dir.join(MARK_FILE).exists());
         assert!(!let_go_if_unfit(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PIPE-SPEED-1: a seed's keys join the early list and its slow times
+    /// the slow list where it has none; no seed changes nothing.
+    #[test]
+    fn a_seed_joins_the_early_and_slow_lists() {
+        use super::super::known::SeedEntry;
+        let seed = [
+            SeedEntry { key: [0xaa; 16], slow_ms: 0, graphics: true, shaders: Vec::new() },
+            SeedEntry { key: [0xbb; 16], slow_ms: 4000, graphics: false, shaders: Vec::new() },
+        ];
+        let (a, b) = ("aa".repeat(16), "bb".repeat(16));
+        let mut set: HashSet<String> = HashSet::from([b.clone(), "listed".into()]);
+        seed_used(&mut set, &[]);
+        assert_eq!(set.len(), 2);
+        seed_used(&mut set, &seed);
+        assert_eq!(set, HashSet::from([a.clone(), b.clone(), "listed".into()]));
+        let mut slow = std::collections::HashMap::from([(a.clone(), 1500u64)]);
+        seed_slow(&mut slow, &seed);
+        assert_eq!(slow, std::collections::HashMap::from([(a, 1500), (b.clone(), 4000)]));
+        let mut kept = std::collections::HashMap::from([(b.clone(), 9000u64)]);
+        seed_slow(&mut kept, &seed);
+        assert_eq!(kept[&b], 9000, "the list's own time is kept");
     }
 }
