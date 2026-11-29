@@ -3773,6 +3773,71 @@ fn open_alone_note(g: &mut Guards, block: usize) {
     OPENING.set(block);
 }
 
+/// Whether a block whose mapping is smaller than the block opens the pages
+/// that exist, one run at a time (`VICTORY_SMALL_MAP_OPEN=1`; unset: as
+/// before, a failed protection change over the whole block is not looked at
+/// again, the write faults again and again).
+fn small_map_open() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SMALL_MAP_OPEN").is_ok_and(|v| v == "1"))
+}
+
+/// `VirtualProtect` over all of `block` failed: part of it is not committed
+/// (the title's mapping there is smaller than a block). Gives write access
+/// to the committed read-only runs inside the block, the block's own and no
+/// further; whether any opened.
+fn open_small_map(block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    let (start, end) = (block * BLOCK, block * BLOCK + BLOCK);
+    let mut page = start;
+    let mut any = false;
+    while page < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let asked = unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) };
+        let next = if asked == 0 {
+            page + 4096
+        } else {
+            (info.BaseAddress as usize).saturating_add(info.RegionSize).max(page + 4096)
+        };
+        if asked != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READONLY {
+            let run = next.min(end) - page;
+            let mut old = 0;
+            // SAFETY: committed read-only pages inside our block, asked about
+            // just above.
+            if unsafe { VirtualProtect(page as *const _, run, PAGE_READWRITE, &mut old) } != 0 {
+                any = true;
+            }
+        }
+        page = next;
+    }
+    any
+}
+
+/// Log only: write faults at one block base in a row ([`note_refault`]).
+static REFAULT_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static REFAULT_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts the write faults one after another at the same block base, and
+/// says so at 8, 16, 32 ... of them: a block whose protection change did not
+/// take (a mapping smaller than the block, `VICTORY_SMALL_MAP_OPEN`) writes
+/// and faults again at once. Returns the count. Counts only, changes nothing.
+fn note_refault(block: usize) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if REFAULT_BASE.swap(block * BLOCK, Relaxed) != block * BLOCK {
+        REFAULT_N.store(1, Relaxed);
+        return 1;
+    }
+    let n = REFAULT_N.fetch_add(1, Relaxed) + 1;
+    if n >= 8 && n.is_power_of_two() {
+        tracing::warn!(base = format_args!("{:#x}", block * BLOCK), "a write fault at the same block base refaulted {n} times");
+    }
+    n
+}
+
 /// [`unguard`]'s protection change for `block`, with no lock held, after
 /// [`open_alone_note`].
 fn open_alone_finish(block: usize) {
@@ -3781,10 +3846,12 @@ fn open_alone_finish(block: usize) {
     // SAFETY: a block we made read-only; nobody guards it again or maps
     // other memory there before `OPENING` is cleared.
     unsafe {
-        if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-            && !crate::lazy::guardable(block * BLOCK, old)
-        {
-            VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+        if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0 {
+            if !crate::lazy::guardable(block * BLOCK, old) {
+                VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+            }
+        } else if small_map_open() {
+            open_small_map(block);
         }
         crate::lazy::keep_ahead(block * BLOCK, BLOCK);
     }
@@ -3827,12 +3894,14 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
-            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !crate::lazy::guardable(block * BLOCK, old)
-            {
-                // Not what we left there: the address is other memory's
-                // (code's, say), which keeps its protection.
-                VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0 {
+                if !crate::lazy::guardable(block * BLOCK, old) {
+                    // Not what we left there: the address is other memory's
+                    // (code's, say), which keeps its protection.
+                    VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+                }
+            } else if small_map_open() {
+                open_small_map(block);
             }
             crate::lazy::keep_ahead(block * BLOCK, BLOCK);
         }
@@ -4744,6 +4813,7 @@ pub(crate) fn install() {
                 if alone {
                     open_alone_finish(block);
                 }
+                note_refault(block);
                 if tells_textures() {
                     tell_textures(block);
                 }
@@ -4824,6 +4894,35 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn a_block_with_a_smaller_mapping_opens_the_pages_that_exist() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        // Two blocks reserved; only the first two 4 KiB pages of the first
+        // are committed (read-only, as guarded): a protection change over the
+        // whole block fails.
+        // SAFETY: a fresh allocation, freed at the end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(base % BLOCK, 0);
+        // SAFETY: inside our reservation.
+        unsafe {
+            assert!(!VirtualAlloc(base as _, 8192, MEM_COMMIT, PAGE_READWRITE).is_null());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(base as _, 8192, PAGE_READONLY, &mut old), 0);
+            assert_eq!(VirtualProtect(base as _, BLOCK, PAGE_READWRITE, &mut old), 0, "the whole block fails");
+        }
+        assert!(!writable(base));
+        assert!(open_small_map(base / BLOCK));
+        assert!(writable(base) && writable(base + 4096));
+        // Nothing left to open.
+        assert!(!open_small_map(base / BLOCK));
+        // The counter only counts (other tests' faults share it: no exact
+        // numbers here).
+        assert!((0..8).all(|_| note_refault(base / BLOCK) >= 1));
+        // SAFETY: ours.
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
