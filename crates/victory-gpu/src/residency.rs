@@ -184,7 +184,8 @@ pub(crate) fn refresh() {
     LAST_PHYSICAL.store(physical, Ordering::Relaxed);
     LAST_COMMIT.store(commit, Ordering::Relaxed);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
+    shared_pressure();
+    let was = PRESSURED.load(Ordering::Relaxed);
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
@@ -213,7 +214,30 @@ pub(crate) fn headroom() -> Option<u64> {
 }
 
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || crate::shared::is_low()
+}
+
+/// Low room in the PC's memory shared with the card (`crate::shared::low`)
+/// is a third source of pressure, next to physical memory and commit.
+fn shared_pressure() {
+    let Some([_, _, budget, used]) = crate::host::host().and_then(|h| h.video_memory()) else { return };
+    let was = crate::shared::is_low();
+    let now = crate::shared::low(was, budget, used, crate::shared::reserve());
+    if now == was {
+        return;
+    }
+    crate::shared::set_low(now);
+    if now {
+        tracing::warn!(
+            frame = crate::frame::current(),
+            shared_budget_mb = budget >> 20,
+            shared_used_mb = used >> 20,
+            "shared memory low: limiting texture prefetch and idle upload storage, sweeping idle windows"
+        );
+    } else {
+        tracing::info!(shared_budget_mb = budget >> 20, shared_used_mb = used >> 20, "shared memory low cleared");
+        crate::pipeline::wake_workers();
+    }
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation

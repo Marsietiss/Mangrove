@@ -214,6 +214,27 @@ pub(crate) static SEND_ONE_PASS: Live = Live::new(
     "Card sends laid out in one pass (VICTORY_SEND_ONE_PASS)",
 );
 
+/// Whether a submission's upload copies are filled while the lists of its
+/// card sync and compare are recorded (`VICTORY_SEND_OVERLAP`, default 1;
+/// 0: taken first, then recorded, as before). After
+/// trustno1-coder/VIctory-NVIDIA#1403: `host::send::prepare`.
+pub(crate) static SEND_OVERLAP: Live = Live::new(
+    "send_overlap",
+    "VICTORY_SEND_OVERLAP",
+    ON_FIRST_ALT,
+    "Card sends: copies overlap list recording (VICTORY_SEND_OVERLAP)",
+);
+
+/// Whether the shadow's under-writes slots are read without their lock
+/// (`VICTORY_UNDER_LOCKFREE`, default 1; 0: under it, as before). After
+/// trustno1-coder/VIctory-NVIDIA#1400 (qlfu): `shadow::UnderSlots`.
+pub(crate) static UNDER_LOCKFREE: Live = Live::new(
+    "under_lockfree",
+    "VICTORY_UNDER_LOCKFREE",
+    ON_FIRST_ALT,
+    "Under-writes slots read lock-free (VICTORY_UNDER_LOCKFREE)",
+);
+
 /// Whether the host lists of landed flights are reset and given back by
 /// the thread that settles flights (`victory-late-wait`) instead of by the
 /// submitting thread after each flight it sends (`VICTORY_LAND_ON_HELPER=1`;
@@ -293,6 +314,16 @@ pub(crate) fn skip_view_ask() -> bool {
 /// [`SEND_ONE_PASS`] in effect now.
 pub(crate) fn send_one_pass() -> bool {
     SEND_ONE_PASS.now_text() == "1"
+}
+
+/// [`SEND_OVERLAP`] in effect now.
+pub(crate) fn send_overlap() -> bool {
+    SEND_OVERLAP.now_text() == "1"
+}
+
+/// [`UNDER_LOCKFREE`] in effect now.
+pub(crate) fn under_lockfree() -> bool {
+    UNDER_LOCKFREE.now_text() == "1"
 }
 
 /// [`LAND_ON_HELPER`] in effect now.
@@ -628,13 +659,15 @@ pub(crate) fn texture_held_cap() -> i32 {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 24] = [
+pub(crate) static ALL: [&Live; 26] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
     &COPY_RUN_MIRROR,
     &UPLOAD_RESERVE_UNLOCKED,
     &SEND_ONE_PASS,
+    &SEND_OVERLAP,
+    &UNDER_LOCKFREE,
     &LAND_ON_HELPER,
     &BATCH_RETIRE,
     &REFRESH_LOCKLESS,
@@ -797,6 +830,8 @@ mod tests {
         assert_eq!(READBACK_PENDING.choices[0], "0");
         assert_eq!(LIST_COPY_BATCH.choices[0], "1", "on by default: the same slots (descriptor::host tests)");
         assert_eq!(COPY_RUN_MIRROR.choices[0], "1", "on by default: the same mirroring (descriptor tests)");
+        assert_eq!(SEND_OVERLAP.choices[0], "1", "on by default: the same bytes, copied while the lists are recorded");
+        assert_eq!(UNDER_LOCKFREE.choices[0], "1", "on by default: the same slots, read without the lock");
         assert_eq!(UPLOAD_RESERVE_UNLOCKED.choices[0], "1", "on by default: the same arenas (upload tests)");
         assert_eq!(SEND_ONE_PASS.choices[0], "0", "off by default; 1 lays out the same (host::send tests)");
         assert_eq!(LAND_ON_HELPER.choices[0], "0");

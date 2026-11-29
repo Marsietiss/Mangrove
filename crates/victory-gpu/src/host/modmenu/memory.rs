@@ -1,5 +1,5 @@
 //! Title memory for the control port: `read_memory`, `scan_memory` and
-//! `write_memory` (cheats research, `MOD-CHEATS.md`: the title's globals sit
+//! `write_memory` (the title's globals sit
 //! at fixed offsets of its image, found by a memory diff).
 //!
 //! Reads go through the host's own copy of title memory (`crate::host`'s

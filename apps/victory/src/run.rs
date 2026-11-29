@@ -74,14 +74,35 @@ pub fn run(
         );
     }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
+    // VICTORY_RENDERER_TEMPORAL=1: the title's own temporal pass (renderer 6)
+    // in place of its FidelityFX path (trustno1-coder/VIctory-NVIDIA #1299).
+    // Not with DLSS or frame generation, which take that path over. The
+    // patched image has a cache directory of its own; unset: as before.
+    let temporal = std::env::var("VICTORY_RENDERER_TEMPORAL").as_deref() == Ok("1");
+    let images = if temporal && upscaler.is_none() {
+        match crate::renderer_temporal::prepare_temporal(&mut prepared) {
+            Ok(()) => {
+                println!("display        the title's own temporal pass (renderer 6), not its FidelityFX path (VICTORY_RENDERER_TEMPORAL=1)");
+                cfg.cache_subdir("images/renderer-temporal")?
+            }
+            Err(e) => {
+                println!("display        the renderer was not patched: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        }
+    } else {
+        if temporal {
+            println!("display        VICTORY_RENDERER_TEMPORAL=1 ignored: DLSS or frame generation takes the FidelityFX path");
+        }
+        cfg.cache_subdir("images")?
+    };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes

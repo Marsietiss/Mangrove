@@ -18,6 +18,16 @@
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
+//!
+//! Two switches, read at launch, default 0;
+//! `VICTORY_DSTORAGE_EXPLICIT=1` honours the
+//! auto-submit-disabled option of a queue made by `CreateQueue1` (a full
+//! queue then waits for the title's `Submit`; queues without the option
+//! behave exactly as with 0), and `VICTORY_DSTORAGE_EVENTS=1` lets a
+//! set-event entry (queue slot 0x60) be enqueued, signalled once every
+//! request before it has finished. With both off nothing differs from
+//! before; one info line says which queue interface the title asked for
+//! and whether it used the option or the event entry.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -181,15 +191,52 @@ extern "system" fn create_status_array(
     put(out, array)
 }
 
-/// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus a field the title sets to 1.
+/// The queue's description as `CreateQueue1` takes it: the base 0x18 bytes
+/// (8-byte source type, capacity, 1-byte priority, name) plus the options at
+/// 0x18; bit 0 disables auto-submit.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct QueueDesc {
     source_type: u64,
     capacity: u16,
     priority: i8,
     name: *const c_char,
-    unknown: u64,
+    options: u64,
+}
+
+/// What `Query1` fills: the description, then the count of empty slots and
+/// the entries still needed for auto-submit (size 0x28).
+#[repr(C)]
+struct QueueInfo1 {
+    desc: QueueDesc,
+    empty_slot_count: u16,
+    request_count_until_auto_submit: u16,
+}
+
+/// Options bit 0 of the extended queue description: no auto-submit.
+const QUEUE_NO_AUTO_SUBMIT: u64 = 1;
+
+/// Logs once what the first queue asked for (interface and option), so a
+/// run shows whether the title uses explicit submit.
+fn log_queue_use(iid: *const Guid, options: u64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            queue_iid = iid_text(iid),
+            explicit_submit_requested = options & QUEUE_NO_AUTO_SUBMIT != 0,
+            explicit_honoured = explicit_on(),
+            events_honoured = events_on(),
+            "dstorage: queue use (first queue)"
+        );
+    });
+}
+
+/// Logs once that the title called `EnqueueSetEvent`.
+fn log_event_use(on: bool) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(honoured = on, "dstorage: queue use: EnqueueSetEvent called by the title");
+    });
 }
 
 extern "system" fn create_queue(
@@ -208,7 +255,7 @@ extern "system" fn create_queue(
         capacity = desc.capacity,
         priority = desc.priority,
         name,
-        unknown = desc.unknown,
+        options = desc.options,
         iid = iid_text(iid),
         "dstorage: queue"
     );
@@ -218,7 +265,10 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
+    let mut lane = Lane::new(desc.priority, desc.capacity);
+    lane.auto_submit_disabled = desc.options & QUEUE_NO_AUTO_SUBMIT != 0;
+    lane.desc = *desc;
+    log_queue_use(iid, desc.options);
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
@@ -577,10 +627,17 @@ struct Lane {
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Read)>,
-    statuses: VecDeque<(u64, Status)>,
+    statuses: VecDeque<(u64, Signal)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// The queue has the auto-submit-disabled option; only looked at with
+    /// `VICTORY_DSTORAGE_EXPLICIT=1` ([`explicit_on`]). Nothing in a real
+    /// run sets it (`create_queue` is disconnected); tests do.
+    auto_submit_disabled: bool,
+    /// The description the queue was created with, as `Query1` reports it
+    /// (the name pointer stays the title's).
+    desc: QueueDesc,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -911,7 +968,8 @@ impl Lanes {
                     read.note.submitted(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(status) => lane.statuses.push_back((seq, Signal::Status(status))),
+                Command::Event(event) => lane.statuses.push_back((seq, Signal::Event(event))),
             }
         }
         lane.flush();
@@ -930,6 +988,8 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            auto_submit_disabled: false,
+            desc: QueueDesc { source_type: 0, capacity, priority, name: std::ptr::null(), options: 0 },
         }
     }
 
@@ -945,8 +1005,17 @@ impl Lane {
             if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
                 return;
             }
-            let Some((_, status)) = self.statuses.pop_front() else {
+            let Some((_, signal)) = self.statuses.pop_front() else {
                 return;
+            };
+            let status = match signal {
+                Signal::Status(status) => status,
+                // An event reports no result: failures stay for the next
+                // status entry. A failed read counts as finished.
+                Signal::Event(event) => {
+                    event.signal();
+                    continue;
+                }
             };
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
@@ -989,7 +1058,11 @@ fn close_lane(id: u64) {
     lane.closed = true;
     lane.unsubmitted.clear();
     lane.reads.clear();
-    lane.statuses.clear(); // releases their arrays
+    // Releases their arrays; pending events are dropped unsignalled (their
+    // handle copies closed), like a status that is never written.
+    lane.statuses.clear();
+    // An enqueue waiting on this queue returns.
+    scheduler.finished.notify_all();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1038,6 +1111,13 @@ const PAGE: usize = 64 * 1024;
 enum Command {
     Read(Read),
     Status(Status),
+    Event(Event),
+}
+
+/// An entry that is signalled once every request before it has finished.
+enum Signal {
+    Status(Status),
+    Event(Event),
 }
 
 /// An enqueued request, and what the trace knows of it.
@@ -1121,7 +1201,7 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
     let reads = || {
         commands.iter().filter_map(|c| match c {
             Command::Read(read) => Some(read),
-            Command::Status(_) => None,
+            Command::Status(_) | Command::Event(_) => None,
         })
     };
     let (mut to_pages, mut filled, mut empty) = (0, 0, 0);
@@ -1265,6 +1345,53 @@ impl Status {
     }
 }
 
+/// A set-event entry: our own copy of the title's event handle.
+struct Event {
+    handle: *mut c_void,
+}
+
+// SAFETY: a kernel handle, usable from any thread.
+unsafe impl Send for Event {}
+
+impl Event {
+    /// Copies the handle into this process (same access). `None` for a null
+    /// or invalid handle.
+    fn copy_of(handle: *mut c_void) -> Option<Event> {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if handle.is_null() {
+            return None;
+        }
+        let mut copy = std::ptr::null_mut();
+        // SAFETY: duplicating within this process; a bad handle just fails.
+        let ok = unsafe {
+            let me = GetCurrentProcess();
+            DuplicateHandle(me, handle, me, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        (ok != 0 && !copy.is_null()).then_some(Event { handle: copy })
+    }
+
+    /// Sets the event; called once the writes of every request before it
+    /// are done and noted (the workers' own steps, before they finish).
+    fn signal(&self) {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        // SAFETY: our own copy of the handle.
+        if unsafe { SetEvent(self.handle) } != 0 {
+            bump(&COUNTERS.events_signalled);
+        } else {
+            bump(&COUNTERS.events_lost);
+            tracing::warn!(error = %std::io::Error::last_os_error(), "dstorage: SetEvent failed");
+        }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: our own copy.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+    }
+}
+
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
@@ -1305,45 +1432,201 @@ fn half_submits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_HALF").is_some_and(|v| v == "1"))
 }
 
+/// Whether queues with the auto-submit-disabled option are honoured
+/// (`VICTORY_DSTORAGE_EXPLICIT=1`, read at launch, default off): such a queue
+/// starts nothing before the title's `Submit`, and a full one waits for it
+/// (the title calls it from another thread) instead of submitting itself.
+/// Queues without the option are not affected at all (they behave as with 0,
+/// whatever `VICTORY_DSTORAGE_HALF` says). No queue created in a real run has
+/// the option, so the switch changes nothing there.
+fn explicit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_EXPLICIT").is_some_and(|v| v == "1"))
+}
+
+/// Whether a set-event entry can be enqueued (`VICTORY_DSTORAGE_EVENTS=1`,
+/// read at launch, default off).
+fn events_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_EVENTS").is_some_and(|v| v == "1"))
+}
+
+/// How long a full explicit queue waits for the title's `Submit` before it
+/// submits itself (our choice, not the console's: there the thread waits for
+/// good, so a title that submits from the enqueuing thread would hang the
+/// whole emulator instead).
+const STALL_RESCUE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Low-volume counters of the two switches.
+struct Counters {
+    /// Commands that sat enqueued until a `Submit` released them.
+    held: AtomicU64,
+    submits: AtomicU64,
+    /// Enqueues that had to wait for room.
+    capacity_waits: AtomicU64,
+    /// Full queues that submitted themselves.
+    rescues: AtomicU64,
+    events_queued: AtomicU64,
+    events_signalled: AtomicU64,
+    /// Events that could not be copied or set.
+    events_lost: AtomicU64,
+}
+
+static COUNTERS: Counters = Counters {
+    held: AtomicU64::new(0),
+    submits: AtomicU64::new(0),
+    capacity_waits: AtomicU64::new(0),
+    rescues: AtomicU64::new(0),
+    events_queued: AtomicU64::new(0),
+    events_signalled: AtomicU64::new(0),
+    events_lost: AtomicU64::new(0),
+};
+
+fn bump(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Logs the counters every 64 submits, when a switch is on.
+fn log_counters() {
+    if !(explicit_on() || events_on()) || COUNTERS.submits.load(Ordering::Relaxed) % 64 != 0 {
+        return;
+    }
+    let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    tracing::debug!(
+        held = get(&COUNTERS.held),
+        submits = get(&COUNTERS.submits),
+        capacity_waits = get(&COUNTERS.capacity_waits),
+        rescues = get(&COUNTERS.rescues),
+        events_queued = get(&COUNTERS.events_queued),
+        events_signalled = get(&COUNTERS.events_signalled),
+        events_lost = get(&COUNTERS.events_lost),
+        "dstorage: explicit submit and event counters"
+    );
+}
+
+/// What an enqueue finds on its queue.
+#[derive(Debug, PartialEq, Eq)]
+enum Room {
+    Closed,
+    Free,
+    /// Full of commands nobody submitted, with nothing running: submit them
+    /// (today's rescue).
+    SubmitSelf,
+    /// Full: wait for requests to finish.
+    Wait,
+    /// A full queue with the auto-submit-disabled option (honoured) and
+    /// commands nobody submitted, nothing running: wait for the title's
+    /// `Submit` (from another thread).
+    WaitSubmit,
+}
+
+impl Lanes {
+    fn room(&self, id: u64, explicit: bool) -> Room {
+        let Some(lane) = self.lanes.get(&id).filter(|l| !l.closed) else {
+            return Room::Closed;
+        };
+        // One slot stays free, as the console's count of empty slots says.
+        if lane.entries() + 1 < lane.capacity.max(2) {
+            return Room::Free;
+        }
+        let stuck = !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.running.is_empty();
+        if !stuck {
+            Room::Wait
+        } else if explicit && lane.auto_submit_disabled {
+            Room::WaitSubmit
+        } else {
+            Room::SubmitSelf
+        }
+    }
+
+    /// After a command was added: submits a queue that may submit itself
+    /// once enough was enqueued: only `half` (`VICTORY_DSTORAGE_HALF`, at
+    /// half), as before, for every queue; the one change is that a queue with
+    /// the auto-submit-disabled option never does when `explicit`. (The
+    /// public "more than half" automatic submission is not implemented: it
+    /// sent data to the wrong pages, see [`half_submits`].)
+    fn auto_submit(&mut self, id: u64, explicit: bool, half: bool) -> bool {
+        let Some(lane) = self.lanes.get(&id) else {
+            return false;
+        };
+        let held = lane.unsubmitted.len();
+        let due = half
+            && !(explicit && lane.auto_submit_disabled)
+            && held >= (lane.capacity / 2).max(1);
+        if due {
+            self.submit(id, true);
+        }
+        due
+    }
+}
+
 /// Adds a command to the queue; blocks while the queue is full. A queue
 /// that is full of commands nobody submitted submits itself, since nothing
-/// else could make room.
+/// else could make room (but not one with the auto-submit-disabled option
+/// when [`explicit_on`]).
 fn queue(this: QueueRef, command: Command) {
+    queue_with(this, command, explicit_on());
+}
+
+fn queue_with(this: QueueRef, command: Command, explicit: bool) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
         return;
     };
     let mut lanes = scheduler.lock();
+    let mut waiting: Option<std::time::Instant> = None;
     loop {
-        let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
-        };
-        // One slot stays free, as the console's count of empty slots says.
-        if lane.entries() + 1 < lane.capacity.max(2) {
-            break;
+        match lanes.room(id, explicit) {
+            Room::Closed => return, // closed: dropped (a status releases its array)
+            Room::Free => break,
+            Room::SubmitSelf => {
+                tracing::warn!(
+                    queue = id,
+                    "dstorage: a queue full of commands that are not submitted submits itself"
+                );
+                bump(&COUNTERS.rescues);
+                lanes.submit(id, true);
+                scheduler.work.notify_all();
+            }
+            Room::Wait => {
+                waiting.get_or_insert_with(|| {
+                    bump(&COUNTERS.capacity_waits);
+                    std::time::Instant::now()
+                });
+                lanes = scheduler.finished.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            }
+            Room::WaitSubmit => {
+                let since = *waiting.get_or_insert_with(|| {
+                    bump(&COUNTERS.capacity_waits);
+                    std::time::Instant::now()
+                });
+                let (guard, _) = scheduler
+                    .finished
+                    .wait_timeout(lanes, std::time::Duration::from_millis(500))
+                    .unwrap_or_else(|e| e.into_inner());
+                lanes = guard;
+                let stuck = lanes.lanes.get(&id).is_some_and(|l| {
+                    !l.unsubmitted.is_empty() && l.reads.is_empty() && l.running.is_empty()
+                });
+                if stuck && since.elapsed() >= STALL_RESCUE {
+                    tracing::error!(
+                        queue = id,
+                        "dstorage: a full queue with auto-submit disabled waited 30 s for a Submit; submitting it"
+                    );
+                    bump(&COUNTERS.rescues);
+                    lanes.submit(id, true);
+                    scheduler.work.notify_all();
+                    waiting = Some(std::time::Instant::now());
+                }
+            }
         }
-        if !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.running.is_empty() {
-            tracing::warn!(
-                queue = id,
-                commands = lane.unsubmitted.len(),
-                "dstorage: a queue full of commands that are not submitted submits itself"
-            );
-            lanes.submit(id, true);
-            scheduler.work.notify_all();
-            continue;
-        }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
     lane.unsubmitted.push(command);
-    if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id, true);
+    if lanes.auto_submit(id, explicit, half_submits()) {
         scheduler.work.notify_all();
     }
 }
@@ -1361,8 +1644,67 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
+    COUNTERS.held.fetch_add(pending as u64, Ordering::Relaxed);
+    bump(&COUNTERS.submits);
     lanes.submit(id, false);
     scheduler.work.notify_all();
+    drop(lanes);
+    log_counters();
+}
+
+/// The title's `EnqueueSetEvent(handle)`: the event is set once every
+/// request enqueued before it has finished (failed ones count). Our own
+/// copy of the handle is kept (the docs do not say how long the title's must
+/// stay open), closed once set or dropped. Off unless
+/// `VICTORY_DSTORAGE_EVENTS=1`. Queue slot 0x60 (`IDStorageQueueX1`).
+extern "system" fn enqueue_event(this: QueueRef, handle: *mut c_void) {
+    enqueue_event_with(this, handle, events_on());
+}
+
+fn enqueue_event_with(this: QueueRef, handle: *mut c_void, on: bool) {
+    log_event_use(on);
+    if !on {
+        tracing::warn!("dstorage: EnqueueSetEvent ignored (VICTORY_DSTORAGE_EVENTS is off)");
+        return;
+    }
+    let Some(event) = Event::copy_of(handle) else {
+        bump(&COUNTERS.events_lost);
+        tracing::warn!(handle = format_args!("{handle:p}"), "dstorage: EnqueueSetEvent with a handle that cannot be copied; ignored");
+        return;
+    };
+    bump(&COUNTERS.events_queued);
+    queue(this, Command::Event(event));
+}
+
+/// `IDStorageQueueX2::Query1` (queue slot 0x68): the creation description
+/// with its options, the empty slots (one stays reserved) and the entries
+/// still needed to trigger auto-submit (half the capacity, at least one).
+extern "system" fn query1(this: QueueRef, info: *mut QueueInfo1) {
+    if this.is_null() || info.is_null() {
+        return;
+    }
+    // SAFETY: a queue we created; the title passes room for the structure.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let lanes = scheduler.lock();
+    let Some(lane) = lanes.lanes.get(&id) else {
+        return;
+    };
+    let entries = lane.entries();
+    let free = lane.capacity.saturating_sub(1).saturating_sub(entries);
+    let threshold = (lane.capacity / 2).max(1);
+    let out = QueueInfo1 {
+        desc: lane.desc,
+        empty_slot_count: free.min(usize::from(u16::MAX)) as u16,
+        request_count_until_auto_submit: threshold
+            .saturating_sub(lane.unsubmitted.len())
+            .min(usize::from(u16::MAX)) as u16,
+    };
+    drop(lanes);
+    // SAFETY: see above.
+    unsafe { info.write(out) };
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1739,7 +2081,7 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+static QUEUE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
@@ -1752,6 +2094,8 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
+    enqueue_event as *const (),   // 0x60 (X1: EnqueueSetEvent)
+    query1 as *const (),          // 0x68 (X2: Query1)
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1818,7 +2162,7 @@ mod tests {
             capacity: 0x80,
             priority: 0,
             name: c"test".as_ptr(),
-            unknown: 1,
+            options: 1,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -1897,7 +2241,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source), 0x20);
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
-        assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
+        assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
+        assert_eq!(size_of::<QueueDesc>(), 0x20);
+        assert_eq!(size_of::<QueueInfo1>(), 0x28);
+        assert_eq!(std::mem::offset_of!(QueueInfo1, empty_slot_count), 0x20);
     }
 
     fn compress_zlib(plain: &[u8]) -> Vec<u8> {
@@ -2042,7 +2389,7 @@ mod tests {
             capacity: 4,
             priority: 1,
             name: c"small".as_ptr(),
-            unknown: 1,
+            options: 1,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -2551,5 +2898,333 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    // Explicit submit and set-event entries (switches off by default).
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
+
+    /// A manual-reset event, and a second handle to it for the test to
+    /// wait on after the first is closed.
+    fn new_event() -> (*mut c_void, *mut c_void) {
+        // SAFETY: plain unnamed events; our own handles.
+        unsafe {
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            assert!(!event.is_null());
+            let (me, mut other) = (GetCurrentProcess(), std::ptr::null_mut());
+            assert_ne!(DuplicateHandle(me, event, me, &mut other, 0, 0, DUPLICATE_SAME_ACCESS), 0);
+            (event, other)
+        }
+    }
+
+    fn is_set(event: *mut c_void, ms: u32) -> bool {
+        // SAFETY: a handle of ours.
+        match unsafe { WaitForSingleObject(event, ms) } {
+            WAIT_OBJECT_0 => true,
+            WAIT_TIMEOUT => false,
+            other => panic!("wait returned {other}"),
+        }
+    }
+
+    fn small_queue(capacity: u16, options: u64) -> *mut c_void {
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let desc = QueueDesc { source_type: 0, capacity, priority: 1, name: c"small".as_ptr(), options };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+        queue
+    }
+
+    fn lane_entries(queue: *mut c_void) -> usize {
+        // SAFETY: a queue we created.
+        let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+        scheduler().unwrap().lock().lanes.get(&id).map_or(0, |l| l.entries())
+    }
+
+    fn event_command(handle: *mut c_void) -> Command {
+        Command::Event(Event::copy_of(handle).expect("a copy"))
+    }
+
+    #[test]
+    fn room_follows_capacity_and_the_option() {
+        let mut l = lanes(STAGING);
+        let mut disabled = Lane::new(0, 4);
+        disabled.auto_submit_disabled = true;
+        l.lanes.insert(0, disabled);
+        l.lanes.insert(1, Lane::new(0, 4));
+        let (event, _other) = new_event();
+        for id in 0..2 {
+            assert_eq!(l.room(id, true), Room::Free);
+            read(&mut l, id, 0, 16);
+            read(&mut l, id, 0, 16);
+            assert_eq!(l.room(id, true), Room::Free, "two of four, one slot kept free");
+            // An event takes a slot as a status does.
+            l.lanes.get_mut(&id).unwrap().unsubmitted.push(event_command(event));
+            assert_eq!(l.lanes[&id].entries(), 3);
+        }
+        // Full of unsubmitted commands, nothing running.
+        assert_eq!(l.room(0, true), Room::WaitSubmit, "auto-submit disabled: waits for the title");
+        assert_eq!(l.room(0, false), Room::SubmitSelf, "switch off: today's rescue");
+        assert_eq!(l.room(1, true), Room::SubmitSelf, "no option: nothing else can make room");
+        assert_eq!(l.room(7, true), Room::Closed);
+        // Once submitted and running, even a disabled queue waits for finishes.
+        l.submit(1, false);
+        assert_eq!(l.room(1, false), Room::Wait);
+    }
+
+    #[test]
+    fn explicit_queues_start_nothing_before_submit() {
+        let mut l = lanes(STAGING);
+        let mut lane = Lane::new(0, 64);
+        lane.auto_submit_disabled = true;
+        l.lanes.insert(0, lane);
+        for _ in 0..40 {
+            read(&mut l, 0, 0, 16);
+            // More than half enqueued: a disabled queue never submits itself.
+            assert!(!l.auto_submit(0, true, false));
+        }
+        assert!(l.start().is_none(), "held until Submit");
+        assert_eq!(l.lanes[&0].unsubmitted.len(), 40);
+        l.submit(0, false);
+        assert!(l.lanes[&0].unsubmitted.is_empty());
+        assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn explicit_does_not_change_queues_without_the_option() {
+        // Same answer with the switch on or off, for every HALF setting.
+        for half in [false, true] {
+            let mut answers = Vec::new();
+            for explicit in [false, true] {
+                let mut l = lanes(STAGING);
+                l.lanes.insert(0, Lane::new(0, 8));
+                let mut seen = Vec::new();
+                for _ in 0..7 {
+                    read(&mut l, 0, 0, 16);
+                    seen.push((l.auto_submit(0, explicit, half), l.lanes[&0].unsubmitted.len()));
+                }
+                answers.push(seen);
+            }
+            assert_eq!(answers[0], answers[1], "half = {half}");
+        }
+        // HALF off: never, even past half. HALF on: at half (today's).
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 8));
+        for _ in 0..7 {
+            read(&mut l, 0, 0, 16);
+        }
+        assert!(!l.auto_submit(0, true, false));
+        assert!(l.auto_submit(0, true, true));
+        // Full and stuck, no option: today's rescue with the switch on or off.
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 4));
+        for _ in 0..3 {
+            read(&mut l, 0, 0, 16);
+        }
+        assert_eq!(l.room(0, true), Room::SubmitSelf);
+        assert_eq!(l.room(0, false), Room::SubmitSelf);
+        // A queue with the option (made up): never when honoured; as today
+        // when the switch is off.
+        let mut disabled = Lane::new(0, 8);
+        disabled.auto_submit_disabled = true;
+        l.lanes.insert(1, disabled);
+        for _ in 0..7 {
+            read(&mut l, 1, 0, 16);
+        }
+        assert!(!l.auto_submit(1, true, true));
+        assert!(l.auto_submit(1, false, true));
+    }
+
+    #[test]
+    fn create_queue_reads_the_option_bit() {
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        for (options, disabled) in [(0u64, false), (1, true), (2, false), (3, true)] {
+            let desc = QueueDesc { source_type: 0, capacity: 4, priority: 1, name: c"x".as_ptr(), options };
+            let mut queue = std::ptr::null_mut();
+            assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+            // SAFETY: a queue we created.
+            let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+            assert_eq!(scheduler().unwrap().lock().lanes[&id].auto_submit_disabled, disabled);
+        }
+    }
+
+    #[test]
+    fn the_queue_table_reaches_enqueue_set_event_at_0x60() {
+        let (event, other) = new_event();
+        let queue = small_queue(16, 1);
+        let enqueue: extern "system" fn(*mut c_void, *mut c_void) = call(queue, 0x60);
+        // Switch off (default): ignored through the table, nothing queued or signalled.
+        enqueue(queue, event);
+        assert_eq!(lane_entries(queue), 0);
+        assert!(!is_set(other, 50));
+        // Slot 0x68 reports the description and the free room.
+        let query: extern "system" fn(*mut c_void, *mut QueueInfo1) = call(queue, 0x68);
+        let mut info = std::mem::MaybeUninit::<QueueInfo1>::zeroed();
+        query(queue, info.as_mut_ptr());
+        // SAFETY: filled by the call.
+        let info = unsafe { info.assume_init() };
+        assert_eq!((info.desc.capacity, info.desc.options), (16, 1));
+        assert_eq!((info.empty_slot_count, info.request_count_until_auto_submit), (15, 8));
+    }
+
+    #[test]
+    fn a_full_explicit_queue_waits_for_a_submit_from_another_thread() {
+        let (_dir, file) = file_with(&pattern(64));
+        let queue = small_queue(4, 1) as usize;
+        let file = file as usize;
+        let waits = COUNTERS.capacity_waits.load(Ordering::Relaxed);
+        let mut outs = [[0u8; 16]; 4];
+        let out_addrs: Vec<usize> = outs.iter_mut().map(|o| o.as_mut_ptr() as usize).collect();
+        // Capacity 4 holds three; the fourth waits.
+        let worker = std::thread::spawn(move || {
+            for out in out_addrs {
+                let r = request(0, out as *mut c_void, 16, file as *const c_void, 8, 16);
+                queue_with(queue as QueueRef, Command::Read(Read { request: r, note: Note::default() }), true);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!worker.is_finished(), "the fourth enqueue stalls");
+        assert!(COUNTERS.capacity_waits.load(Ordering::Relaxed) > waits);
+        assert_eq!(outs[0], [0; 16], "nothing ran before Submit");
+        assert_eq!(lane_entries(queue as *mut c_void), 3);
+        // The title's Submit, from this other thread: the three run, room
+        // appears, and the fourth is enqueued.
+        void(queue as *mut c_void, 0x30);
+        worker.join().unwrap();
+        let array = status_array(1);
+        enqueue_status(queue as *mut c_void, array, 0);
+        void(queue as *mut c_void, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert!(outs.iter().all(|out| out[..] == pattern(64)[8..24]));
+    }
+
+    #[test]
+    fn events_are_ignored_while_the_switch_is_off() {
+        let (event, other) = new_event();
+        let queue = small_queue(16, 1);
+        enqueue_event_with(queue as QueueRef, event, false);
+        assert_eq!(lane_entries(queue), 0);
+        void(queue, 0x30);
+        assert!(!is_set(other, 50));
+        // The real entry point is off too: the switch defaults to 0.
+        assert!(!events_on() && !explicit_on());
+    }
+
+    #[test]
+    fn an_event_signals_after_every_earlier_read_and_not_before() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let (event, other) = new_event();
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, 0, 16); // 0
+        read(&mut l, 0, 0, 16); // 1
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(event_command(event));
+        add_ref_instance(array);
+        // SAFETY: an array we created.
+        unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+        read(&mut l, 0, 0, 16); // 2, after the event
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0, enqueued: 0 }));
+        l.submit(0, false);
+        let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        l.finish(&jobs[2], Ok(()));
+        l.finish(&jobs[1], Ok(()));
+        assert!(!is_set(other, 0), "read 0 is still running");
+        // A failed read counts as finished: events still signal.
+        l.finish(&jobs[0], Err(INVALID_DATA));
+        assert!(is_set(other, 0));
+        // The status after it reports the failure from before the event.
+        assert_eq!(result(array.cast(), 0), INVALID_DATA);
+        assert_eq!(lane_entries_of(&l, 0), 0);
+    }
+
+    fn lane_entries_of(l: &Lanes, id: u64) -> usize {
+        l.lanes[&id].entries()
+    }
+
+    #[test]
+    fn an_event_keeps_its_own_handle_after_the_title_closes_theirs() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let (event, other) = new_event();
+        read(&mut l, 0, 0, 16);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(event_command(event));
+        // SAFETY: our own handle; the copy in the lane is separate.
+        unsafe { CloseHandle(event) };
+        l.submit(0, false);
+        let job = l.start().unwrap();
+        assert!(!is_set(other, 0));
+        l.finish(&job, Ok(()));
+        assert!(is_set(other, 0));
+        // Signalled once; our copy is closed with the entry.
+        assert!(l.lanes[&0].statuses.is_empty());
+    }
+
+    #[test]
+    fn a_bad_handle_is_refused_without_a_slot() {
+        let queue = small_queue(16, 1);
+        let lost = COUNTERS.events_lost.load(Ordering::Relaxed);
+        enqueue_event_with(queue as QueueRef, std::ptr::null_mut(), true);
+        enqueue_event_with(queue as QueueRef, 0x7fff_fff0usize as *mut c_void, true);
+        assert_eq!(lane_entries(queue), 0);
+        assert!(COUNTERS.events_lost.load(Ordering::Relaxed) >= lost + 2);
+    }
+
+    #[test]
+    fn an_event_waits_for_submit_then_signals_with_the_bytes_in_place() {
+        let (_dir, file) = file_with(&pattern(4096));
+        let queue = small_queue(32, 1);
+        let (event, other) = new_event();
+        let queued = COUNTERS.events_queued.load(Ordering::Relaxed);
+        let mut outs = [[0u8; 16]; 3];
+        let [a, b, c] = outs.each_mut().map(|o| o.as_mut_ptr().cast());
+        enqueue(queue, &request(0, a, 16, file, 100, 16));
+        enqueue(queue, &request(0, b, 16, file, 4090, 16)); // fails: past the end
+        enqueue_event_with(queue as QueueRef, event, true);
+        enqueue(queue, &request(0, c, 16, file, 200, 16));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!is_set(other, 0), "nothing starts before Submit");
+        assert_eq!(outs[0], [0; 16]);
+        void(queue, 0x30);
+        assert!(is_set(other, 5000));
+        assert_eq!(outs[0], pattern(4096)[100..116], "written before the event");
+        assert!(COUNTERS.events_queued.load(Ordering::Relaxed) > queued);
+        assert!(COUNTERS.events_signalled.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn a_closed_queue_never_signals_its_events() {
+        let queue = small_queue(16, 1);
+        let (event, other) = new_event();
+        enqueue_event_with(queue as QueueRef, event, true);
+        assert_eq!(lane_entries(queue), 1);
+        void(queue, 0x40);
+        void(queue, 0x30);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!is_set(other, 0));
+        // And an enqueue after the close is dropped, not stuck.
+        enqueue_event_with(queue as QueueRef, event, true);
+    }
+
+    #[test]
+    fn a_waiting_enqueue_returns_when_its_queue_closes() {
+        let (_dir, file) = file_with(&pattern(64));
+        let queue = small_queue(3, 1) as usize;
+        let file = file as usize;
+        let mut out = [0u8; 16];
+        let out = out.as_mut_ptr() as usize;
+        let worker = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let r = request(0, out as *mut c_void, 16, file as *const c_void, 8, 16);
+                queue_with(queue as QueueRef, Command::Read(Read { request: r, note: Note::default() }), true);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!worker.is_finished(), "capacity 3 holds two");
+        void(queue as *mut c_void, 0x40);
+        worker.join().unwrap();
     }
 }

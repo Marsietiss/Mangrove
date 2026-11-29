@@ -468,6 +468,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        // Flicker counters: this list's draws are counted for the present that
+        // follows its submission (`crate::flicker`).
+        #[cfg(feature = "diagnostics")]
+        let state = {
+            let mut state = state;
+            if let Some(counts) = state.flicker_take() {
+                crate::flicker::submitted(counts, crate::queue::presented() + 1);
+            }
+            state
+        };
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -542,6 +552,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let state =
                 std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
             (host, uploads, state)
+        };
+        // Flicker counters: this list's draws are counted for the present that
+        // follows its submission (`crate::flicker`).
+        #[cfg(feature = "diagnostics")]
+        let state = {
+            let mut state = state;
+            if let Some(counts) = state.flicker_take() {
+                crate::flicker::submitted(counts, crate::queue::presented() + 1);
+            }
+            state
         };
         order.push(taken.len());
         taken.push((
@@ -1696,9 +1716,9 @@ impl Upload {
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -1714,6 +1734,27 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
     at
+}
+
+/// `OMSetSampleMaskX(mask)`: which samples of a 2x2 quad's pixels draws
+/// may write, 16 bits per pixel.
+/// Draws with a pixel shader under a mask that leaves pixels out take a
+/// pipeline whose pixel shader discards them (`State::pixel_mask`), by each
+/// pixel's sample 0 bit: host targets have one sample. The first mask that
+/// leaves samples out is logged.
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if mask != u64::MAX && !SEEN.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            mask = format_args!("{mask:#018x}"),
+            "a sample mask that leaves samples out: masked draws discard those pixels"
+        );
+    }
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
@@ -2434,13 +2475,12 @@ const fn newer_slot(slot: usize) -> usize {
 }
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
-/// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// `Barrier(group count, groups)`, with 16-byte groups `(type, count,
+/// barriers)` and 40-byte buffer barriers (title+0x95e0 builds them).
+/// 0x470: `OMSetSampleMaskX(quad sample mask)`, from the title's state
+/// flush. 0x4a0: `AllocateFromCommandAllocatorX`.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2514,6 +2554,11 @@ mod tests {
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };
         assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
+        // Alignment boundary: a page, and the largest 32-bit power of two.
+        let q = allocate_upload(list, 1, 0x1000);
+        assert!(!q.is_null() && (q as usize).is_multiple_of(0x1000));
+        let r = allocate_upload(list, 0, 0);
+        assert!(!r.is_null() && (r as usize).is_multiple_of(16), "0 means the minimum");
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
         assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());

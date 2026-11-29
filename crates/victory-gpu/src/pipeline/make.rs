@@ -182,6 +182,21 @@ fn wakes(p: &Pending) -> &(Mutex<()>, Condvar) {
     if own { &p.done } else { &DONE }
 }
 
+/// Where a pipeline is, looked at without starting or waiting for anything
+/// (diagnostics: the flicker counters).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn peek(p: &Pending) -> crate::flicker::Twin {
+    use crate::flicker::Twin;
+    if p.left_out.is_some() {
+        return Twin::LeftOut;
+    }
+    match p.made.get() {
+        None => Twin::Pending,
+        Some(None) => Twin::Refused,
+        Some(Some(_)) => Twin::Made,
+    }
+}
+
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
@@ -249,6 +264,16 @@ fn screens_first() -> bool {
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Pipelines a worker is making right now (a count for the allocation-failure
+/// record; nothing reads it to decide anything).
+static COMPILING: AtomicU64 = AtomicU64::new(0);
+
+/// (compiling now, queued) from two counters: no lock, safe in any context.
+pub(crate) fn counts() -> (u64, u64) {
+    let compiling = COMPILING.load(Ordering::Relaxed);
+    (compiling, WAITING.load(Ordering::Relaxed).saturating_sub(compiling))
+}
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
@@ -270,6 +295,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
+}
+
+/// The host pipeline if it is made; otherwise queues it (on first use) and
+/// returns `None` at once, for a draw that has another pipeline to fall back
+/// on meanwhile.
+pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED);
+            None
+        }
+    }
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -385,10 +429,12 @@ fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
+        // An older frame (a delayed request) must not refund the budget of
+        // a newer one: it gets none.
+        if spent.0 == u64::MAX || frame > spent.0 {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = if spent.0 == frame { budget.saturating_sub(spent.1) } else { Duration::ZERO };
         if shared {
             spent.1 += left;
         }
@@ -675,7 +721,9 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only, workers);
+                        COMPILING.fetch_add(1, Ordering::Relaxed);
                         p.make();
+                        COMPILING.fetch_sub(1, Ordering::Relaxed);
                         if !screens_only || p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             if !screens_only {

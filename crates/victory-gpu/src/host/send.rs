@@ -149,7 +149,13 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
-        None => host.upload_buffer(size)?,
+        None => {
+            // Same shared-memory gate as list scratch: trim idle bytes first, count the new ones.
+            host.ensure_shared_room(size, None);
+            let made = host.upload_buffer(size)?;
+            crate::shared::note(crate::shared::Site::Other, size);
+            made
+        }
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
@@ -249,7 +255,116 @@ fn laid_out<'a>(ranges: &'a [(usize, usize)], at: &mut u64) -> (Copy, Vec<(&'a [
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+/// Target bytes per parallel `memcpy` job when filling upload memory
+/// (`VICTORY_SEND_OVERLAP`).
+const MOVE_CHUNK_BYTES: usize = 256 << 10;
+
+/// Splits large `(src, dst, len)` copies into slices of at most `chunk_bytes`
+/// and groups small adjacent copies into ranges of roughly `chunk_bytes`.
+/// After trustno1-coder/VIctory-NVIDIA#1403.
+fn chunk_moves(raw: &[(usize, usize, usize)], chunk_bytes: usize) -> (Vec<(usize, usize, usize)>, Vec<std::ops::Range<usize>>) {
+    let chunk_bytes = chunk_bytes.max(1);
+    let mut flat = Vec::with_capacity(raw.len());
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 0usize;
+    for &(src, dst, len) in raw {
+        let mut off = 0usize;
+        while off < len {
+            let take = (len - off).min(chunk_bytes);
+            if acc > 0 && acc + take > chunk_bytes {
+                chunks.push(start..flat.len());
+                start = flat.len();
+                acc = 0;
+            }
+            flat.push((src + off, dst + off, take));
+            acc += take;
+            off += take;
+            if acc >= chunk_bytes {
+                chunks.push(start..flat.len());
+                start = flat.len();
+                acc = 0;
+            }
+        }
+    }
+    if start < flat.len() {
+        chunks.push(start..flat.len());
+    }
+    (flat, chunks)
+}
+
+/// Upload memory and copy/scatter layout prepared before the bytes are
+/// stored. `own()`'s D3D12 buffer and offsets are final, so the lists that
+/// copy from it can be recorded while other threads fill disjoint ranges
+/// of the memory with [`Prepared::run_job`] (`VICTORY_SEND_OVERLAP`).
+pub(super) struct Prepared<'a> {
+    own: Own,
+    work: Vec<(usize, &'a [(usize, usize)], usize)>,
+    moves: Vec<(usize, usize, usize)>,
+    move_chunks: Vec<std::ops::Range<usize>>,
+    began: std::time::Instant,
+}
+
+impl Prepared<'_> {
+    pub(super) fn own(&self) -> &Own {
+        &self.own
+    }
+
+    /// Independent jobs: the pair stores, then the copy chunks.
+    pub(super) fn job_count(&self) -> usize {
+        self.work.len() + self.move_chunks.len()
+    }
+
+    pub(super) fn elapsed_us(&self) -> u64 {
+        self.began.elapsed().as_micros() as u64
+    }
+
+    /// One piece of pair stores into the memory.
+    fn run_work(&self, index: usize) {
+        let short = |&(a, b): &(usize, usize)| short(a, b - a);
+        let (from, ranges, to) = self.work[index];
+        let mut to = to as *mut [u32; 2];
+        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+            for offset in (a..b).step_by(4) {
+                // SAFETY: inside the copy's mapping (its CPU side, which
+                // the thread that asked, and waits, alone writes in these
+                // ranges) and inside the memory, which has room for every
+                // pair, a piece of work's behind the last one's.
+                unsafe {
+                    let word = ((from + offset) as *const u32).read_unaligned();
+                    to.write([offset as u32, word]);
+                    to = to.add(1);
+                }
+            }
+        }
+    }
+
+    /// Executes one independent scatter or memcpy chunk into the memory.
+    pub(super) fn run_job(&self, index: usize) {
+        if index < self.work.len() {
+            return self.run_work(index);
+        }
+        let chunk = &self.move_chunks[index - self.work.len()];
+        for &(src, dst, len) in &self.moves[chunk.clone()] {
+            // SAFETY: disjoint ranges of live CPU-side shadow memory and upload memory.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+    }
+
+    pub(super) fn finish(self, elapsed_us: u64) -> Own {
+        STATS[3].fetch_add(elapsed_us, Ordering::Relaxed);
+        self.own
+    }
+}
+
+/// Computes the upload layout and gets the memory, without copying bytes
+/// yet. `chunked`: the copies in 256 KiB jobs ([`Prepared::run_job`]), else
+/// whole, for [`take`].
+pub(super) fn prepare<'a>(
+    host: &Host,
+    dirty: &'a [(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    chunked: bool,
+) -> Option<Prepared<'a>> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -290,7 +405,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let memory = memory(host, at)?;
     TAKE_NS[0].fetch_add(roomed.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(copies.iter().map(|c| c.runs.len()).sum());
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut work: Vec<(usize, &'a [(usize, usize)], usize)> = Vec::new();
     if one_pass {
         work = laid.into_iter().map(|(from, ranges, to)| (from, ranges, memory.data + to)).collect();
     }
@@ -310,30 +425,21 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             }
         }
     }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
-                }
-            }
-        }
-    };
-    let paired = std::time::Instant::now();
-    crate::land::each_under(work.len(), &one);
-    TAKE_NS[1].fetch_add(paired.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    let copying = std::time::Instant::now();
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    let (moves, move_chunks) = if chunked { chunk_moves(&moves, MOVE_CHUNK_BYTES) } else { (moves, Vec::new()) };
+    Some(Prepared { own: Own { memory, copies }, work, moves, move_chunks, began })
+}
+
+/// Takes what `dirty` sends up out of the CPU sides.
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+    let prepared = prepare(host, dirty, false)?;
+    let paired = std::time::Instant::now();
+    crate::land::each_under(prepared.work.len(), &|i| prepared.run_work(i));
+    TAKE_NS[1].fetch_add(paired.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let copying = std::time::Instant::now();
+    let Prepared { own, moves, began, .. } = prepared;
     if send_wide() {
         crate::shadow::copy_all_from(moves, WIDE_FROM);
     } else {
@@ -341,7 +447,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     }
     TAKE_NS[2].fetch_add(copying.elapsed().as_nanos() as u64, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(own)
 }
 
 impl Own {
@@ -421,7 +527,7 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{RUNS_AT_A_TIME, laid_out, short};
+    use super::{RUNS_AT_A_TIME, chunk_moves, laid_out, short};
 
     /// The places of a copy's runs and pairs as three passes over its ranges
     /// gave them: the runs, the pairs' place and number, the pieces of work
@@ -502,5 +608,26 @@ mod tests {
             }
         }
         assert!(pairs_seen > 0 && runs_seen > 0 && several > 0);
+    }
+    /// Chunked copies cover exactly the bytes of the whole ones, each chunk
+    /// group within the limit unless one copy piece alone is.
+    #[test]
+    fn chunk_moves_copy_what_whole_copies_did() {
+        let raw = vec![(1000, 2000, 600), (3000, 4000, 100), (5000, 6000, 120), (7000, 8000, 90)];
+        let (flat, chunks) = chunk_moves(&raw, 256);
+        assert_eq!(chunks, vec![0..1, 1..2, 2..4, 4..6]);
+        let src: Vec<u8> = (0..10_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let (mut whole, mut parts) = (vec![0u8; 10_000], vec![0u8; 10_000]);
+        for &(a, b, n) in &raw {
+            whole[b..b + n].copy_from_slice(&src[a..a + n]);
+        }
+        for chunk in &chunks {
+            for &(a, b, n) in &flat[chunk.clone()] {
+                parts[b..b + n].copy_from_slice(&src[a..a + n]);
+            }
+        }
+        assert_eq!(whole, parts);
+        assert_eq!(chunk_moves(&[], 256).1.len(), 0);
+        assert_eq!(chunk_moves(&[(0, 0, 0)], 256).1.len(), 0);
     }
 }

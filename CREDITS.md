@@ -15,13 +15,16 @@ upstream repositories linked below.
   #1095, #1118, #1062, #1161, #1184 (lazy landing; with urielbeaupre),
   #1193 (swap buffers), #1242, #1243, #1343, #1348, #1356 (native mouse
   and vehicle controls), #1373, #1345, #548, #753, #501, #1005, #1007, #1041,
-  #423, #45, #72, and others.
+  #423, #45, #72, and others. Since 0.2.0-dev.6: #1299 (mrp1no; byte patch),
+  #1831 (Ondra97; same idea, applied to our tree), #1407 (atk3001; sample-mask
+  coverage fix), #1400, #1403 (qlfu; batched dirty marks, overlapped send
+  copies), #1392 (Card::before part only).
 - **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** (cool_fox): base
   settings and fixes, e.g. #136; and **DoubleGhosty/cool_fox** memory ports.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: many
   ports (copy-back, rainbow and water fixes, perf switches).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)** (Vice-Tay):
-  #396, #397 and related work.
+  #396, #397, #166 and related work.
 - **[fever308/victory-corgi](https://github.com/fever308/victory-corgi)**
   (fever308): card-to-card work, wave64 mask copy, water list, retire/guard ports.
 - **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**:

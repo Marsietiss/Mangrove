@@ -976,6 +976,9 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
+        // Flicker counters: the masked twins' totals at this present
+        // (`crate::flicker`; a relaxed load unless something collects).
+        crate::flicker::present(frame, crate::pipeline::twin_totals);
         if crate::capture::listed(frame) {
             before_sync();
             crate::capture::dump_targets(frame);
