@@ -4483,6 +4483,7 @@ pub(crate) fn resend_cut(copy: u64, from: usize, to: usize, busy: &[(usize, usiz
 /// Reads (title address, bytes) of fills and copies that lie under other
 /// copies' writes in `by`, as refreshes of no copy (for the wait of
 /// [`Host::wait_for_other_writers`]).
+#[cfg(test)]
 fn fill_copy_reads(by: &[CopyWrites], reads: impl IntoIterator<Item = (usize, usize)>) -> Vec<Refreshed> {
     reads
         .into_iter()
@@ -6379,6 +6380,7 @@ fn late_line(frames: f64) {
     {
         hazard::log(frames);
         fill_copy::profile::log(frames);
+        fill_copy::log_offer(frames);
     }
     log_from_writers(frames);
     #[cfg(feature = "diagnostics")]
@@ -9226,7 +9228,14 @@ impl Host {
 
     /// Fills and copies reading title bytes (not done on the card) wait
     /// for other copies' outstanding writers. Returns whether to ask again.
-    fn fill_copy_wait<const PROFILE: bool>(&self, submitted: &mut u64, runs: &[&HostList], own: Option<&card_steps::Taken>, lean: bool) -> bool {
+    fn fill_copy_wait<const PROFILE: bool>(
+        &self,
+        submitted: &mut u64,
+        runs: &[&HostList],
+        own: Option<&card_steps::Taken>,
+        lean: bool,
+        #[cfg(feature = "diagnostics")] mut offer: Option<&mut fill_copy::OfferCounts>,
+    ) -> bool {
         #[cfg(feature = "diagnostics")]
         let mut split = PROFILE.then(fill_copy::profile::Split::begin);
         let writers = {
@@ -9247,6 +9256,11 @@ impl Host {
         if !writers.is_empty() {
             let mut reads = Vec::new();
             for list in runs {
+                #[cfg(feature = "diagnostics")]
+                if let Some(offer) = offer.as_deref_mut() {
+                    offer.collect(list, own);
+                    continue;
+                }
                 fill_copy::collect_steps(
                     &list.deferred().copies,
                     |i| own.is_some_and(|o| o.takes(list, i)),
@@ -9256,9 +9270,15 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             if let Some(s) = &mut split {
-                s.reads = reads.len();
+                s.reads = offer.as_deref().map_or(reads.len(), |offer| offer.candidates());
                 s.part(1);
             }
+            #[cfg(feature = "diagnostics")]
+            let reads = match offer.as_deref_mut() {
+                Some(offer) => offer.matched(writers),
+                None => writers.matching_reads(reads),
+            };
+            #[cfg(not(feature = "diagnostics"))]
             let reads = writers.matching_reads(reads);
             #[cfg(feature = "diagnostics")]
             if let Some(s) = &mut split {
@@ -9268,7 +9288,13 @@ impl Host {
             if !reads.is_empty() {
                 #[cfg(feature = "diagnostics")]
                 hazard::fill_copy_wait(reads.len());
+                #[cfg(feature = "diagnostics")]
+                let timing = offer.as_deref().map(|_| std::time::Instant::now());
                 self.wait_for_other_writers(submitted, &reads);
+                #[cfg(feature = "diagnostics")]
+                if let (Some(offer), Some(started)) = (offer, timing) {
+                    offer.waited(started.elapsed());
+                }
                 #[cfg(feature = "diagnostics")]
                 if let Some(s) = &mut split {
                     s.part(3);
@@ -9593,11 +9619,16 @@ impl Host {
         // Or the reads are done on the card, behind the flights.
         #[cfg(feature = "diagnostics")]
         let mut redirect_wait = None;
+        #[cfg(feature = "diagnostics")]
+        let mut fill_refused = None;
+        let fill_on_card = late && fill_copy::offer_on_card();
         let own = if late {
             self.card_steps(
-                runs, preplan,
+                runs, preplan, fill_on_card, *submitted,
                 #[cfg(feature = "diagnostics")]
                 &mut redirect_wait,
+                #[cfg(feature = "diagnostics")]
+                &mut fill_refused,
             )
         } else {
             None
@@ -9684,16 +9715,30 @@ impl Host {
             FENCE_SEEN.store(completed, Ordering::Release);
         }
         // Fills and copies that read title bytes other copies' flights still
-        // write, and that the card does not do: with a card plan not
-        // expressible for them (their destination is CPU upload memory), the
-        // wait for exactly those writers (VICTORY_CARD_FILL_COPY).
+        // write: card_steps has already offered eligible reads against the
+        // full declarations when fill_on_card is on. What it did not take
+        // still waits for exactly those writers (VICTORY_CARD_FILL_COPY).
         if behind && refresh_from_writers() && crate::perf::card_fill_copy() {
             let (lean, split) = crate::perf::FILL_COPY_LEAN.fill_copy_options();
+            #[cfg(feature = "diagnostics")]
+            let mut offer = fill_on_card.then(|| fill_copy::OfferCounts::new(fill_refused));
             let waited = if split {
-                self.fill_copy_wait::<true>(&mut submitted, runs, own.as_ref(), lean)
+                self.fill_copy_wait::<true>(
+                    &mut submitted, runs, own.as_ref(), lean,
+                    #[cfg(feature = "diagnostics")]
+                    offer.as_mut(),
+                )
             } else {
-                self.fill_copy_wait::<false>(&mut submitted, runs, own.as_ref(), lean)
+                self.fill_copy_wait::<false>(
+                    &mut submitted, runs, own.as_ref(), lean,
+                    #[cfg(feature = "diagnostics")]
+                    offer.as_mut(),
+                )
             };
+            #[cfg(feature = "diagnostics")]
+            if let Some(offer) = offer {
+                offer.record();
+            }
             // The landings wrote title memory: the asking is made again.
             redo |= waited;
         }
