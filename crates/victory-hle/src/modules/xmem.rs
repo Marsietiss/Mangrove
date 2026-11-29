@@ -1595,10 +1595,10 @@ fn map_alias_coalesced(physical: &mut Physical, to: usize, from: usize, len: usi
 /// a thread waiting for [`PHYSICAL`] (the title's mapping call) gets it
 /// before the next range is begun, rather than the batch taking it again
 /// at once (a lock let go and taken again by the same thread is seldom
-/// given to the one asleep on it). At most 2 ms.
+/// given to the one asleep on it). At most 5 ms.
 fn let_the_waiters_in() {
     let began = std::time::Instant::now();
-    while PHYSICAL_WAITERS.load(Ordering::SeqCst) != 0 && began.elapsed() < std::time::Duration::from_millis(2) {
+    while PHYSICAL_WAITERS.load(Ordering::SeqCst) != 0 && began.elapsed() < std::time::Duration::from_millis(5) {
         std::thread::yield_now();
     }
 }
@@ -2940,14 +2940,14 @@ mod tests {
                 // SAFETY: mapped read-write.
                 unsafe { (at(k) as *mut u8).write(k as u8 + 1) };
             }
-            // Four ranges of a page each, each 100 ms under the views' lock.
+            // Four ranges of a page each, each 150 ms under the views' lock.
             let ranges: Vec<(u64, u64, u64)> = (0..4).map(|k| (at(4 + k) as u64, at(k) as u64, PAGE as u64)).collect();
             let begun = Arc::new(Barrier::new(2));
             let copy = {
                 let begun = begun.clone();
                 std::thread::spawn(move || {
                     victory_gpu::map_decouple_here(Some(level));
-                    RANGE_SLEEP.set(100);
+                    RANGE_SLEEP.set(150);
                     begun.wait();
                     assert!(map_aliases(&ranges));
                     RANGE_SLEEP.set(0);
@@ -2956,7 +2956,7 @@ mod tests {
             };
             begun.wait();
             // In the batch's second range.
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(170));
             victory_gpu::map_decouple_here(Some(level));
             let asked = Instant::now();
             assert_eq!(XMemMapPhysicalPages(b, 1, pages[4..].as_ptr()), b);
@@ -2964,9 +2964,9 @@ mod tests {
             victory_gpu::map_decouple_here(None);
             copy.join().unwrap();
             if level == 0 {
-                assert!(waited > Duration::from_millis(200), "off: behind the whole batch, {waited:?}");
+                assert!(waited > Duration::from_millis(300), "off: behind the whole batch, {waited:?}");
             } else {
-                assert!(waited < Duration::from_millis(180), "on: behind one range, {waited:?}");
+                assert!(waited < Duration::from_millis(270), "on: behind one range, {waited:?}");
             }
             // The batch did what it does either way.
             for k in 0..4 {
