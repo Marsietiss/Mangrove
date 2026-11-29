@@ -64,10 +64,13 @@ fn fill_on_card_queued_writer_supplies_bytes_and_refused_reads_still_wait() {
     let by = [CopyWrites { copy: shadow.id(), span: (heap as u64, title.len() as u64), ranges: vec![(heap, heap + title.len())] }];
     let (upload, data) = host.upload_buffer(512).unwrap();
     let target = host.uav_buffer(512).unwrap();
-    let readback = host.read_back_buffer(512).unwrap();
+    let target2 = host.uav_buffer(512).unwrap();
+    let readback = host.read_back_buffer(1024).unwrap();
     let writer = host.new_list().unwrap();
     let list = host.new_list().unwrap();
+    let src2 = heap + 0x800;
     list.deferred().copies.push(Step::Fill(0, src, 480, Some(FillTo::Buffer(target.clone()))));
+    list.deferred().copies.push(Step::Fill(0, src2, 480, Some(FillTo::Buffer(target2.clone()))));
     // Two steps reading the same range: taking the first must not drop the
     // CPU-only fill's wait. Its bytes may actually have been changed.
     list.deferred().copies.push(Step::Fill(0, src, 480, None));
@@ -81,17 +84,22 @@ fn fill_on_card_queued_writer_supplies_bytes_and_refused_reads_still_wait() {
     }
     #[cfg(feature = "diagnostics")]
     let mut reason = None;
-    let mut prepare = |queue_tail| host.card_steps(
-        &[&list], None, fill_copy::offer_on_card(), queue_tail,
-        #[cfg(feature = "diagnostics")]
-        &mut None,
-        #[cfg(feature = "diagnostics")]
-        &mut reason,
-    );
+    let mut prepare = |queue_tail| {
+        let runs = [&list];
+        let on = fill_copy::offer_on_card();
+        host.card_steps(
+            &runs, None, on.then(|| Candidates::capture(&runs)).flatten(), on, queue_tail,
+            #[cfg(feature = "diagnostics")]
+            &mut None,
+            #[cfg(feature = "diagnostics")]
+            &mut reason,
+        )
+    };
     assert!(!fill_copy::offer_on_card(), "launch default must be off");
     assert!(prepare(*tail).is_none());
     let legacy = matched_waits(&by, &list, None);
-    assert_eq!(legacy, vec![(u64::MAX, (0, 0), src, src + 480); 2]);
+    let root_wait = (u64::MAX, (0, 0), src, src + 480);
+    assert_eq!(legacy, vec![root_wait, (u64::MAX, (0, 0), src2, src2 + 480), root_wait]);
     flip("1");
     assert!(fill_copy::offer_on_card());
     assert!(prepare(*tail).is_none(), "do not take the fill before its writer is queued");
@@ -103,7 +111,9 @@ fn fill_on_card_queued_writer_supplies_bytes_and_refused_reads_still_wait() {
     unsafe {
         std::ptr::write_bytes(data, 0x7b, 480);
         writer.list.CopyBufferRegion(&shadow.buffer, 0x200, &upload, 0, 480);
+        writer.list.CopyBufferRegion(&shadow.buffer, 0x800, &upload, 0, 480);
         list.list.CopyBufferRegion(&readback, 0, &target, 0, 480);
+        list.list.CopyBufferRegion(&readback, 512, &target2, 0, 480);
     }
     writer.close();
     list.close();
@@ -121,13 +131,23 @@ fn fill_on_card_queued_writer_supplies_bytes_and_refused_reads_still_wait() {
     assert!(pending, "the source writer must still have been in flight");
     let own = own.expect("the queued writer and eligible fill should be taken");
     assert!(own.takes(&list, 0));
-    assert!(!own.takes(&list, 1));
-    assert_eq!(matched_waits(&by, &list, Some(&own)), legacy[..1]);
+    assert!(own.takes(&list, 1));
+    assert!(!own.takes(&list, 2));
+    assert_eq!(matched_waits(&by, &list, Some(&own)), [root_wait]);
+    {
+        let deferred = own.list().deferred();
+        assert!(deferred.card_refresh_exact);
+        let ranges: Vec<_> = deferred.copies.iter().filter_map(|step| match step {
+            Step::Refresh(_, at, len) => Some((*at, *len)),
+            _ => None,
+        }).collect();
+        assert_eq!(ranges, [(src, 480), (src2, 480)], "do not refresh the gap between fills");
+    }
     #[cfg(feature = "diagnostics")]
     {
         let mut counts = fill_copy::OfferCounts::new(None);
         counts.collect(&list, Some(&own));
-        assert_eq!(counts.matched(fill_copy::Snapshot::new(&by, true)), legacy[..1]);
+        assert_eq!(counts.matched(fill_copy::Snapshot::new(&by, true)), [root_wait]);
     }
     list.deferred().copies.pop();
     assert!(!host.fill_copy_wait::<false>(
@@ -152,6 +172,7 @@ fn fill_on_card_queued_writer_supplies_bytes_and_refused_reads_still_wait() {
         data.cast::<u8>()
     };
     assert_eq!(unsafe { std::slice::from_raw_parts(data, 480) }, &[0x7b; 480]);
+    assert_eq!(unsafe { std::slice::from_raw_parts(data.add(512), 480) }, &[0x7b; 480]);
     assert_eq!(title[0x200], 0x11, "title memory never supplied the writer's new byte");
     own.landed();
     let mut flight = line();

@@ -3265,6 +3265,8 @@ struct HeldUpload {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    /// Card-step prelude whose refresh ranges must not widen across gaps.
+    card_refresh_exact: bool,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<HeldUpload>,
@@ -4310,17 +4312,24 @@ static BESIDE_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// per copy that `runs` refresh, the span of its refreshed ranges.
 fn asked_spans(runs: &[&HostList]) -> Vec<(usize, usize)> {
     let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+    let mut exact = Vec::new();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
             if let Step::Refresh(shadow, address, len) = step
                 && shadow.asked_ahead()
             {
-                let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((*address, *address + *len));
-                *span = (span.0.min(*address), span.1.max(*address + *len));
+                if deferred.card_refresh_exact {
+                    exact.push((*address, *address + *len));
+                } else {
+                    let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((*address, *address + *len));
+                    *span = (span.0.min(*address), span.1.max(*address + *len));
+                }
             }
         }
     }
-    spans.into_values().collect()
+    exact.extend(spans.into_values());
+    exact
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -4336,10 +4345,19 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     // Where each copy is in it, if shaders may be writing it (none begins to
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
+    let mut pending: ByCopy<bool> = ByCopy::default();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
             if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                let key = Arc::as_ptr(shadow) as usize;
+                if deferred.card_refresh_exact {
+                    if *pending.entry(key).or_insert_with(|| shadow.writes_pending()) {
+                        spans.push((shadow.clone(), *address, *address + *len));
+                    }
+                    continue;
+                }
+                let place = places.entry(key).or_insert_with(|| {
                     shadow.writes_pending().then(|| {
                         spans.push((shadow.clone(), *address, *address + *len));
                         spans.len() - 1
@@ -9575,6 +9593,10 @@ impl Host {
         late: bool,
         preplan: Option<card_steps::Preplan>,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // Freeze the live choice for this submission. Only facts from the
+        // owned recordings are projected here; writer checks stay locked.
+        let fill_on_card = late && fill_copy::offer_on_card();
+        let candidates = if fill_on_card && preplan.is_none() { card_steps::Candidates::capture(runs) } else { None };
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -9621,10 +9643,9 @@ impl Host {
         let mut redirect_wait = None;
         #[cfg(feature = "diagnostics")]
         let mut fill_refused = None;
-        let fill_on_card = late && fill_copy::offer_on_card();
         let own = if late {
             self.card_steps(
-                runs, preplan, fill_on_card, *submitted,
+                runs, preplan, candidates, fill_on_card, *submitted,
                 #[cfg(feature = "diagnostics")]
                 &mut redirect_wait,
                 #[cfg(feature = "diagnostics")]
@@ -11737,7 +11758,8 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        let deferred = self.deferred();
+        for (i, step) in deferred.copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -11798,7 +11820,13 @@ impl HostList {
                         refreshes += 1;
                         refreshed += *len as u64;
                     }
-                    batch.add(shadow, *address, *len);
+                    if deferred.card_refresh_exact {
+                        if !(crate::watch::light() && shadow.nothing_new(*address, *len)) {
+                            Batch::update(shadow, *address, *address + *len);
+                        }
+                    } else {
+                        batch.add(shadow, *address, *len);
+                    }
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
@@ -11869,6 +11897,7 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        drop(deferred);
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -12445,9 +12474,10 @@ fn collect_front_spans(
             touches.push(Touch::Part);
         }
         let mut last = 0;
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
             match step {
-                Step::Refresh(shadow, at, len) => {
+                Step::Refresh(shadow, at, len) if !deferred.card_refresh_exact => {
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
                     if key != last {
                         copies.entry(key).or_insert_with(|| shadow.clone());
@@ -12724,9 +12754,10 @@ impl Batch {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
-            for (i, step) in list.deferred().copies.iter().enumerate() {
+            let deferred = list.deferred();
+            for (i, step) in deferred.copies.iter().enumerate() {
                 touches.push(match step {
-                    Step::Refresh(shadow, at, len) => {
+                    Step::Refresh(shadow, at, len) if !deferred.card_refresh_exact => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
                         Touch::Refresh(key, *at, *at + *len)

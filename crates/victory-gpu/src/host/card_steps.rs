@@ -8,6 +8,8 @@ use std::sync::atomic::AtomicU8;
 use super::*;
 use crate::shadow::Shadow;
 
+mod batch;
+
 #[cfg(feature = "diagnostics")]
 mod redirect_stats;
 
@@ -459,6 +461,8 @@ enum Does {
     Fill { src: usize, len: usize, asked: bool, to: bool },
     /// Another read on the CPU (a texture, vertices expanded).
     Read { from: usize, to: usize, asked: bool },
+    /// A host callback read: dependency only, never asked by flights.
+    HostRead { from: usize, to: usize },
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
@@ -679,7 +683,7 @@ fn plan(
             continue;
         }
         match *d {
-            Does::Read { from, to, .. } if touched(&behind, (from, to)) => {
+            Does::Read { from, to, .. } | Does::HostRead { from, to } if touched(&behind, (from, to)) => {
                 return Err("a texture or expanded vertices read what it writes");
             }
             Does::Fill { src, len, .. } if touched(&behind, (src, src + len)) => {
@@ -708,8 +712,8 @@ fn plan(
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
+        let ahead = (0..if writes { out.len() } else { 0 })
+            .chain(copies[..if writes { 0 } else { copies.len() }].iter().copied());
         for k in ahead {
             let Planned { index: j, level: at, .. } = out[k];
             let Some((jr, jw)) = effective_rw(j) else {
@@ -766,7 +770,7 @@ fn remaining_cpu_reader(
         let read = match *step {
             Does::Copy { src, len, .. } | Does::Fill { src, len, .. }
             | Does::Placed { src, len, from_cpu: true, .. } => (src, src + len),
-            Does::Read { from, to, .. } => (from, to),
+            Does::Read { from, to, .. } | Does::HostRead { from, to } => (from, to),
             _ => continue,
         };
         if let Some(&(placed, _)) = pending.iter().find(|&&(placed, dst)| {
@@ -947,42 +951,46 @@ impl PlanningWrites {
     }
 }
 
-/// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it).
-fn does_of(written: &PlanningWrites, runs: &[&HostList], stage: u32) -> (Vec<Does>, Vec<(usize, usize)>) {
-    let mut does = Vec::new();
-    // Which step each is. One list's lock at a time: a submission may
-    // name a list twice.
-    let mut steps = Vec::new();
-    for list in runs {
+/// Recorded facts are stable while the detached lists are owned by submit.
+/// Flight state, title write-watch answers and mapping are not captured here.
+pub(super) struct Candidates {
+    does: Vec<Does>,
+    steps: Vec<(usize, usize)>,
+    fills: Vec<Option<To>>,
+}
+
+impl Candidates {
+    pub(super) fn capture(runs: &[&HostList]) -> Option<Self> {
+        if stage() == 0 || !relay_exact() {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _timed = BatchTime::new(0);
+        let mut fills = Vec::new();
+        let (does, steps) = project(runs, |step, _| {
+            fills.push(match step {
+                Step::Fill(_, _, _, Some(to)) => Some(fill_target(to)),
+                _ => None,
+            });
+        });
+        Some(Self { does, steps, fills })
+    }
+}
+
+fn project(runs: &[&HostList], mut include: impl FnMut(&Step, &mut Does)) -> (Vec<Does>, Vec<(usize, usize)>) {
+    let (mut does, mut steps) = (Vec::new(), Vec::new());
+    for &list in runs {
+        let key = std::ptr::from_ref(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
-            does.push(match step {
-                &Step::Copy(dst, src, len) => Does::Copy {
-                    dst,
-                    src,
-                    len,
-                    asked: written.copy_asked(stage, dst, src, len),
-                },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: written.fill_asked(to.is_some(), *src, *len),
-                    to: to.is_some(),
-                },
+            let mut recorded = match step {
+                &Step::Copy(dst, src, len) => Does::Copy { dst, src, len, asked: false },
+                Step::Fill(_, src, len, to) => Does::Fill { src: *src, len: *len, asked: false, to: to.is_some() },
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
-                    Does::Read {
-                        from: at,
-                        to: at + len,
-                        asked: touches(&written.narrow, at, at + len),
-                    }
+                    Does::Read { from: at, to: at + len, asked: false }
                 }
-                &Step::Plane((at, len), _) => Does::Read {
-                    from: at,
-                    to: at.saturating_add(len),
-                    asked: touches(&written.narrow, at, at.saturating_add(len)),
-                },
-                &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
+                &Step::Plane((at, len), _) => Does::Read { from: at, to: at.saturating_add(len), asked: false },
+                &Step::Host(_, (from, to)) if from < to => Does::HostRead { from, to },
                 Step::Refresh(shadow, at, len) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
                     from: *at,
@@ -992,11 +1000,26 @@ fn does_of(written: &PlanningWrites, runs: &[&HostList], stage: u32) -> (Vec<Doe
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len, from_cpu: p.reads_upload() },
                 &Step::GpuWrite(_, address, len) if len > 0 => Does::GpuWrite { from: address, to: address + len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
-            });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            };
+            include(step, &mut recorded);
+            does.push(recorded);
+            steps.push((key, i));
         }
     }
     (does, steps)
+}
+
+fn ask_step(written: &PlanningWrites, stage: u32, d: &mut Does) {
+    match *d {
+        Does::Copy { dst, src, len, ref mut asked } => *asked = written.copy_asked(stage, dst, src, len),
+        Does::Fill { src, len, to, ref mut asked } => *asked = written.fill_asked(to, src, len),
+        Does::Read { from, to, ref mut asked } => *asked = touches(&written.narrow, from, to),
+        _ => {}
+    }
+}
+
+fn does_of(written: &PlanningWrites, runs: &[&HostList], stage: u32) -> (Vec<Does>, Vec<(usize, usize)>) {
+    project(runs, |_, d| ask_step(written, stage, d))
 }
 
 /// What [`cut_or_plan`] worked out for a submission it did not cut: the
@@ -1295,11 +1318,18 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 
 /// Where the bytes of the fill that is `step` (its list by address, its place
 /// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
+fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<To> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
     match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
+        Step::Fill(_, _, _, Some(to)) => Some(fill_target(to)),
         _ => None,
+    }
+}
+
+fn fill_target(to: &FillTo) -> To {
+    match to {
+        FillTo::Slot(slot) => To::Slot(slot.heap, slot.index, slot.ours.clone()),
+        FillTo::Buffer(buffer) => To::Buffer(buffer.clone()),
     }
 }
 
@@ -1343,6 +1373,8 @@ struct Op {
     at: u64,
     level: u32,
     to: To,
+    full_asked: bool,
+    first_read: bool,
 }
 
 enum To {
@@ -1353,6 +1385,22 @@ enum To {
     Slot(usize, u32, Arc<AtomicU8>),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
+}
+
+type ExactSpans = ByCopy<(Arc<Shadow>, Vec<(usize, usize)>)>;
+
+fn add_exact_span(spans: &mut ExactSpans, shadow: &Arc<Shadow>, at: usize, len: usize) {
+    spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), Vec::new())).1.push((at, at + len));
+}
+
+fn push_region<'a>(
+    out: &mut Vec<(&'a ID3D12Resource, u64, u64, u64)>, region: (&'a ID3D12Resource, u64, u64, u64), merge: bool,
+) {
+    if merge {
+        batch::append_copy(out, region, |a, b| a.as_raw() == b.as_raw());
+    } else {
+        out.push(region);
+    }
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -1458,6 +1506,26 @@ impl Part {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+static BATCH_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+struct BatchTime(usize, std::time::Instant);
+
+#[cfg(feature = "diagnostics")]
+impl BatchTime {
+    fn new(which: usize) -> Self {
+        Self(which, std::time::Instant::now())
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for BatchTime {
+    fn drop(&mut self) {
+        BATCH_COUNTS[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -1518,6 +1586,7 @@ impl Host {
         &self,
         runs: &[&HostList],
         preplan: Option<Preplan>,
+        candidates: Option<Candidates>,
         fill_on_card: bool,
         queue_tail: u64,
         #[cfg(feature = "diagnostics")] wait: &mut Option<RedirectWait>,
@@ -1533,6 +1602,8 @@ impl Host {
         }
         let began = std::time::Instant::now();
         let _counted = Spent(4, began);
+        #[cfg(feature = "diagnostics")]
+        let _batch_time = fill_on_card.then(|| BatchTime::new(1));
         let (written, copies) = {
             let line = line();
             let narrow = line.blocking();
@@ -1559,7 +1630,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let mut trace = redirect_stats::Attempt::new(redirect_fills);
             let result = self.take_steps(
-                &written, runs, preplan, by_order, redirect_fills,
+                &written, runs, preplan, candidates, by_order, redirect_fills,
                 #[cfg(feature = "diagnostics")]
                 &mut trace,
             );
@@ -1589,6 +1660,7 @@ impl Host {
         written: &PlanningWrites,
         runs: &[&HostList],
         preplan: Option<Preplan>,
+        candidates: Option<Candidates>,
         by_order: bool,
         redirect_fills: bool,
         #[cfg(feature = "diagnostics")] trace: &mut redirect_stats::Attempt,
@@ -1596,10 +1668,18 @@ impl Host {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let mut part = Part(std::time::Instant::now());
         let stage = stage();
+        let (recorded, mut fills) = candidates.map_or((None, None), |c| (Some((c.does, c.steps)), Some(c.fills)));
         let (does, steps, chosen, behind) = match preplan {
             Some(p) => (p.does, p.steps, p.chosen, p.behind),
             None => {
-                let (does, steps) = does_of(written, runs, stage);
+                let (does, steps) = if let Some((mut does, steps)) = recorded {
+                    for d in &mut does {
+                        ask_step(written, stage, d);
+                    }
+                    (does, steps)
+                } else {
+                    does_of(written, runs, stage)
+                };
                 let mut behind = Behind::default();
                 let chosen = plan_with_flights(&does, &written.narrow, stage, by_order, redirect_fills, &mut behind);
                 (does, steps, chosen, behind)
@@ -1649,6 +1729,12 @@ impl Host {
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
+        let batch = written.full.is_some();
+        // Index into this immutable writer prefix. A title copy extends the
+        // prefix and invalidates all answers, including the latest band.
+        let mut band: Option<(usize, (usize, usize))> = None;
+        #[cfg(feature = "diagnostics")]
+        let mut holder_groups = 0;
         let mut room = HashMap::default();
         let mut end = 0u64;
         // The bytes after each place up to the next 256 ([`tail_zero`]), and
@@ -1666,10 +1752,35 @@ impl Host {
                 return Err("nothing to read");
             }
             let read_src = redirect.map_or(src, |redirect| redirect.address);
-            let from = match held.get(&(read_src, len)) {
-                Some(from) => from.clone(),
-                None => {
-                    let from = holder(&writers, read_src, read_src + len)?;
+            let read = (read_src, read_src + len);
+            let group_fill = batch && redirect.is_none() && matches!(does[i], Does::Fill { .. });
+            let certified = if group_fill {
+                band.filter(|&(_, (lo, hi))| lo <= read.0 && read.1 <= hi)
+            } else {
+                None
+            };
+            let from = if let Some((writer, _)) = certified {
+                writers[writer].shadow.as_ref().unwrap().clone()
+            } else if let Some(from) = held.get(&(read_src, len)) {
+                from.clone()
+            } else {
+                if group_fill {
+                    #[cfg(feature = "diagnostics")]
+                    { holder_groups += 1; }
+                    band = batch::holder_band(
+                        &writers, read,
+                        |w| (w.from, w.to),
+                        |w| w.shadow.as_ref().map(Arc::as_ptr),
+                        |w| w.shadow.as_ref().filter(|s| !s.in_place()).map(|s| {
+                            let (at, bytes) = s.span();
+                            (at as usize, (at + bytes) as usize)
+                        }),
+                    );
+                }
+                if group_fill && let Some((writer, _)) = band {
+                    writers[writer].shadow.as_ref().unwrap().clone()
+                } else {
+                    let from = holder(&writers, read.0, read.1)?;
                     held.insert((read_src, len), from.clone());
                     from
                 }
@@ -1680,8 +1791,8 @@ impl Host {
                 { trace.verified += 1; }
             }
             let place = (Arc::as_ptr(&from) as usize, read_src, len, level);
-            let at = match places.get(&place) {
-                Some(&at) => at,
+            let (at, first_read) = match places.get(&place) {
+                Some(&at) => (at, false),
                 None => {
                     if end + len as u64 > BETWEEN {
                         return Err("too much at once");
@@ -1698,12 +1809,12 @@ impl Host {
                             tails.push((from, bytes, level));
                         }
                     }
-                    if fill_check() && matches!(does[i], Does::Fill { .. }) && fill_to(runs, steps[i]).is_some() {
+                    if fill_check() && matches!(does[i], Does::Fill { to: true, .. }) {
                         let mut then = vec![0; len];
                         crate::host::copy_mapped(then.as_mut_ptr(), src as *const u8, len, false);
                         probes.push(Probe { src, len, at, then, exact: false });
                     }
-                    at
+                    (at, true)
                 }
             };
             let to = match does[i] {
@@ -1724,22 +1835,24 @@ impl Host {
                         copy: true,
                     });
                     held.clear();
+                    band = None;
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(slot)) => To::Slot(slot.heap, slot.index, slot.ours.clone()),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => {
-                        if redirect.is_some() {
+                _ => {
+                    let target = match &mut fills {
+                        Some(fills) => fills[i].take(),
+                        None => fill_to(runs, steps[i]),
+                    };
+                    match target {
+                        Some(to) => to,
+                        None if redirect.is_some() => {
                             #[cfg(feature = "diagnostics")]
-                            {
-                                trace.missing_target += 1;
-                            }
+                            { trace.missing_target += 1; }
                             return Err("a redirected fill has no recorded GPU destination");
                         }
-                        return Err("a planned fill has no recorded GPU destination");
+                        None => return Err("a planned fill has no recorded GPU destination"),
                     }
-                },
+                }
             };
             #[cfg(feature = "diagnostics")]
             if redirect.is_some() {
@@ -1751,7 +1864,14 @@ impl Host {
                 at,
                 level,
                 to,
+                full_asked: batch && matches!(does[i], Does::Fill { asked: true, .. })
+                    && !touches(&written.narrow, src, src + len),
+                first_read,
             });
+        }
+        #[cfg(feature = "diagnostics")]
+        if holder_groups != 0 {
+            BATCH_COUNTS[2].fetch_add(holder_groups, Ordering::Relaxed);
         }
         if mapping.is_some_and(|before| before != crate::watch::changes()) {
             return Err("title memory changed while checking redirected fills");
@@ -1776,23 +1896,39 @@ impl Host {
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
-        // First every refresh, then the writes: the bytes compared with are
-        // the title's. (One step for each host copy, over all that is read of
-        // it: a flush brings a copy up to date from the first range asked for
-        // to the last, whatever the steps.)
-        let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
-        for op in &ops {
-            let to = match &op.to {
-                To::Copy(to, dst) => Some((to, *dst)),
-                _ => None,
-            };
-            for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
-                let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
-                (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
+        // Keep gaps between card512 accesses out of the refresh, including
+        // in the downstream stale-write and refresh batching walks.
+        if batch {
+            let mut spans: ByCopy<_> = ByCopy::default();
+            for op in &ops {
+                if op.first_read {
+                    add_exact_span(&mut spans, &op.from.0, op.from.1, op.len);
+                }
+                if let To::Copy(to, dst) = &op.to {
+                    add_exact_span(&mut spans, to, *dst, op.len);
+                }
             }
-        }
-        for (shadow, from, to) in spans.into_values() {
-            shadow.refresh(&own.list, from as u64, (to - from) as u64);
+            let mut deferred = own.list.deferred();
+            deferred.card_refresh_exact = true;
+            for (shadow, mut ranges) in spans.into_values() {
+                join_ranges(&mut ranges, []);
+                deferred.copies.extend(ranges.into_iter().map(|(from, to)| Step::Refresh(shadow.clone(), from, to - from)));
+            }
+        } else {
+            let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
+            for op in &ops {
+                let to = match &op.to {
+                    To::Copy(to, dst) => Some((to, *dst)),
+                    _ => None,
+                };
+                for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
+                    let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
+                    (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
+                }
+            }
+            for (shadow, from, to) in spans.into_values() {
+                shadow.refresh(&own.list, from as u64, (to - from) as u64);
+            }
         }
         let mut copied = Vec::new();
         for op in &ops {
@@ -1811,13 +1947,16 @@ impl Host {
                 let len = op.len as u64;
                 let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
                 // (Each place once.)
-                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                    reads.push(read);
+                if op.first_read {
+                    push_region(&mut reads, read, batch);
                 }
-                match &op.to {
-                    To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
-                    To::Slot(..) => {}
+                let write = match &op.to {
+                    To::Copy(to, dst) => Some((&to.buffer, to.offset(*dst as u64), op.at, len)),
+                    To::Buffer(buffer) => Some((buffer, 0, op.at, len)),
+                    To::Slot(..) => None,
+                };
+                if let Some(write) = write {
+                    push_region(&mut writes, write, batch);
                 }
             }
             if let Some(zero) = &own.zero {
@@ -1840,14 +1979,26 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
+        // Bucket the slots once instead of walking all card operations on
+        // every worker. The same slot still has one worker and stable order.
+        let mut slots: [Vec<_>; 8] = std::array::from_fn(|_| Vec::new());
+        if batch && parts > 1 {
             for op in &ops {
+                if let To::Slot(_, index, _) = &op.to {
+                    slots[*index as usize / 4 % parts].push(op);
+                }
+            }
+        }
+        crate::land::each_under(parts, &|part| {
+            let bucketed = batch && parts > 1;
+            let fallback = if bucketed { &ops[..0] } else { &ops[..] };
+            for op in slots[part].iter().copied().chain(fallback) {
                 if let To::Slot(heap, index, ours) = &op.to
-                    && *index as usize / 4 % parts == part
+                    && (bucketed || *index as usize / 4 % parts == part)
                 {
                     // (A heap that is gone: nothing can read the slot.)
                     crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                    ours.store(if written.full.is_some() { 2 } else { 1 }, Ordering::Release);
+                    ours.store(if op.full_asked { 2 } else { 1 }, Ordering::Release);
                 }
             }
         });
@@ -1953,6 +2104,11 @@ pub(super) fn log(frames: f64) {
     );
     #[cfg(feature = "diagnostics")]
     {
+        let [capture, planning, groups] = BATCH_COUNTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+        if fill_copy::offer_on_card() {
+            tracing::info!("fill batch per frame: planning {:.1} us under lock, recording projection {:.1} us before lock, {:.1} holder groups",
+                planning / 1e3, capture / 1e3, groups);
+        }
         redirect_stats::line();
         let redirected = PLACED_STATS[0].swap(0, Ordering::Relaxed) as f64 / frames;
         let cuts = PLACED_STATS[1].swap(0, Ordering::Relaxed) as f64 / frames;
