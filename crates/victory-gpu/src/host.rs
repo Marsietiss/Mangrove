@@ -6404,7 +6404,10 @@ fn late_line(frames: f64) {
     crate::picked::log(frames);
     log_under_others(frames);
     #[cfg(feature = "diagnostics")]
-    hazard::log(frames);
+    {
+        hazard::log(frames);
+        fill_copy::profile::log(frames);
+    }
     log_from_writers(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -6420,6 +6423,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod hazard;
+mod fill_copy;
 pub(crate) mod awake;
 mod title_stock;
 pub(crate) mod card_steps;
@@ -9262,6 +9266,65 @@ impl Host {
         crate::watch::ask_once(ranges);
     }
 
+    /// Fills and copies reading title bytes (not done on the card) wait
+    /// for other copies' outstanding writers. Returns whether to ask again.
+    fn fill_copy_wait<const PROFILE: bool>(&self, submitted: &mut u64, runs: &[&HostList], own: Option<&card_steps::Taken>, lean: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let mut split = PROFILE.then(fill_copy::profile::Split::begin);
+        let writers = {
+            // Snapshot before the deferred walk, as before: the relay can
+            // remove writers during that walk. Never hold LINE over it.
+            let line = line();
+            #[cfg(feature = "diagnostics")]
+            if let Some(s) = &mut split {
+                s.entries = line.by_copy.len();
+            }
+            fill_copy::Snapshot::new(&line.by_copy, lean)
+        };
+        #[cfg(feature = "diagnostics")]
+        if let Some(s) = &mut split {
+            s.part(0);
+        }
+        let mut waited = false;
+        if !writers.is_empty() {
+            let mut reads = Vec::new();
+            for list in runs {
+                fill_copy::collect_steps(
+                    &list.deferred().copies,
+                    |i| own.is_some_and(|o| o.takes(list, i)),
+                    |_, src, len| fill_is_titles(src, len),
+                    &mut reads,
+                );
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(s) = &mut split {
+                s.reads = reads.len();
+                s.part(1);
+            }
+            let reads = writers.matching_reads(reads);
+            #[cfg(feature = "diagnostics")]
+            if let Some(s) = &mut split {
+                s.matched = reads.len();
+                s.part(2);
+            }
+            if !reads.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                hazard::fill_copy_wait(reads.len());
+                self.wait_for_other_writers(submitted, &reads);
+                #[cfg(feature = "diagnostics")]
+                if let Some(s) = &mut split {
+                    s.part(3);
+                }
+                waited = true;
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(s) = split {
+            s.record(lean);
+        }
+        waited
+    }
+
     /// With [`refresh_waits_writers`]: `refreshes` (the submission's) wait
     /// until no flight in the air or being landed writes their title bytes
     /// through another host copy ([`refreshes_under_others`], looked at again
@@ -9667,30 +9730,14 @@ impl Host {
         // expressible for them (their destination is CPU upload memory), the
         // wait for exactly those writers (VICTORY_CARD_FILL_COPY).
         if behind && refresh_from_writers() && crate::perf::card_fill_copy() {
-            let by = line().by_copy.clone();
-            if !by.is_empty() {
-                let mut reads: Vec<(usize, usize)> = Vec::new();
-                for list in runs {
-                    for (i, step) in list.deferred().copies.iter().enumerate() {
-                        match *step {
-                            Step::Copy(_, src, len) | Step::Fill(_, src, len, _) if !own.as_ref().is_some_and(|o| o.takes(list, i)) => {
-                                if !(matches!(step, Step::Fill(..)) && fill_is_titles(src, len)) {
-                                    reads.push((src, len));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                let reads = fill_copy_reads(&by, reads);
-                if !reads.is_empty() {
-                    #[cfg(feature = "diagnostics")]
-                    hazard::fill_copy_wait(reads.len());
-                    self.wait_for_other_writers(&mut submitted, &reads);
-                    // The landings wrote title memory: the asking is made again.
-                    redo = true;
-                }
-            }
+            let (lean, split) = crate::perf::FILL_COPY_LEAN.fill_copy_options();
+            let waited = if split {
+                self.fill_copy_wait::<true>(&mut submitted, runs, own.as_ref(), lean)
+            } else {
+                self.fill_copy_wait::<false>(&mut submitted, runs, own.as_ref(), lean)
+            };
+            // The landings wrote title memory: the asking is made again.
+            redo |= waited;
         }
         if behind && looks_under_others(refresh_waits_writers() || refresh_from_writers(), under_others_counted()) {
             let refreshes = refreshes_for_submit(runs, &parts);

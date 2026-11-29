@@ -27,28 +27,58 @@ pub(crate) struct Live {
     pub choices: &'static [&'static str],
     /// What it does, for the menu.
     pub what: &'static str,
-    /// 0: not read yet; else one more than the choice.
+    /// 0: not read yet; else one more than the choice, with the optional split bit.
     state: AtomicU8,
+    #[cfg(feature = "diagnostics")]
+    split_var: Option<&'static str>,
 }
+
+// Keep a launch-only profiling gate in the same load as the live choice.
+const SPLIT_BIT: u8 = 1 << 7;
 
 impl Live {
     const fn new(name: &'static str, var: &'static str, choices: &'static [&'static str], what: &'static str) -> Self {
-        Self { name, var, choices, what, state: AtomicU8::new(0) }
+        Self {
+            name, var, choices, what, state: AtomicU8::new(0),
+            #[cfg(feature = "diagnostics")]
+            split_var: None,
+        }
+    }
+
+    fn raw_state(&self) -> u8 {
+        match self.state.load(Relaxed) {
+            0 => {
+                let at = parse(self.choices, std::env::var(self.var).ok().as_deref()).unwrap_or(0);
+                let state = at as u8 + 1;
+                #[cfg(feature = "diagnostics")]
+                let state = state | if self.split_var.is_some_and(|var| std::env::var_os(var).is_some_and(|v| v == "1")) { SPLIT_BIT } else { 0 };
+                // A value set meanwhile (the menu, the port) is kept.
+                if self.state.compare_exchange(0, state, Relaxed, Relaxed).is_ok() && self.is_alt(at) {
+                    alt_begin();
+                }
+                self.state.load(Relaxed)
+            }
+            s => s,
+        }
     }
 
     /// The choice made (`alt` itself, if that is it).
     pub(crate) fn chosen(&self) -> usize {
-        match self.state.load(Relaxed) {
-            0 => {
-                let at = parse(self.choices, std::env::var(self.var).ok().as_deref()).unwrap_or(0);
-                // A value set meanwhile (the menu, the port) is kept.
-                if self.state.compare_exchange(0, at as u8 + 1, Relaxed, Relaxed).is_ok() && self.is_alt(at) {
-                    alt_begin();
-                }
-                usize::from(self.state.load(Relaxed)).saturating_sub(1)
-            }
-            s => usize::from(s) - 1,
-        }
+        let state = self.raw_state();
+        #[cfg(feature = "diagnostics")]
+        let state = state & !SPLIT_BIT;
+        usize::from(state) - 1
+    }
+
+    /// `FILL_COPY_LEAN`'s algorithm and the launch-only diagnostics gate.
+    pub(crate) fn fill_copy_options(&self) -> (bool, bool) {
+        let state = self.raw_state();
+        (state & !SPLIT_BIT == 2, cfg!(feature = "diagnostics") && state & SPLIT_BIT != 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fresh_for_test(&self) -> Self {
+        Self { state: AtomicU8::new(0), ..*self }
     }
 
     fn is_alt(&self, at: usize) -> bool {
@@ -80,7 +110,10 @@ impl Live {
         if self.is_alt(at) {
             alt_begin();
         }
-        self.state.store(at as u8 + 1, Relaxed);
+        let state = at as u8 + 1;
+        #[cfg(feature = "diagnostics")]
+        let state = state | if self.split_var.is_some() { self.raw_state() & SPLIT_BIT } else { 0 };
+        self.state.store(state, Relaxed);
         Ok(())
     }
 
@@ -828,8 +861,15 @@ pub(crate) fn texback_same() -> bool {
     TEXBACK_SAME.now_text() == "1"
 }
 
+/// Select the joined writer-range lookup for the fill/copy wait check.
+pub(crate) static FILL_COPY_LEAN: Live = Live {
+    #[cfg(feature = "diagnostics")]
+    split_var: Some("VICTORY_FILL_COPY_SPLIT"),
+    ..Live::new("fill_copy_lean", "VICTORY_FILL_COPY_LEAN", &["0", "1"], "Look up fill/copy hazards in the joined writer ranges (VICTORY_FILL_COPY_LEAN)")
+};
+
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 37] = [
+pub(crate) static ALL: [&Live; 38] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -867,6 +907,7 @@ pub(crate) static ALL: [&Live; 37] = [
     &PSO_DEDUPE,
     &CARD_FILL_COPY,
     &RESEND_SPLIT,
+    &FILL_COPY_LEAN,
 ];
 
 /// The switch named `name`.
@@ -996,6 +1037,20 @@ mod tests {
         assert_eq!(S.now_text(), "8");
         S.set("8").unwrap();
         assert_eq!(S.now_text(), "8");
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn fill_copy_split_gate_survives_live_changes() {
+        let live = FILL_COPY_LEAN.fresh_for_test();
+        // Simulate a launch with the split gate on, without mutating the process env.
+        live.state.store(1 | SPLIT_BIT, Relaxed);
+        for (value, lean) in [("0", false), ("1", true), ("0", false)] {
+            live.set(value).unwrap();
+            assert_eq!(live.now_text(), value);
+            assert_eq!(live.fill_copy_options(), (lean, true));
+        }
+        assert_eq!(FILL_COPY_LEAN.choices, &["0", "1"]);
     }
 
     #[test]
