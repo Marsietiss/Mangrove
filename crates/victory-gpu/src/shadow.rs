@@ -1158,6 +1158,11 @@ pub(crate) fn preparing(number: u64) {
     PREPARED.store(number, Ordering::Relaxed);
 }
 
+/// The number [`preparing`] set last (STRETCH-CAP.md counters).
+pub(crate) fn prepared() -> u64 {
+    PREPARED.load(Ordering::Relaxed)
+}
+
 /// With [`relay`]: the number of the last send of changed ranges to the
 /// card (`crate::host`'s order of the queue) that every fetch still to be
 /// merged came after. Notes of sends up to it are of no use any more.
@@ -4942,6 +4947,13 @@ impl Shadow {
         // Bytes another copy's flights still write that the card copied in
         // ([`Shadow::card_ahead`]): left alone as these are.
         busy.extend(self.held_in(from, to));
+        // STRETCH-CAP.md: what this update leaves in the copy under other
+        // copies' writes in the air, noted after the sends.
+        let check = crate::host::stretch::on() && crate::host::refresh_from_writers();
+        let had_marks = check && self.ahead_in(from, to);
+        if check {
+            crate::host::stretch::update_begins();
+        }
         // Bytes other copies' flights in the air write (title memory holds the older ones
         // until they land): left to the card plan / the landing, marked to be sent whole
         // after it (`VICTORY_RESEND_SPLIT`).
@@ -4970,9 +4982,17 @@ impl Shadow {
             if at < to {
                 bytes += self.update_free(at, to);
             }
-            return bytes + self.resend_ahead(from, to, &busy);
+            let bytes = bytes + self.resend_ahead(from, to, &busy);
+            if check {
+                crate::host::stretch::note(self.id, from, to, &busy, had_marks);
+            }
+            return bytes;
         }
-        self.update_free(from, to) + self.resend_ahead(from, to, &[])
+        let bytes = self.update_free(from, to) + self.resend_ahead(from, to, &[]);
+        if check {
+            crate::host::stretch::note(self.id, from, to, &[], had_marks);
+        }
+        bytes
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy

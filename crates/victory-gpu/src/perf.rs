@@ -895,8 +895,29 @@ pub(crate) static FILL_ON_CARD: Live = Live::new(
     "Order title fills and stage-2 copies after the card's writers (VICTORY_FILL_ON_CARD)",
 );
 
+/// STRETCH-CAP.md: per-frame counters of each read class that can give a copy
+/// title bytes from before a flight in the air landed (`VICTORY_STRETCH_CHECK`,
+/// default 0; `crate::host::stretch`).
+pub(crate) static STRETCH_CHECK: Live = Live::new(
+    "stretch_check",
+    "VICTORY_STRETCH_CHECK",
+    &["0", "1"],
+    "Count stretch-class reads above 32 lists in flight (VICTORY_STRETCH_CHECK)",
+);
+
+/// STRETCH-CAP.md fixes (`VICTORY_STRETCH_FIX`, default 0 = as before): `1` card
+/// marks let go only by a submission's first fence look and the resend cut
+/// waits briefly for a busy line; `2` also CPU reads checked against the full
+/// declared writes in the air, not the narrowed set.
+pub(crate) static STRETCH_FIX: Live = Live::new(
+    "stretch_fix",
+    "VICTORY_STRETCH_FIX",
+    &["0", "1", "2"],
+    "Stretch fixes above 32 lists: 1 first fence look + cut wait, 2 + full read set (VICTORY_STRETCH_FIX)",
+);
+
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 40] = [
+pub(crate) static ALL: [&Live; 42] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -937,6 +958,8 @@ pub(crate) static ALL: [&Live; 40] = [
     &FILL_COPY_LEAN,
     &HAZARD_SCAN,
     &FILL_ON_CARD,
+    &STRETCH_CHECK,
+    &STRETCH_FIX,
 ];
 
 /// The switch named `name`.

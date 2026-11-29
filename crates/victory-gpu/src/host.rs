@@ -4079,10 +4079,12 @@ fn flying() -> bool {
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
-        if line.blocking().is_empty() {
+        // (`VICTORY_STRETCH_FIX=2`: the full declared writes in the air.)
+        let set = if stretch::fix() >= 2 { &line.written } else { line.blocking() };
+        if set.is_empty() {
             return None;
         }
-        (line.blocking().clone(), card_steps::copies(&line))
+        (set.clone(), card_steps::copies(&line))
     };
     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }
@@ -4513,7 +4515,8 @@ pub(crate) fn resend_cut(copy: u64, from: usize, to: usize, busy: &[(usize, usiz
     if !split && !count {
         return Vec::new();
     }
-    let Ok(line) = LINE.try_lock() else {
+    // (`VICTORY_STRETCH_FIX` >= 1: a short wait for a busy line, not a skip.)
+    let Some(line) = stretch::cut_line() else {
         return Vec::new();
     };
     if line.by_copy.is_empty() {
@@ -4975,7 +4978,9 @@ impl Drop for PlannedAheadGuard {
 /// submission saw it just before its refreshes ([`FENCE_SEEN`]) and the line
 /// as it first looked ([`HELD_LINE`]).
 pub(crate) fn from_writers_held(done: u64, number: u64, from: usize, to: usize, me: u64, now: u64) -> Option<u8> {
-    let seen = FENCE_SEEN.load(Ordering::Acquire);
+    // (`VICTORY_STRETCH_FIX` >= 1: the submission's first look, before its
+    // own waits, decides; a later look lets no mark go.)
+    let seen = if stretch::fix() >= 1 { FENCE_FIRST.load(Ordering::Acquire) } else { FENCE_SEEN.load(Ordering::Acquire) };
     held_by(done, seen, || {
         let mut cache = HELD_LINE.lock().unwrap_or_else(|e| e.into_inner());
         let floor = line_then_floor(
@@ -5029,9 +5034,19 @@ fn line_then_floor(
 pub(crate) fn fence_let_go(done: u64, bytes: impl FnOnce() -> usize) {
     if refresh_from_writers() && done > FENCE_FIRST.load(Ordering::Acquire) {
         FENCE_LOOKS[2].fetch_add(1, Ordering::Relaxed);
+        let check = stretch::on();
         #[cfg(feature = "diagnostics")]
-        hazard::dropped(bytes);
-        let _ = bytes;
+        let scan = crate::perf::hazard_scan();
+        #[cfg(not(feature = "diagnostics"))]
+        let scan = false;
+        if check || scan {
+            let bytes = bytes();
+            #[cfg(feature = "diagnostics")]
+            hazard::dropped(|| bytes);
+            if check {
+                stretch::dropped(bytes);
+            }
+        }
     }
 }
 
@@ -6426,6 +6441,7 @@ fn late_line(frames: f64) {
     }
     crate::picked::log(frames);
     log_under_others(frames);
+    stretch::log(frames);
     #[cfg(feature = "diagnostics")]
     {
         hazard::log(frames);
@@ -6447,6 +6463,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod hazard;
+pub(crate) mod stretch;
 mod fill_copy;
 pub(crate) mod awake;
 mod title_stock;
@@ -9781,6 +9798,14 @@ impl Host {
             FENCE_FIRST.store(completed, Ordering::Release);
             FENCE_SEEN.store(completed, Ordering::Release);
         }
+        // STRETCH-CAP.md counters: what refreshes left in copies, checked once
+        // the flights ahead of their submission landed.
+        if stretch::on() {
+            stretch::check();
+            if behind {
+                stretch::narrow(runs);
+            }
+        }
         // Fills and copies that read title bytes other copies' flights still
         // write: card_steps has already offered eligible reads against the
         // full declarations when fill_on_card is on. What it did not take
@@ -10015,6 +10040,12 @@ impl Host {
         // Behind the copies in the card's memory brought up to date, ahead
         // of the lists: the writers' bytes over what the refreshes sent.
         _planned_ahead.clear();
+        if stretch::on() {
+            if let Some(plan) = from_writers.as_ref() {
+                stretch::at_send(plan);
+            }
+            stretch::submitted(this_submission, from_writers.as_ref());
+        }
         if let Some(plan) = from_writers.take() {
             #[cfg(feature = "diagnostics")]
             hazard::at_send(&plan);
