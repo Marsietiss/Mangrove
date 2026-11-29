@@ -7668,6 +7668,104 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         crate::residency::note_new_window(map.len() as u64 * WINDOW);
     }
     h.ensure_shared_room(len, Some(&mut || let_go_for_room(Some(&mut *map))));
+    // `entry_burst` 2: the window (and its card side) is made outside the
+    // table's writer, with a ticket for it alone ([`loose_ticketed`]).
+    if crate::host::entry_burst::level() >= 2 {
+        return loose_ticketed(map, (start, len), &note, || new_window(start, len), || loose(address, end, unsized_ask, any));
+    }
+    let shadow = new_window(start, len)?;
+    if shadow.card.is_some() {
+        note_carded(&shadow);
+    }
+    note(&shadow);
+    map.insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+/// Tickets of windows being made outside [`LOOSE`]'s writer
+/// (`entry_burst` 2), by (start, length): one maker per window; the others
+/// wait for its ticket, not for the table.
+static WINDOW_TICKETS: Mutex<BTreeMap<(u64, u64), Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// `entry_burst` 2, for [`loose`]: the window `key` is not in `map` (the
+/// table, write-locked, its room made). A ticket for `key` is taken under
+/// the writer, the writer let go, and with the ticket alone held the window
+/// and its card side are made (`make`: allocation, residency wait, mapping
+/// wait, [`new_window`]); then under the writer again it is published, unless one
+/// was published meanwhile (that one is taken, and ours dropped unseen).
+/// One that waited for the ticket takes what its maker published. If the
+/// maker made none (no memory), the next to hold the ticket makes it, or,
+/// if its ticket is no longer the window's, starts over (`again`).
+fn loose_ticketed(
+    map: std::sync::RwLockWriteGuard<'_, BTreeMap<(u64, u64), Arc<Shadow>>>,
+    key: (u64, u64),
+    note: &dyn Fn(&Shadow),
+    make: impl FnOnce() -> Option<Arc<Shadow>>,
+    again: impl FnOnce() -> Option<Arc<Shadow>>,
+) -> Option<Arc<Shadow>> {
+    #[cfg(test)]
+    TICKETED_HERE.set(TICKETED_HERE.get() + 1);
+    let ticket = WINDOW_TICKETS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone();
+    drop(map);
+    // Never wait for a ticket while holding the table.
+    let waited = std::time::Instant::now();
+    let only = ticket.lock().unwrap_or_else(|e| e.into_inner());
+    let waited_us = waited.elapsed().as_micros() as u64;
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            crate::host::entry_burst::note_window(false, waited_us);
+            return Some(shadow.clone());
+        }
+    }
+    let current = WINDOW_TICKETS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|t| Arc::ptr_eq(t, &ticket));
+    if !current {
+        drop(only);
+        return again();
+    }
+    let made = make();
+    crate::host::entry_burst::note_window(true, waited_us);
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut tickets = WINDOW_TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        if tickets.get(&key).is_some_and(|t| Arc::ptr_eq(t, &ticket)) {
+            tickets.remove(&key);
+        }
+    }
+    drop(only);
+    // One made meanwhile without a ticket (a thread on the old way, the
+    // switch flipped): it is the window, ours goes unseen.
+    if let Some(there) = map.get(&key) {
+        let there = there.clone();
+        note(&there);
+        drop(map);
+        if let Some(ours) = made {
+            crate::shared::freed(1, ours.len);
+            drop(ours);
+        }
+        return Some(there);
+    }
+    let shadow = made?;
+    if shadow.card.is_some() {
+        note_carded(&shadow);
+    }
+    note(&shadow);
+    map.insert(key, shadow.clone());
+    Some(shadow)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the windows this thread went to [`loose_ticketed`] for.
+    static TICKETED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A new window of title memory `[start, start + len)` in the PC's shared
+/// memory, with its card side if it is to have one ([`window_card_for`]);
+/// not yet in the table. `None` (counted as a draw skipped) if no memory.
+fn new_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let h = host()?;
     let Some((buffer, data)) = h.shared_buffer(len) else {
         crate::residency::note_draw_skipped(len);
         return None;
@@ -7703,13 +7801,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        note_carded(&shadow);
-    }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
+    Some(Arc::new(shadow))
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
@@ -8218,5 +8310,135 @@ mod wide_chunk_tests {
         assert_eq!(super::parse_wide_threads(Some("12"), 32), 12);
         assert_eq!(super::parse_wide_threads(Some("32"), 32), 16);
         assert_eq!(super::parse_wide_threads(Some("0"), 32), 8);
+    }
+}
+
+/// `entry_burst` 2: windows made outside the windows' table writer.
+#[cfg(test)]
+mod entry_window_tests {
+    use super::*;
+    use crate::host::entry_burst::set_here;
+    use std::time::{Duration, Instant};
+
+    /// Title addresses no test touches (nothing reads them: a window's
+    /// bytes are taken only when a list is recorded).
+    const BASE: u64 = 0x7e40_0000_0000;
+
+    fn forget(key: (u64, u64)) {
+        LOOSE.write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
+    #[test]
+    fn a_window_is_made_alike_off_and_on_and_only_on_through_a_ticket() {
+        if host().is_none() {
+            return;
+        }
+        for (i, level) in [0u8, 1, 2].into_iter().enumerate() {
+            set_here(Some(level));
+            let address = BASE + i as u64 * (16 << 20) + 0x1230;
+            let before = TICKETED_HERE.get();
+            let Some(w) = loose(address, address + 256, false, false) else {
+                set_here(None);
+                return;
+            };
+            assert!(w.window, "level {level}");
+            assert_eq!((w.start, w.len), window_of(address, address + 256, window()), "level {level}");
+            let again = loose(address + 512, address + 1024, false, false).unwrap();
+            assert!(Arc::ptr_eq(&w, &again), "level {level}: one window for the cell");
+            assert_eq!(TICKETED_HERE.get() - before, u64::from(level >= 2), "level {level}");
+            let key = (w.start, w.len);
+            assert!(!WINDOW_TICKETS.lock().unwrap().contains_key(&key), "level {level}: no ticket left");
+            assert!(LOOSE.read().unwrap().get(&key).is_some_and(|s| Arc::ptr_eq(s, &w)));
+            forget(key);
+        }
+        set_here(None);
+    }
+
+    #[test]
+    fn makers_of_one_window_make_it_once() {
+        if host().is_none() {
+            return;
+        }
+        let key = (BASE + (64 << 20), WINDOW);
+        let made = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let made = made.clone();
+                std::thread::spawn(move || {
+                    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(there) = map.get(&key) {
+                        return there.clone();
+                    }
+                    let make = || {
+                        made.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        new_window(key.0, key.1)
+                    };
+                    loose_ticketed(map, key, &|_| {}, make, || None).expect("a window")
+                })
+            })
+            .collect();
+        let got: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        assert!(got.iter().all(|w| Arc::ptr_eq(w, &got[0])));
+        assert!(!WINDOW_TICKETS.lock().unwrap().contains_key(&key));
+        forget(key);
+    }
+
+    #[test]
+    fn the_table_is_free_while_a_window_is_made() {
+        if host().is_none() {
+            return;
+        }
+        let key = (BASE + (96 << 20), WINDOW);
+        let slept = Arc::new(AtomicBool::new(false));
+        let (started, at_make) = std::sync::mpsc::channel();
+        let maker = {
+            let slept = slept.clone();
+            std::thread::spawn(move || {
+                let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                let make = || {
+                    started.send(()).unwrap();
+                    // As a residency wait under low memory.
+                    std::thread::sleep(Duration::from_millis(600));
+                    slept.store(true, Ordering::SeqCst);
+                    new_window(key.0, key.1)
+                };
+                loose_ticketed(map, key, &|_| {}, make, || None)
+            })
+        };
+        at_make.recv().unwrap();
+        // The table's writer is free while the window is made (other tests
+        // may hold it a moment: tried until the make is over).
+        let t = Instant::now();
+        let mut free = false;
+        while !slept.load(Ordering::SeqCst) {
+            if LOOSE.try_write().is_ok() && !slept.load(Ordering::SeqCst) {
+                free = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let took = t.elapsed();
+        let w = maker.join().unwrap().expect("a window");
+        assert!(free, "the table was held through the make ({took:?})");
+        assert!(LOOSE.read().unwrap().get(&key).is_some_and(|s| Arc::ptr_eq(s, &w)));
+        forget(key);
+    }
+
+    #[test]
+    fn a_maker_that_made_none_leaves_the_window_to_the_next() {
+        if host().is_none() {
+            return;
+        }
+        let key = (BASE + (128 << 20), WINDOW);
+        let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        assert!(loose_ticketed(map, key, &|_| {}, || None, || None).is_none());
+        assert!(!WINDOW_TICKETS.lock().unwrap().contains_key(&key));
+        assert!(LOOSE.read().unwrap().get(&key).is_none());
+        let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let w = loose_ticketed(map, key, &|_| {}, || new_window(key.0, key.1), || None).expect("a window");
+        assert!(LOOSE.read().unwrap().get(&key).is_some_and(|s| Arc::ptr_eq(s, &w)));
+        forget(key);
     }
 }
