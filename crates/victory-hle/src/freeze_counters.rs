@@ -22,6 +22,10 @@ pub(crate) struct Sample {
     pub(crate) faults: u32,
     /// By thread id: state, wait reason, context switches.
     pub(crate) threads: HashMap<usize, (u32, u32, u32)>,
+    /// By thread id: its scheduling priority now and its base priority
+    /// (both 0-31; in an above-normal process a title thread at idle is 1
+    /// and one at lowest 8, MAX-GDKX-THREADS-1 2.2).
+    pub(crate) priorities: HashMap<usize, (i32, i32)>,
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
@@ -42,6 +46,7 @@ fn parse(b: &[u8], pid: usize) -> Option<Sample> {
             for i in 0..u32_at(b, at + 4)? as usize {
                 let t = at + 0x100 + i * 0x50;
                 s.threads.insert(usize_at(b, t + 0x30)?, (u32_at(b, t + 0x44)?, u32_at(b, t + 0x48)?, u32_at(b, t + 0x40)?));
+                s.priorities.insert(usize_at(b, t + 0x30)?, (u32_at(b, t + 0x38)? as i32, u32_at(b, t + 0x3c)? as i32));
             }
             return Some(s);
         }

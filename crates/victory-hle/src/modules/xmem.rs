@@ -901,19 +901,25 @@ static PHYSICAL_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 fn physical() -> Noted<MutexGuard<'static, Physical>> {
     use victory_gpu::holders::{Lock, holding, waiting};
     let site = std::panic::Location::caller();
+    // `title_raise`: a title thread below normal waits for and holds the
+    // views' lock at above normal.
+    let raised = victory_gpu::title_raise();
     let waiter = waiting(Lock::Views, true, site);
     PHYSICAL_WAITERS.fetch_add(1, Ordering::SeqCst);
     let g = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
     PHYSICAL_WAITERS.fetch_sub(1, Ordering::SeqCst);
     drop(waiter);
-    Noted { g, _holder: holding(Lock::Views, true, site) }
+    Noted { g, _holder: holding(Lock::Views, true, site), _raised: raised }
 }
 
 /// A lock guard and, with `VICTORY_FREEZE_HOLDER=1`, this thread noted as
-/// its holder (`victory_gpu::holders`); the guard is let go first.
+/// its holder (`victory_gpu::holders`); the guard is let go first. With
+/// `title_raise` on, a title thread below normal runs at above normal while
+/// it holds it (put back last, after the lock is let go).
 struct Noted<G> {
     g: G,
     _holder: victory_gpu::holders::Token,
+    _raised: victory_gpu::TitleRaise,
 }
 
 impl<G: std::ops::Deref> std::ops::Deref for Noted<G> {
@@ -946,20 +952,22 @@ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
 fn page_table() -> Noted<RwLockReadGuard<'static, Pages>> {
     use victory_gpu::holders::{Lock, holding, waiting};
     let site = std::panic::Location::caller();
+    let raised = victory_gpu::title_raise();
     let waiter = waiting(Lock::Pages, false, site);
     let g = PAGES.read().unwrap_or_else(|e| e.into_inner());
     drop(waiter);
-    Noted { g, _holder: holding(Lock::Pages, false, site) }
+    Noted { g, _holder: holding(Lock::Pages, false, site), _raised: raised }
 }
 
 #[track_caller]
 fn page_table_mut() -> Noted<RwLockWriteGuard<'static, Pages>> {
     use victory_gpu::holders::{Lock, holding, waiting};
     let site = std::panic::Location::caller();
+    let raised = victory_gpu::title_raise();
     let waiter = waiting(Lock::Pages, true, site);
     let g = PAGES.write().unwrap_or_else(|e| e.into_inner());
     drop(waiter);
-    Noted { g, _holder: holding(Lock::Pages, true, site) }
+    Noted { g, _holder: holding(Lock::Pages, true, site), _raised: raised }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.

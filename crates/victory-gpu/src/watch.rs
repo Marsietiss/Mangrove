@@ -2570,6 +2570,10 @@ struct Held {
     /// With `VICTORY_FREEZE_HOLDER=1`: this thread as the holder, and where
     /// it took the lock ([`crate::holders`]).
     holder: (crate::holders::Token, Option<&'static std::panic::Location<'static>>),
+    /// With `title_raise` on: a title thread below normal runs at above
+    /// normal while it holds the lock (put back after it is let go: the
+    /// field is dropped after [`Held`]'s own drop lets go of the lock).
+    raised: Option<crate::title_raise::TitleRaise>,
 }
 
 /// With [`lock_profile`], of a take of the guards' lock: where it was taken,
@@ -2580,7 +2584,7 @@ impl Held {
     fn new(g: std::sync::MutexGuard<'static, Guards>, since: Option<Since>) -> Self {
         #[cfg(test)]
         IN_GUARDS.set(IN_GUARDS.get() + 1);
-        Self { g: std::mem::ManuallyDrop::new(g), since, holder: (crate::holders::Token::none(), None) }
+        Self { g: std::mem::ManuallyDrop::new(g), since, holder: (crate::holders::Token::none(), None), raised: Some(crate::title_raise::title_raise()) }
     }
 
     /// Noted as this thread's, taken at `site` (`VICTORY_FREEZE_HOLDER=1`; off: nothing).
@@ -2605,11 +2609,15 @@ impl Held {
         // with the lock (forgetting `self` would keep its slot).
         let (holder, noted_at) = std::mem::replace(&mut self.holder, (crate::holders::Token::none(), None));
         drop(holder);
+        // (Not forgotten with `self`: its count of raises would stay.)
+        let raised = self.raised.take();
         std::mem::forget(self);
         #[cfg(test)]
         IN_GUARDS.set(IN_GUARDS.get() - 1);
         let g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
         let again = Held::new(g, since.map(|(site, ..)| (site, std::time::Instant::now(), 0, false)));
+        // (The raise taken again with it: this one ends without a change.)
+        drop(raised);
         match noted_at {
             Some(site) => again.noted(site),
             None => again,
@@ -4948,6 +4956,12 @@ pub(crate) fn install() {
             if wait_opening(block, block + 1) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
+            // `title_raise`: a title thread below normal runs this at above
+            // normal from its take of the guards' lock until the block is
+            // writable, the opening outside the lock (level 3) included.
+            // (Not while it waits for another's opening above: a raised
+            // waiter there would only spin.)
+            let _raised = crate::title_raise::title_raise();
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
             // (Let go again before the next look: the runtime wants the
@@ -6723,6 +6737,170 @@ mod tests {
             unsafe {
                 assert_eq!(((view + BLOCK + 8) as *const u64).read_volatile(), 0x1111, "the first write");
                 assert_eq!(((view + BLOCK + 16) as *const u64).read_volatile(), 0x2222, "the second write");
+            }
+            drop_views(section, &[view], SIZE);
+        }
+    }
+
+    /// This thread's priority now.
+    fn priority_here() -> i32 {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        // SAFETY: a plain query of this thread.
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+
+    /// This thread as a title thread the shim gave `p`, and `title_raise`
+    /// on for it.
+    fn title_thread_at(p: i32) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority};
+        // SAFETY: plain calls on this thread.
+        let tid = unsafe { GetCurrentThreadId() };
+        crate::title_raise::title_priority_forget(tid);
+        crate::title_raise::title_raise_here(Some(true));
+        // SAFETY: as above.
+        assert_eq!(crate::title_raise::title_priority_set(tid, p, |p| unsafe { SetThreadPriority(GetCurrentThread(), p) }), 1);
+        assert_eq!(priority_here(), p);
+    }
+
+    /// `title_raise`: a title thread below normal holds the guards' lock at
+    /// above normal, and is back where the shim left it once it lets go
+    /// (an outer raise kept: back only at the outermost end).
+    #[test]
+    fn a_title_thread_below_normal_holds_the_guards_raised() {
+        std::thread::spawn(|| {
+            title_thread_at(-15);
+            {
+                let g = guards();
+                assert_eq!(priority_here(), crate::title_raise::RAISED_TO);
+                drop(g);
+            }
+            assert_eq!(priority_here(), -15);
+            {
+                let _outer = crate::title_raise::title_raise();
+                drop(guards());
+                assert_eq!(priority_here(), crate::title_raise::RAISED_TO, "the outer raise stands");
+                drop(guards_timed());
+            }
+            assert_eq!(priority_here(), -15);
+            // Off: as before.
+            crate::title_raise::title_raise_here(Some(false));
+            drop(guards());
+            let g = guards();
+            assert_eq!(priority_here(), -15);
+            drop(g);
+            crate::title_raise::title_raise_here(None);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// `title_raise` with `map_decouple=3`: a title thread at idle that
+    /// faults on a guarded block runs at above normal while it opens the
+    /// block outside the guards' lock, and is at idle again after.
+    #[test]
+    fn a_title_thread_at_idle_opens_its_block_raised_and_comes_back() {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        use windows_sys::Win32::System::Threading::GetThreadPriority;
+        const SIZE: usize = 2 * BLOCK;
+        // SAFETY: a fresh pagefile section mapped once; closed by `drop_views`.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            assert_ne!(view, 0);
+            crate::inplace::title_memory_view(view, SIZE, section as usize, 0);
+            (section as usize, view)
+        };
+        let b = view / BLOCK + 1;
+        assert!(guard(view, view + SIZE).is_some());
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        assert!(!writable(view + BLOCK));
+        SLOW_OPEN_TEST[1].store(300, SeqCst);
+        SLOW_OPEN_TEST[0].store(b, SeqCst);
+        let began = Instant::now();
+        let writer = std::thread::spawn(move || {
+            title_thread_at(-15);
+            map_decouple_here(Some(3));
+            // SAFETY: our view; the handler opens the block.
+            unsafe { ((view + BLOCK + 8) as *mut u64).write_volatile(0x3333) };
+            let after = priority_here();
+            crate::title_raise::title_raise_here(None);
+            after
+        });
+        while !opening(b) && !writer.is_finished() {
+            assert!(began.elapsed() < Duration::from_secs(5), "the fault never began its opening");
+            std::thread::yield_now();
+        }
+        // SAFETY: the writer's handle, alive until joined.
+        let during = unsafe { GetThreadPriority(writer.as_raw_handle() as _) };
+        let was_opening = opening(b);
+        let after = writer.join().unwrap();
+        SLOW_OPEN_TEST[0].store(0, SeqCst);
+        assert!(was_opening, "read while the block was being opened");
+        assert_eq!(during, crate::title_raise::RAISED_TO, "raised while it opened the block");
+        assert_eq!(after, -15, "back at idle after the fault");
+        // SAFETY: our view, writable now.
+        assert_eq!(unsafe { ((view + BLOCK + 8) as *const u64).read_volatile() }, 0x3333);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// `title_raise`: title threads at idle that fault again and again on
+    /// blocks guarded again and again (level 3 and level 0) each end at
+    /// idle, none still counted as raised, and every write is there.
+    #[test]
+    fn raised_faulting_threads_all_come_back_to_idle() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Arc;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        const BLOCKS: usize = 4;
+        const SIZE: usize = BLOCKS * BLOCK;
+        for level in [3u8, 0] {
+            // SAFETY: a fresh pagefile section mapped once; closed by `drop_views`.
+            let (section, view) = unsafe {
+                let section =
+                    CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+                assert!(!section.is_null());
+                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+                assert_ne!(view, 0);
+                crate::inplace::title_memory_view(view, SIZE, section as usize, 0);
+                (section as usize, view)
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let writers: Vec<_> = (0..6usize)
+                .map(|w| {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        title_thread_at(-15);
+                        map_decouple_here(Some(level));
+                        let mut n = 0u64;
+                        while !stop.load(SeqCst) || n < 64 {
+                            n += 1;
+                            let at = view + (n as usize % BLOCKS) * BLOCK + w * 8;
+                            // SAFETY: our view; the handler opens a guarded block.
+                            unsafe { (at as *mut u64).write_volatile(n) };
+                        }
+                        let after = (priority_here(), crate::title_raise::depth_here());
+                        crate::title_raise::title_raise_here(None);
+                        (n, after)
+                    })
+                })
+                .collect();
+            for _ in 0..200 {
+                let _ = guard(view, view + SIZE);
+                std::thread::yield_now();
+            }
+            stop.store(true, SeqCst);
+            for (w, writer) in writers.into_iter().enumerate() {
+                let (n, after) = writer.join().unwrap();
+                assert_eq!(after, (-15, 0), "writer {w} at level {level}: back at idle, no raise left");
+                let last = view + (n as usize % BLOCKS) * BLOCK + w * 8;
+                // SAFETY: our view.
+                assert_eq!(unsafe { (last as *const u64).read_volatile() }, n, "writer {w}'s last write at level {level}");
             }
             drop_views(section, &[view], SIZE);
         }
