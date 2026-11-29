@@ -4599,6 +4599,7 @@ impl Shadow {
             .filter(|&&(a, e)| a < to && e > from)
             .map(|&(a, e)| (a.max(from), e.min(to)))
             .collect();
+        let busy = tile_lists_kept(busy, false);
         if busy.is_empty() {
             return false;
         }
@@ -4643,6 +4644,7 @@ impl Shadow {
             .filter(|&&(a, e)| a < to && e > from)
             .map(|&(a, e)| (a.max(from), e.min(to)))
             .collect();
+        let busy = tile_lists_kept(busy, true);
         if busy.is_empty() {
             return false;
         }
@@ -4673,6 +4675,14 @@ impl Shadow {
             };
             if stale.is_empty() {
                 continue;
+            }
+            // Title bytes about to go in under the card's over the title's
+            // GPU-made tile lists (`crate::tile_lists`; with `keep` they
+            // were taken out of `busy` above).
+            if stale.iter().any(|&page| {
+                !crate::tile_lists::owned_in((page * PAGE).max(a), ((page + 1) * PAGE).min(e)).is_empty()
+            }) {
+                crate::tile_lists::add(crate::tile_lists::C::Under, 1);
             }
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
@@ -4910,6 +4920,34 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        // The title's GPU-made tile lists in a copy shaders wrote
+        // (`crate::tile_lists`): counted, and with `keep` left out as the
+        // ranges shaders are writing are.
+        let owned = if self.written.load(Ordering::Relaxed) {
+            crate::tile_lists::owned_in(from, to)
+        } else {
+            Vec::new()
+        };
+        if owned.is_empty() {
+            return self.update_around(from, to, &[]);
+        }
+        let keep = crate::tile_lists::keeps();
+        let bytes = self.update_around(from, to, if keep { &owned } else { &[] });
+        use crate::tile_lists::{C, add};
+        add(C::Asks, 1);
+        if keep {
+            add(C::Kept, 1);
+        }
+        if bytes > 0 {
+            add(C::Copied, 1);
+            add(C::Bytes, bytes as u64);
+        }
+        bytes
+    }
+
+    /// [`Shadow::update`] of `[from, to)` (inside the copy), leaving out
+    /// `kept` as well as the ranges shaders are writing.
+    fn update_around(&self, from: usize, to: usize, kept: &[(usize, usize)]) -> usize {
         let mut busy: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
             self.pending
                 .lock()
@@ -4924,6 +4962,7 @@ impl Shadow {
         // Bytes another copy's flights still write that the card copied in
         // ([`Shadow::card_ahead`]): left alone as these are.
         busy.extend(self.held_in(from, to));
+        busy.extend_from_slice(kept);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -6101,6 +6140,37 @@ mod land_tests {
         Some(shadow)
     }
 
+    /// SHADOW-TILES-1: with `tile_lists` keeping, a refresh of a copy
+    /// shaders wrote leaves the title's GPU-made tile lists as the card
+    /// made them (title bytes go everywhere else, and everywhere in a copy
+    /// no shader wrote); not keeping, the refresh is as before.
+    #[test]
+    fn kept_tile_lists_take_no_title_bytes() {
+        let len = 2 * PAGE;
+        let title = memory(len, false);
+        let copy = copy_of(title, len).expect("a D3D12 device: this test runs on the adapter");
+        let (at, n) = (title + 256, 512);
+        assert!(crate::tile_lists::note_range(at as u64, n as u64));
+        // SAFETY: the test's own memory; the title (or a late landing) over all of it.
+        unsafe { std::ptr::write_bytes(title as *mut u8, 0x77, len) };
+        let cpu = |copy: &Shadow, i: usize| -> u8 {
+            // SAFETY: inside the copy's mapping.
+            unsafe { *copy.data.add(i) }
+        };
+        crate::tile_lists::KEEP_HERE.with(|k| k.set(Some(true)));
+        assert_eq!(copy.update(title, len), len, "never written by shaders: all of it");
+        // SAFETY: the copy's CPU side, `len` bytes: the card's lists, as zeros.
+        unsafe { std::ptr::write_bytes(copy.data, 0, len) };
+        copy.written.store(true, Ordering::Relaxed);
+        assert_eq!(copy.update(title, len), len - n);
+        assert_eq!((cpu(&copy, 255), cpu(&copy, 256), cpu(&copy, 767), cpu(&copy, 768)), (0x77, 0, 0, 0x77));
+        crate::tile_lists::KEEP_HERE.with(|k| k.set(Some(false)));
+        assert_eq!(copy.update(title, len), len, "not keeping: as before");
+        assert_eq!(cpu(&copy, 300), 0x77);
+        crate::tile_lists::KEEP_HERE.with(|k| k.set(None));
+        crate::tile_lists::forget(at as u64, n as u64);
+    }
+
     /// Bytes put into a copy's card side from another copy's buffer
     /// (`Shadow::card_ahead`, `VICTORY_REFRESH_FROM_WRITERS`) go up whole from
     /// title memory at the next refresh of them, whatever the CPU side held;
@@ -6995,6 +7065,20 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
+}
+
+/// `busy` (ranges shaders are writing) without the title's GPU-made tile
+/// lists while `tile_lists` keeps them (`crate::tile_lists`): no title
+/// bytes go in under the card's there. `count`: the leaving out is counted.
+fn tile_lists_kept(busy: Vec<(usize, usize)>, count: bool) -> Vec<(usize, usize)> {
+    let owned: Vec<(usize, usize)> = busy.iter().flat_map(|&(a, e)| crate::tile_lists::owned_in(a, e)).collect();
+    if owned.is_empty() || !crate::tile_lists::keeps() {
+        return busy;
+    }
+    if count {
+        crate::tile_lists::add(crate::tile_lists::C::UnderKept, 1);
+    }
+    crate::tile_lists::without(busy, &owned)
 }
 
 /// The copy of the innermost title buffer holding `[address, address +

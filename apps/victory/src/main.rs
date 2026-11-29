@@ -133,6 +133,17 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Write the cache's early list as a seed for `VICTORY_EARLY_SEED`: each
+    /// pipeline's key, slow time and shaders' hashes, no shader code and no
+    /// graphics state (PIPE-SPEED-1).
+    #[cfg(windows)]
+    EarlySeed {
+        /// The seed file to write.
+        out: PathBuf,
+        /// The cache's `pipelines` folder (default: the configured cache's).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -240,6 +251,8 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        #[cfg(windows)]
+        Command::EarlySeed { out, dir } => warm::seed(&out, dir),
         Command::Run {
             exe,
             unimplemented,

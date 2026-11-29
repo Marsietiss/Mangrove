@@ -1092,8 +1092,8 @@ static COPY_FLAGS_SEEN: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::
 /// plain copy. We copy plainly whatever the flags say; most only steer the
 /// console's compression metadata (nothing to do here), but some change the
 /// result: depth or stencil samples copied into the red (and green) channel
-/// of a colour texture, flags 0x80, 0x100, 0x180 and 0x200 (kit
-/// 10.0.26100.9661 headers), would need a conversion we do not do. The line
+/// of a colour texture, flags 0x80, 0x100, 0x180 and 0x200,
+/// would need a conversion we do not do. The line
 /// tells a run whether the title uses them. Changes nothing else.
 fn note_copy_flags(kind: CopyKind, flags: u32) {
     if flags == 0 {

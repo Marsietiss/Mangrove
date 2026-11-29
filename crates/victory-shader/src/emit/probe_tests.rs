@@ -101,3 +101,61 @@ fn disasm() {
         std::fs::write(out, &shader.dxil).expect("written");
     }
 }
+
+/// A tool: `VICTORY_REFUSED=<folder>` translates each `.cdxil` there as the
+/// game does (host waves of 32), writes the `.dxil` beside it, runs the
+/// DXIL validator and makes the compute pipeline (with `VICTORY_D3D12_DEBUG`
+/// the debug layer's reason comes with a refusal).
+#[test]
+#[ignore = "a tool: VICTORY_REFUSED=<folder>"]
+fn refused() {
+    let Some(folder) = std::env::var_os("VICTORY_REFUSED") else { return };
+    super::set_host_max_wave(32);
+    let host = Host::new(false).expect("a card");
+    let mut files: Vec<_> = std::fs::read_dir(folder)
+        .expect("the folder")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "cdxil"))
+        .collect();
+    files.sort();
+    // `*.hlsl.dxil` (compiled with an embedded root signature): made as they are
+    let folder = files.first().and_then(|f| f.parent()).map(std::path::Path::to_path_buf);
+    let mut compiled: Vec<_> = folder
+        .and_then(|f| std::fs::read_dir(f).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".hlsl.dxil"))
+        .collect();
+    compiled.sort();
+    for file in compiled {
+        let bytes = std::fs::read(&file).expect("the file");
+        // SAFETY: the blob is a DXIL container with a root signature part.
+        let root: Result<windows::Win32::Graphics::Direct3D12::ID3D12RootSignature, _> =
+            unsafe { host.device.CreateRootSignature(0, &bytes) };
+        let made = root
+            .map_err(|e| e.to_string())
+            .and_then(|root| host.compute_pipeline_with(&root, &bytes).map(|_| ()));
+        println!("{}: {made:?}", file.file_name().unwrap_or_default().to_string_lossy());
+    }
+    for file in files {
+        let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let bytes = std::fs::read(&file).expect("the file");
+        let pairs = super::wave_pairs_only(&name);
+        let shader = match super::with_wave_pairs_of(pairs, || super::with_wave_wide(super::wave_wide_only(&name), || super::translate(&bytes))) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("{name}: no translation: {e}");
+                continue;
+            }
+        };
+        std::fs::write(file.with_extension("dxil"), &shader.dxil).expect("written");
+        let valid = super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+            .and_then(|mut v| v.validate(&mut shader.dxil.clone()));
+        println!("{name}: {} bytes, validator: {valid:?}", shader.dxil.len());
+        match host.compute_pipeline(&shader) {
+            Ok(_) => println!("{name}: pipeline made"),
+            Err(e) => println!("{name}: pipeline refused: {e}"),
+        }
+    }
+}

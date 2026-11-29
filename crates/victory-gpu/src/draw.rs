@@ -184,6 +184,30 @@ pub(crate) struct VertexView {
     stride: u32,
 }
 
+/// VICTORY_BOUND_KEEP=1: [`State::set_targets`] keeps the bound render and
+/// depth targets on the host list. Default off.
+fn bound_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BOUND_KEEP").is_ok_and(|v| v == "1"))
+}
+
+/// The source address, source bytes and expanded bytes of `count` vertices
+/// from `first` as rectangles, or `None` when the range leaves the view or
+/// any sum overflows (`first + count` wrapped in `u32` before). From
+/// trustno1-coder/VIctory-NVIDIA #2547 (fuzeofficlal).
+fn rectangle_vertex_bounds(v: VertexView, count: u32, first: u32) -> Option<(u64, u64, u32)> {
+    let stride = u64::from(v.stride);
+    let from = v.address.checked_add(u64::from(first).checked_mul(stride)?)?;
+    let end = (u64::from(first) + u64::from(count)).checked_mul(stride)?;
+    let src_bytes = u64::from(count / 3).checked_mul(3)?.checked_mul(stride)?;
+    from.checked_add(src_bytes)?;
+    if v.address == 0 || stride == 0 || end > u64::from(v.size) {
+        return None;
+    }
+    let dst_bytes = u32::try_from(u64::from(count / 3).checked_mul(6)?.checked_mul(stride)?).ok()?;
+    Some((from, src_bytes, dst_bytes))
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct IndexView {
@@ -571,6 +595,13 @@ static INDIRECT_GENERATION: AtomicU32 = AtomicU32::new(0);
 
 fn indirect_generation() -> u32 {
     INDIRECT_GENERATION.load(Ordering::Relaxed)
+}
+
+/// The clamps' rules changed live (A0-RIGHT's `a0_count`,
+/// `mesh_yz_old_only`, and `mesh_yz_old`): what open windows and batches
+/// clamped is not read from after it.
+pub(crate) fn indirect_rules_changed() {
+    INDIRECT_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Sets `indirect_window` (`None`: as launched; else 0 or 1).
@@ -1523,7 +1554,14 @@ impl State {
                 once!(topology, "console topology drawn as a triangle list");
                 4
             }
-            t => t,
+            // The host defines these; anything else is console-only or
+            // undefined and must never reach a host list (it removes the
+            // device with no draw, per Project-VI 70473b0e).
+            t if matches!(t, 0..=5 | 10..=13 | 33..=64) => t,
+            _ => {
+                once!(topology, "unknown topology drawn as a triangle list");
+                4
+            }
         };
         // SAFETY: an open list.
         unsafe {
@@ -1686,6 +1724,20 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
+        // From trustno1-coder/VIctory-NVIDIA #2542 (fuzeofficlal), behind
+        // VICTORY_BOUND_KEEP=1 (default off): the list keeps the bound
+        // targets alive until it is reset, as the recorded
+        // OMSetRenderTargets names them.
+        if bound_keep() {
+            for (texture, _) in &views {
+                if let Some(texture) = texture {
+                    list.keep(*texture);
+                }
+            }
+            if let Some((texture, _)) = &dsv {
+                list.keep(*texture);
+            }
+        }
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
@@ -3373,8 +3425,25 @@ impl State {
         // 400 MB past its line while the world loaded: run 193).
         let mut since_asked = 0u64;
         if !room && !only {
-            HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
+            let n = HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed) + 1;
             once!("textures picked by index: the card has no room for more; they wait");
+            // Why: the card's memory in use and the two reserves against the
+            // limit (flamingo a2e0de8f2), at the first refused pass, each
+            // power of two and every 1,024th after. At warn: the launchers'
+            // filter is warn and this module is not raised.
+            if (n.is_power_of_two() || n.is_multiple_of(1024))
+                && let Some([used, buffers, targets, limit, filled]) = crate::resource::room_terms(memory)
+            {
+                tracing::warn!(
+                    passes = n,
+                    used_mb = used >> 20,
+                    kept_for_buffers_mb = buffers >> 20,
+                    kept_for_targets_mb = targets >> 20,
+                    limit_mb = limit >> 20,
+                    filled_mb = filled >> 20,
+                    "no room for textures picked by index"
+                );
+            }
         }
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due
@@ -4018,6 +4087,7 @@ impl State {
             }
             return;
         }
+        self.tile_lists(list, p, None);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(feature = "diagnostics")]
@@ -4076,6 +4146,52 @@ impl State {
     /// such dispatch: the clamp changes nothing the second time. The list
     /// then has our heap, root signature and pipeline, so `bind` sets the
     /// title's again. Off (unset): returns at the first test.
+    /// The title's GPU-made tile lists (`crate::tile_lists`, SHADOW-TILES-1):
+    /// a maker's buffers of unordered access are noted as tile data, the
+    /// cascade tile passes counted, and with `fence` a wait for every
+    /// earlier shader write is recorded before a pass of the chains (a
+    /// maker, a cascade tile pass, or a dispatch whose indirect records
+    /// lie in tile data). After the pass is bound, before it runs.
+    fn tile_lists(&mut self, list: &HostList, p: &HostPipeline, args: Option<(u64, u64)>) {
+        use crate::tile_lists::{C, add};
+        let Some(stage) = p.stages.first() else {
+            return;
+        };
+        let hash = stage.shader.hash.as_str();
+        let maker = crate::tile_lists::is_maker(hash);
+        let pass = crate::tile_lists::is_tile_pass(hash);
+        if maker {
+            for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
+                if let Some(view) = self.bound_table_view(true, (u.slot, u.table_offset_dwords))
+                    && let Some((at, len)) = crate::descriptor::host::buffer_range(&view)
+                {
+                    crate::tile_lists::note_range(at, len);
+                }
+            }
+        }
+        if pass {
+            add(if hash == crate::pipeline::CASCADE_ALPHA { C::AlphaRuns } else { C::TileRuns }, 1);
+        }
+        if !crate::tile_lists::fences() {
+            return;
+        }
+        let ray = !maker && !pass && args.is_some_and(|(at, len)| crate::tile_lists::args_owned(at, len));
+        if maker || pass || ray {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            };
+            // SAFETY: an open list; the barrier names no resource.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            add(C::Fences, 1);
+        }
+    }
+
     fn march(&mut self, list: &HostList, p: &HostPipeline) {
         use crate::ambient::{MARCH, Role};
         if crate::ambient::march() == 0.0 {
@@ -5063,7 +5179,8 @@ impl State {
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        let expanded = if rects { (vertices / 3).checked_mul(6) } else { Some(vertices) };
+        let ran = ready && expanded.is_some() && (!rects || self.rectangles(list, vertices, first));
         #[cfg(feature = "diagnostics")]
         if ready && !ran {
             self.flicker_skip(crate::flicker::epoch(), crate::flicker::C::SkipRects);
@@ -5071,7 +5188,7 @@ impl State {
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
+                (expanded.unwrap_or(0), 0)
             } else {
                 (vertices, first)
             };
@@ -5127,7 +5244,6 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
                 .inputs
@@ -5139,42 +5255,38 @@ impl State {
                 continue;
             }
             let v = self.vertex[slot as usize];
-            let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
-            if v.address == 0
-                || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, rects * 3 * stride).is_none()
-            {
+            let Some((from, src_bytes, dst_bytes)) = rectangle_vertex_bounds(v, count, first)
+                .filter(|&(from, src_bytes, _)| crate::shadow::find(from, src_bytes).is_some())
+            else {
                 once!(slot, "rectangle vertices outside their buffer");
                 return false;
-            }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            };
+            let Some((gpu, to)) = list.scratch(u64::from(dst_bytes)) else {
                 return false;
             };
-            let (from, to, stride) = (from as usize, to as usize, stride as usize);
-            let n = rects as usize;
-            list.defer_host_read(from, n * 3 * stride, move || {
+            let (from, to, stride) = (from as usize, to as usize, v.stride as usize);
+            let (src_len, dst_len) = (src_bytes as usize, dst_bytes as usize);
+            list.defer_host_read(from, src_len, move || {
                 // The vertices are read through the kernel, at submission; in
                 // place only if that fails, with no change of mapping under
                 // the read (see `crate::watch::title_memory_reading`): while
                 // the world streams a change is under way most of the time,
                 // and this is the thread that submits.
-                let mut read = vec![0u8; n * 3 * stride];
-                let held = (!crate::host::read_into(from as *const u8, &mut read)).then(|| crate::watch::reading_range(from, n * 3 * stride));
+                let mut read = vec![0u8; src_len];
+                let held = (!crate::host::read_into(from as *const u8, &mut read)).then(|| crate::watch::reading_range(from, src_len));
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded) and the scratch memory is the list's.
                 let (src, dst) = unsafe {
                     (
-                        if held.is_some() { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) } else { &read[..] },
-                        std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride),
+                        if held.is_some() { std::slice::from_raw_parts(from as *const u8, src_len) } else { &read[..] },
+                        std::slice::from_raw_parts_mut(to as *mut u8, dst_len),
                     )
                 };
                 crate::primitive::expand_rects(src, dst, stride, &elements);
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: dst_bytes,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
@@ -5276,6 +5388,7 @@ impl State {
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
+        flags: u32,
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -5290,7 +5403,7 @@ impl State {
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
             && b.generation == indirect_generation()
-            && let Some(at) = b.table.place(id, offset, kind)
+            && let Some(at) = b.table.place_with(id, offset, kind, flags)
         {
             return Some((b.scratch.clone(), at));
         }
@@ -5298,7 +5411,7 @@ impl State {
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let at = table.place(id, offset, kind)?;
+        let at = table.place_with(id, offset, kind, flags)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, generation: indirect_generation() });
         Some((scratch, at))
     }
@@ -5430,10 +5543,16 @@ impl State {
         // its own clamp (`indirect::bound_split_console_groups`), never in a
         // batch, whose records run as asked.
         let split = kind == DISPATCH && p.stages[0].translated().host.split_console_group;
+        // A0-RIGHT (`crate::indirect::mesh_flags`): a mesh record's rule and
+        // count slot, which the clamps take per record; 0 while both
+        // switches are off. While on, mesh records are not clamped in
+        // windows ahead (whose draws' pipelines are not known yet).
+        let a0 = kind == MESH && crate::indirect::a0_variant();
+        let flags = if a0 { crate::indirect::mesh_flags(list, &p.name) } else { 0 };
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() && !split {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind, flags)
         } else {
             None
         };
@@ -5450,6 +5569,7 @@ impl State {
             && kind != DISPATCH
             && max == 1
             && count.is_none()
+            && !a0
             && !p.stages.iter().any(|stage| stage.translated().stores);
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
@@ -5502,7 +5622,7 @@ impl State {
                 } else if split {
                     crate::indirect::bound_split_console_groups(list, (&args.buffer, offset), count_arg, step, records)
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound_with(list, (&args.buffer, offset), count_arg, (kind, step, records), flags)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
@@ -5556,6 +5676,9 @@ impl State {
         }
         if kind == MESH {
             self.mesh_scissor(list, true);
+        }
+        if kind == DISPATCH {
+            self.tile_lists(list, p, Some((arguments, len)));
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
@@ -6272,6 +6395,19 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rectangle_vertex_bounds_widens_first_plus_count() {
+        use super::{VertexView, rectangle_vertex_bounds};
+        let view = VertexView { address: 0x1000_0000, size: 96, stride: 16 };
+        assert_eq!(rectangle_vertex_bounds(view, 3, 1), Some((0x1000_0010, 48, 96)));
+        assert_eq!(rectangle_vertex_bounds(view, 3, u32::MAX - 2), None);
+        assert_eq!(rectangle_vertex_bounds(view, u32::MAX, 1), None);
+        assert_eq!(rectangle_vertex_bounds(VertexView { address: u64::MAX - 16, ..view }, 3, 1), None);
+        assert_eq!(rectangle_vertex_bounds(VertexView { address: 0, ..view }, 3, 0), None);
+        assert_eq!(rectangle_vertex_bounds(VertexView { stride: 0, ..view }, 3, 0), None);
+        assert_eq!(rectangle_vertex_bounds(view, 3, 0), Some((0x1000_0000, 48, 96)));
+    }
+
     use super::{View, is_depth_companion, is_depth_srv, staging_budget_per_frame};
 
     #[test]

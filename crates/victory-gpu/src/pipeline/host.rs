@@ -192,6 +192,19 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// PIPE-SPEED-2 (`VICTORY_GATE_HOLES`): whether every render target it
+    /// writes blends, so a draw dropped for want of it only leaves out what
+    /// it adds on top (glass, decals, particles, light): no hole. Depth-only
+    /// and opaque draws (bodies, heads, the ground, the sky) are not.
+    pub(crate) fn only_blends(&self) -> bool {
+        let n = (self.targets.NumRenderTargets as usize).min(8);
+        n > 0
+            && (0..n).all(|i| {
+                let at = if self.blend.IndependentBlendEnable.as_bool() { i } else { 0 };
+                self.blend.RenderTarget[at].BlendEnable.as_bool()
+            })
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -263,6 +276,11 @@ impl GraphicsState {
                             f.0 as u32,
                         )) as i32;
                     }
+                    // From trustno1-coder/VIctory-NVIDIA #2531 (fuzeofficlal),
+                    // behind VICTORY_RT_CLEAR_UNUSED (default off).
+                    if rt_clear_unused() {
+                        clear_unused_targets(&mut self.targets);
+                    }
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
@@ -271,6 +289,22 @@ impl GraphicsState {
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => {}
             }
+        }
+    }
+
+    /// A stream without a depth-stencil subobject: D3D12 defaults
+    /// `DepthEnable` on only when a depth format is present (from
+    /// trustno1-coder/VIctory-NVIDIA #2535, fuzeofficlal; behind
+    /// VICTORY_STREAM_DEPTH_DEFAULT, default off).
+    pub(super) fn apply_stream_defaults(&mut self, has_depth_stencil: bool) {
+        if stream_depth_default() {
+            self.default_depth(has_depth_stencil);
+        }
+    }
+
+    fn default_depth(&mut self, has_depth_stencil: bool) {
+        if !has_depth_stencil && self.depth_format == DXGI_FORMAT_UNKNOWN {
+            self.depth.DepthEnable = false.into();
         }
     }
 
@@ -1040,6 +1074,27 @@ fn mesh_pipeline(
     }
 }
 
+/// VICTORY_RT_CLEAR_UNUSED=1: render-target formats past the count are
+/// cleared (see [`clear_unused_targets`]). Default off.
+fn rt_clear_unused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_CLEAR_UNUSED").is_ok_and(|v| v == "1"))
+}
+
+/// VICTORY_STREAM_DEPTH_DEFAULT=1: see [`GraphicsState::apply_stream_defaults`].
+fn stream_depth_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STREAM_DEPTH_DEFAULT").is_ok_and(|v| v == "1"))
+}
+
+/// D3D12 rejects a pipeline whose `RTFormats[i]` for `i >= NumRenderTargets`
+/// is not unknown (`E_INVALIDARG`), and the count must be at most 8.
+fn clear_unused_targets(t: &mut D3D12_RT_FORMAT_ARRAY) {
+    let count = (t.NumRenderTargets as usize).min(t.RTFormats.len());
+    t.NumRenderTargets = count as u32;
+    t.RTFormats[count..].fill(DXGI_FORMAT_UNKNOWN);
+}
+
 /// The bytes of shader code (none for an absent stage).
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
@@ -1637,4 +1692,37 @@ mod tests {
         ];
         let _ = offsets(&inputs);
     }
+
+    #[test]
+    fn unused_render_target_slots_are_cleared() {
+        let mut t = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        t.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        t.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        t.RTFormats[7] = DXGI_FORMAT_R32_FLOAT;
+        clear_unused_targets(&mut t);
+        assert_eq!(t.NumRenderTargets, 1);
+        assert_eq!(t.RTFormats[0], DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(t.RTFormats[1..].iter().all(|f| *f == DXGI_FORMAT_UNKNOWN));
+        let mut over = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 99, ..Default::default() };
+        over.RTFormats[7] = DXGI_FORMAT_R32_FLOAT;
+        clear_unused_targets(&mut over);
+        assert_eq!(over.NumRenderTargets, 8);
+        assert_eq!(over.RTFormats[7], DXGI_FORMAT_R32_FLOAT);
+    }
+
+    #[test]
+    fn omitted_stream_depth_follows_the_dsv_format() {
+        let mut none = GraphicsState::default();
+        assert!(none.depth.DepthEnable.as_bool());
+        none.default_depth(false);
+        assert!(!none.depth.DepthEnable.as_bool());
+        let mut with_format = GraphicsState::default();
+        with_format.depth_format = DXGI_FORMAT_D32_FLOAT;
+        with_format.default_depth(false);
+        assert!(with_format.depth.DepthEnable.as_bool());
+        let mut explicit = GraphicsState::default();
+        explicit.default_depth(true);
+        assert!(explicit.depth.DepthEnable.as_bool());
+    }
+
 }

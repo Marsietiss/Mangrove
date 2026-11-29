@@ -349,8 +349,7 @@ extern "system" fn set_cpu_affinity(_: Factory, affinity: u64) -> HRESULT {
 extern "system" fn set_debug_flags(_: Factory, _flags: u32) {}
 
 /// Size of the statistics `GetStats` fills: four per-priority blocks of
-/// 0x30 bytes, then two bytes and fifteen 32-bit counters (kit
-/// 10.0.26100.9661 layout).
+/// 0x30 bytes, then two bytes and fifteen 32-bit counters.
 const STATS_BYTES: usize = 0x100;
 
 /// Factory slot 0x48 (`IDStorageFactoryX1::GetStats`): no counters are

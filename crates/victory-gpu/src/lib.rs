@@ -83,6 +83,8 @@ mod reflection;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod fetchmem;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -99,6 +101,8 @@ mod shadow;
 mod shared;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod tile_lists;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;

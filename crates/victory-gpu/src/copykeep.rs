@@ -1,8 +1,9 @@
-//! `VICTORY_COPY_DEST_KEEP=1` (off by default, and then nothing here runs):
-//! a texture the title fills by a copy on the card keeps what the card wrote.
-//! Ported from Xeltax/VIcky 3f398f6e (and a125ffce, which turned it on there
-//! after shirt decals came out clean in 4 of 4 runs against 2-3 of 9);
-//! default off here.
+//! `VICTORY_COPY_DEST_KEEP` (on by default since dev.23, `=0` turns it off,
+//! and then nothing here runs): a texture the title fills by a copy on the
+//! card keeps what the card wrote. Ported from Xeltax/VIcky 3f398f6e and
+//! a125ffce, which turned it on there after shirt decals came out clean in 4
+//! of 4 runs against 2-3 of 9 (and dev.21-best ran it on: shirt OK, 47.35
+//! ms/frame).
 //!
 //! The title makes some textures by `CopyTextureRegion` from a texture the
 //! card wrote (its decal bakes: block-compressed 256 and 512 textures, a copy
@@ -58,12 +59,13 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::object::This;
 
-/// The value of `VICTORY_COPY_DEST_KEEP` that turns it on. Pure, for testing.
+/// Whether `VICTORY_COPY_DEST_KEEP` leaves it on: on unless `0`. Pure, for
+/// testing.
 pub(crate) fn parse_on(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    value.is_none_or(|v| v.trim() != "0")
 }
 
-/// `VICTORY_COPY_DEST_KEEP=1`.
+/// On unless `VICTORY_COPY_DEST_KEEP=0`.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -72,8 +74,10 @@ pub(crate) fn on() -> bool {
             tracing::info!(
                 "a texture the title fills by a copy on the card keeps the card's bytes: an upload that lands over the \
                  copy is undone from a kept copy of the levels, and a texture made over the same memory in the same shape \
-                 takes its bytes from the card (VICTORY_COPY_DEST_KEEP=1)"
+                 takes its bytes from the card (VICTORY_COPY_DEST_KEEP, on by default; =0 turns it off)"
             );
+        } else {
+            tracing::info!("copy destinations are not kept (VICTORY_COPY_DEST_KEEP=0)");
         }
         on
     })
@@ -770,15 +774,15 @@ pub(crate) fn line() {
 mod tests {
     use super::{Alias, Race, alias_verdict, parse_on, print_of};
 
-    /// Off unless asked for by `1`.
+    /// On unless turned off by `0`.
     #[test]
-    fn the_switch_is_off_by_default() {
-        assert!(!parse_on(None));
-        assert!(!parse_on(Some("")));
-        assert!(!parse_on(Some("0")));
-        assert!(!parse_on(Some("on")));
+    fn the_switch_is_on_by_default() {
+        assert!(parse_on(None));
+        assert!(parse_on(Some("")));
         assert!(parse_on(Some("1")));
         assert!(parse_on(Some(" 1 ")));
+        assert!(!parse_on(Some("0")));
+        assert!(!parse_on(Some(" 0 ")));
     }
 
     /// (a) at the recording: no upload into a texture the card copied

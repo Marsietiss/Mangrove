@@ -1,62 +1,94 @@
 @echo off
-rem 2nd argument "cap": frames to %RUN%\frames (power-of-two frames + dump_next_frame), with the targets dumped (DUMP_TARGETS, DUMP_P10) and capture/ambient info lines.
-rem Arguments: 1st = s or x (console), 2nd = rt (ray-traced lighting via the structure builder) or - , 3rd = 30 (capped at the title's 30 fps; default is uncapped 60).
-rem cool_fox's own launcher settings (pareto-residency). Argument: x = Series X (default Series S, as cool_fox).
+rem Mangrove 0.3.0-dev.1 launcher. Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys).
+rem Layout: this file sits in play-coolfox\ next to victory.exe; the title goes in game\ beside play-coolfox\; saves, caches and logs go to bvh-runs\ beside it.
 setlocal
 set "W=%~dp0.."
+rem a game folder set beforehand (set VICTORY_GAME_DIR=D:\Games\MyDump) is kept; otherwise game\ beside play-coolfox\
+set "GAME_IN=%VICTORY_GAME_DIR%"
 for /f "delims==" %%v in ('set VICTORY_ 2^>nul') do set "%%v="
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%t"
 set "CONSOLE=series-s"
 if /i "%~1"=="x" set "CONSOLE=series-x"
 set "RUN=%W%\bvh-runs\%TS%-mangrove-%CONSOLE%-play"
 mkdir "%RUN%"
+rem --- rig (menu, control port, run folder, paths, log) ---
+rem mod1: the menu and the control port; the run folder for its log tail and screenshots
 set "VICTORY_MOD_MENU=1"
 set "VICTORY_CONTROL=1"
 set "VICTORY_CONTROL_PORT=47800"
 set "VICTORY_RUN_DIR=%RUN%"
 set "VICTORY_MOD_SETTINGS=%W%\play-coolfox\mod-menu-settings.txt"
+rem mod2: memory writes from the control port, only to the allow-list of this run folder
 set "VICTORY_CONTROL_WRITE=1"
+rem mod3: the clock and time-scale switches read their offsets from this local file (never committed)
 set "VICTORY_MOD_ADDRESSES=%W%\mod-addresses.local.txt"
 echo # write_memory allow-list: ^<address^>:^<bytes^> a line, e.g. image+0x1234:4 > "%RUN%\memory-write-allow.txt"
 set "VICTORY_GAME_DIR=%W%\game"
+if defined GAME_IN set "VICTORY_GAME_DIR=%GAME_IN%"
+if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" echo The title was not found in "%VICTORY_GAME_DIR%": put your own copy in game\ beside play-coolfox\, or set VICTORY_GAME_DIR to its folder.
 set "VICTORY_DATA_DIR=%W%\bvh-runs\data-9376"
 robocopy "%VICTORY_DATA_DIR%\7952987A\saves" "%W%\bvh-runs\data-9376-backup\%TS%" /e /njh /njs /nfl /ndl >nul
-set "VICTORY_CACHE_DIR=%W%\bvh-runs\cache-mod8"
+set "VICTORY_CACHE_DIR=%W%\bvh-runs\cache-0.3.0"
+set "VICTORY_LOG=warn,victory_gpu::bufpool=info,victory_gpu::host=info,victory_gpu::pipeline=info,victory_gpu::lazy=info,victory_hle::mousehook=info,victory_hle::controls=info,victory_hle::modules::dstorage=info,victory_gpu::device=info,victory_gpu::deser=info,victory_gpu::frame=info,victory_gpu::list=info,victory_gpu::queue=info,victory_gpu::copykeep=info,victory_gpu::descriptor=info,victory_gpu::copystat=info"
+set "VICTORY_TIMER_LOG=1"
+rem trustno1 #2783: no address-space walk for the memory map line (diagnostics builds walk it every sixth memory line, 0.15-0.75 s on a thread of its own; its queries hold up other threads' memory calls)
+set "VICTORY_MEMORY_MAP=0"
+rem pipelines this run makes are written down, for "victory warm --used" before later runs
+set "VICTORY_PIPELINE_BOOK=1"
+rem 4th argument "auto": scripted menu keys (unattended runs)
+if /i "%~4"=="auto" set "VICTORY_KEYS=30:Enter,35:Enter,50:Right,50.65:Enter,65:Enter,90:Enter,120:Enter"
+if /i "%~5"=="prof" set "VICTORY_GUARD_LOCK_PROFILE=1"
+if /i "%~6"=="alt" set "VICTORY_GUARD_SPIN=alt"
+if /i "%~2"=="cap" set "VICTORY_CAPTURE=%RUN%\frames"
+if /i "%~2"=="cap" mkdir "%RUN%\frames"
+if /i "%~2"=="cap" set "VICTORY_DUMP_TARGETS=1"
+if /i "%~2"=="cap" set "VICTORY_DUMP_P10=1"
+if /i "%~2"=="cap" set "VICTORY_DUMP_BUFFERS=0x98343fe00:58368"
+if /i "%~2"=="cap" set "VICTORY_LOG=%VICTORY_LOG%,victory_gpu::capture=info,victory_gpu::ambient=info"
+rem --- switches (rem BAKE-> = judged win, later made the code default; keep the line until that exe is run) ---
+rem water transmission passes (console wave64) as two 32-lane waves: no white "snow" sea on NVIDIA (coolfox-play 00d46122)
 set "VICTORY_WAVE_WIDE_ONLY=6871d6e4b3ac9a10,926c46bab3b86bd6,a10179ab7eda0dc3,369cbe906ea72764,2cc4c197ee29e291"
-set "VICTORY_LOG=warn,victory_gpu::bufpool=info,victory_gpu::host=info,victory_gpu::pipeline=info,victory_gpu::lazy=info,victory_hle::mousehook=info,victory_hle::controls=info"
+rem batch-25 switches (all OFF = unset)
+rem VICTORY_RENDERER_TEMPORAL off (FidelityFX), as dev.11
+rem mod16b: RAZPORT list_pool_big / mapped_cache + UPLOAD_POOL + physical standby pressure fix + PR #394 RAM reclaim + 16 stripes + VRAM keep=1
 set "VICTORY_LIST_POOL_BIG=1"
 set "VICTORY_MAPPED_CACHE=1"
 set "VICTORY_UPLOAD_POOL=1"
 set "VICTORY_PRESSURE_PHYSICAL=1"
 set "VICTORY_MAPPING_STRIPES=16"
 set "VICTORY_TEXTURE_KEEP=1"
+rem mod16cr: Chezzuss/VIctory#7 refresh_from_writers (live 0=off / 1=PR #7 / 2=PR #7 + cap-512 fix) + under-others diagnostics
 set "VICTORY_REFRESH_FROM_WRITERS=1"
-set "VICTORY_UNDER_OTHERS_COUNT=1"
-rem Series S: the title's own temporal anti-aliasing instead of its FidelityFX path (no leaf flicker, ~4 ms faster on an RTX 5080)
-set "VICTORY_RENDERER_TEMPORAL=1"
-set "VICTORY_PSO_DEMAND_FIRST=1"
-set "VICTORY_PSO_EXTRA_WORKERS=8"
-set "VICTORY_PSO_BOOST=1"
-set "VICTORY_PSO_DEMAND_MOST=1"
-set "VICTORY_PSO_DEDUPE=1"
-set "VICTORY_COPY_DEST_KEEP=1"
+rem the title keeps seeing itself as the active window (f8f94cd1; part of the tested baseline)
 set "VICTORY_KEEP_ACTIVE=1"
+rem shipped mem10 (rtx5080/native c4e952d3): placed padding, guards tell the texture pass, 32 lists in the air (stretch fix)
 set "VICTORY_PLACED_PADDING=1"
 set "VICTORY_GUARD_TELLS_TEXTURES=1"
 set "VICTORY_LATE_WAIT_LISTS=32"
 set "VICTORY_HOST_TEXTURE_SCOPE=1"
-set "VICTORY_KEEP_AHEAD=0"
+rem mem11b: AVZ #376 differ off (relay landing 13.5 -> 29.9 ms with it on in 045534)
 set "VICTORY_CPU2_DIFFER=0"
 rem NX1 set (2026-11-26 18:36, clean, 23.7 fps heavy vs 20.0): uncapped 60 + perf switches. 3rd arg 30 = capped.
 set "VICTORY_FRAME_UNCAP=max"
 if "%~3"=="30" set "VICTORY_FRAME_UNCAP="
 set "VICTORY_GUARD_OUTSIDE=1"
 set "VICTORY_CARD_CHANGED_LIST=1"
-set "VICTORY_CACHE_CORES=1"
+rem VICTORY_CACHE_CORES off (A/B: ~1.5 ms faster)
+set "VICTORY_DSTORAGE_EXPLICIT=1"
+set "VICTORY_DSTORAGE_EVENTS=1"
+rem best-of: TAA (no leaf flicker, ~4 ms), skip copy-back of write-combine memory (~3.4 ms, safety probe pending)
+set "VICTORY_RENDERER_TEMPORAL=1"
+set "VICTORY_PSO_DEMAND_FIRST=1"
+set "VICTORY_PSO_EXTRA_WORKERS=8"
+set "VICTORY_PSO_BOOST=1"
+set "VICTORY_PSO_DEMAND_MOST=1"
+set "VICTORY_PSO_DEDUPE=1"
+rem VICTORY_ATTR_SKIP=2 removed 07:10: the title CPU reads write-combine memory (probe, 71 sites); adaptive version in progress
 set "VICTORY_ABSENT_ONCE=1"
 set "VICTORY_SETTLE_ROOM=1"
 set "VICTORY_CHECKS_BEFORE_HOST=1"
 set "VICTORY_ASK_EARLY=2"
+rem mod13 switches (launch-time env, default off = old path): set "VICTORY_ASK_FINE=1" / set "VICTORY_DRAW_KEEP=1"
 set "VICTORY_BURY_LAG=16"
 set "VICTORY_TITLE_PRIORITIES=0"
 rem run MEM4 (clean vs NX1, 24.0 fps / 44.0 ms heavy): far-tree tint fix + library save off-play + Series S target room
@@ -69,8 +101,6 @@ rem cool_fox's Play-VIctory.cmd pareto-residency settings
 set "VICTORY_AMBIENT_AIR=1.5"
 rem TEXTURE_NO_WAIT=0 (rainbow fix) reverted 15:50: run S with it had broken water and sky; retest alone later
 set "VICTORY_TEXTURE_NO_WAIT=1"
-set "VICTORY_RELAY=2"
-set "VICTORY_WIDE_BACK=1"
 set "VICTORY_CARD_REHASH_RUNS=1"
 set "VICTORY_JOIN_COPIES=1"
 set "VICTORY_INDIRECT_WINDOW=1"
@@ -78,15 +108,12 @@ set "VICTORY_RELAY_COPY=1"
 set "VICTORY_CARD_STEPS=2"
 set "VICTORY_INDIRECT_BATCH=2"
 set "VICTORY_MAP_THREADS=1"
-set "VICTORY_CARD_AWAKE=0"
 if not defined VICTORY_WIDE_THREADS set "VICTORY_WIDE_THREADS=8"
-if not defined VICTORY_KEEP_SHOWN set "VICTORY_KEEP_SHOWN=1"
 set "VICTORY_SHOW_AFTER=1"
 set "VICTORY_AMBIENT=0.8"
 set "VICTORY_THIN=1"
 set "VICTORY_JOIN_PARTS=8"
 set "VICTORY_UPLOAD_AHEAD=1"
-set "VICTORY_LEVELS_ON_DEMAND=0"
 set "VICTORY_FILE_BUFFERED=1"
 set "VICTORY_BAKE_PASS_SKIP=1"
 set "VICTORY_WIDE_EACH_INLINE=1"
@@ -95,48 +122,66 @@ set "VICTORY_CHANGED_RUNS=1"
 set "VICTORY_SEND_ONE_PASS=1"
 set "VICTORY_LAND_ON_HELPER=1"
 set "VICTORY_PLACED_ORDER=1"
-set "VICTORY_PLACED_FILL_REDIRECT=1"
 set "VICTORY_WIDE_CHUNK=8"
 set "VICTORY_WAIT_SPIN=50"
 set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 set "VICTORY_WATER_SCATTER=title"
+rem dkdknight 3fecdc50: wide card compare (their city A/B -4..5 ms/frame)
 set "VICTORY_COMPARE_WIDE=1"
 rem scout 1255: texture pool off (141119: card -1.6 GB, prep 39.1 -> 34.3 ms)
 rem ours: no glowing eyes (ray-traced reflections cleared while the structure builder is off)
 set "VICTORY_REFLECTION=miss"
+rem relay race guard (AVZ #138: RELAY=2 + CARD_STEPS=2 without it lands stale pieces)
 set "VICTORY_FETCH_CHECK=1"
-rem pipelines this run makes are written down, for "victory warm --used" before later runs
-set "VICTORY_PIPELINE_BOOK=1"
-rem 4th argument "auto": the scripted menu keys of Run-cf-auto (unattended runs)
-if /i "%~4"=="auto" set "VICTORY_KEYS=30:Enter,35:Enter,50:Right,50.65:Enter,65:Enter,90:Enter,120:Enter"
-if /i "%~5"=="prof" set "VICTORY_GUARD_LOCK_PROFILE=1"
-if /i "%~6"=="alt" set "VICTORY_GUARD_SPIN=alt"
-if /i "%~2"=="cap" set "VICTORY_CAPTURE=%RUN%\frames"
-if /i "%~2"=="cap" mkdir "%RUN%\frames"
-if /i "%~2"=="cap" set "VICTORY_DUMP_TARGETS=1"
-if /i "%~2"=="cap" set "VICTORY_DUMP_P10=1"
-if /i "%~2"=="cap" set "VICTORY_DUMP_BUFFERS=0x98343fe00:58368"
-if /i "%~2"=="cap" set "VICTORY_LOG=%VICTORY_LOG%,victory_gpu::capture=info,victory_gpu::ambient=info"
 if /i "%~2"=="rt" set "VICTORY_BVH_BUILDER=1"
 if /i "%~2"=="rt" set "VICTORY_REFLECTION="
+rem mod19 launch-only switches (trustno1 #501 lazy compare, #497 wait once); both default off in the exe
 set "VICTORY_LAZY_COMPARE_MB=64"
 set "VICTORY_LAZY_NARROW=1"
 set "VICTORY_PIPELINE_WAIT_ONCE=1"
-set "VICTORY_WATCH_LARGE_XMEM=0"
+rem mod32 launch switches ON (live switches also flip in the menu / set_switch)
 set "VICTORY_TEXTURE_HELD_CAP=128"
+rem mod34 ports (only act with rt): size copies of the builder behind the list; memory.rs tells its own writes
 set "VICTORY_BVH_SIZE_COPY=1"
-set "VICTORY_MEMORY_OWNED=1"
+rem mod37 lazy landing (#1184 + keep_ahead) ON; #1173 VICTORY_PIPELINE_PRESSURE left unset=off
 set "VICTORY_LAZY_LAND=1"
+rem mod40 swap buffers: triple buffering explicitly ON (exe default=2)
 set "VICTORY_SWAP_BUFFERS=3"
-rem a fresh byte copy of the exe for every launch (BAD-STATE.md: first run of a fresh copy came up GOOD 8/8)
-copy /b /y "%~dp0victory.exe" "%~dp0victory-mod17-run.exe" >nul
-if errorlevel 1 (
-    echo ERROR: victory-mod17-run.exe is still running/locked. Close the game, wait 2 seconds, and re-run.
-    pause
-    exit /b 1
-)
-set "EXE=%~dp0victory-mod17-run.exe"
+rem PIPE-SPEED-1: cold-start pipeline speed, all four items ON (each its own switch; all unset = the old code)
+rem 1 workers: the count adapts to this CPU (logical processors - 4, or two thirds of them if more; 4 to 20), known-slow compiles at once half of that (up to 10); the 8 extra workers prewarm too (live: pso_extra_prewarm)
+set /a "PW=%NUMBER_OF_PROCESSORS%-4"
+set /a "PW2=%NUMBER_OF_PROCESSORS%*2/3"
+if %PW2% gtr %PW% set "PW=%PW2%"
+if %PW% lss 4 set "PW=4"
+if %PW% gtr 20 set "PW=20"
+set /a "PS=%PW%/2"
+if %PS% gtr 10 set "PS=10"
+if %PS% lss 1 set "PS=1"
+set "VICTORY_PIPELINE_WORKERS=%PW%"
+set "VICTORY_PIPELINE_SLOW=%PS%"
+set "VICTORY_PSO_EXTRA_PREWARM=1"
+rem 2 order: compute first, then one pipeline per shader set, variants after; the slow lane runs from the start (live: pso_base_first)
+set "VICTORY_PSO_BASE_FIRST=1"
+rem 3 seeded early list: a hash-only seed (keys, slow ms, shader hashes; no shader code), bundled as early-seed-0.2.0.bin
+set "VICTORY_EARLY_SEED=%~dp0early-seed-0.2.0.bin"
+rem 4 world-entry gate: once a frame drops 64 draws for pending pipelines, for 60 s draws wait up to 250 ms a frame instead of being dropped
+set "VICTORY_FIRST_FRAMES_WAIT=60,250,64"
+rem PIPE-SPEED-2: first-use order, gentler gate, and prefetch
+rem 1 prefetch at the title's first pipeline (trustno1 #1268 idea): needs this PC's own pipeline book with its shaders; on an empty cache it starts nothing
+set "VICTORY_PIPELINE_PREFETCH=1"
+rem    slow compiles at once until world entry (0 = no limit; VICTORY_PIPELINE_SLOW after)
+set "VICTORY_PREFETCH_SLOW=0"
+rem 2 first-use order (hash-only keys, bundled as first-use-0.2.0.txt): the first-scene set (menus + new-game opening + first minute) first, later tiers after
+set "VICTORY_PREFETCH_ORDER=%~dp0first-use-0.2.0.txt"
+rem 3 gentler gate: only draws whose drop leaves a hole wait (compute, depth, opaque); blending ones drop at once; closes when the first-scene set is made
+set "VICTORY_GATE_HOLES=1"
+set "VICTORY_GATE_UNTIL_SCENE=1"
+rem 4 the line at world entry: pipelines ready at world entry: X of Y first-scene set, Z queued
+set "VICTORY_WORLD_ENTRY_LINE=1"
+rem SHADOW-TILES: the title's GPU-made shadow and fog/cloud tile lists kept from title bytes and fenced (live: tile_lists)
+set "VICTORY_TILE_LISTS=both"
+set "EXE=%~dp0victory.exe"
 set > "%RUN%\env.txt"
-cd /d "%W%\victory-coolfox"
+cd /d "%W%"
 "%EXE%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --execute --console %CONSOLE% >> "%RUN%\victory.log" 2>&1
 echo exit %ERRORLEVEL% > "%RUN%\exit.txt"

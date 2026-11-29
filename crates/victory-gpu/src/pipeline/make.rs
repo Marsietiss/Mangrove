@@ -71,6 +71,13 @@ pub(crate) struct Pending {
     blocked_frame: AtomicU64,
     blocked_now: AtomicU64,
     blocked_last: AtomicU64,
+    /// PIPE-SPEED-2: its tier in `VICTORY_PREFETCH_ORDER` (0: the first-scene
+    /// set; [`NO_TIER`]: none), and whether the prefetch holds it back until
+    /// the first-scene set is out of the queue ([`early`]).
+    tier: AtomicU8,
+    deferred: AtomicBool,
+    /// Counted as made in the first-scene set ([`count_scene_made`]).
+    scene_counted: AtomicBool,
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -166,6 +173,9 @@ impl Pending {
             blocked_frame: AtomicU64::new(0),
             blocked_now: AtomicU64::new(0),
             blocked_last: AtomicU64::new(0),
+            tier: AtomicU8::new(NO_TIER),
+            deferred: AtomicBool::new(false),
+            scene_counted: AtomicBool::new(false),
         }
     }
 
@@ -189,6 +199,7 @@ impl Pending {
             note_stage(Stage::Make, began.elapsed());
             made
         });
+        count_scene_made(self);
         // Taking the lock keeps a waiter from missing the wake between
         // looking at the result and going to sleep.
         let (lock, done) = wakes(self);
@@ -321,7 +332,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         let frame = crate::frame::current();
         start(p, REQUESTED);
-        let _ = p.first_frame.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+        if p.first_frame.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            note_first_request(frame);
+        }
         if crate::perf::pso_demand_first() {
             demand(p, frame);
         }
@@ -480,10 +493,24 @@ type Live = std::collections::HashMap<String, std::sync::Weak<Pending>>;
 /// The live job for `p`'s key if there is one (counted as a duplicate) and
 /// `pso_dedupe` is on, else `p` itself, kept for later ones.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
-    static LIVE: Mutex<Option<Live>> = Mutex::new(None);
     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    // PIPE-SPEED-2: one made ready by the prefetch is the title's too (looked
+    // up under the same lock the prefetch keeps its jobs under).
+    if prefetch_on() {
+        if let Some(ready) = kept(&p.key) {
+            ADOPTED.fetch_add(1, Ordering::Relaxed);
+            return ready;
+        }
+        let tier = tier_of(&p.key);
+        let job = shared_in(live.get_or_insert_default(), p, crate::perf::pso_dedupe());
+        set_tier(&job, tier);
+        return job;
+    }
     shared_in(live.get_or_insert_default(), p, crate::perf::pso_dedupe())
 }
+
+/// Title pipelines' jobs by key ([`shared`]).
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
 fn shared_in(live: &mut Live, p: Pending, dedupe: bool) -> Arc<Pending> {
     if let Some(alive) = live.get(&p.key).and_then(std::sync::Weak::upgrade) {
@@ -532,7 +559,8 @@ fn note_pending_drop(frame: u64) {
         DROP_FRAMES.fetch_add(1, Ordering::Relaxed);
         log_stats();
     }
-    DROPS_NOW.fetch_add(1, Ordering::Relaxed);
+    let n = DROPS_NOW.fetch_add(1, Ordering::Relaxed) + 1;
+    gate_note_drops(n, frame);
 }
 
 /// Request -> claim waits (ms) of pipelines a draw asked for, and demand ->
@@ -716,6 +744,14 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
+    // PIPE-SPEED-2: the prefetch starts at the title's first pipeline; one it
+    // holds back behind the first-scene set it starts itself later.
+    if prefetch_on() {
+        prefetch();
+        if p.deferred.load(Ordering::Relaxed) && !LATER_FED.load(Ordering::Relaxed) {
+            return;
+        }
+    }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
@@ -793,11 +829,142 @@ fn wait(p: &Pending, frame: u64) {
 
 fn wait_inner(p: &Pending, frame: u64, once: bool) {
     let screen = p.screen && screens_first();
-    if !screen && once && p.waited_out.load(Ordering::Relaxed) {
+    // PIPE-SPEED-1 world-entry gate: while it is open every draw waits
+    // (`VICTORY_PIPELINE_WAIT_ONCE` included) within its larger budget.
+    let gate = if screen { None } else { gate_budget() };
+    // PIPE-SPEED-2 `VICTORY_GATE_HOLES=1`: in the gate only a draw whose drop
+    // leaves a hole waits; one that only blends on top is dropped at once.
+    if gate.is_some() && gate_holes() && !leaves_hole(p.graphics.as_deref()) {
+        GATE[3].fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    if gate.is_none() && !screen && once && p.waited_out.load(Ordering::Relaxed) {
+        return;
+    }
+    let budget = if screen { screen_budget() } else { gate.unwrap_or_else(wait_budget) };
+    let began = Instant::now();
     wait_with_budget(p, frame, screen, budget);
+    if gate.is_some() {
+        let us = began.elapsed().as_micros() as u64;
+        GATE[0].fetch_add(1, Ordering::Relaxed);
+        GATE[1].fetch_add(u64::from(p.made.get().is_some()), Ordering::Relaxed);
+        GATE[2].fetch_add(us, Ordering::Relaxed);
+        note_gate_wait(p, us);
+    }
+}
+
+/// `VICTORY_FIRST_FRAMES_WAIT=<s>[,<ms a frame>[,<drops>]]` (PIPE-SPEED-1,
+/// unset or 0: off, as before): once a title frame has dropped `drops` draws
+/// (64 unset) for pipelines still being made (the world's first frames on a
+/// cold cache), for `s` seconds draws wait for their pipeline within `ms` a
+/// frame (4000 unset, at most 20000: below the title's 30 s watchdog) over
+/// all threads, instead of the 500 ms budget after which they are dropped. A
+/// character drawn while its pipelines are made then stalls the frame
+/// instead of coming up without a head.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Gate {
+    seconds: u64,
+    frame_ms: u64,
+    drops: u64,
+}
+
+fn parse_gate(spec: Option<&str>) -> Option<Gate> {
+    let mut parts = spec?.split(',').map(|p| p.trim().parse::<u64>().ok());
+    let seconds = parts.next().flatten().unwrap_or(0).min(600);
+    if seconds == 0 {
+        return None;
+    }
+    let frame_ms = parts.next().flatten().unwrap_or(4000).clamp(1, 20_000);
+    let drops = parts.next().flatten().unwrap_or(64).max(1);
+    Some(Gate { seconds, frame_ms, drops })
+}
+
+fn gate() -> Option<Gate> {
+    static GATE_SPEC: OnceLock<Option<Gate>> = OnceLock::new();
+    *GATE_SPEC.get_or_init(|| {
+        let gate = parse_gate(std::env::var("VICTORY_FIRST_FRAMES_WAIT").ok().as_deref());
+        if let Some(g) = gate {
+            tracing::info!(
+                seconds = g.seconds,
+                frame_ms = g.frame_ms,
+                drops = g.drops,
+                "world-entry gate armed: draws wait for their pipelines once a frame drops this many (VICTORY_FIRST_FRAMES_WAIT)"
+            );
+        }
+        gate
+    })
+}
+
+/// [`now_us`] when the gate opened (0: not yet), and whether it closed.
+static GATE_OPENED: AtomicU64 = AtomicU64::new(0);
+static GATE_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Waits in the gate, those that ended with the pipeline made, and the
+/// microseconds waited.
+/// [3]: draws dropped at once in the gate because they only blend
+/// (`VICTORY_GATE_HOLES`).
+static GATE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether a gate opened at `opened` is open at `now` for `seconds`.
+fn gate_open_at(opened: u64, now: u64, seconds: u64) -> bool {
+    opened != 0 && now.saturating_sub(opened) < seconds.saturating_mul(1_000_000)
+}
+
+/// The frame budget while the gate is open; `None` otherwise (closed, not
+/// opened yet, or off).
+fn gate_budget() -> Option<Duration> {
+    if GATE_CLOSED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let g = gate()?;
+    let opened = GATE_OPENED.load(Ordering::Relaxed);
+    if opened == 0 {
+        return None;
+    }
+    let timed_out = !gate_open_at(opened, now_us(), g.seconds);
+    // PIPE-SPEED-2 `VICTORY_GATE_UNTIL_SCENE=1`: it also closes once the
+    // first-scene set has nothing left to make.
+    let scene_made = gate_until_scene() && scene_made_all();
+    if !timed_out && !scene_made {
+        log_gate_waits(false);
+        return Some(Duration::from_millis(g.frame_ms));
+    }
+    if !GATE_CLOSED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            waits = GATE[0].load(Ordering::Relaxed),
+            made = GATE[1].load(Ordering::Relaxed),
+            waited_s = GATE[2].load(Ordering::Relaxed) as f64 / 1e6,
+            blending_dropped = GATE[3].load(Ordering::Relaxed),
+            open_s = now_us().saturating_sub(opened) as f64 / 1e6,
+            why = if timed_out { "its seconds" } else { "first-scene set made (VICTORY_GATE_UNTIL_SCENE)" },
+            drops_total = DROPS_TOTAL.load(Ordering::Relaxed),
+            queued = WAITING.load(Ordering::Relaxed),
+            "world-entry gate closed: draws are dropped past the frame budget again (VICTORY_FIRST_FRAMES_WAIT)"
+        );
+        log_gate_waits(true);
+    }
+    None
+}
+
+/// A frame has dropped `n` draws for pending pipelines so far: opens the
+/// gate at its threshold (once).
+fn gate_note_drops(n: u64, frame: u64) {
+    let Some(g) = gate() else { return };
+    if n >= g.drops && GATE_OPENED.compare_exchange(0, now_us(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let (scene_set, scene_left) = scene_counts();
+        tracing::info!(
+            scene_set,
+            scene_left,
+            holes_only = gate_holes(),
+            until_scene = gate_until_scene(),
+            frame,
+            drops_this_frame = n,
+            drops_total = DROPS_TOTAL.load(Ordering::Relaxed),
+            queued = WAITING.load(Ordering::Relaxed),
+            seconds = g.seconds,
+            frame_ms = g.frame_ms,
+            "world-entry gate open: draws wait for their pipelines (VICTORY_FIRST_FRAMES_WAIT)"
+        );
+    }
 }
 
 fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
@@ -935,6 +1102,32 @@ struct Queue {
     demand: VecDeque<Arc<Pending>>,
     /// `pso_demand_most`: [`Queue::pop_demand`] gives out the most-blocking.
     most: bool,
+    /// `pso_base_first` (PIPE-SPEED-1), read at each push: prewarmed compute
+    /// pipelines go to `early_first` / `slow_first`, the first pipeline of a
+    /// shader set ([`shader_set`]) to `early`, its state-only variants to
+    /// `early_variants`; the slow lane is taken beside the early ones, not
+    /// after them. All empty with the switch off: the lanes as before.
+    base_first: bool,
+    early_first: VecDeque<Arc<Pending>>,
+    early_variants: VecDeque<Arc<Pending>>,
+    slow_first: VecDeque<Arc<Pending>>,
+    /// PIPE-SPEED-2: known-slow pipelines of the prefetch's later tiers
+    /// (`deferred`), after the other slow lanes; empty without an order.
+    slow_later: VecDeque<Arc<Pending>>,
+    /// The shader sets queued so far with `pso_base_first`.
+    sets: Option<std::collections::HashSet<u64>>,
+}
+
+/// What identifies `p`'s code without its state: its stages and their
+/// shaders' hashes (variants differ only in state).
+fn shader_set(p: &Pending) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for s in &p.shaders {
+        s.stage.hash(&mut h);
+        s.hash.hash(&mut h);
+    }
+    h.finish()
 }
 
 impl Queue {
@@ -948,7 +1141,36 @@ impl Queue {
             requested: VecDeque::new(),
             demand: VecDeque::new(),
             most: false,
+            base_first: false,
+            early_first: VecDeque::new(),
+            early_variants: VecDeque::new(),
+            slow_first: VecDeque::new(),
+            slow_later: VecDeque::new(),
+            sets: None,
         }
+    }
+
+    /// Whether prewarm entries (early or slow, any lane) are queued.
+    fn has_prewarm(&self) -> bool {
+        !self.early.is_empty()
+            || !self.slow.is_empty()
+            || !self.early_first.is_empty()
+            || !self.early_variants.is_empty()
+            || !self.slow_first.is_empty()
+            || !self.slow_later.is_empty()
+    }
+
+    /// PIPE-SPEED-2: whether the prewarm lanes other than the slow ones are
+    /// empty (the prefetch's first tier has workers for all of its quick
+    /// pipelines).
+    fn quick_prewarm_empty(&self) -> bool {
+        self.early.is_empty() && self.early_first.is_empty() && self.early_variants.is_empty()
+    }
+
+    /// With `pso_base_first`: whether `p` is the first of its shader set
+    /// queued (any priority counts: a requested base is coming too).
+    fn first_of_set(&mut self, p: &Pending) -> bool {
+        self.sets.get_or_insert_with(Default::default).insert(shader_set(p))
     }
 
     /// Puts a requested, unclaimed pipeline in the demand lane once;
@@ -1013,6 +1235,7 @@ impl Queue {
         let throttle = slow_limit() != usize::MAX
             && (!super::library::warm() || slow_forced())
             && super::library::slow(&p.key);
+        self.base_first = crate::perf::pso_base_first();
         self.push_as(p, priority, throttle)
     }
 
@@ -1026,12 +1249,27 @@ impl Queue {
             let _ = p.asked_us.compare_exchange(0, now_us(), Ordering::Relaxed, Ordering::Relaxed);
             REQ_BACKLOG.fetch_add(1, Ordering::Relaxed);
         }
+        // (`pso_base_first`: a set is counted at its first queueing, so a
+        // pipeline promoted from the early lanes was counted there already.)
+        let first_of_set = self.base_first && prev == NOT_QUEUED && self.first_of_set(p);
+        let compute = self.base_first && p.graphics.is_none();
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
-            self.slow.push_back(p.clone());
+            let lane = if p.deferred.load(Ordering::Relaxed) {
+                &mut self.slow_later
+            } else if compute {
+                &mut self.slow_first
+            } else {
+                &mut self.slow
+            };
+            lane.push_back(p.clone());
+        } else if compute {
+            self.early_first.push_back(p.clone());
+        } else if self.base_first && !first_of_set {
+            self.early_variants.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
         }
@@ -1073,9 +1311,28 @@ impl Queue {
             p = std::iter::from_fn(|| self.requested.pop_front())
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
             if p.is_none() && allow_prewarm {
-                p = unclaimed(&mut self.early);
+                // `pso_base_first`: the slow lane beside the others from the
+                // start (compute first), within its limit.
+                if self.base_first && self.slow_now < slow_limit {
+                    p = unclaimed(&mut self.slow_first)
+                        .or_else(|| unclaimed(&mut self.slow))
+                        .or_else(|| unclaimed(&mut self.slow_later));
+                    if let Some(p) = &p {
+                        p.was_slow.store(true, Ordering::Relaxed);
+                        self.slow_now += 1;
+                    }
+                }
+                // (The first and the variants' lanes are empty with the
+                // switch off: `early` alone, as before.)
+                if p.is_none() {
+                    p = unclaimed(&mut self.early_first)
+                        .or_else(|| unclaimed(&mut self.early))
+                        .or_else(|| unclaimed(&mut self.early_variants));
+                }
                 if p.is_none() && self.slow_now < slow_limit {
-                    p = unclaimed(&mut self.slow);
+                    p = unclaimed(&mut self.slow_first)
+                        .or_else(|| unclaimed(&mut self.slow))
+                        .or_else(|| unclaimed(&mut self.slow_later));
                     if let Some(p) = &p {
                         p.was_slow.store(true, Ordering::Relaxed);
                         self.slow_now += 1;
@@ -1147,6 +1404,12 @@ fn extra_on(n: usize, now: usize) -> bool {
     n < now
 }
 
+/// Whether an extra worker may take the prewarm: never (as before), or with
+/// `pso_extra_prewarm` when the memory policy lets the others (`allowed`).
+fn extra_prewarm(allowed: bool, switch: bool) -> bool {
+    allowed && switch
+}
+
 fn next(worker: Worker, total_workers: usize) -> Arc<Pending> {
     let screens_only = worker == Worker::Screen;
     let reserved = worker == (Worker::General { reserved: true });
@@ -1159,18 +1422,18 @@ fn next(worker: Worker, total_workers: usize) -> Arc<Pending> {
         };
         let extra_off = matches!(worker, Worker::Extra(n) if !extra_on(n, crate::perf::pso_extra_workers()));
         if matches!(worker, Worker::Extra(_)) {
-            allow_prewarm = false;
+            allow_prewarm = extra_prewarm(allow_prewarm, crate::perf::pso_extra_prewarm());
         }
         queue.most = crate::perf::pso_demand_most();
         let demand = demand_lane(screens_only, reserved, total_workers);
         if !extra_off {
-            if let Some(p) = queue.pop_with(screens_only, slow_limit(), active_limit, allow_prewarm, demand) {
+            if let Some(p) = queue.pop_with(screens_only, slow_limit_now(), active_limit, allow_prewarm, demand) {
                 note_claim(&p, now_us());
                 return p;
             }
         }
         let throttled = !screens_only
-            && ((!allow_prewarm && (!queue.early.is_empty() || !queue.slow.is_empty()))
+            && ((!allow_prewarm && queue.has_prewarm())
                 || (queue.active_now >= active_limit.max(1)
                     && (!queue.screen.is_empty() || !queue.requested.is_empty())));
         // (The demand lane's workers look again soon: for the switch too;
@@ -1221,14 +1484,24 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     let running = *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count_for(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
-        );
+        let asked = std::env::var("VICTORY_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok());
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let limited_ram = crate::residency::limited_host_ram();
+        let workers = worker_count_for(asked, processors, limited_ram);
         tracing::info!(workers, "pipeline workers");
+        // PIPE-SPEED-1: the switch is the count, past the limited-RAM cap
+        // too (a 31 GB box counts as <= 32 GiB: 8 workers on 32 threads).
+        let capped = worker_count_for(None, processors, limited_ram);
+        if workers > capped {
+            tracing::info!(
+                workers,
+                default = capped,
+                limited_ram,
+                processors,
+                slow_at_once = slow_limit(),
+                "pipeline workers above the default count (VICTORY_PIPELINE_WORKERS; slow at once: VICTORY_PIPELINE_SLOW)"
+            );
+        }
         BASE_WORKERS.store(workers as u64, Ordering::Relaxed);
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
@@ -1350,6 +1623,474 @@ fn drained() {
         );
     }
     super::library::save_drained();
+}
+
+// PIPE-SPEED-2: the world's first scene is built while the title shows its
+// logos and menus. A new user's run (pipe-speed-1 on): the title
+// creates ~2,000 of the early list's pipelines at its start (made by +58 s),
+// then nothing for 48 s of menus with the workers idle, then ~1,600 more
+// only as it loads the game, a few seconds before the world's first frame;
+// those were queued at world entry (the gate held frames up to 4 s).
+
+/// No tier in `VICTORY_PREFETCH_ORDER`.
+const NO_TIER: u8 = u8::MAX;
+/// The order file's tiers: 0 the first-scene set (the menus, the new
+/// game's opening and its first minute), 1 later in a new game, 2 seen in
+/// other runs, 3 the rest of the early list.
+const TIERS: usize = 4;
+
+/// `VICTORY_PIPELINE_PREFETCH=1` (unset or 0: off, as before; trustno1
+/// #1268's idea): at the title's first pipeline, the early list's pipelines
+/// (with `VICTORY_EARLY_SEED`) are described from the pipeline books
+/// ([`prefetch_books`]) on a thread of their own and started, so that they
+/// are made during the logos and menus, not when the title creates them; a
+/// title pipeline created with such a key gets the same job ([`shared`]).
+fn prefetch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PREFETCH").is_some_and(|v| v == "1"))
+}
+
+/// The books the prefetch reads, first come first: the cache's own
+/// (`own`), then the folders of `VICTORY_PREFETCH_BOOK` (`;` between; read
+/// only). A new user's cache has no book: a book made on this machine from
+/// the user's own game (a cache's `pipelines` folder) stands in for a
+/// prepare step that finds the shaders in the game files.
+fn prefetch_books(own: Option<std::path::PathBuf>, extra: Option<&str>) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = own.into_iter().collect();
+    for dir in extra.unwrap_or_default().split(';').map(str::trim).filter(|d| !d.is_empty()) {
+        let dir = std::path::PathBuf::from(dir);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// `VICTORY_PREFETCH_ORDER=<file>` (rig-scripts\first-use-order.py): a line
+/// `<key> <tier> [ms from world entry]` per pipeline in first-use order
+/// ('#': a note). Key -> (tier, line); a key's first line counts.
+fn parse_order(text: &str) -> std::collections::HashMap<String, (u8, u32)> {
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(Ok(tier))) = (parts.next(), parts.next().map(str::parse::<u8>)) else { continue };
+        if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let n = out.len() as u32;
+        out.entry(key.to_ascii_lowercase()).or_insert((tier.min(TIERS as u8 - 1), n));
+    }
+    out
+}
+
+fn order() -> &'static std::collections::HashMap<String, (u8, u32)> {
+    static ORDER: OnceLock<std::collections::HashMap<String, (u8, u32)>> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        let Some(path) = std::env::var_os("VICTORY_PREFETCH_ORDER").filter(|p| !p.is_empty()) else {
+            return Default::default();
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let order = parse_order(&text);
+                tracing::info!(
+                    file = %std::path::Path::new(&path).display(),
+                    pipelines = order.len(),
+                    first_scene = order.values().filter(|t| t.0 == 0).count(),
+                    "prefetch order read: the first-scene set first (VICTORY_PREFETCH_ORDER)"
+                );
+                order
+            }
+            Err(e) => {
+                tracing::warn!(file = %std::path::Path::new(&path).display(), error = %e, "prefetch order not read (VICTORY_PREFETCH_ORDER)");
+                Default::default()
+            }
+        }
+    })
+}
+
+fn tier_of(key: &str) -> u8 {
+    order().get(key).map_or(NO_TIER, |t| t.0)
+}
+
+/// The prefetch's jobs by key, kept for the run; looked up under [`LIVE`].
+static KEPT: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+/// Title pipelines given a job of the prefetch.
+static ADOPTED: AtomicU64 = AtomicU64::new(0);
+/// Whether the prefetch has started the tiers after the first-scene set.
+static LATER_FED: AtomicBool = AtomicBool::new(false);
+/// The prefetch: pipelines described, started by it, created by the title
+/// before it came to them, described under another key than the book's.
+static PREFETCH: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The prefetch's job for `key`, if it has one.
+fn kept(key: &str) -> Option<Arc<Pending>> {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(key).cloned()
+}
+
+/// The job for a pipeline the prefetch described: its own if it has one for
+/// the key, else the title's live one (created first), else `p`; kept for
+/// the run, in `tier`. Whether it is new.
+fn keep(p: Pending, tier: u8) -> (Arc<Pending>, bool) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let live = live.get_or_insert_default();
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = kept.get_or_insert_default();
+    if let Some(job) = kept.get(&p.key) {
+        return (job.clone(), false);
+    }
+    let (job, new) = match live.get(&p.key).and_then(std::sync::Weak::upgrade) {
+        Some(alive) => (alive, false),
+        None => {
+            let job = Arc::new(p);
+            live.insert(job.key.clone(), Arc::downgrade(&job));
+            (job, true)
+        }
+    };
+    set_tier(&job, tier);
+    kept.insert(job.key.clone(), job.clone());
+    (job, new)
+}
+
+/// The first-scene set this run: jobs known in it, and those made.
+static SCENE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Puts `p` in `tier` (once; never one left out of the host).
+fn set_tier(p: &Pending, tier: u8) {
+    if tier == NO_TIER || p.left_out.is_some() {
+        return;
+    }
+    if p.tier.compare_exchange(NO_TIER, tier, Ordering::Relaxed, Ordering::Relaxed).is_ok() && tier == 0 {
+        SCENE[0].fetch_add(1, Ordering::Relaxed);
+        count_scene_made(p);
+    }
+}
+
+/// Counts `p` made in the first-scene set, once (after either its make or
+/// its tier, whichever comes last).
+fn count_scene_made(p: &Pending) {
+    if p.tier.load(Ordering::Relaxed) != 0 || p.made.get().is_none() || p.scene_counted.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let made = SCENE[1].fetch_add(1, Ordering::Relaxed) + 1;
+    let at = WORLD_AT.load(Ordering::Relaxed);
+    if at != 0 && made >= SCENE[0].load(Ordering::Relaxed) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                made,
+                after_world_entry_s = now_us().saturating_sub(at) as f64 / 1e6,
+                queued = WAITING.load(Ordering::Relaxed),
+                "first-scene set all made (VICTORY_PREFETCH_ORDER)"
+            );
+        });
+    }
+}
+
+/// (first-scene jobs known, of them not made yet).
+fn scene_counts() -> (u64, u64) {
+    let known = SCENE[0].load(Ordering::Relaxed);
+    (known, known.saturating_sub(SCENE[1].load(Ordering::Relaxed)))
+}
+
+/// Whether the world has come and its first-scene set is all made.
+fn scene_made_all() -> bool {
+    let (known, left) = scene_counts();
+    WORLD_AT.load(Ordering::Relaxed) != 0 && known > 0 && left == 0
+}
+
+/// At the title's first pipeline: the prefetch's thread (once).
+fn prefetch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = now_us();
+        if let Err(e) = std::thread::Builder::new().name("victory-pipeline-prefetch".into()).spawn(prefetch_run) {
+            tracing::warn!(error = %e, "no pipeline prefetch (VICTORY_PIPELINE_PREFETCH)");
+            LATER_FED.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Starts those of `jobs` not made or queued yet; how many.
+fn feed(jobs: &[Arc<Pending>]) -> u64 {
+    let mut started = 0;
+    for p in jobs {
+        if p.left_out.is_some() || p.shaders.is_empty() || p.made.get().is_some() {
+            continue;
+        }
+        if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+            started += 1;
+        }
+        start(p, if p.scene_input { REQUESTED } else { EARLY });
+    }
+    PREFETCH[1].fetch_add(started, Ordering::Relaxed);
+    started
+}
+
+/// The tier a described pipeline goes in: its order's, the last one for a
+/// key the order has not; all in one without an order file.
+fn feed_tier(order: Option<(u8, u32)>, ordered: bool) -> usize {
+    match (ordered, order) {
+        (false, _) => 0,
+        (true, Some((tier, _))) => usize::from(tier).min(TIERS - 1),
+        (true, None) => TIERS - 1,
+    }
+}
+
+fn prefetch_run() {
+    // Below the title's loading threads while it reads the books.
+    set_priority(windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+    let began = Instant::now();
+    let wanted = super::library::early_keys();
+    let dirs = prefetch_books(super::library::folder(), std::env::var("VICTORY_PREFETCH_BOOK").ok().as_deref());
+    let (recipes, count) = super::known::recipes(&dirs, &wanted);
+    let read_ms = began.elapsed().as_millis() as u64;
+    let order = order();
+    let ordered = !order.is_empty();
+    let mut tiers: [Vec<(u32, usize, Arc<Pending>)>; TIERS] = Default::default();
+    for (n, recipe) in recipes.into_iter().enumerate() {
+        let p = Pending::new(recipe.shaders, recipe.graphics);
+        if p.key != recipe.key {
+            PREFETCH[3].fetch_add(1, Ordering::Relaxed);
+        }
+        let place = order.get(&p.key).copied();
+        let tier = feed_tier(place, ordered);
+        let (job, new) = keep(p, if ordered { tier as u8 } else { NO_TIER });
+        if !new {
+            PREFETCH[2].fetch_add(1, Ordering::Relaxed);
+        }
+        if tier > 0 {
+            job.deferred.store(true, Ordering::Relaxed);
+        }
+        PREFETCH[0].fetch_add(1, Ordering::Relaxed);
+        tiers[tier].push((place.map_or(u32::MAX, |p| p.1), n, job));
+    }
+    let tiers: Vec<Vec<Arc<Pending>>> = tiers
+        .into_iter()
+        .map(|mut t| {
+            t.sort_by_key(|e| (e.0, e.1));
+            t.into_iter().map(|e| e.2).collect()
+        })
+        .collect();
+    let started = feed(&tiers[0]);
+    let (scene_known, scene_left) = scene_counts();
+    tracing::info!(
+        books = count.books,
+        wanted = wanted.len(),
+        found = count.found,
+        no_shader = count.no_shader,
+        bad = count.bad,
+        described = PREFETCH[0].load(Ordering::Relaxed),
+        first_tier = tiers[0].len(),
+        started,
+        created_first = PREFETCH[2].load(Ordering::Relaxed),
+        other_key = PREFETCH[3].load(Ordering::Relaxed),
+        scene_known,
+        scene_left,
+        read_ms,
+        ms = began.elapsed().as_millis() as u64,
+        "pipeline prefetch: the early list described from the books and its first tier started (VICTORY_PIPELINE_PREFETCH)"
+    );
+    if !ordered {
+        LATER_FED.store(true, Ordering::Relaxed);
+        return;
+    }
+    // The later tiers once the first-scene set's quick pipelines are all
+    // taken (its slow ones stay ahead of theirs: `Queue::slow_later`), at
+    // most 5 minutes after.
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let drained = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).quick_prewarm_empty();
+        if drained || began.elapsed() > Duration::from_secs(300) {
+            break;
+        }
+    }
+    LATER_FED.store(true, Ordering::Relaxed);
+    let later: Vec<u64> = tiers[1..].iter().map(|t| feed(t)).collect();
+    let (scene_known, scene_left) = scene_counts();
+    tracing::info!(
+        after_s = began.elapsed().as_secs_f64(),
+        started = ?later,
+        scene_known,
+        scene_left,
+        world_entered = WORLD_AT.load(Ordering::Relaxed) != 0,
+        queued = WAITING.load(Ordering::Relaxed),
+        "pipeline prefetch: later tiers started, the first-scene set's quick ones taken (VICTORY_PREFETCH_ORDER)"
+    );
+}
+
+/// `VICTORY_PREFETCH_SLOW=<n>` (unset: as before): known-slow pipelines at
+/// once until world entry ([`WORLD_AT`], or the gate opening), 0 for no
+/// limit; `VICTORY_PIPELINE_SLOW` after. Before the world the title is in
+/// its logos and menus and the cores are idle: the slow compiles (compute
+/// first) take them all, longest first.
+fn prefetch_slow() -> Option<usize> {
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_PREFETCH_SLOW").ok()?.trim().parse::<usize>().ok()?;
+        let n = if n == 0 { usize::MAX } else { n };
+        tracing::info!(slow_at_once = n, "slow pipelines at once until world entry (VICTORY_PREFETCH_SLOW)");
+        Some(n)
+    })
+}
+
+fn slow_limit_choice(prefetch: Option<usize>, before_world: bool, base: usize) -> usize {
+    match prefetch {
+        Some(n) if before_world => n,
+        _ => base,
+    }
+}
+
+fn slow_limit_now() -> usize {
+    let before_world = WORLD_AT.load(Ordering::Relaxed) == 0 && GATE_OPENED.load(Ordering::Relaxed) == 0;
+    slow_limit_choice(prefetch_slow(), before_world, slow_limit())
+}
+
+/// [`now_us`] at world entry (0: not yet), the frame being counted and its
+/// first requests.
+static WORLD_AT: AtomicU64 = AtomicU64::new(0);
+static FIRSTS: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
+
+/// `VICTORY_WORLD_ENTRY_LINE=1` (or `=<n>`, unset: no line): the line at
+/// world entry, the first frame whose draws ask for `n` (256 with 1)
+/// pipelines for the first time (measured: 1,205 at the world's first
+/// frame, never more than 30 in a menu frame).
+fn world_line() -> Option<u64> {
+    static N: OnceLock<Option<u64>> = OnceLock::new();
+    *N.get_or_init(|| world_threshold(std::env::var("VICTORY_WORLD_ENTRY_LINE").ok().as_deref()))
+}
+
+fn world_threshold(spec: Option<&str>) -> Option<u64> {
+    match spec.map(str::trim)?.parse::<u64>().ok()? {
+        0 => None,
+        1 => Some(256),
+        n => Some(n),
+    }
+}
+
+/// A draw on `frame` asked for a pipeline for the first time.
+fn note_first_request(frame: u64) {
+    if WORLD_AT.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let at = FIRSTS[0].load(Ordering::Relaxed);
+    let n = if at != frame && FIRSTS[0].compare_exchange(at, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        FIRSTS[1].store(1, Ordering::Relaxed);
+        1
+    } else {
+        FIRSTS[1].fetch_add(1, Ordering::Relaxed) + 1
+    };
+    let threshold = world_line().unwrap_or(256);
+    if n >= threshold && WORLD_AT.compare_exchange(0, now_us(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        world_entered(frame);
+    }
+}
+
+fn world_entered(frame: u64) {
+    if world_line().is_none() {
+        return;
+    }
+    let (known, left) = scene_counts();
+    let ready = known - left;
+    let queued = WAITING.load(Ordering::Relaxed);
+    tracing::info!(
+        frame,
+        s = now_us() as f64 / 1e6,
+        scene_ready = ready,
+        scene_set = known,
+        scene_listed = order().values().filter(|t| t.0 == 0).count(),
+        queued,
+        compiling = COMPILING.load(Ordering::Relaxed),
+        prefetched = PREFETCH[0].load(Ordering::Relaxed),
+        prefetch_started = PREFETCH[1].load(Ordering::Relaxed),
+        adopted = ADOPTED.load(Ordering::Relaxed),
+        later_started = LATER_FED.load(Ordering::Relaxed),
+        jobs_done = JOBS_DONE.load(Ordering::Relaxed),
+        drops_total = DROPS_TOTAL.load(Ordering::Relaxed),
+        "pipelines ready at world entry: {ready} of {known} first-scene set, {queued} queued (VICTORY_WORLD_ENTRY_LINE)"
+    );
+}
+
+/// `VICTORY_GATE_HOLES=1` (unset: every draw waits in the gate, as
+/// PIPE-SPEED-1): in the world-entry gate only draws whose drop leaves a
+/// hole wait ([`leaves_hole`]); those that only blend on top are dropped at
+/// once.
+fn gate_holes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GATE_HOLES").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_GATE_UNTIL_SCENE=1` (unset: its seconds, as PIPE-SPEED-1): the
+/// gate also closes once the first-scene set is all made.
+fn gate_until_scene() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GATE_UNTIL_SCENE").is_some_and(|v| v == "1"))
+}
+
+/// Whether a draw dropped for want of this pipeline leaves a hole: compute
+/// (its results feed others: skinning, light tiles), depth-only and opaque
+/// draws do; one whose every target blends does not.
+fn leaves_hole(graphics: Option<&GraphicsState>) -> bool {
+    graphics.is_none_or(|g| !g.only_blends())
+}
+
+/// What a pipeline waited for in the gate is: compute, depth only, opaque
+/// or blending.
+fn gate_class(graphics: Option<&GraphicsState>) -> &'static str {
+    match graphics {
+        None => "compute",
+        Some(g) if g.targets.NumRenderTargets == 0 => "depth",
+        Some(g) if g.only_blends() => "blend",
+        Some(_) => "opaque",
+    }
+}
+
+/// Per pipeline waited for in the gate: (waits, µs, made, class, shaders).
+type GateWaits = std::collections::HashMap<String, (u64, u64, bool, &'static str, String)>;
+static GATE_WAITS: Mutex<Option<GateWaits>> = Mutex::new(None);
+
+fn note_gate_wait(p: &Pending, us: u64) {
+    let mut waits = GATE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let waits = waits.get_or_insert_default();
+    if waits.len() >= 8192 && !waits.contains_key(&p.key) {
+        return;
+    }
+    let e = waits.entry(p.key.clone()).or_insert_with(|| (0, 0, false, gate_class(p.graphics.as_deref()), hashes(p)));
+    e.0 += 1;
+    e.1 += us;
+    e.2 = p.made.get().is_some();
+}
+
+/// The gate's waits by pipeline, most time first, in one line: every 10 s
+/// while it is open, and when it closes (`last`).
+fn log_gate_waits(last: bool) {
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let now = now_us();
+    let at = AT.load(Ordering::Relaxed);
+    if !last && (now.saturating_sub(at) < 10_000_000 || AT.compare_exchange(at, now, Ordering::Relaxed, Ordering::Relaxed).is_err()) {
+        return;
+    }
+    let waits = GATE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(waits) = waits.as_ref() else { return };
+    let mut by_class: std::collections::BTreeMap<&str, (u64, u64)> = Default::default();
+    for e in waits.values() {
+        let c = by_class.entry(e.3).or_default();
+        c.0 += 1;
+        c.1 += e.1 / 1000;
+    }
+    let mut top: Vec<_> = waits.values().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1));
+    let top: Vec<String> = top
+        .iter()
+        .take(12)
+        .map(|e| format!("{} {} {}ms/{}{}", e.3, e.4, e.1 / 1000, e.0, if e.2 { "" } else { " not made" }))
+        .collect();
+    tracing::info!(
+        pipelines = waits.len(),
+        by_class = ?by_class,
+        last,
+        top = %top.join("; "),
+        "world-entry gate waited for (class pipelines/ms; most ms first: class shaders ms/waits)"
+    );
 }
 
 #[cfg(test)]
@@ -1748,6 +2489,226 @@ mod tests {
         let mut queue = Queue::new();
         queue.push_as(&early, EARLY, false);
         assert!(queue.pop_with(false, 1, usize::MAX, false, Demand::First(10)).is_none());
+    }
+
+    /// PIPE-SPEED-1: `pso_extra_prewarm` lets extra workers prewarm, only
+    /// when the memory policy lets the others.
+    #[test]
+    fn extra_workers_prewarm_only_with_the_switch() {
+        assert!(!extra_prewarm(true, false), "off: as before");
+        assert!(extra_prewarm(true, true));
+        assert!(!extra_prewarm(false, true), "memory pressure still pauses it");
+        let early = demanded(10);
+        let mut queue = Queue::new();
+        queue.push_as(&early, EARLY, false);
+        assert!(Arc::ptr_eq(
+            &queue.pop_with(false, 1, usize::MAX, extra_prewarm(true, true), Demand::First(10)).unwrap(),
+            &early
+        ));
+    }
+
+    /// PIPE-SPEED-1: `VICTORY_PIPELINE_WORKERS` is the count past the
+    /// limited-RAM cap (a 31 GB, 32-thread box: 8 by default).
+    #[test]
+    fn the_worker_switch_is_honoured_above_the_ram_cap() {
+        assert_eq!(worker_count_for(None, 32, true), 8);
+        assert_eq!(worker_count_for(Some(24), 32, true), 24);
+        assert_eq!(worker_count_for(Some(28), 32, true), 28);
+        assert_eq!(slow_limit_for(Some("12"), 32), 12);
+    }
+
+    /// PIPE-SPEED-1 `pso_base_first`: the slow lane from the start (compute
+    /// first, within its limit), then compute, then the first pipeline of
+    /// each shader set in creation order, then the variants. Off: creation
+    /// order, the slow lane after the early one, as before.
+    #[test]
+    fn base_first_orders_compute_then_one_per_set_then_variants() {
+        let set = |bytes: &[u8]| vec![super::super::shader("pixel", bytes)];
+        let graphics = || Some(Box::new(GraphicsState::default()));
+        let new = |bytes: Option<&[u8]>| {
+            Arc::new(match bytes {
+                Some(b) => Pending::new(set(b), graphics()),
+                None => Pending::new(Vec::new(), None),
+            })
+        };
+        for on in [true, false] {
+            let (a1, a2, b1, c) = (new(Some(b"pipespeed-a")), new(Some(b"pipespeed-a")), new(Some(b"pipespeed-b")), new(None));
+            let (slow_g, slow_c) = (new(Some(b"pipespeed-s")), new(None));
+            let mut queue = Queue::new();
+            queue.base_first = on;
+            for p in [&a1, &a2, &b1, &c] {
+                assert_eq!(queue.push_as(p, EARLY, false), Some(true));
+            }
+            for p in [&slow_g, &slow_c] {
+                assert_eq!(queue.push_as(p, EARLY, true), Some(true));
+            }
+            let mut order = Vec::new();
+            while let Some(p) = queue.pop_with(false, 1, usize::MAX, true, Demand::Off) {
+                order.push(p);
+                if order.len() == 5 {
+                    queue.slow_now -= 1;
+                }
+            }
+            let want = if on {
+                [&slow_c, &c, &a1, &b1, &a2, &slow_g]
+            } else {
+                [&a1, &a2, &b1, &c, &slow_g, &slow_c]
+            };
+            assert_eq!(order.len(), want.len(), "base_first={on}");
+            for (got, want) in order.iter().zip(want) {
+                assert!(Arc::ptr_eq(got, want), "base_first={on}");
+            }
+            assert!(!queue.has_prewarm());
+        }
+    }
+
+    /// PIPE-SPEED-1 `VICTORY_FIRST_FRAMES_WAIT`: read with its defaults and
+    /// limits; open only once opened and for its seconds; off unset.
+    #[test]
+    fn the_world_entry_gate_is_read_and_times_out() {
+        assert_eq!(parse_gate(None), None);
+        assert_eq!(parse_gate(Some("0")), None);
+        assert_eq!(parse_gate(Some("x")), None);
+        assert_eq!(parse_gate(Some("60")), Some(Gate { seconds: 60, frame_ms: 4000, drops: 64 }));
+        assert_eq!(parse_gate(Some(" 30 , 25000 , 0")), Some(Gate { seconds: 30, frame_ms: 20_000, drops: 1 }));
+        assert_eq!(parse_gate(Some("9999,100")), Some(Gate { seconds: 600, frame_ms: 100, drops: 64 }));
+        assert!(!gate_open_at(0, 5, 60), "not opened");
+        assert!(gate_open_at(1, 59_999_999, 60));
+        assert!(!gate_open_at(1, 60_000_002, 60));
+        assert!(gate_budget().is_none(), "unset: off");
+    }
+
+    /// PIPE-SPEED-2: the cache's own book first, then the extra ones, each
+    /// once; none without either.
+    #[test]
+    fn prefetch_books_are_the_own_then_the_extra_ones() {
+        use std::path::PathBuf;
+        assert!(prefetch_books(None, None).is_empty());
+        assert_eq!(prefetch_books(Some(PathBuf::from("own")), None), [PathBuf::from("own")]);
+        assert_eq!(
+            prefetch_books(Some(PathBuf::from("own")), Some(" a ; ;own;b;a")),
+            [PathBuf::from("own"), PathBuf::from("a"), PathBuf::from("b")]
+        );
+    }
+
+    /// PIPE-SPEED-2 `VICTORY_PREFETCH_ORDER`: keys with their tier and line,
+    /// the first line of a key counts; notes, bad keys and bad tiers are not
+    /// read; a key the order has not goes last, all in one without an order.
+    #[test]
+    fn the_prefetch_order_is_read_in_its_order() {
+        let (a, b, c) = ("aa".repeat(16), "BB".repeat(16), "cc".repeat(16));
+        let text = format!("# note\n{a} 0 -1000\n\n{b} 2 5\nzz 0\n{c} x\n{a} 3 0\n{c} 9 1\n");
+        let order = parse_order(&text);
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[&a], (0, 0));
+        assert_eq!(order[&"bb".repeat(16)], (2, 1), "lower case");
+        assert_eq!(order[&c], (3, 2), "tier at most the last");
+        assert_eq!(feed_tier(Some((0, 4)), true), 0);
+        assert_eq!(feed_tier(Some((2, 4)), true), 2);
+        assert_eq!(feed_tier(None, true), TIERS - 1);
+        assert_eq!(feed_tier(Some((2, 4)), false), 0, "no order: one batch");
+    }
+
+    /// PIPE-SPEED-2: a described pipeline is kept for its key: described
+    /// again it is the same job, and one the title created first is taken
+    /// over (one job per key, as #1268's adopt).
+    #[test]
+    fn a_described_pipeline_is_one_job_with_the_titles() {
+        let set = |bytes: &[u8]| vec![super::super::shader("pixel", bytes)];
+        let (job, new) = keep(Pending::new(set(b"pipespeed2-keep-a"), None), NO_TIER);
+        assert!(new);
+        assert!(Arc::ptr_eq(&kept(&job.key).unwrap(), &job));
+        let (again, new) = keep(Pending::new(set(b"pipespeed2-keep-a"), None), NO_TIER);
+        assert!(!new && Arc::ptr_eq(&again, &job));
+        let title = shared(Pending::new(set(b"pipespeed2-keep-b"), None));
+        let (described, new) = keep(Pending::new(set(b"pipespeed2-keep-b"), None), NO_TIER);
+        assert!(!new && Arc::ptr_eq(&described, &title), "the title's job is taken over");
+        assert!(kept(&"00".repeat(16)).is_none());
+    }
+
+    /// PIPE-SPEED-2: a first-scene job is counted once when known and once
+    /// when made, whichever comes last; other tiers are not counted.
+    #[test]
+    fn the_first_scene_set_is_counted_once() {
+        let set = |bytes: &[u8]| vec![super::super::shader("pixel", bytes)];
+        let (known, made) = (SCENE[0].load(Ordering::Relaxed), SCENE[1].load(Ordering::Relaxed));
+        let p = Pending::new(set(b"pipespeed2-scene-a"), None);
+        set_tier(&p, 0);
+        set_tier(&p, 0);
+        assert_eq!(SCENE[0].load(Ordering::Relaxed), known + 1);
+        assert_eq!(SCENE[1].load(Ordering::Relaxed), made);
+        let _ = p.made.set(None);
+        count_scene_made(&p);
+        count_scene_made(&p);
+        assert_eq!(SCENE[1].load(Ordering::Relaxed), made + 1);
+        let q = Pending::new(set(b"pipespeed2-scene-b"), None);
+        let _ = q.made.set(None);
+        set_tier(&q, 0);
+        assert_eq!((SCENE[0].load(Ordering::Relaxed), SCENE[1].load(Ordering::Relaxed)), (known + 2, made + 2), "made first");
+        let r = Pending::new(set(b"pipespeed2-scene-c"), None);
+        set_tier(&r, 2);
+        set_tier(&r, 0);
+        assert_eq!(r.tier.load(Ordering::Relaxed), 2);
+        assert_eq!(SCENE[0].load(Ordering::Relaxed), known + 2);
+    }
+
+    /// PIPE-SPEED-2 `VICTORY_GATE_HOLES`: compute, depth-only and opaque
+    /// draws leave a hole when dropped; one whose every target blends does
+    /// not (with independent blending, each target counts).
+    #[test]
+    fn only_blending_draws_leave_no_hole() {
+        assert!(leaves_hole(None));
+        assert_eq!(gate_class(None), "compute");
+        let mut g = GraphicsState::default();
+        assert!(leaves_hole(Some(&g)));
+        assert_eq!(gate_class(Some(&g)), "depth");
+        g.targets.NumRenderTargets = 2;
+        assert!(leaves_hole(Some(&g)));
+        assert_eq!(gate_class(Some(&g)), "opaque");
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        assert!(!leaves_hole(Some(&g)), "not independent: the first target's blend for all");
+        assert_eq!(gate_class(Some(&g)), "blend");
+        g.blend.IndependentBlendEnable = true.into();
+        assert!(leaves_hole(Some(&g)), "the second target does not blend");
+        g.blend.RenderTarget[1].BlendEnable = true.into();
+        assert!(!leaves_hole(Some(&g)));
+    }
+
+    /// PIPE-SPEED-2: a later tier's slow pipeline (even compute) waits
+    /// behind the first tier's slow ones; the quick lanes count as empty
+    /// with only slow ones left.
+    #[test]
+    fn later_tiers_slow_ones_go_after_the_first_tiers() {
+        let graphics = Arc::new(Pending::new(vec![super::super::shader("pixel", b"pipespeed2-slow-g")], Some(Box::default())));
+        let later = Arc::new(Pending::new(Vec::new(), None));
+        later.deferred.store(true, Ordering::Relaxed);
+        let mut queue = Queue::new();
+        queue.base_first = true;
+        assert_eq!(queue.push_as(&later, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&graphics, EARLY, true), Some(true));
+        assert!(queue.quick_prewarm_empty() && queue.has_prewarm());
+        let first = queue.pop_with(false, 4, usize::MAX, true, Demand::Off).unwrap();
+        assert!(Arc::ptr_eq(&first, &graphics));
+        let second = queue.pop_with(false, 4, usize::MAX, true, Demand::Off).unwrap();
+        assert!(Arc::ptr_eq(&second, &later));
+        assert!(!queue.has_prewarm());
+    }
+
+    /// PIPE-SPEED-2: the world-entry threshold and the slow limit before
+    /// and after it.
+    #[test]
+    fn world_entry_threshold_and_the_slow_limit_before_it() {
+        assert_eq!(world_threshold(None), None);
+        assert_eq!(world_threshold(Some("0")), None);
+        assert_eq!(world_threshold(Some("x")), None);
+        assert_eq!(world_threshold(Some("1")), Some(256));
+        assert_eq!(world_threshold(Some(" 400 ")), Some(400));
+        assert_eq!(slow_limit_choice(None, true, 10), 10, "unset: as before");
+        assert_eq!(slow_limit_choice(Some(24), true, 10), 24);
+        assert_eq!(slow_limit_choice(Some(24), false, 10), 10, "after world entry");
+        assert_eq!(slow_limit_choice(Some(usize::MAX), true, 1), usize::MAX);
+        assert!(prefetch_slow().is_none() || std::env::var_os("VICTORY_PREFETCH_SLOW").is_some());
+        assert!(!prefetch_on() || std::env::var_os("VICTORY_PIPELINE_PREFETCH").is_some());
     }
 
     #[test]

@@ -419,7 +419,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 53] = [
+pub(crate) const SWITCHES: [Switch; 62] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -479,6 +479,17 @@ pub(crate) const SWITCHES: [Switch; 53] = [
     Switch { name: "pso_boost", var: "VICTORY_PSO_BOOST", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "pso_demand_most", var: "VICTORY_PSO_DEMAND_MOST", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "pso_dedupe", var: "VICTORY_PSO_DEDUPE", choices: &["0", "1"] },
+    Switch { name: "pso_extra_prewarm", var: "VICTORY_PSO_EXTRA_PREWARM", choices: &["0", "1"] },
+    Switch { name: "pso_base_first", var: "VICTORY_PSO_BASE_FIRST", choices: &["0", "1"] },
+    Switch { name: "mesh_yz_old", var: "VICTORY_MESH_YZ_OLD", choices: crate::perf::DEV21_CHOICES },
+    Switch { name: "view_words_kept", var: "VICTORY_VIEW_WORDS_KEPT", choices: crate::perf::DEV21_CHOICES },
+    Switch { name: "unordered_now_off", var: "VICTORY_UNORDERED_NOW_OFF", choices: crate::perf::DEV21_CHOICES },
+    Switch { name: "let_go_stamp_kept", var: "VICTORY_LET_GO_STAMP_KEPT", choices: crate::perf::DEV21_CHOICES },
+    Switch { name: "a0_count", var: "VICTORY_A0_COUNT", choices: crate::perf::A0_COUNT_CHOICES },
+    // A0-RIGHT: any 16-digit mesh (or pixel) shader hashes, comma-separated;
+    // the menu offers only `none`.
+    Switch { name: "mesh_yz_old_only", var: "VICTORY_MESH_YZ_OLD_ONLY", choices: &["none"] },
+    Switch { name: "tile_lists", var: "VICTORY_TILE_LISTS", choices: crate::perf::TILE_LISTS_CHOICES },
 ];
 
 /// Where `now` (a [`switch_value`]) stands in `choices`: the choice itself,
@@ -543,6 +554,7 @@ pub(crate) fn switch_value(name: &str) -> Option<String> {
         "cascade_alpha" => if s.cascade_skip { "skip" } else { "run" }.to_string(),
         "water_inscatter" => if s.water_null { "null" } else { "title" }.to_string(),
         "water_scatter" => if s.scatter_null { "null" } else { "title" }.to_string(),
+        "mesh_yz_old_only" => crate::indirect::mesh_yz_old_only_text(),
         other => return crate::perf::find(other).map(crate::perf::Live::text),
     })
 }
@@ -577,6 +589,8 @@ pub(crate) enum Change {
     ScatterNull(bool),
     /// A switch of `crate::perf` (its name) to one of its choices.
     Perf(&'static str, &'static str),
+    /// A0-RIGHT `mesh_yz_old_only`: the shader hashes (the first `.1`).
+    MeshYzOldOnly([u64; crate::indirect::OLD_ONLY_MOST], u8),
 }
 
 pub(crate) fn parse_change(name: &str, value: &str) -> Result<Change, String> {
@@ -632,6 +646,11 @@ pub(crate) fn parse_change(name: &str, value: &str) -> Result<Change, String> {
             "title" => Ok(Change::ScatterNull(false)),
             other => Err(format!("water_scatter: {other:?} is not null or title")),
         },
+        "mesh_yz_old_only" => crate::indirect::parse_hashes(value).map(|list| {
+            let mut hashes = [0u64; crate::indirect::OLD_ONLY_MOST];
+            hashes[..list.len()].copy_from_slice(&list);
+            Change::MeshYzOldOnly(hashes, list.len() as u8)
+        }),
         other => match crate::perf::find(other) {
             Some(live) => {
                 let v = value.trim();
@@ -780,9 +799,20 @@ pub(crate) fn apply(change: Change) -> Result<(), String> {
         Change::WaterNull(on) => crate::draw::set_water_inscatter_null(on),
         Change::ScatterNull(on) => crate::draw::set_water_scatter_null(on),
         Change::Perf(name, value) => match crate::perf::find(name) {
-            Some(live) => live.set(value)?,
+            Some(live) => {
+                live.set(value)?;
+                // The clamps' mesh rule changes: open batches and windows
+                // are clamped anew.
+                if matches!(name, "a0_count" | "mesh_yz_old") {
+                    crate::draw::indirect_rules_changed();
+                }
+            }
             None => return Err(format!("{name:?} is not a live switch")),
         },
+        Change::MeshYzOldOnly(hashes, n) => {
+            crate::indirect::set_mesh_yz_old_only(&hashes[..usize::from(n)]);
+            crate::draw::indirect_rules_changed();
+        }
     }
     // Said even when the frame lines are paused (another thread, or a line
     // of its own between them).

@@ -671,7 +671,7 @@ const _: () = assert!(size_of::<RetailPlane>() == 72);
 /// Says, for the first present and whenever they change, what the title
 /// asks of its base plane beyond the resource: a source rectangle, a
 /// destination placement, a colour space, a scale filter and flags
-/// (PRESENT_PLANE_PARAMETERS at the 0x48-byte stride, kit 10.0.26100.9661),
+/// (PRESENT_PLANE_PARAMETERS at the 0x48-byte stride),
 /// and the present's own flags. We show the whole resource, in our colour
 /// space, so a line with a rectangle smaller than the resource, or a colour
 /// space other than 0 (sRGB), names a difference in the picture. Changes

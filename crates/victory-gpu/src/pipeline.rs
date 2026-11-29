@@ -250,8 +250,11 @@ impl Shader {
                     }
                     make::note_stage(make::Stage::Translate, began.elapsed());
                     // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                    // translated (`.dxil`), by the hash crash reports name it with
-                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                    // translated (`.dxil`), by the hash crash reports name it with.
+                    // `VICTORY_SHADER_SAVE_ONLY=<hash>,...`: only those it names ([`save_named`]).
+                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
+                        && save_named(std::env::var_os("VICTORY_SHADER_SAVE_ONLY").as_deref(), &self.hash)
+                    {
                         let dir = std::path::PathBuf::from(dir);
                         let _ = std::fs::create_dir_all(&dir);
                         let stem = format!("{}.{}", self.hash, self.stage);
@@ -1158,6 +1161,8 @@ pub(crate) extern "system" fn create_stream(
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
+    #[cfg(windows)]
+    let mut has_depth_stencil = false;
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -1170,18 +1175,32 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        if size > desc.size - at {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                total = desc.size,
+                "truncated pipeline subobject; the rest is ignored"
+            );
+            break;
+        }
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: `at + size <= desc.size` and shader subobjects have
+            // `size == 24` with their `Bytecode` at +8.
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
-        unsafe {
-            graphics.read(kind, desc.stream.add(at))
-        };
+        {
+            // SAFETY: a whole subobject of this kind lies at `at`.
+            unsafe { graphics.read(kind, desc.stream.add(at)) };
+            has_depth_stencil |= matches!(kind, 11 | 21);
+        }
         at += size;
     }
+    #[cfg(windows)]
+    graphics.apply_stream_defaults(has_depth_stencil);
     hand_out(
         shaders,
         #[cfg(windows)]
@@ -1308,8 +1327,23 @@ pub(crate) fn wake_workers() {
     make::wake_workers();
 }
 
+/// Whether `VICTORY_SHADER_SAVE` saves the shader logged as `hash`: every shader when `only`
+/// (`VICTORY_SHADER_SAVE_ONLY`) is unset, else those whose whole logged hash it lists.
+fn save_named(only: Option<&std::ffi::OsStr>, hash: &str) -> bool {
+    only.is_none_or(|list| list.to_string_lossy().split(',').any(|h| h.trim().eq_ignore_ascii_case(hash)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shader_save_is_limited_to_the_hashes_listed() {
+        let named = |list: Option<&str>, hash| super::save_named(list.map(std::ffi::OsStr::new), hash);
+        assert!(named(None, "0123456789abcdef"));
+        assert!(named(Some("0011223344556677, 0123456789ABCDEF"), "0123456789abcdef"));
+        assert!(!named(Some("0123456789abcde"), "0123456789abcdef"));
+        assert!(!named(Some(""), "0123456789abcdef"));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
@@ -1452,5 +1486,42 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[test]
+    fn truncated_pipeline_stream_is_not_read_past_size() {
+        let vs = [1u8, 2, 3, 4];
+        let mut buf = [0u8; 40];
+        let put = |buf: &mut [u8], at: usize, v: u64| buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Vertex shader subobject (kind 1, size 24), truncated to 8 bytes.
+        put(&mut buf, 0, 1);
+        put(&mut buf, 8, vs.as_ptr() as u64);
+        put(&mut buf, 16, vs.len() as u64);
+        let desc = StreamDesc {
+            size: 8,
+            stream: buf.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert!(shaders(p).is_empty());
+        release(p);
+
+        // Render-target formats subobject (kind 15, size 40), truncated to 8 bytes.
+        buf.fill(0);
+        put(&mut buf, 0, 15 | (28u64 << 32));
+        put(&mut buf, 32, 1u64 << 32);
+        let desc = StreamDesc {
+            size: 8,
+            stream: buf.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        #[cfg(windows)]
+        {
+            let g = pipeline(p).host.graphics.as_deref().unwrap();
+            assert_eq!(g.targets.NumRenderTargets, 0);
+        }
+        release(p);
     }
 }
