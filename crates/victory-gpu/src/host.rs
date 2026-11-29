@@ -13647,6 +13647,7 @@ impl Meter {
         if let Some(line) = crate::tile_lists::line(frames) {
             tracing::info!("{line}");
         }
+        tracing::info!("{}", crate::watch::guard_lock_line(frames));
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);

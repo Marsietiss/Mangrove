@@ -786,6 +786,21 @@ pub(crate) fn pso_dedupe() -> bool {
     PSO_DEDUPE.now_text() == "1"
 }
 
+/// Whether the title's write fault on one guarded block no other view shows
+/// notes it open under the guards' lock and changes its protection after
+/// letting go (`VICTORY_GUARD_LOCK_SPLIT`, default 0: the protection changes
+/// under the lock, as before). `crate::watch` `open_alone`.
+pub(crate) static GUARD_LOCK_SPLIT: Live = Live::new(
+    "guard_lock_split",
+    "VICTORY_GUARD_LOCK_SPLIT",
+    ON_OFF_ALT,
+    "Write faults open their block outside the guards' lock (VICTORY_GUARD_LOCK_SPLIT)",
+);
+
+pub(crate) fn guard_lock_split() -> bool {
+    GUARD_LOCK_SPLIT.now_text() == "1"
+}
+
 /// PIPE-SPEED-1: the extra pipeline workers (`pso_extra_workers`) also take
 /// the speculative prewarm (early list, slow lane) when no draw is waiting
 /// (`VICTORY_PSO_EXTRA_PREWARM`, default 0: draw-asked pipelines only, as
@@ -943,7 +958,7 @@ pub(crate) fn let_go_stamp_kept() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 43] = [
+pub(crate) static ALL: [&Live; 44] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -979,6 +994,7 @@ pub(crate) static ALL: [&Live; 43] = [
     &PSO_BOOST,
     &PSO_DEMAND_MOST,
     &PSO_DEDUPE,
+    &GUARD_LOCK_SPLIT,
     &PSO_EXTRA_PREWARM,
     &PSO_BASE_FIRST,
     &MESH_YZ_OLD,
@@ -1170,6 +1186,7 @@ mod tests {
         assert_eq!(PSO_BOOST.choices[0], "0");
         assert_eq!(PSO_DEMAND_MOST.choices[0], "0");
         assert_eq!(PSO_DEDUPE.choices[0], "0");
+        assert_eq!(GUARD_LOCK_SPLIT.choices[0], "0");
         assert_eq!(PSO_EXTRA_PREWARM.choices[0], "0");
         assert_eq!(PSO_BASE_FIRST.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
