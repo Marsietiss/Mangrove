@@ -974,6 +974,30 @@ pub(crate) static ENTRY_BURST: Live = Live::new(
     "World-entry memory burst: stock kept, windows off the table lock (VICTORY_ENTRY_BURST)",
 );
 
+/// The choices of [`GATE_ALWAYS`].
+pub(crate) const GATE_ALWAYS_CHOICES: &[&str] = &["0", "1", "2"];
+
+/// MAX-GATE: a draw whose drop leaves a hole (compute, depth and shadow
+/// passes, opaque colour, depth-writing blends) waits for its pipeline at
+/// any time, not only in the world-entry gate, within a shared frame budget
+/// (the gate's milliseconds, 250 unset), and its pipeline goes to the front
+/// of the build queue, past the memory policy's worker limit too; a draw that
+/// only blends on top is dropped at once (`VICTORY_GATE_ALWAYS`, default 0:
+/// as before). `2`: as 1, and pipelines known to take long wait from a
+/// quarter budget of their own, so they cannot use up the quick ones' time.
+/// `pipeline::make` (`wait_always`, `Queue::holes`).
+pub(crate) static GATE_ALWAYS: Live = Live::new(
+    "gate_always",
+    "VICTORY_GATE_ALWAYS",
+    GATE_ALWAYS_CHOICES,
+    "Draws that would leave a hole wait for their pipeline at every scene (VICTORY_GATE_ALWAYS)",
+);
+
+/// [`GATE_ALWAYS`] in effect now (0: off).
+pub(crate) fn gate_always() -> u8 {
+    GATE_ALWAYS.now() as u8
+}
+
 /// [`MESH_YZ_OLD`] in effect now.
 pub(crate) fn mesh_yz_old() -> bool {
     MESH_YZ_OLD.now_text() == "1"
@@ -995,7 +1019,7 @@ pub(crate) fn let_go_stamp_kept() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 46] = [
+pub(crate) static ALL: [&Live; 47] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1042,6 +1066,7 @@ pub(crate) static ALL: [&Live; 46] = [
     &TILE_LISTS,
     &MAP_DECOUPLE,
     &ENTRY_BURST,
+    &GATE_ALWAYS,
 ];
 
 /// The switch named `name`.
@@ -1230,6 +1255,7 @@ mod tests {
         assert_eq!(PSO_BASE_FIRST.choices[0], "0");
         assert_eq!(MAP_DECOUPLE.choices[0], "0");
         assert_eq!(ENTRY_BURST.choices[0], "0");
+        assert_eq!(GATE_ALWAYS.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

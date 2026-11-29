@@ -862,6 +862,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// MAX-GATE `gate_always`: its line of the waits by class (with the frame
+/// line); closes a scene's window that has passed.
+#[cfg(windows)]
+pub(crate) fn gate_line() {
+    make::gate_tick();
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

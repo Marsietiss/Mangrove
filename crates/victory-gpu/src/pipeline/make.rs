@@ -78,6 +78,10 @@ pub(crate) struct Pending {
     deferred: AtomicBool,
     /// Counted as made in the first-scene set ([`count_scene_made`]).
     scene_counted: AtomicBool,
+    /// MAX-GATE: what a draw dropped for want of it leaves out
+    /// ([`hole_class`], a [`Hole`]), and whether it is in [`Queue::holes`].
+    hole: u8,
+    in_holes: AtomicBool,
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -151,7 +155,10 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let hole = hole_class(graphics.as_deref()) as u8;
         Pending {
+            hole,
+            in_holes: AtomicBool::new(false),
             screen,
             scene_input,
             left_out,
@@ -823,15 +830,21 @@ fn wait_once() -> bool {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     wait_inner(p, frame, wait_once());
 }
 
-fn wait_inner(p: &Pending, frame: u64, once: bool) {
+fn wait_inner(p: &Arc<Pending>, frame: u64, once: bool) {
     let screen = p.screen && screens_first();
     // PIPE-SPEED-1 world-entry gate: while it is open every draw waits
     // (`VICTORY_PIPELINE_WAIT_ONCE` included) within its larger budget.
     let gate = if screen { None } else { gate_budget() };
+    // MAX-GATE `gate_always`: holes wait at any time, blends never.
+    let always = if screen { 0 } else { crate::perf::gate_always() };
+    if always != 0 {
+        wait_always(p, frame, gate, always, always_budget(), [POOL_DRAWS, POOL_SLOW]);
+        return;
+    }
     // PIPE-SPEED-2 `VICTORY_GATE_HOLES=1`: in the gate only a draw whose drop
     // leaves a hole waits; one that only blends on top is dropped at once.
     if gate.is_some() && gate_holes() && !leaves_hole(p.graphics.as_deref()) {
@@ -843,7 +856,7 @@ fn wait_inner(p: &Pending, frame: u64, once: bool) {
     }
     let budget = if screen { screen_budget() } else { gate.unwrap_or_else(wait_budget) };
     let began = Instant::now();
-    wait_with_budget(p, frame, screen, budget);
+    wait_with_budget(p, frame, usize::from(screen), budget);
     if gate.is_some() {
         let us = began.elapsed().as_micros() as u64;
         GATE[0].fetch_add(1, Ordering::Relaxed);
@@ -967,14 +980,24 @@ fn gate_note_drops(n: u64, frame: u64) {
     }
 }
 
-fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
+/// The budgets [`wait_with_budget`] counts apart: the draws', the passes
+/// over the screen, `gate_always=2`'s known-slow pipelines, and the unit
+/// tests' own.
+const POOL_DRAWS: usize = 0;
+const POOL_SCREEN: usize = 1;
+const POOL_SLOW: usize = 2;
+#[cfg(test)]
+const POOL_TEST: usize = 3;
+
+fn wait_with_budget(p: &Pending, frame: u64, pool: usize, budget: Duration) {
     if budget.is_zero() {
         return;
     }
+    let screen = pool == POOL_SCREEN;
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    static SPENT: [Mutex<(u64, Duration)>; 4] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 4];
+    let spent_of = &SPENT[pool.min(3)];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -1116,6 +1139,13 @@ struct Queue {
     slow_later: VecDeque<Arc<Pending>>,
     /// The shader sets queued so far with `pso_base_first`.
     sets: Option<std::collections::HashSet<u64>>,
+    /// MAX-GATE `gate_always`: requested pipelines a draw that would leave a
+    /// hole is waiting for ([`hole_first`]), each in `requested` too; taken
+    /// after the passes over the screen and before everything else, past
+    /// the memory policy's worker limit too. `holes_first`: the switch, read
+    /// by each worker's look (off: the lane is not taken, as before).
+    holes: VecDeque<Arc<Pending>>,
+    holes_first: bool,
 }
 
 /// What identifies `p`'s code without its state: its stages and their
@@ -1147,7 +1177,32 @@ impl Queue {
             slow_first: VecDeque::new(),
             slow_later: VecDeque::new(),
             sets: None,
+            holes: VecDeque::new(),
+            holes_first: false,
         }
+    }
+
+    /// Puts a requested, unclaimed pipeline in the hole lane once; whether
+    /// it was put there.
+    fn push_hole(&mut self, p: &Arc<Pending>, now: u64) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED || p.in_holes.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let _ = p.demand_us.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        self.holes.push_back(p.clone());
+        true
+    }
+
+    /// The first hole-lane entry still unclaimed (the others leave it).
+    fn pop_hole(&mut self) -> Option<Arc<Pending>> {
+        while let Some(p) = self.holes.pop_front() {
+            p.in_holes.store(false, Ordering::Relaxed);
+            if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+                p.from_demand.store(true, Ordering::Relaxed);
+                return Some(p);
+            }
+        }
+        None
     }
 
     /// Whether prewarm entries (early or slow, any lane) are queued.
@@ -1289,14 +1344,27 @@ impl Queue {
         allow_prewarm: bool,
         demand: Demand,
     ) -> Option<Arc<Pending>> {
-        if !screens_only && self.active_now >= active_limit.max(1) {
+        // MAX-GATE `gate_always`: past the memory policy's limit the hole
+        // lane alone is taken (with the switch off: nothing, as before).
+        let limited = !screens_only && self.active_now >= active_limit.max(1);
+        if limited && !(self.holes_first && !self.holes.is_empty()) {
             return None;
         }
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
-        let mut p = self.screen.pop_front();
+        let mut p = if limited { None } else { self.screen.pop_front() };
+        if p.is_none() && !screens_only && self.holes_first {
+            p = self.pop_hole();
+            if p.is_some() {
+                HOLE_LANE[0].fetch_add(1, Ordering::Relaxed);
+                HOLE_LANE[1].fetch_add(u64::from(limited), Ordering::Relaxed);
+            }
+        }
+        if limited && p.is_none() {
+            return None;
+        }
         if p.is_none() && !screens_only {
             if let Demand::First(frame) | Demand::Only(frame) = demand {
                 p = self.pop_demand(frame);
@@ -1425,6 +1493,7 @@ fn next(worker: Worker, total_workers: usize) -> Arc<Pending> {
             allow_prewarm = extra_prewarm(allow_prewarm, crate::perf::pso_extra_prewarm());
         }
         queue.most = crate::perf::pso_demand_most();
+        queue.holes_first = crate::perf::gate_always() != 0;
         let demand = demand_lane(screens_only, reserved, total_workers);
         if !extra_off {
             if let Some(p) = queue.pop_with(screens_only, slow_limit_now(), active_limit, allow_prewarm, demand) {
@@ -1969,6 +2038,7 @@ fn world_threshold(spec: Option<&str>) -> Option<u64> {
 
 /// A draw on `frame` asked for a pipeline for the first time.
 fn note_first_request(frame: u64) {
+    note_scene_first(frame);
     if WORLD_AT.load(Ordering::Relaxed) != 0 {
         return;
     }
@@ -2090,6 +2160,280 @@ fn log_gate_waits(last: bool) {
         last,
         top = %top.join("; "),
         "world-entry gate waited for (class pipelines/ms; most ms first: class shaders ms/waits)"
+    );
+}
+
+// MAX-GATE (`gate_always`, `VICTORY_GATE_ALWAYS`). On the console a
+// pipeline the title creates is usable at its first draw and a draw is never
+// skipped for it (PIPELINE-SPEED-GDKX section 4, R1/R3). The world-entry gate
+// kept that promise only once, so on a cold cache the first frames of a new
+// area or a cutscene still lost their shadow casters and heads. With the
+// switch a draw whose drop leaves a hole waits at any time (bounded per
+// frame), its pipeline goes to the front of the build queue, and a draw that
+// only blends on top is dropped at once so it never takes the holes' time.
+
+/// What a draw dropped for want of its pipeline leaves out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum Hole {
+    /// A dispatch: what it writes feeds later passes (skinning, light tiles).
+    Compute = 0,
+    /// Depth only, with a depth bias: a shadow map or cascade caster.
+    Shadow = 1,
+    /// Depth only, no bias: a depth pre-pass or an occluder.
+    Depth = 2,
+    /// Colour that replaces what is there, or a blend that writes depth.
+    Opaque = 3,
+    /// Neither colour nor depth (stencil, queries): kept as a hole to be safe.
+    Other = 4,
+    /// Only blends on top of what is there: no hole.
+    Blend = 5,
+}
+
+const HOLES: usize = 6;
+const HOLE_NAMES: [&str; HOLES] = ["compute", "shadow", "depth", "opaque", "other", "blend"];
+
+/// The [`Hole`] of a pipeline (`None`: compute). Unlike [`leaves_hole`]
+/// (`VICTORY_GATE_HOLES` without this switch), a blend that writes depth
+/// (hair, foliage cards), one that throws the target away and targets bound
+/// with every channel masked off (a depth or shadow pass) are holes
+/// ([`GraphicsState::adds_on_top`]).
+fn hole_class(graphics: Option<&GraphicsState>) -> Hole {
+    let Some(g) = graphics else { return Hole::Compute };
+    if g.adds_on_top() {
+        return Hole::Blend;
+    }
+    match (g.writes_colour(), g.writes_depth()) {
+        (false, true) if g.depth_biased() => Hole::Shadow,
+        (false, true) => Hole::Depth,
+        (false, false) => Hole::Other,
+        (true, _) => Hole::Opaque,
+    }
+}
+
+/// The frame budget of the holes' waits outside the world-entry gate: the
+/// gate's (`VICTORY_FIRST_FRAMES_WAIT`), else 250 ms.
+fn always_budget() -> Duration {
+    Duration::from_millis(gate().map_or(250, |g| g.frame_ms))
+}
+
+/// Per [`Hole`], since the last [`gate_tick`] line: waits, µs waited, waits
+/// that ended with the pipeline made, draws dropped (past the budget, or at
+/// once for [`Hole::Blend`]).
+static ALWAYS: [[AtomicU64; 4]; HOLES] = [const { [const { AtomicU64::new(0) }; 4] }; HOLES];
+/// The same for the open scene ([`scene_open`]).
+static SCENE_WAITS: [[AtomicU64; 4]; HOLES] = [const { [const { AtomicU64::new(0) }; 4] }; HOLES];
+/// Since the last line: pipelines taken from [`Queue::holes`], and of them
+/// those taken past the memory policy's worker limit.
+static HOLE_LANE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts a draw of `class`: waited `waited_us` (`None`: not at all), its
+/// pipeline then made or not, the draw dropped or not.
+fn note_always(class: usize, waited_us: Option<u64>, made: bool, dropped: bool) {
+    let add = |to: &[AtomicU64; 4]| {
+        if let Some(us) = waited_us {
+            to[0].fetch_add(1, Ordering::Relaxed);
+            to[1].fetch_add(us, Ordering::Relaxed);
+        }
+        to[2].fetch_add(u64::from(made), Ordering::Relaxed);
+        to[3].fetch_add(u64::from(dropped), Ordering::Relaxed);
+    };
+    let class = class.min(HOLES - 1);
+    add(&ALWAYS[class]);
+    if SCENE_ON.load(Ordering::Relaxed) {
+        add(&SCENE_WAITS[class]);
+        let now = now_us();
+        if now.saturating_sub(SCENE_AT.load(Ordering::Relaxed)) >= SCENE_WINDOW_US {
+            scene_close(now, "its seconds");
+        }
+    }
+}
+
+/// `gate_always`: the wait of a draw whose pipeline is still being made.
+/// A blend is dropped at once. A hole puts its pipeline at the front of the
+/// build queue and waits within `budget` a frame (the gate's while it is
+/// open), shared by all threads, in `pools[0]`; with `mode` 2 a pipeline
+/// known to take long waits in `pools[1]` within a quarter of it. Unlike
+/// `VICTORY_PIPELINE_WAIT_ONCE` it waits again on every frame.
+fn wait_always(p: &Arc<Pending>, frame: u64, gate: Option<Duration>, mode: u8, budget: Duration, pools: [usize; 2]) {
+    let class = usize::from(p.hole).min(HOLES - 1);
+    if class == Hole::Blend as usize {
+        if gate.is_some() {
+            GATE[3].fetch_add(1, Ordering::Relaxed);
+        }
+        note_always(class, None, false, true);
+        return;
+    }
+    hole_first(p);
+    let budget = gate.unwrap_or(budget);
+    let slow = mode >= 2 && super::library::slow(&p.key);
+    let (pool, budget) = if slow { (pools[1], budget / 4) } else { (pools[0], budget) };
+    let began = Instant::now();
+    wait_with_budget(p, frame, pool, budget);
+    let us = began.elapsed().as_micros() as u64;
+    let made = p.made.get().is_some();
+    note_always(class, Some(us), made, !made);
+    if gate.is_some() {
+        GATE[0].fetch_add(1, Ordering::Relaxed);
+        GATE[1].fetch_add(u64::from(made), Ordering::Relaxed);
+        GATE[2].fetch_add(us, Ordering::Relaxed);
+        note_gate_wait(p, us);
+    }
+}
+
+/// Puts a requested pipeline a hole waits for in [`Queue::holes`] (once).
+fn hole_first(p: &Arc<Pending>) {
+    if p.in_holes.load(Ordering::Relaxed) || p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.push_hole(p, now_us()) {
+        AVAILABLE.notify_all();
+    }
+}
+
+/// A scene starts at a frame whose draws ask for this many pipelines for
+/// the first time: the world's first frame asked for 1,061, a new area or
+/// cutscene for 30-90 (cold run of 30 Nov), menu frames for fewer.
+const SCENE_FIRSTS: u64 = 32;
+/// Its line comes this long after its start, or at the next one's.
+const SCENE_WINDOW_US: u64 = 10_000_000;
+/// A scene starts no sooner than this after the one before.
+const SCENE_GAP_US: u64 = 3_000_000;
+
+/// The frame whose first requests are being counted, and their count.
+static SCENE_FIRST: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
+/// Whether a scene's window is open, since when ([`now_us`]), its frame, and
+/// the first requests in it.
+static SCENE_ON: AtomicBool = AtomicBool::new(false);
+static SCENE_AT: AtomicU64 = AtomicU64::new(0);
+static SCENE_FRAME: AtomicU64 = AtomicU64::new(0);
+static SCENE_FIRSTS_IN: AtomicU64 = AtomicU64::new(0);
+/// Taken while a scene opens or closes.
+static SCENE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Whether the `n`th first request of a frame starts a scene, `since_us`
+/// after the last one began (`None`: none yet).
+fn scene_starts(n: u64, since_us: Option<u64>) -> bool {
+    n == SCENE_FIRSTS && since_us.is_none_or(|s| s >= SCENE_GAP_US)
+}
+
+/// `gate_always`: a draw on `frame` asked for a pipeline for the first time.
+fn note_scene_first(frame: u64) {
+    if crate::perf::gate_always() == 0 {
+        return;
+    }
+    if SCENE_ON.load(Ordering::Relaxed) {
+        SCENE_FIRSTS_IN.fetch_add(1, Ordering::Relaxed);
+    }
+    let at = SCENE_FIRST[0].load(Ordering::Relaxed);
+    let n = if at != frame && SCENE_FIRST[0].compare_exchange(at, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        SCENE_FIRST[1].store(1, Ordering::Relaxed);
+        1
+    } else {
+        SCENE_FIRST[1].fetch_add(1, Ordering::Relaxed) + 1
+    };
+    if n == SCENE_FIRSTS {
+        scene_open(frame, now_us());
+    }
+}
+
+fn scene_open(frame: u64, now: u64) {
+    let _held = SCENE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let last = SCENE_AT.load(Ordering::Relaxed);
+    if !scene_starts(SCENE_FIRSTS, (last != 0).then(|| now.saturating_sub(last))) {
+        return;
+    }
+    if SCENE_ON.load(Ordering::Relaxed) {
+        scene_line(now, "the next scene began");
+    }
+    SCENE_AT.store(now, Ordering::Relaxed);
+    SCENE_FRAME.store(frame, Ordering::Relaxed);
+    SCENE_FIRSTS_IN.store(SCENE_FIRSTS, Ordering::Relaxed);
+    SCENE_ON.store(true, Ordering::Relaxed);
+}
+
+fn scene_close(now: u64, why: &str) {
+    let _held = SCENE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if SCENE_ON.swap(false, Ordering::Relaxed) {
+        scene_line(now, why);
+    }
+}
+
+/// Takes the counts of `of`: per class "class waits/ms (made, dropped)"
+/// (classes with none left out), and the totals.
+fn class_text(of: &[[AtomicU64; 4]; HOLES]) -> (String, [[u64; 4]; HOLES]) {
+    let mut each = [[0u64; 4]; HOLES];
+    let mut text = Vec::new();
+    for ((name, c), v) in HOLE_NAMES.iter().zip(of).zip(&mut each) {
+        *v = [0, 1, 2, 3].map(|i| c[i].swap(0, Ordering::Relaxed));
+        if v.iter().any(|&n| n != 0) {
+            text.push(format!("{name} {}/{}ms ({} made, {} dropped)", v[0], v[1] / 1000, v[2], v[3]));
+        }
+    }
+    (text.join("; "), each)
+}
+
+/// Sums the classes of `each`, the blends left out or not.
+fn class_sum(each: &[[u64; 4]; HOLES], holes_only: bool) -> [u64; 4] {
+    let mut all = [0u64; 4];
+    for (class, v) in each.iter().enumerate() {
+        if holes_only && class == Hole::Blend as usize {
+            continue;
+        }
+        for i in 0..4 {
+            all[i] += v[i];
+        }
+    }
+    all
+}
+
+/// The open scene's line (under [`SCENE_LOCK`]); its counts start again.
+fn scene_line(now: u64, why: &str) {
+    let (by_class, each) = class_text(&SCENE_WAITS);
+    let holes = class_sum(&each, true);
+    let blend_dropped = each[Hole::Blend as usize][3];
+    tracing::info!(
+        frame = SCENE_FRAME.load(Ordering::Relaxed),
+        first_requests = SCENE_FIRSTS_IN.load(Ordering::Relaxed),
+        window_s = now.saturating_sub(SCENE_AT.load(Ordering::Relaxed)) as f64 / 1e6,
+        made = holes[2],
+        by_class = %by_class,
+        queued = WAITING.load(Ordering::Relaxed),
+        why,
+        "scene start: {} hole draws waited {} ms, {blend_dropped} dropped (non-hole); {} hole draws dropped past the budget (VICTORY_GATE_ALWAYS)",
+        holes[0],
+        holes[1] / 1000,
+        holes[3]
+    );
+}
+
+/// At every frame line (about 5 s, `crate::host`): `gate_always`'s waits by
+/// class since the last line, if any; closes a scene whose window has passed.
+pub(crate) fn gate_tick() {
+    let now = now_us();
+    if SCENE_ON.load(Ordering::Relaxed) && now.saturating_sub(SCENE_AT.load(Ordering::Relaxed)) >= SCENE_WINDOW_US {
+        scene_close(now, "its seconds");
+    }
+    let (by_class, each) = class_text(&ALWAYS);
+    let holes = class_sum(&each, true);
+    let lane = [0, 1].map(|i| HOLE_LANE[i].swap(0, Ordering::Relaxed));
+    let blend_dropped = each[Hole::Blend as usize][3];
+    if holes.iter().all(|&n| n == 0) && blend_dropped == 0 && lane == [0, 0] {
+        return;
+    }
+    tracing::info!(
+        mode = crate::perf::gate_always(),
+        budget_ms = always_budget().as_millis() as u64,
+        waits = holes[0],
+        waited_ms = holes[1] / 1000,
+        made = holes[2],
+        dropped_past_budget = holes[3],
+        blend_dropped,
+        hole_lane_claims = lane[0],
+        past_memory_limit = lane[1],
+        queued = WAITING.load(Ordering::Relaxed),
+        "hole draws waited for their pipelines since the last line (VICTORY_GATE_ALWAYS; class waits/ms): {by_class}"
     );
 }
 
@@ -2251,7 +2595,7 @@ mod tests {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         let p = Arc::new(p);
         // First wait on frame 1000 times out and marks `waited_out`.
-        wait_with_budget(&p, 1000, false, Duration::from_millis(10));
+        wait_with_budget(&p, 1000, POOL_DRAWS, Duration::from_millis(10));
         assert!(p.waited_out.load(Ordering::Relaxed));
         // Second call on a later frame returns immediately without spending another budget.
         let started = Instant::now();
@@ -2719,5 +3063,194 @@ mod tests {
         assert_eq!(quantile(&mut v, 0.99), 99);
         assert_eq!(quantile(&mut v, 1.0), 100);
         assert_eq!(quantile(&mut [7], 0.99), 7);
+    }
+
+    /// MAX-GATE: a graphics state for the classing tests: one target of
+    /// `format` (or none), `blend` on it, depth written if `depth_write`, `bias`.
+    fn state(
+        format: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>,
+        blend: bool,
+        depth_write: bool,
+        bias: i32,
+    ) -> GraphicsState {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let mut g = GraphicsState::default();
+        if let Some(f) = format {
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0] = f;
+        }
+        let t = &mut g.blend.RenderTarget[0];
+        t.BlendEnable = blend.into();
+        if blend {
+            t.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            t.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        }
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth.DepthWriteMask = if depth_write { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO };
+        g.rasterizer.DepthBias = bias;
+        g
+    }
+
+    /// MAX-GATE: what a dropped draw leaves out, by its state; the old
+    /// `VICTORY_GATE_HOLES` rule is unchanged (and dropped the cases marked).
+    #[test]
+    fn holes_are_classed_by_what_their_drop_leaves_out() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let colour = Some(DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(hole_class(None), Hole::Compute);
+        // Shadow casters and depth passes: no target, depth written.
+        let shadow = state(None, false, true, 64);
+        assert_eq!(hole_class(Some(&shadow)), Hole::Shadow);
+        assert!(leaves_hole(Some(&shadow)));
+        let mut sloped = state(None, false, true, 0);
+        assert_eq!(hole_class(Some(&sloped)), Hole::Depth);
+        sloped.rasterizer.SlopeScaledDepthBias = 1.5;
+        assert_eq!(hole_class(Some(&sloped)), Hole::Shadow);
+        // A cascade drawn with a colour target bound but every channel masked
+        // off and blending left on: the old rule took it for a blend.
+        let mut masked = state(colour, true, true, 64);
+        masked.blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        assert_eq!(hole_class(Some(&masked)), Hole::Shadow);
+        assert!(!leaves_hole(Some(&masked)), "old rule: dropped at once");
+        // A blend that writes depth (hair, foliage cards) is a hole too.
+        let hair = state(colour, true, true, 0);
+        assert_eq!(hole_class(Some(&hair)), Hole::Opaque);
+        assert!(!leaves_hole(Some(&hair)), "old rule: dropped at once");
+        // Glass, decals, particles: blend on top, depth tested only.
+        let glass = state(colour, true, false, 0);
+        assert_eq!(hole_class(Some(&glass)), Hole::Blend);
+        assert!(!leaves_hole(Some(&glass)));
+        // Opaque colour.
+        let body = state(colour, false, false, 0);
+        assert_eq!(hole_class(Some(&body)), Hole::Opaque);
+        assert!(leaves_hole(Some(&body)));
+        // The host turns blending off on integer targets: it overwrites.
+        let ids = state(Some(DXGI_FORMAT_R8_UINT), true, false, 0);
+        assert_eq!(hole_class(Some(&ids)), Hole::Opaque);
+        // A blend whose destination factor is zero throws the target away;
+        // min and max keep it whatever the factors.
+        let mut replace = state(colour, true, false, 0);
+        replace.blend.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
+        assert_eq!(hole_class(Some(&replace)), Hole::Opaque);
+        replace.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_MAX;
+        assert_eq!(hole_class(Some(&replace)), Hole::Blend);
+        // Stencil written: a hole.
+        let mut stencil = state(colour, true, false, 0);
+        stencil.depth.StencilEnable = true.into();
+        assert_eq!(hole_class(Some(&stencil)), Hole::Opaque);
+        // Nothing written at all (no target, no depth write): kept as a hole.
+        let none = state(None, false, false, 0);
+        assert_eq!(hole_class(Some(&none)), Hole::Other);
+        // Per target: one opaque target of two makes it opaque.
+        let mut two = state(colour, true, false, 0);
+        two.targets.NumRenderTargets = 2;
+        two.targets.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        two.blend.IndependentBlendEnable = true.into();
+        two.blend.RenderTarget[1].BlendEnable = false.into();
+        assert_eq!(hole_class(Some(&two)), Hole::Opaque);
+        two.blend.RenderTarget[1].RenderTargetWriteMask = 0;
+        assert_eq!(hole_class(Some(&two)), Hole::Blend, "the opaque target is masked off");
+        // The class is kept with the job.
+        let p = Pending::new(Vec::new(), Some(Box::new(masked)));
+        assert_eq!(p.hole, Hole::Shadow as u8);
+    }
+
+    /// MAX-GATE: a hole waits within its budget on every frame (not once),
+    /// the budget is shared within a frame, a pipeline made meanwhile ends
+    /// the wait, and a blend never waits.
+    #[test]
+    fn a_hole_waits_within_its_frame_budget_on_every_frame() {
+        let budget = Duration::from_millis(80);
+        let pools = [POOL_TEST, POOL_TEST];
+        let new = |g: GraphicsState| {
+            let p = Pending::new(Vec::new(), Some(Box::new(g)));
+            // Taken by a worker that never finishes: nothing makes it.
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            Arc::new(p)
+        };
+        let colour = Some(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM);
+        let hole = new(state(colour, false, true, 0));
+        let before = ALWAYS[Hole::Opaque as usize][0].load(Ordering::Relaxed);
+        let timed = |p: &Arc<Pending>, frame: u64| {
+            let began = Instant::now();
+            wait_always(p, frame, None, 1, budget, pools);
+            began.elapsed()
+        };
+        let first = timed(&hole, 9_000_001);
+        assert!(first >= Duration::from_millis(70) && first < Duration::from_secs(2), "{first:?}");
+        let again = timed(&hole, 9_000_001);
+        assert!(again < Duration::from_millis(30), "the frame's budget is spent: {again:?}");
+        assert!(hole.waited_out.load(Ordering::Relaxed));
+        let next = timed(&hole, 9_000_002);
+        assert!(next >= Duration::from_millis(70), "waits again on the next frame: {next:?}");
+        assert!(ALWAYS[Hole::Opaque as usize][0].load(Ordering::Relaxed) >= before + 3);
+        // Made while it waits: the wait ends then.
+        let soon = new(state(colour, false, false, 0));
+        let maker = {
+            let soon = soon.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                soon.make();
+            })
+        };
+        let waited = timed(&soon, 9_000_003);
+        maker.join().unwrap();
+        assert!(soon.made.get().is_some());
+        assert!(waited < Duration::from_millis(75), "{waited:?}");
+        // A blend is dropped at once.
+        let blend = new(state(colour, true, false, 0));
+        let dropped = ALWAYS[Hole::Blend as usize][3].load(Ordering::Relaxed);
+        assert!(timed(&blend, 9_000_004) < Duration::from_millis(5));
+        assert!(ALWAYS[Hole::Blend as usize][3].load(Ordering::Relaxed) > dropped);
+    }
+
+    /// MAX-GATE: the hole lane goes before the demand lane and the requested
+    /// FIFO, each pipeline once, and past the memory policy's worker limit;
+    /// with the switch off neither.
+    #[test]
+    fn the_hole_lane_goes_first_and_past_the_memory_limit() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (a, b, c, d) = (new(), new(), new(), new());
+        let mut queue = Queue::new();
+        queue.holes_first = true;
+        for p in [&a, &b, &c] {
+            assert_eq!(queue.push_as(p, REQUESTED, false), Some(true));
+        }
+        assert!(queue.push_hole(&c, 1));
+        assert!(!queue.push_hole(&c, 2), "in the lane once");
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, usize::MAX, true, Demand::Off).unwrap(), &c));
+        assert!(!queue.push_hole(&c, 3), "claimed: not again");
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, usize::MAX, true, Demand::Off).unwrap(), &a));
+        // Two at work with a limit of one: the hole lane alone is taken.
+        assert_eq!(queue.active_now, 2);
+        assert!(queue.pop_with(false, 1, 1, false, Demand::Off).is_none());
+        assert!(queue.push_hole(&b, 4));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 1, false, Demand::Off).unwrap(), &b));
+        assert!(queue.pop_with(false, 1, 1, false, Demand::Off).is_none());
+        // The workers that take passes over the screen alone never take it.
+        assert_eq!(queue.push_as(&d, REQUESTED, false), Some(true));
+        assert!(queue.push_hole(&d, 5));
+        assert!(queue.pop_with(true, 1, 1, false, Demand::Off).is_none());
+        // Switch off: the limit holds and the lane is not looked at.
+        queue.holes_first = false;
+        assert!(queue.pop_with(false, 1, 1, false, Demand::Off).is_none());
+        queue.active_now = 0;
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 1, false, Demand::Off).unwrap(), &d));
+        assert_eq!(queue.holes.len(), 1, "left in the lane, skipped when taken");
+        queue.holes_first = true;
+        queue.active_now = 0;
+        assert!(queue.pop_with(false, 1, 1, false, Demand::Off).is_none());
+        assert!(queue.holes.is_empty());
+    }
+
+    #[test]
+    fn a_scene_starts_at_its_first_requests_and_not_twice_in_a_row() {
+        assert!(!scene_starts(SCENE_FIRSTS - 1, None));
+        assert!(scene_starts(SCENE_FIRSTS, None));
+        assert!(!scene_starts(SCENE_FIRSTS + 1, None), "once a frame");
+        assert!(!scene_starts(SCENE_FIRSTS, Some(SCENE_GAP_US - 1)));
+        assert!(scene_starts(SCENE_FIRSTS, Some(SCENE_GAP_US)));
     }
 }

@@ -13922,6 +13922,7 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            crate::pipeline::gate_line();
             log_memory_line();
             #[cfg(feature = "diagnostics")]
             {
