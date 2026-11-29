@@ -954,6 +954,23 @@ pub(crate) static MAP_DECOUPLE: Live = Live::new(
     "Mapping calls and frees off the guards' lock (VICTORY_MAP_DECOUPLE)",
 );
 
+/// The choices of [`ENTRY_BURST`].
+pub(crate) const ENTRY_BURST_CHOICES: &[&str] = &["0", "1", "2"];
+
+/// MAX-ENTRY: the world-entry burst of new host memory
+/// (`VICTORY_ENTRY_BURST`, default 0: as before). `1`: the prewarmed title
+/// stock is kept (never trimmed), a line says when it runs out, and the
+/// residency waits are counted by caller site; `2`: that, and new windows
+/// of title memory are made outside the windows' table writer and the
+/// mapping waits spread over queues of their own
+/// (`crate::host::entry_burst`).
+pub(crate) static ENTRY_BURST: Live = Live::new(
+    "entry_burst",
+    "VICTORY_ENTRY_BURST",
+    ENTRY_BURST_CHOICES,
+    "World-entry memory burst: stock kept, windows off the table lock (VICTORY_ENTRY_BURST)",
+);
+
 /// [`MESH_YZ_OLD`] in effect now.
 pub(crate) fn mesh_yz_old() -> bool {
     MESH_YZ_OLD.now_text() == "1"
@@ -975,7 +992,7 @@ pub(crate) fn let_go_stamp_kept() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 45] = [
+pub(crate) static ALL: [&Live; 46] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1021,6 +1038,7 @@ pub(crate) static ALL: [&Live; 45] = [
     &A0_COUNT,
     &TILE_LISTS,
     &MAP_DECOUPLE,
+    &ENTRY_BURST,
 ];
 
 /// The switch named `name`.
@@ -1208,6 +1226,7 @@ mod tests {
         assert_eq!(PSO_EXTRA_PREWARM.choices[0], "0");
         assert_eq!(PSO_BASE_FIRST.choices[0], "0");
         assert_eq!(MAP_DECOUPLE.choices[0], "0");
+        assert_eq!(ENTRY_BURST.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

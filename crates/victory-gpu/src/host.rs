@@ -291,19 +291,27 @@ unsafe impl Send for Aside {}
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+#[track_caller]
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
+    // `entry_burst` 2: the waits spread over queues of their own, one lock
+    // each; below, the first queue alone, as before.
+    let burst = entry_burst::level();
+    let lanes = if burst >= 2 { MAPPED_LANES } else { 1 };
     // The copies begun so far: one begun after this moment is started by the
     // system only once the memory made before it is mapped, ours too.
-    let seen = MAPPED_BEGUN.load(Ordering::SeqCst);
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let seen: [u64; MAPPED_LANES] = std::array::from_fn(|i| if i < lanes { MAPPED_BEGUN[i].load(Ordering::SeqCst) } else { 0 });
+    let (lane, mut aside) = mapped_lane(lanes);
+    if burst >= 2 {
+        entry_burst::note_lane_wait(started.elapsed().as_micros() as u64);
+    }
+    let begun = &MAPPED_BEGUN[lane];
     // Every holder of the lock waits for its copy before letting go: one
-    // begun after `seen` has ended, and ours is mapped.
-    if mapped_share() && MAPPED_BEGUN.load(Ordering::SeqCst) > seen {
+    // begun after `seen` on this queue has ended, and ours is mapped.
+    if mapped_share() && begun.load(Ordering::SeqCst) > seen[lane] {
         MAPPED_SHARED.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
@@ -360,7 +368,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             progress.run(
                 || {
                     // (Counted before the copy is sent, as below.)
-                    MAPPED_BEGUN.fetch_add(1, Ordering::SeqCst);
+                    begun.fetch_add(1, Ordering::SeqCst);
                     queue.ExecuteCommandLists(&[Some(list.clone())]);
                 },
                 |value, recovering| mapping_fence::confirm(device, queue, fence, *event, value, recovering),
@@ -368,7 +376,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         } else {
             // (Counted before the copy is sent: a thread that reads the count
             // after it reads an older one.)
-            MAPPED_BEGUN.fetch_add(1, Ordering::SeqCst);
+            begun.fetch_add(1, Ordering::SeqCst);
             a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
             a.value += 1;
             a.queue.Signal(&a.fence, a.value)?;
@@ -379,6 +387,10 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         }
     }
     let us = started.elapsed().as_micros() as u64;
+    if burst >= 1 {
+        drop(aside);
+        entry_burst::note(entry_burst::Kind::Mapped, std::panic::Location::caller(), us, entry_burst::last_size());
+    }
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
@@ -410,8 +422,40 @@ fn mapped_confirm() -> bool {
 
 /// Times, microseconds and the longest of [`mapped`].
 pub(crate) static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-/// Copies [`mapped`] has begun on its queue.
-static MAPPED_BEGUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Copies [`mapped`] has begun, per queue.
+static MAPPED_BEGUN: [std::sync::atomic::AtomicU64; MAPPED_LANES] = [const { std::sync::atomic::AtomicU64::new(0) }; MAPPED_LANES];
+
+/// The queues [`mapped`] waits with at `entry_burst` 2 (below, the first
+/// alone). Each is the one queue of before, with its own lock, list, fence
+/// and event: a holder sends its copy and waits for it before letting go,
+/// so no list is sent again while it may still run, no event has two
+/// waiters, and "a copy begun on this queue after my memory was made has
+/// ended" still holds per queue for `VICTORY_MAPPED_SHARE`. The system
+/// starts a copy on any queue of the device only once the mappings asked
+/// for before it are done, the rule the one queue stood on.
+pub(crate) const MAPPED_LANES: usize = 4;
+
+/// The locks of [`MAPPED_LANES`]; the first is the one of before.
+static ASIDES: [Mutex<Option<Aside>>; MAPPED_LANES] = [const { Mutex::new(None) }; MAPPED_LANES];
+
+/// A queue of the first `lanes` for [`mapped`]: the first free one, else
+/// the first's (one lane: the first's, as before).
+fn mapped_lane(lanes: usize) -> (usize, std::sync::MutexGuard<'static, Option<Aside>>) {
+    if lanes > 1 {
+        for (i, lane) in ASIDES.iter().enumerate().take(lanes) {
+            match lane.try_lock() {
+                Ok(held) => return (i, held),
+                Err(std::sync::TryLockError::Poisoned(e)) => return (i, e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+        // All busy: this thread's own, so waiters spread.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let i = NEXT.fetch_add(1, Ordering::Relaxed) % lanes;
+        return (i, ASIDES[i].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    (0, ASIDES[0].lock().unwrap_or_else(|e| e.into_inner()))
+}
 /// Waits of [`mapped`] left out: a copy begun after the caller's memory was
 /// made had ended when the caller got the queue.
 pub(crate) static MAPPED_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -432,15 +476,21 @@ fn mapped_share() -> bool {
 }
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
+#[track_caller]
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
+    let objects = [Some(object)];
     // SAFETY: a live heap or resource of the device's.
-    let made = unsafe { device.MakeResident(&[Some(object)]) };
+    let made = unsafe { device.MakeResident(&objects) };
     let us = started.elapsed().as_micros() as u64;
+    if entry_burst::level() >= 1 {
+        let size = objects[0].as_ref().and_then(|o| pageable_bytes(device, o));
+        entry_burst::note(entry_burst::Kind::Resident, std::panic::Location::caller(), us, size);
+    }
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -455,6 +505,23 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
         );
     }
     made
+}
+
+/// The bytes of a heap or resource (`entry_burst` lines).
+fn pageable_bytes(device: &ID3D12Device, object: &ID3D12Pageable) -> Option<u64> {
+    if let Ok(heap) = object.cast::<ID3D12Heap>() {
+        // SAFETY: a live heap.
+        return Some(unsafe { heap.GetDesc() }.SizeInBytes);
+    }
+    let resource = object.cast::<ID3D12Resource>().ok()?;
+    // SAFETY: a live resource; a plain query of the device.
+    unsafe {
+        let desc = resource.GetDesc();
+        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            return Some(desc.Width);
+        }
+        Some(device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes)
+    }
 }
 
 /// Microseconds [`resident`] has waited since the start.
@@ -564,6 +631,9 @@ fn sweep() {
     let memory = host.and_then(|h| h.video_memory());
     if let Some(host) = host {
         host.trim_title_stock(memory);
+    }
+    if entry_burst::level() >= 1 {
+        entry_burst::tick();
     }
     crate::pool::room(memory);
     crate::pipeline::trim_library();
@@ -6456,6 +6526,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+pub(crate) mod entry_burst;
 mod title_stock;
 pub(crate) mod card_steps;
 mod mapping_fence;
@@ -14551,6 +14622,8 @@ impl Host {
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         use crate::oomrec::{Retry, Stage, Staged};
         crate::bufpool::made(std::panic::Location::caller(), "shared");
+        // (`entry_burst`: the residency waits' lines name this caller.)
+        let _for = entry_burst::making_for(std::panic::Location::caller());
         if self.shared_backed_off(size) {
             let record = self.alloc_failed("shared buffer", SHARED_HEAP, size, Staged::ours(Stage::RefusedBackoff));
             self.alloc_finished(record, None, Retry::NotTried);
@@ -14951,7 +15024,9 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let _for = entry_burst::making_for(std::panic::Location::caller());
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
