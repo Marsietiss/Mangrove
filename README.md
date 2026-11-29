@@ -13,6 +13,12 @@ runs a console title natively on Windows. **It ships no game files.** You
 need your own legally obtained copy. Mangrove is an independent project; its
 name and artwork use no third-party trademarks or logos.
 
+`Play-mangrove.cmd` and `Play-mangrove-16gb.cmd` turn on a Discord activity by
+default. It shows the title's name and icon, which belong to their owners, with
+"Playing on Mangrove" when hovering over the icon. Mangrove is unofficial and
+not affiliated with or endorsed by them. To turn it off, put `0` in
+`play-coolfox/discord-app-id.local.txt`.
+
 ## What is different from upstream
 
 - **Launchers tuned for an RTX 5080** (Series S mode by default), plus a
