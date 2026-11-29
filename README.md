@@ -32,30 +32,24 @@ name and artwork use no third-party trademarks or logos.
   journal batching, a staging limit, a sweep for 8 GB cards, and
   `WATCH_LARGE_XMEM` off by default (it caused ground flicker).
 
-## Current progress (0.2.0-dev.15, 2026-11-29)
+## Current progress (0.2.0-dev.20, 2026-11-29)
 
-The newest line is on branch
-[`dev/0.2.0-dev.15`](https://github.com/Marsietiss/Mangrove/tree/dev/0.2.0-dev.15)
-(`main` is still 0.1.0 until its picture is checked). What it adds:
+Newest release: [v0.2.0-dev.20](https://github.com/Marsietiss/Mangrove/releases/tag/v0.2.0-dev.20)
+(branch `dev/0.2.0-dev.20`; `main` stays 0.1.0 until its picture is checked). Since 0.1.0:
 
-- **Leaf flicker workaround, `VICTORY_RENDERER_TEMPORAL=1`** (idea from
-  trustno1 #1299, mrp1no): in Series S mode the title upscales with its
-  FidelityFX path; this switch makes it use its own temporal anti-aliasing
-  instead. Pale, see-through, sky-coloured leaves stopped flickering in the
-  tested scene, and frames got faster (below). Off by default for now.
-- **Command-list fixes**: a graphics pipeline bind clears the quad sample-mask
-  override; the command-allocator upload takes 32-bit size and alignment.
-- **DirectStorage**: the queue's explicit-submit option and the set-event
-  entry are wired (`VICTORY_DSTORAGE_EXPLICIT=1`, `VICTORY_DSTORAGE_EVENTS=1`,
-  off by default). The title asks for explicit submit.
-- **Compute budget** keeps its spent time on the newest frame (idea from
-  #1831, Ondra97).
-- **Own-frame capture** (`capture_frames` on the control port) and flicker
-  counters for diagnostics builds; the old `screenshot` copies the desktop.
+- **Leaf flicker workaround, `VICTORY_RENDERER_TEMPORAL=1`** (idea from #1299, mrp1no), on in the
+  launchers: Series S mode uses the title's own temporal anti-aliasing instead of its FidelityFX path.
+- **Cold shader cache: pipelines that draws wait for are built first** (`VICTORY_PSO_DEMAND_FIRST=1`)
+  with extra demand workers, priority, most-blocking first and dedupe (`VICTORY_PSO_EXTRA_WORKERS=8`,
+  `_BOOST`, `_DEMAND_MOST`, `_DEDUPE`), on in the launchers. Fewer missing objects and black frames
+  while a fresh cache fills (numbers below).
+- **Console API fixes** checked against the platform headers: sample-mask reset on pipeline bind,
+  32-bit allocator upload, full working-set structure, longer queue table, wait/barrier/texture-layout
+  widths, ClearUnorderedAccessView, DirectStorage explicit submit and set-event (switches).
+- **Upstream shader fixes** #1891 (Melow-code) and #1860 (cloph-dsp).
 
-Next: the submit-thread waits (#1802 settle without the submission lock,
-#1728 send free lists first, #1714 texture readback of changed bytes only),
-each as a live switch for a one-session A/B; DLSS against the title's TAA.
+Next: moving the frame's refresh work off the submitting thread (the census says ~74 % of it could
+start with the frame's first submission), then the in-flight cap.
 
 ## Measurements
 
@@ -88,6 +82,8 @@ similar draw counts)
 | 0.2.0-dev.15 | FidelityFX | 46.3 | 21.6 | 6,280 |
 | 0.2.0-dev.15 | title TAA | 41.4 | 24.2 | 5,370 |
 | 0.2.0-dev.15 | title TAA | 33.8 | 29.6 | 3,320 (different view) |
+| 0.2.0-dev.18 | title TAA | 47.0 | 21.3 | 6,830 (heavier spot from here on) |
+| 0.2.0-dev.20 | title TAA | 47.0 | 21.3 | 6,920 |
 
 **A/B results**
 
@@ -95,7 +91,13 @@ similar draw counts)
 |---|---|
 | 0.2.0-dev.15 vs 0.2.0-dev.12 | ~1-2.5 ms faster at matched draws (45.5 @ 6.9k, 46.3 @ 6.3k vs 47.1 @ 6.0k, 48.4 @ 7.3k) |
 | TAA (`RENDERER_TEMPORAL=1`) vs FidelityFX, dev.15 | ~4 ms faster at matched draws (41.4 @ 5.4k); copy-back 9.5-9.8 ms vs 13.6-13.9 ms. No leaf flicker |
-| `VICTORY_CACHE_CORES` 0 vs 1 | 0 looked ~1.5 ms faster, draw counts unmatched: not proven |
+| `VICTORY_CACHE_CORES` 0 vs 1 | unresolved (one sample was disturbed by a build) |
+| TAA vs FidelityFX at the heavier spot | about equal frame time; the -4 ms above was the lighter spot |
+| Cold cache, `PSO_DEMAND_FIRST` (A-B-B-A) | dropped draws 349k/98k (off) vs 234k/66k (on): ~-33 % |
+| Cold cache, + throughput set (A-B-B-A) | dropped draws 42k/154k (off) vs 12k/45k (on): ~-71 %; wait p50 1.5-5 s -> 0.4-1.7 s |
+| Live switches #1802, #1728 | neutral |
+| `texback_same` (#1714 port) | causes white/black flashes: keep off |
+| `attr_skip` (skip copy-back of write-combine memory) | -3.4 ms, but the title reads and writes those blocks: unsafe, off |
 | `tabled_frames` 60, `upload_pool` 0 (live) | no change in leaf flicker |
 
 ## Known issues
