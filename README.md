@@ -46,9 +46,6 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
 
 ## Known issues
 
-- The two main launchers leave out one shadow pass, as an unproven workaround
-  for blocks around characters. Some shadows can be missing or wrong, and
-  stair-step shadow edges can come back. See [CHANGES.md](CHANGES.md) to undo it.
 - On a first start, objects can be missing for a while as pipelines are made.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
 - Rectangles in the sky (stuck cloud tiles).

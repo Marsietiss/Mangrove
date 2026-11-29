@@ -188,8 +188,6 @@ rem 4 the line at world entry: pipelines ready at world entry: X of Y first-scen
 set "VICTORY_WORLD_ENTRY_LINE=1"
 rem SHADOW-TILES: the title's GPU-made shadow and fog/cloud tile lists kept from title bytes and fenced (live: tile_lists)
 set "VICTORY_TILE_LISTS=both"
-rem UNPROVEN workaround for blocks around characters: leaves out one shadow pass, so some shadows can be missing or wrong and stair-step shadow edges can come back. To undo it, change 1 to 0 (or set cascade_alpha to run in the F8 menu).
-set "VICTORY_CASCADE_ALPHA_SKIP=1"
 set "EXE=%~dp0victory.exe"
 set > "%RUN%\env.txt"
 cd /d "%W%"

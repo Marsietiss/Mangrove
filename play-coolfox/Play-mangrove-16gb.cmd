@@ -190,8 +190,6 @@ rem 4 the line at world entry: pipelines ready at world entry: X of Y first-scen
 set "VICTORY_WORLD_ENTRY_LINE=1"
 rem SHADOW-TILES: the title's GPU-made shadow and fog/cloud tile lists kept from title bytes and fenced (live: tile_lists)
 set "VICTORY_TILE_LISTS=both"
-rem UNPROVEN workaround for blocks around characters: leaves out one shadow pass, so some shadows can be missing or wrong and stair-step shadow edges can come back. To undo it, change 1 to 0 (or set cascade_alpha to run in the F8 menu).
-set "VICTORY_CASCADE_ALPHA_SKIP=1"
 rem --- 16 GB RAM (Mangrove 0.2.0-dev.22 Play-mangrove-16gb.cmd) ---
 rem low-RAM shedding: under 1536 MB free RAM, idle host copies (title memory windows, texture copies) go, least lately used first, up to 256 MB a second, until free RAM is 512 MB above that floor (VICTORY_LOW_RAM_FLOOR_MB / _TARGET_MB / _SHED_MB / _WINDOWS_MB / _TEXTURES_MB; _PIPELINES=1 also slows pipeline making, off)
 set "VICTORY_LOW_RAM=1"
