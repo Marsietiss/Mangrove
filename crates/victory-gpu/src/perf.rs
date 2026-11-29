@@ -887,8 +887,16 @@ pub(crate) fn hazard_scan() -> bool {
     cfg!(feature = "diagnostics") && HAZARD_SCAN.chosen() == 0
 }
 
+/// Offer card512's fill/copy reads against the full in-flight declarations.
+pub(crate) static FILL_ON_CARD: Live = Live::new(
+    "fill_on_card",
+    "VICTORY_FILL_ON_CARD",
+    &["0", "1"],
+    "Order title fills and stage-2 copies after the card's writers (VICTORY_FILL_ON_CARD)",
+);
+
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 39] = [
+pub(crate) static ALL: [&Live; 40] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -928,6 +936,7 @@ pub(crate) static ALL: [&Live; 39] = [
     &RESEND_SPLIT,
     &FILL_COPY_LEAN,
     &HAZARD_SCAN,
+    &FILL_ON_CARD,
 ];
 
 /// The switch named `name`.

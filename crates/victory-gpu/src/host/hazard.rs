@@ -452,7 +452,7 @@ mod tests {
             scan(&[&list], &[], |_, _| false);
             picked(&ranges);
             at_send(&plan);
-            assert!(host.fill_copy_wait::<false>(&mut 0, &[&list], None, true));
+            assert!(host.fill_copy_wait::<false>(&mut 0, &[&list], None, true, None));
             assert_eq!(before(&WHOLE[0]) - scans, n, "scans");
             assert_eq!(before(&READS[2][0]) - tags, n, "refresh path tag");
             assert_eq!(before(&FIX[0]) - waits, n, "fill/copy wait count");

@@ -1,6 +1,18 @@
 //! Fill/copy reads of title memory under other in-flight writers.
 
-use super::{CopyWrites, Refreshed, Step, fill_copy_reads};
+use super::{CopyWrites, Refreshed, Step, hazard};
+#[cfg(test)]
+use super::fill_copy_reads;
+
+/// The wider asks only replace waits in the card512 fill/copy path.
+pub(super) fn offer_on_card() -> bool {
+    crate::perf::FILL_ON_CARD.chosen() == 1 && super::refresh_from_writers() && crate::perf::card_fill_copy()
+}
+
+#[cfg(feature = "diagnostics")]
+mod offer;
+#[cfg(feature = "diagnostics")]
+pub(super) use offer::{OfferCounts, log_offer};
 
 #[cfg(feature = "diagnostics")]
 pub(super) mod profile;
@@ -35,8 +47,27 @@ impl Snapshot {
     }
 
     pub(super) fn matching_reads(self, reads: Vec<Range>) -> Vec<Refreshed> {
+        self.matching(reads, |r| *r, |_, matched| Some(matched))
+    }
+
+    /// Filter by the same ranges regardless of whether diagnostics attach a
+    /// step's taken/refused disposition to each candidate.
+    fn matching<T>(
+        self,
+        reads: Vec<T>,
+        span: impl Fn(&T) -> Range,
+        mut include: impl FnMut(T, Refreshed) -> Option<Refreshed>,
+    ) -> Vec<Refreshed> {
+        let refresh = |src, end| (u64::MAX, (0, 0), src, end);
         match self {
-            Self::PerCopy(by) => fill_copy_reads(&by, reads),
+            Self::PerCopy(by) => reads.into_iter().filter_map(|read| {
+                let (src, len) = span(&read);
+                if len > 0 && !hazard::under_ranges(&by, u64::MAX, src, src + len).is_empty() {
+                    include(read, refresh(src, src + len))
+                } else {
+                    None
+                }
+            }).collect(),
             Self::Flat(mut ranges) => {
                 if reads.is_empty() {
                     return Vec::new();
@@ -50,15 +81,19 @@ impl Snapshot {
                 }
                 reads
                     .into_iter()
-                    .filter(|&(src, len)| {
+                    .filter_map(|read| {
+                        let (src, len) = span(&read);
                         if len == 0 {
-                            return false;
+                            return None;
                         }
                         let end = src + len;
                         let at = ranges.partition_point(|r| r.0 < end);
-                        src < end && at > 0 && ranges[at - 1].1 > src
+                        if src < end && at > 0 && ranges[at - 1].1 > src {
+                            include(read, refresh(src, end))
+                        } else {
+                            None
+                        }
                     })
-                    .map(|(src, len)| (u64::MAX, (0, 0), src, src + len))
                     .collect()
             }
         }
