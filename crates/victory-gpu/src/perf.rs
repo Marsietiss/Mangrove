@@ -626,34 +626,34 @@ pub(crate) fn refresh_from_writers_mode() -> u8 {
     }
 }
 
-/// Fill and copy steps that read title bytes under other copies' in-flight
-/// writes wait for those writers (`VICTORY_CARD_FILL_COPY`, default 1; 0: as
-/// before). Only with `VICTORY_REFRESH_FROM_WRITERS` on.
+/// With `VICTORY_CARD_FILL_COPY=1`, fill and copy steps that read title bytes
+/// under other copies' in-flight writes wait for those writers. Default 0
+/// keeps the old path. Only with `VICTORY_REFRESH_FROM_WRITERS` on.
 pub(crate) static CARD_FILL_COPY: Live = Live::new(
     "card_fill_copy",
     "VICTORY_CARD_FILL_COPY",
-    &["1", "0"],
+    &["0", "1"],
     "Fills/copies under other copies' flights wait for those writers (VICTORY_CARD_FILL_COPY)",
 );
 
-/// Whole resends of a refresh leave in-flight bytes of other copies alone
-/// (`VICTORY_RESEND_SPLIT`, default 1; 0: as before). Only with
+/// With `VICTORY_RESEND_SPLIT=1`, whole refresh resends leave in-flight bytes
+/// of other copies alone. Default 0 keeps the old path. Only with
 /// `VICTORY_REFRESH_FROM_WRITERS` on.
 pub(crate) static RESEND_SPLIT: Live = Live::new(
     "resend_split",
     "VICTORY_RESEND_SPLIT",
-    &["1", "0"],
+    &["0", "1"],
     "Resends split around bytes other copies' flights write (VICTORY_RESEND_SPLIT)",
 );
 
 /// [`CARD_FILL_COPY`] on now.
 pub(crate) fn card_fill_copy() -> bool {
-    CARD_FILL_COPY.now() == 0
+    CARD_FILL_COPY.on()
 }
 
 /// [`RESEND_SPLIT`] on now.
 pub(crate) fn resend_split() -> bool {
-    RESEND_SPLIT.now() == 0
+    RESEND_SPLIT.on()
 }
 
 /// The choices of an on/off switch.
@@ -1083,6 +1083,34 @@ mod tests {
     }
 
     #[test]
+    fn card512_switches_start_off_and_flip_live() {
+        const CHILD: &str = "VICTORY_TEST_CARD512_SWITCHES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = concat!(module_path!(), "::card512_switches_start_off_and_flip_live");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.split_once("::").unwrap().1])
+                .env(CHILD, "1")
+                .env_remove(CARD_FILL_COPY.var)
+                .env_remove(RESEND_SPLIT.var)
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        assert!(!card_fill_copy(), "card_fill_copy must default off when unset");
+        assert!(!resend_split(), "resend_split must default off when unset");
+        CARD_FILL_COPY.set("1").unwrap();
+        RESEND_SPLIT.set("1").unwrap();
+        assert!(card_fill_copy());
+        assert!(resend_split());
+        CARD_FILL_COPY.set("0").unwrap();
+        RESEND_SPLIT.set("0").unwrap();
+        assert!(!card_fill_copy());
+        assert!(!resend_split());
+    }
+
+    #[test]
     fn the_registry_names_every_switch_once_with_its_old_behaviour_first() {
         for (i, l) in ALL.iter().enumerate() {
             assert_eq!(find(l.name).map(|f| f.var), Some(l.var));
@@ -1110,8 +1138,8 @@ mod tests {
         assert_eq!(UPLOAD_POOL.choices[0], "0");
         assert_eq!(REFRESH_FROM_WRITERS.choices[0], "0");
         assert_eq!(KEEP_AHEAD.choices[0], "0");
-        assert_eq!(CARD_FILL_COPY.choices[0], "1");
-        assert_eq!(RESEND_SPLIT.choices[0], "1");
+        assert_eq!(CARD_FILL_COPY.choices[0], "0");
+        assert_eq!(RESEND_SPLIT.choices[0], "0");
         assert_eq!(HOST_TEXTURE_SCOPE.choices[0], "0");
         assert_eq!(BAKE_PASS_SKIP.choices[0], "0");
         assert_eq!(WIDE_EACH_INLINE.choices[0], "0");
