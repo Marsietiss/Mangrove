@@ -786,10 +786,19 @@ pub(crate) fn apply(change: Change) -> Result<(), String> {
 
 // --- Numbers ------------------------------------------------------------
 
+/// Keep each pacing snapshot coherent even if `get_stats` races publication.
+/// Only the enabled presenter writes this, once per completed meter window.
+static LAST_PACE: Mutex<Option<super::pace::Summary>> = Mutex::new(None);
+
+pub(super) fn publish_pace(second: super::pace::Summary) {
+    *LAST_PACE.lock().unwrap_or_else(|e| e.into_inner()) = Some(second);
+}
+
 /// What the menu and `get_stats` show.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Stats {
     pub frame: Option<(Frame, Duration)>,
+    pace: Option<super::pace::Summary>,
     /// MB: the card's budget and use, the PC's memory shared with it in use.
     pub vram: Option<[u64; 3]>,
     /// MB: the process's working set and committed (private) memory.
@@ -802,7 +811,8 @@ pub(crate) fn stats() -> Stats {
     let vram = crate::host::host()
         .and_then(|h| h.video_memory_groups())
         .map(|[own, shared]| [own[0] >> 20, own[1] >> 20, shared[1] >> 20]);
-    Stats { frame: last_frame(), vram, ram: process_memory_mb(), frames: crate::frame::current() }
+    let pace = *LAST_PACE.lock().unwrap_or_else(|e| e.into_inner());
+    Stats { frame: last_frame(), pace, vram, ram: process_memory_mb(), frames: crate::frame::current() }
 }
 
 impl Stats {
@@ -840,6 +850,18 @@ impl Stats {
                 ("gpu_wait_ms", n(round(f.gpu, 10.0))),
                 ("draws_per_frame", n(f.draws.round())),
                 ("age_s", n(round(age.as_secs_f64(), 10.0))),
+            ]);
+        }
+        if let Some(p) = self.pace {
+            members.extend([
+                ("pace_p50_ms", n(round(p.p50, 10.0))),
+                ("pace_p90_ms", n(round(p.p90, 10.0))),
+                ("pace_p99_ms", n(round(p.p99, 10.0))),
+                ("pace_max_ms", n(round(p.max, 10.0))),
+                ("pace_over33", n(p.over[0] as f64)),
+                ("pace_over50", n(p.over[1] as f64)),
+                ("pace_over100", n(p.over[2] as f64)),
+                ("pace_frames", n(p.frames as f64)),
             ]);
         }
         if let Some([budget, used, shared]) = self.vram {
@@ -1307,10 +1329,33 @@ mod tests {
         let (got, age) = last_frame().unwrap();
         assert_eq!(got, f);
         assert!(age < Duration::from_secs(5));
-        let text = Stats { frame: Some((f, age)), vram: Some([15000, 9000, 300]), ram: (12000, 20000), frames: 5 }.text();
+        let text = Stats { frame: Some((f, age)), pace: None, vram: Some([15000, 9000, 300]), ram: (12000, 20000), frames: 5 }.text();
         assert!(text.contains("19.8 fps") && text.contains("preparing 31.5 ms") && text.contains("VRAM 9000 / 15000 MB"), "{text}");
-        let j = Stats { frame: Some((f, age)), vram: None, ram: (1, 2), frames: 5 }.json().to_json();
+        let j = Stats { frame: Some((f, age)), pace: None, vram: None, ram: (1, 2), frames: 5 }.json().to_json();
         assert!(j.contains("\"fps\":19.8") && j.contains("\"preparing_ms\":31.5") && j.contains("\"draws_per_frame\":11000"), "{j}");
+    }
+
+    #[test]
+    fn frame_pace_get_stats_reports_only_a_completed_second() {
+        let mut stats = Stats { frame: None, pace: None, vram: None, ram: (0, 0), frames: 0 };
+        assert!(!stats.json().to_json().contains("\"pace_"));
+        stats.pace = Some(super::super::pace::Summary {
+            frames: 4,
+            p50: 16.5,
+            p90: 52.0,
+            p99: 110.0,
+            max: 111.75,
+            over: [3, 2, 1],
+            ..Default::default()
+        });
+        let j = stats.json().to_json();
+        for expected in [
+            "\"pace_frames\":4", "\"pace_p50_ms\":16.5", "\"pace_p90_ms\":52",
+            "\"pace_p99_ms\":110", "\"pace_max_ms\":111.8", "\"pace_over33\":3",
+            "\"pace_over50\":2", "\"pace_over100\":1",
+        ] {
+            assert!(j.contains(expected), "missing {expected}: {j}");
+        }
     }
 
     #[test]

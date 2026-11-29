@@ -6357,6 +6357,7 @@ mod mapping_fence;
 mod prelude_pool;
 pub(crate) mod indirects;
 pub(crate) mod modmenu;
+mod pace;
 mod lazy;
 #[cfg(feature = "diagnostics")]
 mod panel;
@@ -13287,12 +13288,18 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// Allocated once only when pacing is enabled; the off path checks a null pointer.
+    pace: Option<Box<pace::Pacer>>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
 
 impl Meter {
     fn new() -> Self {
+        static PACE_ENABLED: OnceLock<bool> = OnceLock::new();
+        let pace_enabled = *PACE_ENABLED.get_or_init(|| {
+            std::env::var_os("VICTORY_FRAME_PACE").is_some_and(|value| value == "1")
+        });
         let now = std::time::Instant::now();
         Meter {
             since: now,
@@ -13301,6 +13308,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            pace: pace_enabled.then(|| Box::new(pace::Pacer::new())),
             caption: None,
         }
     }
@@ -13322,7 +13330,12 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
-        let elapsed = self.since.elapsed();
+        // Reuse the frame meter's clock read, including when pacing is off.
+        let now = std::time::Instant::now();
+        if let Some(pace) = &mut self.pace {
+            pace.presented(now);
+        }
+        let elapsed = now.duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
@@ -13331,15 +13344,28 @@ impl Meter {
             // made as ever (every counter drained, the numbers published),
             // only not written: this thread logs to no one meanwhile.
             let none = tracing::Dispatch::none();
-            tracing::dispatcher::with_default(&none, || self.lines(hwnd, elapsed));
+            tracing::dispatcher::with_default(&none, || self.lines(hwnd, now, elapsed));
         } else {
-            self.lines(hwnd, elapsed);
+            self.lines(hwnd, now, elapsed);
         }
     }
 
     /// The frame-rate line and the others of [`Self::frame`], over the
     /// frames counted in `elapsed`.
-    fn lines(&mut self, hwnd: HWND, elapsed: std::time::Duration) {
+    fn lines(&mut self, hwnd: HWND, now: std::time::Instant, elapsed: std::time::Duration) {
+        if let Some(pace) = &mut self.pace {
+            let (second, lifetime) = pace.finish_second(now);
+            modmenu::publish_pace(second);
+            let pace::Summary { frames: n, mean, p50, p90, p99, max, over: [o33, o50, o100], .. } = second;
+            tracing::info!(target: "victory_gpu::host",
+                "frame pace per second: {n} frames, mean {mean:.1} ms, p50 {p50:.1} ms, p90 {p90:.1} ms, p99 {p99:.1} ms, max {max:.1} ms, over 33 ms {o33}, over 50 ms {o50}, over 100 ms {o100}"
+            );
+            if let Some(pace::Summary { frames: n, p99, p999, max, over: [_, o50, o100], .. }) = lifetime {
+                tracing::info!(target: "victory_gpu::host",
+                    "frame pace since start: {n} frames, p99 {p99:.1} ms, p999 {p999:.1} ms, max {max:.1} ms, over 50 ms {o50}, over 100 ms {o100}"
+                );
+            }
+        }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
