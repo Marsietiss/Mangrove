@@ -110,6 +110,8 @@ mod valu_tests;
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod sky_lds_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -118,7 +120,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_pixel_mask};
+pub use lower::{host_settings, lds_switch_scope, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -405,6 +407,48 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 mod water_tile_append;
+
+/// What the SKY-LDS switches (`VICTORY_LDS_BOUNDS=1`, `VICTORY_LDS_LOOP_ATOMICS=1`, with
+/// `VICTORY_LDS_BOUNDS_EXEMPT`; `lower.rs`) add to the shader cache's key of a program they may
+/// change ([`lds_switch_scope_of`]); `None` while both are off, so every key stays as it was.
+pub fn lds_switch_key() -> Option<Vec<u8>> {
+    let (bounds, looped) = (lower::lds_bounds_asked(), lower::loop_atomics_on());
+    if !bounds && !looped {
+        return None;
+    }
+    let mut key = b"SKY-LDS".to_vec();
+    key.push(u8::from(bounds));
+    key.push(u8::from(looped));
+    key.push(b'=');
+    if let Some(v) = std::env::var_os("VICTORY_LDS_BOUNDS_EXEMPT") {
+        key.push(1);
+        key.extend_from_slice(v.as_encoded_bytes());
+    }
+    key.push(0);
+    Some(key)
+}
+
+/// Whether the SKY-LDS switches as set may change the translation of `container`, whose log
+/// hash (the first 16 hex digits of its BLAKE3) is `hash` ([`lds_switch_scope`]); false at
+/// once while both are off.
+pub fn lds_switch_scope_of(container: &[u8], hash: &str) -> bool {
+    if lds_switch_key().is_none() {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return false;
+    };
+    programs
+        .iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
+        .is_some_and(|p| with_program(hash, || lds_switch_scope(p)))
+}
 
 /// The known console programs rewritten before translation on this host (true if `native` was):
 /// trustno1 #45's water tile allocator on 32-lane hosts ([`water_tile_append`]).

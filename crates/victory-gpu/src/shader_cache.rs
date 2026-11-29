@@ -163,10 +163,29 @@ fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> 
             } else {
                 build()
             };
+            let build = lds_switch_key(build, container);
             cached(cache, &build, container, translate)
         }
         None => translate(container),
     }
+}
+
+/// SKY-LDS (`VICTORY_LDS_BOUNDS=1`, `VICTORY_LDS_LOOP_ATOMICS=1`): the key of a program those
+/// switches may change takes their values too; every other program, and every program while
+/// both are off, keeps its key, so turning them on translates only those again (upstream keys
+/// the whole cache on them).
+fn lds_switch_key(build: [u8; 32], container: &[u8]) -> [u8; 32] {
+    let Some(switches) = victory_shader::emit::lds_switch_key() else {
+        return build;
+    };
+    let hash = blake3::hash(container).to_hex();
+    if !victory_shader::emit::lds_switch_scope_of(container, &hash[..16]) {
+        return build;
+    }
+    let mut key = blake3::Hasher::new();
+    key.update(&build);
+    key.update(&switches);
+    *key.finalize().as_bytes()
 }
 
 /// One container translated; `VICTORY_WAVE_WIDE_ONLY` turns the wave-wide
@@ -178,8 +197,11 @@ fn translate_one(c: &[u8]) -> Result<HostShader, String> {
     // `VICTORY_WAVE_PAIRS_ONLY`: the paired wave64 form first (by default the water's two
     // tiled transmission volumetrics).
     let pairs = victory_shader::emit::wave_pairs_only(&hash[..16]);
-    victory_shader::emit::with_wave_pairs_of(pairs, || {
-        victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c))
+    // (the program's name for the switches that name programs: `VICTORY_LDS_BOUNDS_EXEMPT`)
+    victory_shader::emit::with_program(&hash[..16], || {
+        victory_shader::emit::with_wave_pairs_of(pairs, || {
+            victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c))
+        })
     })
     .map_err(|e| e.to_string())
 }
