@@ -5,7 +5,11 @@ setlocal
 set "W=%~dp0.."
 rem a game folder set beforehand (set VICTORY_GAME_DIR=D:\Games\MyDump) is kept; otherwise game\ beside play-coolfox\
 set "GAME_IN=%VICTORY_GAME_DIR%"
+rem Discord activity (off without an app ID): set VICTORY_DISCORD_APP_ID beforehand, or put the ID in discord-app-id.local.txt beside this file
+set "DISCORD_APP_ID=%VICTORY_DISCORD_APP_ID%"
 for /f "delims==" %%v in ('set VICTORY_ 2^>nul') do set "%%v="
+if not defined DISCORD_APP_ID if exist "%~dp0discord-app-id.local.txt" set /p "DISCORD_APP_ID="<"%~dp0discord-app-id.local.txt"
+set "VICTORY_DISCORD_APP_ID=%DISCORD_APP_ID%"
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%t"
 set "CONSOLE=series-s"
 if /i "%~1"=="x" set "CONSOLE=series-x"

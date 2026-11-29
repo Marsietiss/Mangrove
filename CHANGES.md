@@ -125,6 +125,18 @@ title's own CPU data from being refreshed later in the session.
   bring back 0.2.0-dev.21 behaviour for single changes (`mesh_yz_old`,
   `view_words_kept`, `unordered_now_off`, `let_go_stamp_kept`; all off).
 
+### Optional
+
+- Discord activity: shows your Discord app's name and how long the game has been
+  running. Off unless you set `VICTORY_DISCORD_APP_ID`, or put your own Discord
+  application ID in `play-coolfox\discord-app-id.local.txt`
+  (`Play-mangrove.cmd` and `Play-mangrove-16gb.cmd` read it). It talks only to
+  the Discord app on this PC.
+- `VICTORY_GUARD_LOCK_SPLIT=1` (live: `guard_lock_split`), **off by default and
+  experimental**: a write fault changes its block's protection outside the
+  guards' lock. No speedup has been shown. Turn it off if you see flicker or
+  stale geometry.
+
 ### Known issues
 
 - The first seconds of a brand-new start can still be uneven while the
