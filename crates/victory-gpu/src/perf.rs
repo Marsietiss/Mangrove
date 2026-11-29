@@ -658,8 +658,52 @@ pub(crate) fn texture_held_cap() -> i32 {
     TEXTURE_HELD_CAP.now_text().trim().parse().unwrap_or(1024)
 }
 
+/// With the relay: whether a settle (a present, a blocking fence wait)
+/// waits for the landings of what was in the line when it began, without
+/// the submission lock (`VICTORY_SETTLE_UNLOCKED`, default 0: under it,
+/// for the line to empty, as before). After trustno1-coder/VIctory-NVIDIA#1802
+/// (101Leafy): `host::settle_now`.
+pub(crate) static SETTLE_UNLOCKED: Live = Live::new(
+    "settle_unlocked",
+    "VICTORY_SETTLE_UNLOCKED",
+    ON_OFF_ALT,
+    "Settles wait for landings without the submission lock (VICTORY_SETTLE_UNLOCKED)",
+);
+
+/// Whether a submission sends the lists in front of the first one that
+/// waits for flights before it waits (`VICTORY_SEND_FREE_FIRST`, default 0:
+/// as before). After trustno1-coder/VIctory-NVIDIA#1728 (101Leafy).
+pub(crate) static SEND_FREE_FIRST: Live = Live::new(
+    "send_free_first",
+    "VICTORY_SEND_FREE_FIRST",
+    ON_OFF_ALT,
+    "Lists in front of the first one that waits are sent before the wait (VICTORY_SEND_FREE_FIRST)",
+);
+
+/// Whether a texture read-back puts only the bytes that differ from title
+/// memory (`VICTORY_TEXBACK_SAME`, default 0: all, as before). After
+/// trustno1-coder/VIctory-NVIDIA#1714 (101Leafy): `texback::land_with`.
+pub(crate) static TEXBACK_SAME: Live = Live::new(
+    "texback_same",
+    "VICTORY_TEXBACK_SAME",
+    ON_OFF_ALT,
+    "Texture read-backs write only the differing bytes (VICTORY_TEXBACK_SAME)",
+);
+
+pub(crate) fn settle_unlocked() -> bool {
+    SETTLE_UNLOCKED.now_text() == "1"
+}
+
+pub(crate) fn send_free_first() -> bool {
+    SEND_FREE_FIRST.now_text() == "1"
+}
+
+pub(crate) fn texback_same() -> bool {
+    TEXBACK_SAME.now_text() == "1"
+}
+
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 26] = [
+pub(crate) static ALL: [&Live; 29] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -686,6 +730,9 @@ pub(crate) static ALL: [&Live; 26] = [
     &WIDE_EACH_INLINE,
     &WATCH_LARGE_XMEM,
     &TEXTURE_HELD_CAP,
+    &SETTLE_UNLOCKED,
+    &SEND_FREE_FIRST,
+    &TEXBACK_SAME,
 ];
 
 /// The switch named `name`.
@@ -848,6 +895,9 @@ mod tests {
         assert_eq!(HOST_TEXTURE_SCOPE.choices[0], "0");
         assert_eq!(BAKE_PASS_SKIP.choices[0], "0");
         assert_eq!(WIDE_EACH_INLINE.choices[0], "0");
+        assert_eq!(SETTLE_UNLOCKED.choices[0], "0");
+        assert_eq!(SEND_FREE_FIRST.choices[0], "0");
+        assert_eq!(TEXBACK_SAME.choices[0], "0");
         assert!(find("late_wait_lists").is_none());
     }
 }
