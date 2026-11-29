@@ -2215,9 +2215,13 @@ fn take_spinning<T>(m: &Mutex<T>, spin: std::time::Duration) -> std::sync::Mutex
 // guards' lock made by mapping calls (which hold the views' lock the
 // title's next mapping call waits for) and by kernel writes into title
 // memory ([`writing`], [`kernel_writing`]) go before the others
-// ([`UrgentGuards`]). What the notices of a mapping call do under the
-// guards' lock, and that they are done before the call returns, is the
-// same at every level.
+// ([`UrgentGuards`]). 3: that, and a write fault on one guarded block no
+// other view shows (and no asking arms) changes the block's protection
+// after it lets go of the guards' lock, as with [`guard_lock_split`]; a
+// wait for such an opening sleeps after 20 ms ([`wait_opening`]); and what
+// still changes protections under the lock is counted. What the notices of
+// a mapping call do under the guards' lock, and that they are done before
+// the call returns, is the same at every level.
 
 thread_local! {
     /// Tests: this thread's `map_decouple`, in place of the live switch.
@@ -2235,7 +2239,7 @@ thread_local! {
     static WALKS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The `map_decouple` level in effect for this thread: 0, 1 or 2.
+/// The `map_decouple` level in effect for this thread: 0 to 3.
 pub fn map_decouple() -> u8 {
     if let Some(level) = DECOUPLE_HERE.get() {
         return level;
@@ -2344,8 +2348,56 @@ fn let_the_urgent_go_first() {
 /// hold of it, 4 batches of page-mapping copies taken a range at a time, 5
 /// their ranges, 6 frees of a whole allocation walked before the guards'
 /// lock, 7 the longest walk (ns), 8 urgent takes of the guards' lock that
-/// found it held, 9 their wait (ns), 10 the longest.
-static DECOUPLED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+/// found it held, 9 their wait (ns), 10 the longest. Level 3: 11 write
+/// faults that opened their block outside the guards' lock, 12 write faults
+/// that still opened under it, 13 of them at an aliased block, 14 at a block
+/// being armed, 15 the longest such opening (ns, under the lock), 16 waits
+/// for an opening outside the lock, 17 the longest (ns), 18 waits that
+/// slept, 19 protection changes over 50 ms, 20 the longest (ns).
+static DECOUPLED: [std::sync::atomic::AtomicU64; 21] = [const { std::sync::atomic::AtomicU64::new(0) }; 21];
+
+/// Of the longest protection change over 50 ms since the last line
+/// ([`protection_changed`]): its thread, its priority and whether it was
+/// made under the guards' lock, packed (one store, so a race leaves another
+/// slow change's, never a mix).
+static SLOW_CHANGE_WHO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With `map_decouple=3`: now, to time a protection change by.
+fn protection_timed() -> Option<std::time::Instant> {
+    (map_decouple() >= 3).then(std::time::Instant::now)
+}
+
+/// A protection change timed from `began` ([`protection_timed`]) is done;
+/// one over 50 ms is counted, with who made it and whether `under` the
+/// guards' lock.
+fn protection_changed(began: Option<std::time::Instant>, under: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(began) = began else {
+        return;
+    };
+    let ns = began.elapsed().as_nanos() as u64;
+    if ns < 50_000_000 {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadPriority};
+    // SAFETY: plain queries of this thread.
+    let (tid, priority) = unsafe { (GetCurrentThreadId(), GetThreadPriority(GetCurrentThread())) };
+    DECOUPLED[19].fetch_add(1, Relaxed);
+    if DECOUPLED[20].fetch_max(ns, Relaxed) < ns {
+        SLOW_CHANGE_WHO.store(u64::from(tid) | (u64::from((priority.clamp(-64, 63) + 64) as u8) << 32) | (u64::from(under) << 40), Relaxed);
+    }
+}
+
+/// With `map_decouple=3`: a write fault opened its block under the guards'
+/// lock (aliased, being armed, or neither: no longer guarded alone), the
+/// opening timed from `began`.
+fn decouple_opened_under(aliased: bool, arming: bool, began: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DECOUPLED[12].fetch_add(1, Relaxed);
+    DECOUPLED[13].fetch_add(u64::from(aliased), Relaxed);
+    DECOUPLED[14].fetch_add(u64::from(arming), Relaxed);
+    DECOUPLED[15].fetch_max(began.elapsed().as_nanos() as u64, Relaxed);
+}
 
 /// The runtime: a mapping call with `map_decouple` on waited `waited` ns
 /// for the views' lock and held it `held` ns.
@@ -2383,14 +2435,16 @@ pub fn map_decouple_say() {
     if now < last + 1000 || DECOUPLE_SAID.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
-    let n: [u64; 11] = std::array::from_fn(|i| DECOUPLED[i].swap(0, Relaxed));
+    let n: [u64; 21] = std::array::from_fn(|i| DECOUPLED[i].swap(0, Relaxed));
     if n.iter().all(|&n| n == 0) {
         return;
     }
     let ms = |ns: u64| ns as f64 / 1e6;
+    // (Below 3 the line is what it was.)
+    let three = if level >= 3 { level_three_said(&n, SLOW_CHANGE_WHO.load(Relaxed)) } else { String::new() };
     tracing::info!(
         target: "victory_hle::modules::dstorage",
-        "map decouple={level} per {:.1} s: {} mapping calls, the views' lock waited {:.2} ms (the longest {:.2} ms), held at most {:.2} ms; {} page-mapping copy batches as {} ranges one at a time; {} whole frees walked before the guards' lock (the longest walk {:.2} ms); {} urgent guards' takes found it held, waited {:.2} ms (the longest {:.2} ms)",
+        "map decouple={level} per {:.1} s: {} mapping calls, the views' lock waited {:.2} ms (the longest {:.2} ms), held at most {:.2} ms; {} page-mapping copy batches as {} ranges one at a time; {} whole frees walked before the guards' lock (the longest walk {:.2} ms); {} urgent guards' takes found it held, waited {:.2} ms (the longest {:.2} ms){three}",
         (now - last) as f64 / 1000.0,
         n[0],
         ms(n[1]),
@@ -2404,6 +2458,34 @@ pub fn map_decouple_say() {
         ms(n[9]),
         ms(n[10]),
     );
+}
+
+/// The part of the [`map_decouple_say`] line level 3 adds, from its counts
+/// and [`SLOW_CHANGE_WHO`].
+fn level_three_said(n: &[u64; 21], who: u64) -> String {
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let mut s = format!(
+        "; level 3: {} write faults opened their block outside the guards' lock, {} still under it ({} aliased, {} being armed; the longest {:.2} ms); {} waits for an opening outside the lock (the longest {:.2} ms, {} slept); {} protection changes over 50 ms",
+        n[11],
+        n[12],
+        n[13],
+        n[14],
+        ms(n[15]),
+        n[16],
+        ms(n[17]),
+        n[18],
+        n[19]
+    );
+    if n[19] != 0 {
+        s += &format!(
+            " (the longest {:.2} ms by thread {} at priority {}, {})",
+            ms(n[20]),
+            who as u32,
+            i32::from((who >> 32) as u8) - 64,
+            if (who >> 40) & 1 != 0 { "under the guards' lock" } else { "outside it" }
+        );
+    }
+    s
 }
 
 /// How long a thread that finds the guards' lock held tries again before
@@ -3302,6 +3384,7 @@ impl Arming {
         }
         let set = |from: usize, to: usize| {
             let mut old = 0;
+            let timed = protection_timed();
             #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
             // SAFETY: title view memory; only its protection changes.
@@ -3322,6 +3405,7 @@ impl Arming {
                 tally(5, (to - from) as u64);
                 tally(8, started.elapsed().as_nanos() as u64);
             }
+            protection_changed(timed, false);
             done
         };
         let mut failed = Vec::new();
@@ -3508,6 +3592,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     // Ahead of the protection.
     PROTECTED.set(block);
     let mut old = 0;
+    let timed = protection_timed();
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: title view memory; only its protection changes.
@@ -3517,6 +3602,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
     }
+    protection_changed(timed, true);
     if done && crate::lazy::guardable(block * BLOCK, old) {
         crate::lazy::keep_ahead(block * BLOCK, BLOCK);
         g.protected.insert(block);
@@ -3539,6 +3625,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
+        let timed = protection_timed();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
@@ -3565,6 +3652,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             tally(5, (to - from) as u64);
             tally(8, started.elapsed().as_nanos() as u64);
         }
+        protection_changed(timed, true);
         done
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
@@ -3713,13 +3801,34 @@ fn split_note(what: usize, began: std::time::Instant) {
 #[cfg(test)]
 static GUARD_LOCK_SPLIT_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`guard_lock_split`] off on this thread whatever other tests
+    /// ask (to show the old path's behaviour beside theirs).
+    static SPLIT_OFF_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: the block whose opening (under the lock or outside it) takes
+/// that many ms longer, as a starved thread's protection change would (0:
+/// none).
+#[cfg(test)]
+static SLOW_OPEN_TEST: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+#[cfg(test)]
+fn slow_open_in_test(block: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if block != 0 && SLOW_OPEN_TEST[0].load(SeqCst) == block {
+        std::thread::sleep(std::time::Duration::from_millis(SLOW_OPEN_TEST[1].load(SeqCst) as u64));
+    }
+}
+
 /// Whether a write fault on one guarded block no other view shows changes
 /// its protection outside the guards' lock (`crate::perf::guard_lock_split`,
 /// off by default: under it, as before).
 fn guard_lock_split() -> bool {
     #[cfg(test)]
     {
-        GUARD_LOCK_SPLIT_TEST.load(std::sync::atomic::Ordering::SeqCst) != 0
+        !SPLIT_OFF_HERE.get() && GUARD_LOCK_SPLIT_TEST.load(std::sync::atomic::Ordering::SeqCst) != 0
     }
     #[cfg(not(test))]
     {
@@ -3737,11 +3846,17 @@ fn opening_any(first: usize, last: usize) -> bool {
 
 /// Waits, with no lock of the guards held, until no block of
 /// `[first, last)` is being opened outside the lock; whether one was.
+#[track_caller]
 fn wait_opening(first: usize, last: usize) -> bool {
     if !opening_any(first, last) {
         return false;
     }
     let began = std::time::Instant::now();
+    if map_decouple() >= 3 {
+        wait_opening_sleeping(first, last, began, std::panic::Location::caller());
+        split_note(SPLIT_OPENING_WAITS, began);
+        return true;
+    }
     let mut spins = 0u32;
     while opening_any(first, last) {
         spins += 1;
@@ -3753,6 +3868,32 @@ fn wait_opening(first: usize, last: usize) -> bool {
     }
     split_note(SPLIT_OPENING_WAITS, began);
     true
+}
+
+/// [`wait_opening`] with `map_decouple=3`: spinning, then giving the
+/// processor up, and after 20 ms sleeping 0.2 ms between looks (the opener
+/// may be a thread at idle priority that waits for a processor: waiters
+/// that spin take it from it). Noted for the freeze holder as a wait for
+/// "an opening" at `site`, whose holder is the opener; counted.
+fn wait_opening_sleeping(first: usize, last: usize, began: std::time::Instant, site: &'static std::panic::Location<'static>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let waiting = crate::holders::waiting(crate::holders::Lock::Opening, true, site);
+    let (mut spins, mut slept) = (0u32, false);
+    while opening_any(first, last) {
+        spins += 1;
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else if began.elapsed() < std::time::Duration::from_millis(20) {
+            std::thread::yield_now();
+        } else {
+            slept = true;
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+    drop(waiting);
+    DECOUPLED[16].fetch_add(1, Relaxed);
+    DECOUPLED[17].fetch_max(began.elapsed().as_nanos() as u64, Relaxed);
+    DECOUPLED[18].fetch_add(u64::from(slept), Relaxed);
 }
 
 /// Whether a fault's opening of `block` may change the protection outside
@@ -3778,6 +3919,9 @@ fn open_alone_note(g: &mut Guards, block: usize) {
 fn open_alone_finish(block: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     let mut old = 0;
+    let timed = protection_timed();
+    #[cfg(test)]
+    slow_open_in_test(block);
     // SAFETY: a block we made read-only; nobody guards it again or maps
     // other memory there before `OPENING` is cleared.
     unsafe {
@@ -3788,6 +3932,7 @@ fn open_alone_finish(block: usize) {
         }
         crate::lazy::keep_ahead(block * BLOCK, BLOCK);
     }
+    protection_changed(timed, false);
     PROTECTED.clear(block);
     OPENING.clear(block);
     OPENING_N.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -3823,8 +3968,12 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
             g.disturbed.insert(block);
         }
     }
+    let timed = map_decouple() >= 3;
     for &block in blocks {
         let mut old = 0;
+        let began = timed.then(std::time::Instant::now);
+        #[cfg(test)]
+        slow_open_in_test(block);
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
@@ -3836,6 +3985,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
             }
             crate::lazy::keep_ahead(block * BLOCK, BLOCK);
         }
+        protection_changed(began, true);
         PROTECTED.clear(block);
     }
     #[cfg(feature = "diagnostics")]
@@ -4708,6 +4858,11 @@ pub(crate) fn install() {
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // With `map_decouple=3` (read once a fault), the block is opened
+        // outside the guards' lock where `guard_lock_split` would: a
+        // protection change that takes seconds (a thread of the title's at
+        // idle priority, waiting for a processor) holds nobody else up.
+        let level = map_decouple();
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
@@ -4731,18 +4886,36 @@ pub(crate) fn install() {
             let mut g = guards();
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
-            let alone = guard_lock_split() && open_alone_here(&g, block);
+            let alone = (guard_lock_split() || level >= 3) && open_alone_here(&g, block);
+            // (Level 3: what still opens under the lock, counted.)
+            let under = (level >= 3 && !alone)
+                .then(|| (g.aliased.contains(block), g.arming.contains(block), std::time::Instant::now()));
+            let mut opener = crate::holders::Token::none();
             let opened = if alone {
                 open_alone_note(&mut g, block);
+                if level >= 3 {
+                    // For the freeze holder: the holder of "an opening"
+                    // until the block is writable.
+                    opener = crate::holders::holding(crate::holders::Lock::Opening, true, std::panic::Location::caller());
+                }
                 1
             } else {
                 open(&mut g, at, at + 1)
             };
+            if let Some((aliased, arming, began)) = under
+                && opened != 0
+            {
+                decouple_opened_under(aliased, arming, began);
+            }
             if opened != 0 {
                 g.opened(block);
                 drop(g);
                 if alone {
                     open_alone_finish(block);
+                    drop(opener);
+                    if level >= 3 {
+                        DECOUPLED[11].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 if tells_textures() {
                     tell_textures(block);
@@ -6151,6 +6324,18 @@ mod tests {
     /// it is done the next asking guards it as before.
     #[test]
     fn a_block_opened_outside_the_lock_is_not_guarded_again_before_it_is_writable() {
+        opened_outside_the_lock_not_guarded_again(None);
+    }
+
+    /// The same with `map_decouple=3` in place of [`guard_lock_split`].
+    #[test]
+    fn a_block_opened_outside_the_lock_is_not_guarded_again_before_it_is_writable_at_level_3() {
+        opened_outside_the_lock_not_guarded_again(Some(3));
+    }
+
+    /// `level`: `None` for [`guard_lock_split`] on for the fault, else the
+    /// `map_decouple` level of every thread of the test.
+    fn opened_outside_the_lock_not_guarded_again(level: Option<u8>) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
         const SIZE: usize = 2 * BLOCK;
@@ -6164,6 +6349,7 @@ mod tests {
             (section as usize, view)
         };
         let b = view / BLOCK + 1;
+        map_decouple_here(level);
         assert!(guard(view, view + SIZE).is_some());
         assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
         assert!(!writable(view + BLOCK));
@@ -6185,6 +6371,7 @@ mod tests {
         assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE + 1]), "still written");
         // A kernel write waits until the block is writable.
         let kernel = std::thread::spawn(move || {
+            map_decouple_here(level);
             writing(view + BLOCK, 16);
             writable(view + BLOCK)
         });
@@ -6196,21 +6383,37 @@ mod tests {
         // Guarded again by the next asking, and a write faults and is seen.
         assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE + 1]));
         assert!(!writable(view + BLOCK));
-        GUARD_LOCK_SPLIT_TEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if level.is_none() {
+            GUARD_LOCK_SPLIT_TEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let opens = SPLIT_STATS[SPLIT_OPENS].load(std::sync::atomic::Ordering::Relaxed);
         // SAFETY: our view; the handler opens the block.
         unsafe { ((view + BLOCK + 8) as *mut u8).write(7) };
         assert!(writable(view + BLOCK) && !writable(view));
         assert!(SPLIT_STATS[SPLIT_OPENS].load(std::sync::atomic::Ordering::Relaxed) > opens, "opened outside the lock");
         assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE + 1]));
-        GUARD_LOCK_SPLIT_TEST.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if level.is_none() {
+            GUARD_LOCK_SPLIT_TEST.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
         drop_views(section, &[view], SIZE);
+        map_decouple_here(None);
     }
 
     /// The free hook waits for an opening outside the lock, with a length
     /// and without one: the caller frees the memory right after it.
     #[test]
     fn freeing_waits_for_a_block_being_opened_outside_the_lock() {
+        freeing_waits_for_an_opening(None);
+    }
+
+    /// The same, the freeing thread at `map_decouple=3` (its free walks
+    /// before the lock, and its wait sleeps after 20 ms).
+    #[test]
+    fn freeing_waits_for_a_block_being_opened_outside_the_lock_at_level_3() {
+        freeing_waits_for_an_opening(Some(3));
+    }
+
+    fn freeing_waits_for_an_opening(level: Option<u8>) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
         const SIZE: usize = 2 * BLOCK;
@@ -6234,7 +6437,10 @@ mod tests {
                 open_alone_note(&mut g, b);
                 g.opened(b);
             }
-            let freeing = std::thread::spawn(move || title_memory_freed(view, len));
+            let freeing = std::thread::spawn(move || {
+                map_decouple_here(level);
+                title_memory_freed(view, len)
+            });
             std::thread::sleep(std::time::Duration::from_millis(50));
             let waited = !freeing.is_finished();
             // Before any assertion: other tests wait for openings too.
@@ -6251,12 +6457,26 @@ mod tests {
     /// stamping its own word: an asking after a write always tells its block.
     #[test]
     fn faults_opening_alone_race_askings_without_a_lost_write() {
+        faults_opening_alone_race_askings(None);
+    }
+
+    /// The same with every thread at `map_decouple=3` in place of
+    /// [`guard_lock_split`].
+    #[test]
+    fn faults_opening_alone_race_askings_without_a_lost_write_at_level_3() {
+        faults_opening_alone_race_askings(Some(3));
+    }
+
+    fn faults_opening_alone_race_askings(level: Option<u8>) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
         const BLOCKS: usize = 8;
         const SIZE: usize = BLOCKS * BLOCK;
         const WRITERS: usize = 6;
-        GUARD_LOCK_SPLIT_TEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if level.is_none() {
+            GUARD_LOCK_SPLIT_TEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        map_decouple_here(level);
         // SAFETY: a fresh pagefile section mapped once; closed by `drop_views`.
         let (section, view) = unsafe {
             let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
@@ -6272,6 +6492,7 @@ mod tests {
             for t in 0..WRITERS {
                 let stop = &stop;
                 s.spawn(move || {
+                    map_decouple_here(level);
                     let mut seed = t as u64 * 104729 + 3;
                     let mut last = [0u64; BLOCKS];
                     for round in 0..3000u64 {
@@ -6293,15 +6514,220 @@ mod tests {
             for _ in 0..2 {
                 let stop = &stop;
                 s.spawn(move || {
+                    map_decouple_here(level);
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         let _ = writes(view, view + SIZE, true);
                     }
                 });
             }
         });
-        GUARD_LOCK_SPLIT_TEST.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if level.is_none() {
+            GUARD_LOCK_SPLIT_TEST.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
         assert!(!opening_any(view / BLOCK, view / BLOCK + BLOCKS));
         drop_views(section, &[view], SIZE);
+        map_decouple_here(None);
+    }
+
+    /// `map_decouple=3`: a write fault whose protection change takes half a
+    /// second (as one of a starved thread does) holds up nobody who does not
+    /// need its block: the guards' lock is taken at once, and an asking of
+    /// other blocks ends. A change of what is mapped at the block and a
+    /// second writer wait until it is writable, and no byte is lost. At 0
+    /// (the old path, the split off on its thread) the guards' lock waits
+    /// that half second out.
+    #[test]
+    fn a_slow_protection_change_does_not_hold_the_guards() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        const SIZE: usize = 3 * BLOCK;
+        for level in [3u8, 0] {
+            // SAFETY: a fresh pagefile section mapped once; closed by `drop_views`.
+            let (section, view) = unsafe {
+                let section =
+                    CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+                assert!(!section.is_null());
+                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+                assert_ne!(view, 0);
+                crate::inplace::title_memory_view(view, SIZE, section as usize, 0);
+                (section as usize, view)
+            };
+            let b = view / BLOCK + 1;
+            assert!(guard(view, view + SIZE).is_some());
+            assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+            assert!(!writable(view + BLOCK));
+            SLOW_OPEN_TEST[1].store(500, SeqCst);
+            SLOW_OPEN_TEST[0].store(b, SeqCst);
+            let began = Instant::now();
+            let writer = std::thread::spawn(move || {
+                map_decouple_here(Some(level));
+                SPLIT_OFF_HERE.set(true);
+                // SAFETY: our view; the handler opens the block.
+                unsafe { ((view + BLOCK + 8) as *mut u64).write_volatile(0x1111) };
+            });
+            if level == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+                let asked = Instant::now();
+                drop(guards());
+                let waited = asked.elapsed();
+                writer.join().unwrap();
+                SLOW_OPEN_TEST[0].store(0, SeqCst);
+                assert!(waited > Duration::from_millis(200), "at 0 the guards' lock waits for the change: {waited:?}");
+                // SAFETY: our view, writable now.
+                assert_eq!(unsafe { ((view + BLOCK + 8) as *const u64).read_volatile() }, 0x1111);
+                drop_views(section, &[view], SIZE);
+                continue;
+            }
+            while !opening(b) {
+                assert!(began.elapsed() < Duration::from_secs(5), "the fault never began its opening");
+                std::thread::yield_now();
+            }
+            // The guards' lock is free, and an asking of the other blocks
+            // ends, while the change is under way.
+            let asked = Instant::now();
+            drop(guards());
+            let took = asked.elapsed();
+            let asked = Instant::now();
+            assert!(writes(view, view + BLOCK, true).is_some());
+            assert!(writes(view + 2 * BLOCK, view + 3 * BLOCK, true).is_some());
+            let asking = asked.elapsed();
+            let during = opening(b);
+            // A second writer of the block, and a change of what is mapped
+            // there, wait for it.
+            let second = std::thread::spawn(move || {
+                map_decouple_here(Some(3));
+                // SAFETY: as above.
+                unsafe { ((view + BLOCK + 16) as *mut u64).write_volatile(0x2222) };
+            });
+            let changing = std::thread::spawn(move || {
+                map_decouple_here(Some(3));
+                let g = title_memory_changed(view + BLOCK, BLOCK);
+                let after = (writable(view + BLOCK), opening(b));
+                drop(g);
+                after
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let waiting = (!second.is_finished(), !changing.is_finished(), opening(b));
+            // Before any assertion: other tests wait for openings too.
+            writer.join().unwrap();
+            second.join().unwrap();
+            let (writable_then, opening_then) = changing.join().unwrap();
+            SLOW_OPEN_TEST[0].store(0, SeqCst);
+            assert!(began.elapsed() >= Duration::from_millis(450), "the change was slowed");
+            assert!(took < Duration::from_millis(50), "the guards' lock waited {took:?} for a change outside it");
+            assert!(asking < Duration::from_millis(100) && during, "an asking of other blocks took {asking:?}");
+            assert_eq!(waiting, (true, true, true), "the second writer and the change of mapping wait for the opening");
+            assert!(writable_then && !opening_then, "the change of mapping waited until the block was writable");
+            // SAFETY: our view, writable now.
+            unsafe {
+                assert_eq!(((view + BLOCK + 8) as *const u64).read_volatile(), 0x1111, "the first write");
+                assert_eq!(((view + BLOCK + 16) as *const u64).read_volatile(), 0x2222, "the second write");
+            }
+            drop_views(section, &[view], SIZE);
+        }
+    }
+
+    /// `map_decouple=3`: a wait for an opening that lasts sleeps after
+    /// 20 ms (its thread's processor time stays well under the wait), and
+    /// the freeze holder's tables name it, with the opener as its holder.
+    #[test]
+    fn wait_for_an_opening_sleeps_after_20_ms() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadTimes};
+        const SIZE: usize = 2 * BLOCK;
+        fn cpu() -> Duration {
+            let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut a, mut b, mut k, mut u) = (z(), z(), z(), z());
+            // SAFETY: this thread's times into locals.
+            assert!(unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) } != 0);
+            let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) * 100;
+            Duration::from_nanos(t(k) + t(u))
+        }
+        crate::holders::on_for_tests();
+        // SAFETY: a fresh pagefile section mapped once; closed by `drop_views`.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            assert_ne!(view, 0);
+            crate::inplace::title_memory_view(view, SIZE, section as usize, 0);
+            (section as usize, view)
+        };
+        let b = view / BLOCK + 1;
+        assert!(guard(view, view + SIZE).is_some());
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        SLOW_OPEN_TEST[1].store(300, SeqCst);
+        SLOW_OPEN_TEST[0].store(b, SeqCst);
+        let began = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            map_decouple_here(Some(3));
+            // SAFETY: a plain query.
+            tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            // SAFETY: our view; the handler opens the block.
+            unsafe { ((view + BLOCK + 8) as *mut u8).write(7) };
+        });
+        let otid = rx.recv().unwrap();
+        while !opening(b) {
+            assert!(began.elapsed() < Duration::from_secs(5), "the fault never began its opening");
+            std::thread::yield_now();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            map_decouple_here(Some(3));
+            // SAFETY: a plain query.
+            tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let (cpu_from, from) = (cpu(), Instant::now());
+            let waited = wait_opening(b, b + 1);
+            (waited, cpu() - cpu_from, from.elapsed())
+        });
+        let wtid = rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let said: Vec<_> = crate::holders::long_waits(Instant::now(), Duration::from_millis(50))
+            .into_iter()
+            .filter(|(l, w, _)| *l == crate::holders::Lock::Opening && w.tid == wtid)
+            .collect();
+        let (waited, cpu, wall) = waiter.join().unwrap();
+        opener.join().unwrap();
+        SLOW_OPEN_TEST[0].store(0, SeqCst);
+        assert!(waited && wall >= Duration::from_millis(100), "{waited} {wall:?}");
+        assert!(cpu < wall / 2, "the wait spun: {cpu:?} of processor time in {wall:?}");
+        assert_eq!(said.len(), 1, "the wait is noted for the freeze holder");
+        let (lock, w, holders) = &said[0];
+        let opener_noted = holders.iter().find(|h| h.tid == otid).copied().expect("the opener holds the opening");
+        let line = crate::holders::wait_line(*lock, w, "waiter", &[(opener_noted, "opener".into(), None)], Instant::now());
+        assert!(line.contains("an opening outside the guards' lock waited for ") && line.contains(&format!("held by thread {otid} \"opener\" at ")), "{line}");
+        assert!(!opening(b) && writable(view + BLOCK));
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// The level-3 part of the `map decouple=` line, from its counts.
+    #[test]
+    fn the_level_three_line_says_what_still_waits() {
+        let mut n = [0u64; 21];
+        n[11] = 240;
+        n[12] = 5;
+        n[13] = 4;
+        n[14] = 1;
+        n[15] = 1_500_000;
+        n[16] = 3;
+        n[17] = 25_000_000;
+        n[18] = 1;
+        let line = level_three_said(&n, 0);
+        assert_eq!(
+            line,
+            "; level 3: 240 write faults opened their block outside the guards' lock, 5 still under it (4 aliased, 1 being armed; the longest 1.50 ms); 3 waits for an opening outside the lock (the longest 25.00 ms, 1 slept); 0 protection changes over 50 ms"
+        );
+        n[19] = 2;
+        n[20] = 4_240_000_000;
+        let who = 36700u64 | (u64::from((-15i32 + 64) as u8) << 32);
+        assert!(level_three_said(&n, who).ends_with("; 2 protection changes over 50 ms (the longest 4240.00 ms by thread 36700 at priority -15, outside it)"));
+        assert!(level_three_said(&n, who | 1 << 40).ends_with(", under the guards' lock)"));
     }
 
     /// The section of [`two_views`] is closed and its views unmapped; the
@@ -7049,7 +7475,22 @@ mod many_askers_tests {
         super::GUARD_LOCK_SPLIT_TEST.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The same with every thread at `map_decouple=3` in place of
+    /// [`super::guard_lock_split`].
+    #[test]
+    fn no_write_is_lost_between_askers_when_faults_open_alone_at_level_3() {
+        super::map_decouple_here(Some(3));
+        let opens = super::SPLIT_STATS[super::SPLIT_OPENS].load(std::sync::atomic::Ordering::Relaxed);
+        writes_to_views_are_not_lost::<1>(0);
+        writes_to_views_are_not_lost::<1>(50);
+        writes_to_views_are_not_lost::<3>(0);
+        assert!(super::SPLIT_STATS[super::SPLIT_OPENS].load(std::sync::atomic::Ordering::Relaxed) > opens, "no fault opened alone");
+        super::map_decouple_here(None);
+    }
+
+    /// (Every thread at the caller's `map_decouple` level.)
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64) {
+        let level = super::DECOUPLE_HERE.get();
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -7079,6 +7520,7 @@ mod many_askers_tests {
         std::thread::scope(|s| {
             if VIEWS > 1 {
                 s.spawn(move || {
+                    super::map_decouple_here(level);
                     super::REST_IN_TEST.set(rest);
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
@@ -7109,6 +7551,7 @@ mod many_askers_tests {
             for t in 0..THREADS {
                 let (by_bits, past, title_beside) = (&by_bits, &past, &title_beside);
                 s.spawn(move || {
+                    super::map_decouple_here(level);
                     super::REST_IN_TEST.set(rest);
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
