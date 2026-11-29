@@ -32,6 +32,8 @@ set "VICTORY_MAPPING_STRIPES=16"
 set "VICTORY_TEXTURE_KEEP=1"
 set "VICTORY_REFRESH_FROM_WRITERS=1"
 set "VICTORY_UNDER_OTHERS_COUNT=1"
+rem Series S: the title's own temporal anti-aliasing instead of its FidelityFX path (no leaf flicker, ~4 ms faster on an RTX 5080)
+set "VICTORY_RENDERER_TEMPORAL=1"
 set "VICTORY_KEEP_ACTIVE=1"
 set "VICTORY_PLACED_PADDING=1"
 set "VICTORY_GUARD_TELLS_TEXTURES=1"
