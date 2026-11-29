@@ -336,6 +336,15 @@ impl Module {
         }
     }
 
+    /// `x` when `v` is `0 - x` (an instruction subtracting from the integer 0).
+    pub fn negated(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        match self.insts.get(i as usize)?.op {
+            Op::Bin(Bin::Sub, zero, x) if self.int_value(zero) == Some(0) => Some(x),
+            _ => None,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
