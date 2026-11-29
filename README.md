@@ -46,7 +46,10 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
 
 ## Known issues
 
-- On a first start, objects can be missing for a while as pipelines are made.
+- **Severe freezes** (several seconds a frame) happened in the last first-start
+  test. The cause is not known; free RAM was low.
+- The ground and objects can be missing for a few seconds, above all on a first
+  start.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
 - Rectangles in the sky (stuck cloud tiles).
 - Far trees fade with a wrong tint.

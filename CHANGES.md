@@ -19,13 +19,14 @@ With an empty cache, draws are dropped while their pipelines are still being
 made, and objects (heads and faces too) can be missing. This version makes more
 of them sooner. One run each, with a new save, an empty cache and an executable
 name not used before. Menu time differed and the driver cache was not checked,
-so these are rough:
+except where noted, so these are rough:
 
 | | Dropped draws |
 |---|---|
 | Switches off | 76,472 |
 | Workers, order, seed, and a wait of up to 4 s a frame (about 28 s in all) | 4,914 |
 | Development build with this launcher's pipeline switches (up to 250 ms a frame) | 8,456 |
+| A later build with the same pipeline switches; shader caches moved aside, except files in use; run cut short | 9,374 |
 
 This release waits less at world entry, so it drops more than the 4 s version.
 Most of the drops come in the first seconds in the world. It does not remove
@@ -142,6 +143,12 @@ title's own CPU data from being refreshed later in the session.
 
 ### Known issues
 
+- **Severe freezes.** In the last first-start test (32 GB of RAM), three log
+  entries in a row averaged 3.4 to 5.7 seconds a frame, about 5 minutes in. The
+  cause is not known. Free RAM fell to 0.5-1.4 GB around that time, but low RAM
+  alone does not explain it. Close other programs before you play.
+- **The ground and objects can be missing** for a few seconds. It is not known
+  whether this is pipelines still being made or late loading.
 - The first seconds of a brand-new start can still be uneven while the
   remaining pipelines build in the background.
 - Blocks missing in clouds and some flicker of leaves and power lines against
