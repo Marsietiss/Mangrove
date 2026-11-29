@@ -3776,7 +3776,7 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
-#[cfg(all(test, feature = "diagnostics"))]
+#[cfg(test)]
 pub(crate) fn hazard_test_shadow(host: &crate::host::Host, start: u64, len: u64) -> Arc<Shadow> {
     let (buffer, data) = host.shared_buffer(len).expect("test buffer");
     Arc::new(Shadow::new(buffer, data, 0, start, len))

@@ -3,6 +3,7 @@
 //! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
 
 use super::*;
 use crate::shadow::Shadow;
@@ -165,7 +166,8 @@ pub(super) struct SlotFill {
     scratch: ID3D12Resource,
     gpu: u64,
     size: u32,
-    ours: Arc<std::sync::atomic::AtomicBool>,
+    // 0: upload slot, 1: legacy card slot, 2: remake even after a live flip.
+    ours: Arc<AtomicU8>,
 }
 
 /// Whether a slot that a fill done on the card made show a buffer of ours
@@ -233,11 +235,12 @@ static CPU_OURS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic:
 
 /// What the CPU doing a fill whose slot shows a buffer of ours (`ours`)
 /// does: whether it is counted, and whether the slot is made again now.
-fn on_cpu(ours: &std::sync::atomic::AtomicBool, remake: bool) -> (bool, bool) {
-    if !ours.load(Ordering::Relaxed) {
+fn on_cpu(ours: &AtomicU8, remake: bool) -> (bool, bool) {
+    let was = ours.load(Ordering::Relaxed);
+    if was == 0 {
         return (false, false);
     }
-    (true, remake && ours.swap(false, Ordering::AcqRel))
+    (true, (remake || was == 2) && ours.swap(0, Ordering::AcqRel) != 0)
 }
 
 impl SlotFill {
@@ -905,9 +908,48 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
+/// Only eligible fill/copy *sources* get the expanded declaration set. The
+/// old, possibly narrowed set still governs other reads and copy destinations.
+#[derive(PartialEq, Eq)]
+struct PlanningWrites {
+    narrow: Vec<(usize, usize)>,
+    full: Option<Vec<(usize, usize)>>,
+}
+
+impl PlanningWrites {
+    fn new(narrow: &[(usize, usize)], declared: &[(usize, usize)], enabled: bool, writer_tail: u64, queue_tail: u64) -> Self {
+        // In actual preparation this is checked under Host::submitted. Only
+        // flights already sent to this direct queue can replace a CPU wait.
+        let full = (enabled && writer_tail <= queue_tail).then(|| declared.to_vec());
+        Self { narrow: narrow.to_vec(), full }
+    }
+
+    fn copy_asked(&self, stage: u32, dst: usize, src: usize, len: usize) -> bool {
+        copy_blocked(&self.narrow, dst, src, len).is_some()
+            // The fill/copy wait does not apply FILL_TITLE to copies.
+            || stage >= 2 && self.full.as_ref().is_some_and(|w| touches(w, src, src + len))
+    }
+
+    fn fill_asked(&self, to: bool, src: usize, len: usize) -> bool {
+        let written = if to { self.full.as_deref().unwrap_or(&self.narrow) } else { &self.narrow };
+        read_blocked(written, src, len)
+    }
+
+    fn blocked(&self, runs: &[&HostList], stage: u32) -> bool {
+        blocked_by(&self.narrow, runs, false).is_some()
+            || self.full.as_ref().is_some_and(|full| !full.is_empty() && runs.iter().any(|list| {
+                list.deferred().copies.iter().any(|step| match *step {
+                    Step::Fill(_, src, len, Some(_)) => self.fill_asked(true, src, len),
+                    Step::Copy(dst, src, len) if stage >= 2 => self.copy_asked(stage, dst, src, len),
+                    _ => false,
+                })
+            }))
+    }
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// its place in it).
+fn does_of(written: &PlanningWrites, runs: &[&HostList], stage: u32) -> (Vec<Does>, Vec<(usize, usize)>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
@@ -919,12 +961,12 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     dst,
                     src,
                     len,
-                    asked: copy_blocked(written, dst, src, len).is_some(),
+                    asked: written.copy_asked(stage, dst, src, len),
                 },
                 Step::Fill(_, src, len, to) => Does::Fill {
                     src: *src,
                     len: *len,
-                    asked: read_blocked(written, *src, *len),
+                    asked: written.fill_asked(to.is_some(), *src, *len),
                     to: to.is_some(),
                 },
                 Step::Texture(staging) => {
@@ -932,13 +974,13 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     Does::Read {
                         from: at,
                         to: at + len,
-                        asked: touches(written, at, at + len),
+                        asked: touches(&written.narrow, at, at + len),
                     }
                 }
                 &Step::Plane((at, len), _) => Does::Read {
                     from: at,
                     to: at.saturating_add(len),
-                    asked: touches(written, at, at.saturating_add(len)),
+                    asked: touches(&written.narrow, at, at.saturating_add(len)),
                 },
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
                 Step::Refresh(shadow, at, len) => Does::Refresh {
@@ -963,7 +1005,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
 /// title-memory fill heuristic is off. With the heuristic enabled, the
 /// watch's answer can change while the flight ranges stay the same.
 pub(super) struct Preplan {
-    written: Vec<(usize, usize)>,
+    written: PlanningWrites,
     does: Vec<Does>,
     steps: Vec<(usize, usize)>,
     redirect_fills: bool,
@@ -1028,14 +1070,20 @@ pub(super) fn cut_or_plan(runs: &[&HostList]) -> CutOrPlan {
     if first + 1 == runs.len() {
         return CutOrPlan::None;
     }
-    let written = line().blocking().clone();
-    if blocked_by(&written, runs, false).is_none() {
+    let fill_on_card = fill_copy::offer_on_card();
+    let written = {
+        let line = line();
+        // Advisory only; actual preparation rechecks both sets and order.
+        PlanningWrites::new(line.blocking(), &line.written, fill_on_card, line.target, u64::MAX)
+    };
+    let stage = stage();
+    if !written.blocked(runs, stage) {
         return CutOrPlan::None;
     }
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps) = does_of(&written, runs, stage);
     let mut behind = Behind::default();
     let redirect_fills = redirect_fills();
-    let chosen = plan_with_flights(&does, &written, stage(), true, redirect_fills, &mut behind);
+    let chosen = plan_with_flights(&does, &written.narrow, stage, true, redirect_fills, &mut behind);
     if chosen == Err(BEHIND_PLACED) {
         let cut = behind.steps.and_then(|(placed, reader)| {
             let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
@@ -1302,7 +1350,7 @@ enum To {
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot), and whether it shows a buffer
     /// of ours ([`SlotFill`]).
-    Slot(usize, u32, Arc<std::sync::atomic::AtomicBool>),
+    Slot(usize, u32, Arc<AtomicU8>),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
 }
@@ -1470,21 +1518,36 @@ impl Host {
         &self,
         runs: &[&HostList],
         preplan: Option<Preplan>,
+        fill_on_card: bool,
+        queue_tail: u64,
         #[cfg(feature = "diagnostics")] wait: &mut Option<RedirectWait>,
+        #[cfg(feature = "diagnostics")] fill_refused: &mut Option<&'static str>,
     ) -> Option<Taken> {
-        if stage() == 0 || !relay_exact() {
+        let stage = stage();
+        if stage == 0 || !relay_exact() {
+            #[cfg(feature = "diagnostics")]
+            if fill_on_card {
+                *fill_refused = Some("card steps or the exact relay is disabled");
+            }
             return None;
         }
         let began = std::time::Instant::now();
         let _counted = Spent(4, began);
         let (written, copies) = {
             let line = line();
-            if line.blocking().is_empty() {
+            let narrow = line.blocking();
+            if narrow.is_empty() && (!fill_on_card || line.written.is_empty()) {
                 return None;
             }
-            (line.blocking().clone(), copies(&line))
+            #[cfg(feature = "diagnostics")]
+            if fill_on_card && line.target > queue_tail {
+                *fill_refused = Some("writers not yet queued");
+            }
+            (PlanningWrites::new(narrow, &line.written, fill_on_card, line.target, queue_tail), copies(&line))
         };
-        blocked_by(&written, runs, false)?;
+        if !written.blocked(runs, stage) {
+            return None;
+        }
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
@@ -1509,7 +1572,12 @@ impl Host {
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
-                refused(why);
+                {
+                    refused(why);
+                    if fill_on_card && fill_refused.is_none() {
+                        *fill_refused = Some(why);
+                    }
+                }
                 let _ = why;
                 None
             }
@@ -1518,7 +1586,7 @@ impl Host {
 
     fn take_steps(
         &self,
-        written: &[(usize, usize)],
+        written: &PlanningWrites,
         runs: &[&HostList],
         preplan: Option<Preplan>,
         by_order: bool,
@@ -1531,15 +1599,15 @@ impl Host {
         let (does, steps, chosen, behind) = match preplan {
             Some(p) => (p.does, p.steps, p.chosen, p.behind),
             None => {
-                let (does, steps) = does_of(written, runs);
+                let (does, steps) = does_of(written, runs, stage);
                 let mut behind = Behind::default();
-                let chosen = plan_with_flights(&does, written, stage, by_order, redirect_fills, &mut behind);
+                let chosen = plan_with_flights(&does, &written.narrow, stage, by_order, redirect_fills, &mut behind);
                 (does, steps, chosen, behind)
             }
         };
         let chosen = match chosen {
             Ok(chosen) => chosen,
-            Err(why) => match retry_cpu_fills(&does, written, stage, by_order, redirect_fills, &behind) {
+            Err(why) => match retry_cpu_fills(&does, &written.narrow, stage, by_order, redirect_fills, &behind) {
                 Some((chosen, _promoted)) => {
                     #[cfg(feature = "diagnostics")]
                     { trace.promoted = _promoted; }
@@ -1669,7 +1737,7 @@ impl Host {
                             }
                             return Err("a redirected fill has no recorded GPU destination");
                         }
-                        continue;
+                        return Err("a planned fill has no recorded GPU destination");
                     }
                 },
             };
@@ -1779,7 +1847,7 @@ impl Host {
                 {
                     // (A heap that is gone: nothing can read the slot.)
                     crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                    ours.store(true, Ordering::Release);
+                    ours.store(if written.full.is_some() { 2 } else { 1 }, Ordering::Release);
                 }
             }
         });
@@ -1953,8 +2021,25 @@ pub(super) fn log(frames: f64) {
 }
 
 #[cfg(test)]
+mod fill_on_card_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_on_card_asks_for_a_fill_under_a_whole_heap_declaration() {
+        let host = host().expect("D3D12 host for the card-step test");
+        let list = host.new_list().unwrap();
+        let source = 0x13_0cfd00;
+        list.deferred().copies.push(Step::Fill(
+            0, source, 480, Some(FillTo::Buffer(host.upload_buffer(512).unwrap().0)),
+        ));
+        let declared = [(0x13_030000, 0x13_030000 + 0xae00000)];
+        let written = PlanningWrites::new(&[], &declared, true, 7, 7);
+        let (does, _) = does_of(&written, &[&list], 2);
+        assert!(matches!(does[0], Does::Fill { asked: true, to: true, .. }), "the declared-only writer must be asked");
+    }
 
     fn plan(
         does: &[Does],
@@ -2631,10 +2716,9 @@ mod tests {
     /// fill; made again only when asked, and then once.
     #[test]
     fn a_slot_that_shows_ours_is_made_again_once() {
-        use std::sync::atomic::AtomicBool;
-        let ours = AtomicBool::new(false);
+        let ours = AtomicU8::new(0);
         assert_eq!(on_cpu(&ours, true), (false, false));
-        ours.store(true, Ordering::Relaxed);
+        ours.store(1, Ordering::Relaxed);
         assert_eq!(on_cpu(&ours, false), (true, false));
         assert_eq!(on_cpu(&ours, false), (true, false), "still ours");
         assert_eq!(on_cpu(&ours, true), (true, true));
