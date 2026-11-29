@@ -18,6 +18,24 @@ use crate::{io, ir, resource, structure};
 /// branch that only skips code no lane is left for, `ir::without_skips`): its wave size, the
 /// program, and how many LDS meetings became fences.
 fn lowered(native: &NativeProgram, switches: (bool, bool)) -> (Option<u32>, HostShader, u32) {
+    lowered_for(native, switches, lower::LdsOnly::All, "")
+}
+
+/// [`lowered`] with `VICTORY_LDS_ONLY` as `only` and `program` as the hash of the program being
+/// translated ([`super::with_program`]).
+fn lowered_for(
+    native: &NativeProgram,
+    switches: (bool, bool),
+    only: lower::LdsOnly,
+    program: &str,
+) -> (Option<u32>, HostShader, u32) {
+    let was_only = lower::TEST_LDS_ONLY.replace(Some(only));
+    let out = super::with_program(program, || lowered_now(native, switches));
+    lower::TEST_LDS_ONLY.set(was_only);
+    out
+}
+
+fn lowered_now(native: &NativeProgram, switches: (bool, bool)) -> (Option<u32>, HostShader, u32) {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let p = ir::without_skips(&p, false).unwrap_or(p);
     let st = structure::structure(&p).expect("structure");
@@ -271,14 +289,7 @@ fn lds_accesses_past_the_programs_own_memory_read_0_and_write_nothing() {
 /// wave64 groups over 32 threads on a 32-lane host. Nothing while both are off.
 #[test]
 fn only_programs_with_shared_memory_are_keyed_on_the_switches() {
-    let scope = |native: &NativeProgram, switches: (bool, bool)| {
-        let wave = lower::TEST_HOST_WAVE.replace(Some(32));
-        let was = lower::TEST_LDS_SWITCHES.replace(Some(switches));
-        let r = lower::lds_switch_scope(native);
-        lower::TEST_LDS_SWITCHES.set(was);
-        lower::TEST_HOST_WAVE.set(wave);
-        r
-    };
+    let scope = |native: &NativeProgram, switches: (bool, bool)| scope_with(native, switches, lower::LdsOnly::All);
     let looped = ticket_loop();
     let small = past_the_end();
     let none = native_of(&[], true, 64);
@@ -292,4 +303,100 @@ fn only_programs_with_shared_memory_are_keyed_on_the_switches() {
     // The exempt face programs, by the name `with_program` gives the translation.
     assert!(!super::with_program("38a65783327c30b6", || scope(&small, (true, false))));
     assert!(super::with_program("38a65783327c30b6", || scope(&looped, (true, true))));
+}
+
+/// [`lower::lds_switch_scope`] on a 32-lane host with the switches `(bounds, looped)` and
+/// `VICTORY_LDS_ONLY` as `only`, for the program on this thread ([`super::with_program`]).
+fn scope_with(native: &NativeProgram, switches: (bool, bool), only: lower::LdsOnly) -> bool {
+    let wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was = lower::TEST_LDS_SWITCHES.replace(Some(switches));
+    let was_only = lower::TEST_LDS_ONLY.replace(Some(only));
+    let r = lower::lds_switch_scope(native);
+    lower::TEST_LDS_ONLY.set(was_only);
+    lower::TEST_LDS_SWITCHES.set(was);
+    lower::TEST_HOST_WAVE.set(wave);
+    r
+}
+
+// MAX-SKYSCOPE-1: `VICTORY_LDS_ONLY`, the programs the two switches apply to.
+
+/// The cloud pass's ray-tile sort, the default list's one program.
+const SORT: &str = "a1bf269d5b19f025";
+/// The alpha cascade shadow pass (`CS_ShadowRenderTiledCascadesAlpha...`), a program the bounds
+/// change when they apply to every program.
+const CASCADE: &str = "f133e35efed2a48a";
+
+/// Unset: the default list (the sort alone); `all`/`*` every program; otherwise hashes or
+/// prefixes, comma separated, spaces and case ignored, `0`/`none`/empty for no program.
+#[test]
+fn the_lds_only_list_parses_to_hashes_all_or_none() {
+    use lower::LdsOnly;
+    assert_eq!(LdsOnly::parse(None), LdsOnly::List(vec![SORT.to_owned()]));
+    assert_eq!(lower::LDS_ONLY_DEFAULT, [SORT]);
+    for all in ["all", "ALL", " all ", "*"] {
+        assert_eq!(LdsOnly::parse(Some(all)), LdsOnly::All, "{all:?}");
+    }
+    assert_eq!(
+        LdsOnly::parse(Some(" A1BF269D5B19F025 , f133e35e,, ")),
+        LdsOnly::List(vec![SORT.to_owned(), "f133e35e".to_owned()])
+    );
+    for none in ["", "0", "none", " , "] {
+        assert_eq!(LdsOnly::parse(Some(none)), LdsOnly::List(Vec::new()), "{none:?}");
+    }
+    let list = LdsOnly::parse(Some("a1bf269d,f133e35efed2a48a"));
+    assert!(list.takes(SORT), "a prefix names the program");
+    assert!(list.takes(CASCADE));
+    assert!(!list.takes("38a65783327c30b6"));
+    assert!(!list.takes(""), "a translation with no program name is on no list");
+    assert!(LdsOnly::All.takes("") && LdsOnly::All.takes(CASCADE));
+    assert!(!LdsOnly::parse(Some("none")).takes(SORT));
+    // the cache key spells the list out
+    assert_eq!(LdsOnly::parse(None).key(), SORT);
+    assert_eq!(LdsOnly::All.key(), "*");
+    assert_eq!(list.key(), "a1bf269d,f133e35efed2a48a");
+    assert_ne!(LdsOnly::parse(Some("f133e35e")).key(), LdsOnly::parse(None).key());
+}
+
+/// The default list keeps the switches to the sort: another program with the same loop of
+/// atomics and the same accesses past its memory is emitted byte for byte as with both
+/// switches off, and is not in the shader cache's scope (so it keeps its key); the sort itself
+/// gets the fences and the bounds as with `all`.
+#[test]
+fn a_program_not_on_the_list_is_emitted_as_with_the_switches_off() {
+    use lower::LdsOnly;
+    let default = || LdsOnly::parse(None);
+    for (native, name) in [(ticket_loop(), "loop"), (past_the_end(), "past the end")] {
+        let (_, off, _) = lowered_for(&native, (false, false), LdsOnly::All, CASCADE);
+        for switches in [(true, false), (false, true), (true, true)] {
+            let (_, other, fences) = lowered_for(&native, switches, default(), CASCADE);
+            assert_eq!(other.dxil, off.dxil, "{name}, {switches:?}: a program off the list is the switch-off module");
+            assert_eq!(fences, 0, "{name}, {switches:?}");
+            let (_, unnamed, _) = lowered_for(&native, switches, default(), "");
+            assert_eq!(unnamed.dxil, off.dxil, "{name}, {switches:?}: no program name, on no list");
+            let (_, none, _) = lowered_for(&native, switches, LdsOnly::parse(Some("0")), SORT);
+            assert_eq!(none.dxil, off.dxil, "{name}, {switches:?}: an empty list");
+            let (_, sort, sort_fences) = lowered_for(&native, switches, default(), SORT);
+            let (_, all, all_fences) = lowered_for(&native, switches, LdsOnly::All, CASCADE);
+            assert_eq!(sort.dxil, all.dxil, "{name}, {switches:?}: the listed program as with `all`");
+            assert_eq!(sort_fences, all_fences);
+            assert!(!super::with_program(CASCADE, || scope_with(&native, switches, default())), "{name}: not keyed");
+            assert!(super::with_program(CASCADE, || scope_with(&native, switches, LdsOnly::All)) || switches == (false, true));
+        }
+        // the switches do change both programs when they apply (else the checks above prove nothing)
+        let (_, bounds_all, _) = lowered_for(&native, (true, true), LdsOnly::All, CASCADE);
+        assert_ne!(bounds_all.dxil, off.dxil, "{name}: the switches change it under `all`");
+        assert!(super::with_program(SORT, || scope_with(&native, (true, false), default())));
+    }
+    // the loop alone under the loop switch: fences for the sort, none for the cascade pass
+    let looped = ticket_loop();
+    assert_eq!(lowered_for(&looped, (false, true), default(), SORT).2, 2);
+    assert_eq!(lowered_for(&looped, (false, true), default(), CASCADE).2, 0);
+    assert!(super::with_program(SORT, || scope_with(&looped, (false, true), default())));
+    // the face exemption still holds for a listed face program
+    let face = "38a65783327c30b6";
+    let small = past_the_end();
+    let (_, off, _) = lowered_for(&small, (false, false), LdsOnly::All, face);
+    let (_, listed_face, _) = lowered_for(&small, (true, false), LdsOnly::parse(Some(face)), face);
+    assert_eq!(listed_face.dxil, off.dxil, "a face program keeps its exemption from the bounds");
+    assert!(!super::with_program(face, || scope_with(&small, (true, false), LdsOnly::All)));
 }

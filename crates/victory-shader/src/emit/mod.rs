@@ -120,7 +120,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_switch_scope, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{LDS_ONLY_DEFAULT, LdsOnly, host_settings, lds_only, lds_switch_scope, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -424,6 +424,11 @@ pub fn lds_switch_key() -> Option<Vec<u8>> {
         key.push(1);
         key.extend_from_slice(v.as_encoded_bytes());
     }
+    key.push(0);
+    // `VICTORY_LDS_ONLY` (MAX-SKYSCOPE-1): the programs the switches apply to, as parsed (the
+    // default list spelled out, so a change of the default rekeys too)
+    key.extend_from_slice(b"only=");
+    key.extend_from_slice(lower::lds_only().key().as_bytes());
     key.push(0);
     Some(key)
 }

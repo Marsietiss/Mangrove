@@ -1151,7 +1151,8 @@ fn meeting_mode() -> u32 {
 
 /// `VICTORY_LDS_LOOP_ATOMICS=1`: LDS atomics in a loop with nothing but atomics leading in
 /// ([`lds_looped`]) get a shared-memory fence where the host waves of a console wave would meet,
-/// not a wait. Unset or anything else: they meet, as before.
+/// not a wait, in the programs `VICTORY_LDS_ONLY` lists ([`lds_only`]). Unset or anything else:
+/// they meet, as before.
 pub(super) fn loop_atomics_on() -> bool {
     #[cfg(test)]
     if let Some((_, on)) = TEST_LDS_SWITCHES.get() {
@@ -1162,9 +1163,10 @@ pub(super) fn loop_atomics_on() -> bool {
 }
 
 /// `VICTORY_LDS_BOUNDS=1`: LDS accesses outside the program's own shared memory are done as
-/// the console does them (reads give 0, writes and atomics are dropped), except in the
-/// programs [`lds_bounds_exempt`] names. Unset or anything else: every address is taken as
-/// inside, as before.
+/// the console does them (reads give 0, writes and atomics are dropped), only in the programs
+/// `VICTORY_LDS_ONLY` lists ([`lds_only`]; by default the ray-tile sort alone) and never in the
+/// ones [`lds_bounds_exempt`] names. Unset or anything else: every address is taken as inside,
+/// as before.
 pub(super) fn lds_bounds_asked() -> bool {
     #[cfg(test)]
     if let Some((on, _)) = TEST_LDS_SWITCHES.get() {
@@ -1180,11 +1182,89 @@ thread_local! {
     pub(super) static TEST_LDS_SWITCHES: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
     /// The fences [`lds_looped`] put where the host waves would have met, on this thread.
     pub(super) static TEST_LOOPED_FENCES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// A test's `VICTORY_LDS_ONLY`, for its thread only.
+    pub(super) static TEST_LDS_ONLY: std::cell::RefCell<Option<LdsOnly>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether the program being translated on this thread gets [`lds_bounds_asked`]'s bounds.
 fn lds_bounds() -> bool {
-    lds_bounds_asked() && !lds_bounds_exempt()
+    lds_bounds_asked() && lds_listed() && !lds_bounds_exempt()
+}
+
+/// Whether the program being translated on this thread gets [`loop_atomics_on`]'s fences.
+fn loop_atomics() -> bool {
+    loop_atomics_on() && lds_listed()
+}
+
+/// The programs the SKY-LDS switches apply to while one of them is on, by default: the cloud
+/// pass's ray-tile sort (`scattering_transmittance_system` `CS_SortRayTiles`, the program both
+/// fixes were made for; MAX-SKYSCOPE-1). By the first 16 hex digits of the container's BLAKE3.
+pub const LDS_ONLY_DEFAULT: [&str; 1] = ["a1bf269d5b19f025"];
+
+/// Which programs the SKY-LDS switches apply to ([`lds_only`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LdsOnly {
+    /// Every program in their scope (`VICTORY_LDS_ONLY=all`: as before this list existed).
+    All,
+    /// Only the programs whose hash starts with one of these (lower case hex).
+    List(Vec<String>),
+}
+
+impl LdsOnly {
+    /// `VICTORY_LDS_ONLY`'s value: unset gives [`LDS_ONLY_DEFAULT`], `all` (or `*`) every
+    /// program, otherwise a comma list of hashes or hash prefixes (spaces and case do not
+    /// matter; `0`, `none` or nothing at all: no program).
+    pub fn parse(value: Option<&str>) -> Self {
+        let Some(v) = value else {
+            return Self::List(LDS_ONLY_DEFAULT.iter().map(|h| (*h).to_owned()).collect());
+        };
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("all") || v == "*" {
+            return Self::All;
+        }
+        Self::List(
+            v.split(',')
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty() && h != "0" && h != "none")
+                .collect(),
+        )
+    }
+
+    /// Whether the program named `program` (its hash) is on the list.
+    pub fn takes(&self, program: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::List(list) => !program.is_empty() && list.iter().any(|h| program.starts_with(h.as_str())),
+        }
+    }
+
+    /// For the shader cache's key: the list as one string (`*` for every program).
+    pub fn key(&self) -> String {
+        match self {
+            Self::All => "*".to_owned(),
+            Self::List(list) => list.join(","),
+        }
+    }
+}
+
+/// `f` of `VICTORY_LDS_ONLY` as read once ([`LdsOnly::parse`]).
+fn with_lds_only<T>(f: impl FnOnce(&LdsOnly) -> T) -> T {
+    #[cfg(test)]
+    if let Some(only) = TEST_LDS_ONLY.with(|o| o.borrow().clone()) {
+        return f(&only);
+    }
+    static ONLY: std::sync::OnceLock<LdsOnly> = std::sync::OnceLock::new();
+    f(ONLY.get_or_init(|| LdsOnly::parse(std::env::var("VICTORY_LDS_ONLY").ok().as_deref())))
+}
+
+/// `VICTORY_LDS_ONLY` as read once ([`LdsOnly::parse`]).
+pub fn lds_only() -> LdsOnly {
+    with_lds_only(LdsOnly::clone)
+}
+
+/// Whether the program being translated on this thread is one [`lds_only`] takes.
+fn lds_listed() -> bool {
+    with_lds_only(|only| PROGRAM.with(|p| only.takes(&p.borrow())))
 }
 
 /// The programs [`lds_bounds`] leaves alone unless `VICTORY_LDS_BOUNDS_EXEMPT` names others
@@ -1239,7 +1319,8 @@ fn lds_bounds_exempt() -> bool {
 }
 
 /// Whether a switch above may change the translation of `native` (the program being translated
-/// on this thread, for the exemption): a compute or mesh program with shared memory of its own,
+/// on this thread, for the exemption and for `VICTORY_LDS_ONLY`, [`lds_only`]): a compute or
+/// mesh program with shared memory of its own,
 /// and for the loop atomics a console wave64 compute group of more than 32 threads on a 32-lane
 /// host (where the host waves meet around LDS accesses). The shader cache keys only these on the
 /// switches' values, so turning them on translates no other program again. A superset: most of
@@ -1255,7 +1336,7 @@ pub fn lds_switch_scope(native: &crate::native::NativeProgram) -> bool {
         return false;
     }
     let bounds = lds_bounds();
-    let looped = loop_atomics_on()
+    let looped = loop_atomics()
         && native.stage == HwStage::Cs
         && native.wave64
         && host_max_wave() == 32
@@ -2229,7 +2310,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
-            lds_looped: if split_lds && loop_atomics_on() { lds_looped(p, x.st) } else { HashSet::new() },
+            lds_looped: if split_lds && loop_atomics() { lds_looped(p, x.st) } else { HashSet::new() },
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
