@@ -3776,6 +3776,12 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn hazard_test_shadow(host: &crate::host::Host, start: u64, len: u64) -> Arc<Shadow> {
+    let (buffer, data) = host.shared_buffer(len).expect("test buffer");
+    Arc::new(Shadow::new(buffer, data, 0, start, len))
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3847,10 +3853,11 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     /// [`Shadow::refresh`], the path of the asker noted for the hazard line (diagnostics).
     pub(crate) fn refresh_as(self: &Arc<Self>, list: &HostList, address: u64, len: u64, path: u8) {
+        let len = len.min(self.start + self.len - address) as usize;
         #[cfg(feature = "diagnostics")]
-        crate::host::hazard::tag(self.id, address as usize, len.min(self.start + self.len - address) as usize, path);
+        crate::host::hazard::tag(self.id, address as usize, len, path);
         let _ = path;
-        self.refresh(list, address, len);
+        list.defer_refresh(self, address as usize, len);
     }
 
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -4561,7 +4568,7 @@ impl Shadow {
             for (a, e, done, number) in std::mem::take(&mut ahead[at].1) {
                 let (took, kept) = take_ahead(&[(a, e)], from, to, busy);
                 if !took.is_empty() && self.card.is_none() {
-                    crate::host::fence_let_go(done, took.iter().map(|r| r.1 - r.0).sum());
+                    crate::host::fence_let_go(done, || took.iter().map(|r| r.1 - r.0).sum());
                 }
                 taken.extend(took);
                 left.extend(kept.into_iter().map(|(a, e)| (a, e, done, number)));

@@ -113,6 +113,12 @@ impl Live {
         let state = at as u8 + 1;
         #[cfg(feature = "diagnostics")]
         let state = state | if self.split_var.is_some() { self.raw_state() & SPLIT_BIT } else { 0 };
+        #[cfg(feature = "diagnostics")]
+        if std::ptr::eq(self, &HAZARD_SCAN) {
+            // No pending tags from the old interval may label a new one.
+            crate::host::hazard::switch_scan(|| self.state.store(state, Relaxed));
+            return Ok(());
+        }
         self.state.store(state, Relaxed);
         Ok(())
     }
@@ -868,8 +874,21 @@ pub(crate) static FILL_COPY_LEAN: Live = Live {
     ..Live::new("fill_copy_lean", "VICTORY_FILL_COPY_LEAN", &["0", "1"], "Look up fill/copy hazards in the joined writer ranges (VICTORY_FILL_COPY_LEAN)")
 };
 
+/// Diagnoses card-to-card hazards without affecting the actual refreshes or waits.
+pub(crate) static HAZARD_SCAN: Live = Live::new(
+    "hazard_scan",
+    "VICTORY_HAZARD_SCAN",
+    &["1", "0"],
+    "Count card-to-card hazards (diagnostics only; VICTORY_HAZARD_SCAN)",
+);
+
+#[inline]
+pub(crate) fn hazard_scan() -> bool {
+    cfg!(feature = "diagnostics") && HAZARD_SCAN.chosen() == 0
+}
+
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 38] = [
+pub(crate) static ALL: [&Live; 39] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -908,6 +927,7 @@ pub(crate) static ALL: [&Live; 38] = [
     &CARD_FILL_COPY,
     &RESEND_SPLIT,
     &FILL_COPY_LEAN,
+    &HAZARD_SCAN,
 ];
 
 /// The switch named `name`.

@@ -5,11 +5,13 @@
 //! path), plans that went stale between their making and their send, whole
 //! resends over in-flight bytes, and marks the fence look let go. Logged
 //! under the target `victory_gpu::hazard` (`VICTORY_LOG=...,victory_gpu::hazard=info`).
+//! `VICTORY_HAZARD_SCAN=0` disables the observer, not the fixes it measures.
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use super::*;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 type R = (usize, usize);
 
@@ -32,8 +34,15 @@ static DROPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// flights, 3 their bytes, 4 bytes still sent whole under flights (split off or not planned).
 static FIX: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+static SCAN_NS: AtomicU64 = AtomicU64::new(0);
+static TAKE_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+static TAG_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+
 /// A wait for writers of `reads` fill/copy reads (`VICTORY_CARD_FILL_COPY`).
 pub(crate) fn fill_copy_wait(reads: usize) {
+    if !crate::perf::hazard_scan() {
+        return;
+    }
     FIX[0].fetch_add(1, Ordering::Relaxed);
     FIX[1].fetch_add(reads as u64, Ordering::Relaxed);
 }
@@ -55,24 +64,51 @@ pub(super) fn resend_cut(by: &[CopyWrites], copy: u64, from: usize, to: usize, b
 /// Draw-time refresh steps by (copy, at, len): the path that asked.
 static TAGS: Mutex<Option<HashMap<(u64, usize, usize), u8>>> = Mutex::new(None);
 
-pub(crate) fn tag(copy: u64, at: usize, len: usize, path: u8) {
-    let mut t = TAGS.lock().unwrap_or_else(|e| e.into_inner());
-    let t = t.get_or_insert_with(HashMap::new);
-    if t.len() > 65536 {
-        t.clear();
+/// A live change publishes the new choice with TAGS held so a writer that
+/// raced the off flip cannot restore an old entry. No gameplay state lives here.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn switch_scan(set: impl FnOnce()) {
+    let mut tags = TAGS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = crate::perf::hazard_scan();
+    set();
+    if before != crate::perf::hazard_scan() {
+        *tags = None;
     }
-    t.insert((copy, at, len), path);
 }
 
-fn take_tag(copy: u64, at: usize, len: usize) -> usize {
+pub(crate) fn tag(copy: u64, at: usize, len: usize, path: u8) {
+    if !crate::perf::hazard_scan() {
+        return;
+    }
+    let start = Instant::now();
+    let mut guard = TAGS.lock().unwrap_or_else(|e| e.into_inner());
+    let waited = start.elapsed().as_nanos() as u64;
+    if !crate::perf::hazard_scan() {
+        return;
+    }
+    let tags = guard.get_or_insert_with(HashMap::new);
+    if tags.len() > 65536 {
+        tags.clear();
+    }
+    tags.insert((copy, at, len), path);
+    drop(guard);
+    TAG_LOCK_NS.fetch_add(waited, Ordering::Relaxed);
+}
+
+fn take_tag(copy: u64, at: usize, len: usize, wait_ns: &mut u64) -> usize {
+    let start = Instant::now();
     let mut t = TAGS.lock().unwrap_or_else(|e| e.into_inner());
+    *wait_ns += start.elapsed().as_nanos() as u64;
     t.as_mut().and_then(|t| t.remove(&(copy, at, len))).map_or(0, usize::from)
 }
 
 /// A mark the look before the refreshes let go (`fence_let_go`).
-pub(crate) fn dropped(bytes: usize) {
+pub(crate) fn dropped(bytes: impl FnOnce() -> usize) {
+    if !crate::perf::hazard_scan() {
+        return;
+    }
     DROPPED[0].fetch_add(1, Ordering::Relaxed);
-    DROPPED[1].fetch_add(bytes as u64, Ordering::Relaxed);
+    DROPPED[1].fetch_add(bytes() as u64, Ordering::Relaxed);
 }
 
 /// `ranges` (sorted, joined) cut to `[from, to)`.
@@ -151,8 +187,19 @@ fn count(path: usize, under: u64, uncovered: u64) {
 /// bytes its lists make, under other copies' writes in the air, minus what
 /// `planned` serves on the card.
 pub(super) fn scan(runs: &[&HostList], planned: &[FromWriter], taken: impl Fn(&HostList, usize) -> bool) {
-    let by = line().by_copy.clone();
+    if !crate::perf::hazard_scan() {
+        return;
+    }
+    let start = Instant::now();
+    let mut wait_ns = 0;
+    scan_lists(runs, planned, taken, &mut wait_ns);
+    SCAN_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    TAKE_LOCK_NS.fetch_add(wait_ns, Ordering::Relaxed);
     WHOLE[0].fetch_add(1, Ordering::Relaxed);
+}
+
+fn scan_lists(runs: &[&HostList], planned: &[FromWriter], taken: impl Fn(&HostList, usize) -> bool, wait_ns: &mut u64) {
+    let by = line().by_copy.clone();
     if by.is_empty() {
         return;
     }
@@ -171,7 +218,7 @@ pub(super) fn scan(runs: &[&HostList], planned: &[FromWriter], taken: impl Fn(&H
                     if !seen.insert((shadow.id(), *at, *len)) {
                         continue;
                     }
-                    let path = take_tag(shadow.id(), *at, *len);
+                    let path = take_tag(shadow.id(), *at, *len, wait_ns);
                     let under = under_ranges(&by, shadow.id(), *at, *at + *len);
                     if under.is_empty() {
                         continue;
@@ -198,6 +245,9 @@ pub(super) fn scan(runs: &[&HostList], planned: &[FromWriter], taken: impl Fn(&H
 /// Views picked from the heap (declared or looked at): under others, never
 /// covered by a plan (a plan refuses them).
 pub(super) fn picked(ranges: &crate::picked::Ranges) {
+    if !crate::perf::hazard_scan() {
+        return;
+    }
     let by = line().by_copy.clone();
     for (shadow, at, len) in ranges.written.iter().chain(&ranges.looked) {
         let under = under_ranges(&by, shadow.id(), *at, *at + *len);
@@ -210,6 +260,9 @@ pub(super) fn picked(ranges: &crate::picked::Ranges) {
 /// Just before the plan is sent: moves since the plan, and pieces of it no
 /// longer under any other copy's writes.
 pub(super) fn at_send(plan: &FromWriters) {
+    if !crate::perf::hazard_scan() {
+        return;
+    }
     let by = line().by_copy.clone();
     SEND[0].fetch_add(1, Ordering::Relaxed);
     let now = line_moves();
@@ -228,11 +281,23 @@ pub(super) fn at_send(plan: &FromWriters) {
 
 /// The frame line.
 pub(super) fn log(frames: f64) {
-    let whole: Vec<u64> = WHOLE.iter().map(|s| s.swap(0, Ordering::Relaxed)).collect();
-    let send: Vec<u64> = SEND.iter().map(|s| s.swap(0, Ordering::Relaxed)).collect();
-    let fix: Vec<u64> = FIX.iter().map(|s| s.swap(0, Ordering::Relaxed)).collect();
-    let dropped: Vec<u64> = DROPPED.iter().map(|s| s.swap(0, Ordering::Relaxed)).collect();
-    let reads: Vec<Vec<u64>> = READS.iter().map(|r| r.iter().map(|s| s.swap(0, Ordering::Relaxed)).collect()).collect();
+    let drain = |s: &AtomicU64| s.swap(0, Ordering::Relaxed);
+    let whole = WHOLE.each_ref().map(drain);
+    let send = SEND.each_ref().map(drain);
+    let fix = FIX.each_ref().map(drain);
+    let dropped = DROPPED.each_ref().map(drain);
+    let reads = READS.each_ref().map(|r| r.each_ref().map(drain));
+    let [scan, take, tag] = [&SCAN_NS, &TAKE_LOCK_NS, &TAG_LOCK_NS].map(drain);
+    if !crate::perf::hazard_scan() {
+        return;
+    }
+    if whole[0] > 0 || tag > 0 {
+        let ms = |ns: u64| ns as f64 / 1_000_000.0 / frames;
+        // Scan includes the take-side waits. Refresh threads' waits can overlap it.
+        tracing::info!(target: "victory_gpu::hazard",
+            "hazard scan per frame (ms): scan {:.3}, tags lock {:.3}, calls {} (take {:.3}, tag {:.3})",
+            ms(scan), ms(take + tag), whole[0], ms(take), ms(tag));
+    }
     if whole[0] == 0 && send[0] == 0 {
         return;
     }
@@ -334,11 +399,89 @@ mod tests {
         assert!(fill_copy_reads(&[], [(0, 50)]).is_empty());
     }
 
+    #[cfg(feature = "diagnostics")]
     #[test]
-    fn tags_are_taken_once() {
+    fn hazard_scan_live_flip_keeps_refresh_and_fill_copy_decisions() {
+        const CHILD: &str = "VICTORY_TEST_HAZARD_SCAN_CHILD";
+        // Isolate the live switch, counters and simulated flights from other tests.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "host::hazard::tests::hazard_scan_live_flip_keeps_refresh_and_fill_copy_decisions", "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("VICTORY_HAZARD_SCAN")
+                .env("VICTORY_REFRESH_FROM_WRITERS", "1")
+                .env("VICTORY_LATE_WAIT", "0")
+                .env("VICTORY_RELAY", "0")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let flip = |value| modmenu::apply(modmenu::parse_change("hazard_scan", value).unwrap()).unwrap();
+        assert_eq!(modmenu::switch_value("hazard_scan").as_deref(), Some("1"));
+        let host = host().expect("a D3D12 device: no game or GPU submission");
+        let shadow = crate::shadow::hazard_test_shadow(host, 0x10000, 0x10000);
+        let at = 0x1ff00;
+        let run = |on| {
+            line().by_copy = vec![cw(shadow.id() + 1, &[(at, at + 0x100)])];
+            let list = host.new_list().unwrap();
+            shadow.refresh_as(&list, at as u64, 0x200, 2);
+            list.defer_copy(0x30000 as *mut u8, at as *const u8, 0x20);
+            assert!(matches!(&list.deferred().copies[..], [Step::Refresh(s, a, 0x100), Step::Copy(_, src, 0x20)]
+                if s.id() == shadow.id() && *a == at && *src == at));
+            assert_eq!(crate::host::resend_cut(shadow.id(), at, at + 0x100, &[], true), vec![(at, at + 0x100)]);
+            assert!(crate::host::resend_cut(shadow.id(), at, at + 0x100, &[], false).is_empty());
+            let ranges = crate::picked::Ranges { written: vec![], looked: vec![(shadow.clone(), at, 0x100)] };
+            let plan = (vec![], host.make_prelude().unwrap(), 0, line_moves());
+            let n = u64::from(on);
+            let before = |s: &AtomicU64| s.load(Ordering::Relaxed);
+            let picks = before(&READS[5][0]);
+            let sends = before(&SEND[0]);
+            let scans = before(&WHOLE[0]);
+            let tags = before(&READS[2][0]);
+            let waits = before(&FIX[0]);
+            let marks = before(&DROPPED[0]);
+            let fence_looks = before(&FENCE_LOOKS[2]);
+            let bytes = std::cell::Cell::new(0);
+            fence_let_go(u64::MAX, || {
+                bytes.set(0x100);
+                bytes.get()
+            });
+            assert_eq!(before(&FENCE_LOOKS[2]), fence_looks + 1);
+            assert_eq!(bytes.get(), if on { 0x100 } else { 0 }, "dropped bytes are computed only with the observer on");
+            scan(&[&list], &[], |_, _| false);
+            picked(&ranges);
+            at_send(&plan);
+            assert!(host.fill_copy_wait::<false>(&mut 0, &[&list], None, true));
+            assert_eq!(before(&WHOLE[0]) - scans, n, "scans");
+            assert_eq!(before(&READS[2][0]) - tags, n, "refresh path tag");
+            assert_eq!(before(&FIX[0]) - waits, n, "fill/copy wait count");
+            assert_eq!(before(&READS[5][0]) - picks, n, "picked count");
+            assert_eq!(before(&SEND[0]) - sends, n, "send count");
+            assert_eq!(before(&DROPPED[0]) - marks, n, "dropped mark count");
+        };
+        run(true);
+        // Leave an outstanding tag that only the old enabled interval saw.
+        tag(77, at, 0x100, 2);
+        flip("0");
+        assert_eq!(modmenu::switch_value("hazard_scan").as_deref(), Some("0"));
+        assert!(TAGS.lock().unwrap().is_none(), "off flip kept old tags");
+        let read = |s: &AtomicU64| s.load(Ordering::Relaxed);
+        let fixes = read(&FIX[2]);
+        let timers = [&SCAN_NS, &TAKE_LOCK_NS, &TAG_LOCK_NS];
+        let before = timers.map(read);
+        run(false);
+        assert_eq!(read(&FIX[2]), fixes, "resend split count");
+        assert_eq!(timers.map(read), before, "off path recorded timings");
+        assert!(TAGS.lock().unwrap().as_ref().is_none_or(|tags| tags.is_empty()), "off refresh recorded a tag");
+        flip("1");
+        assert_eq!(modmenu::switch_value("hazard_scan").as_deref(), Some("1"));
+        let mut wait_ns = 0;
+        assert_eq!(take_tag(77, at, 0x100, &mut wait_ns), 0, "old tag survived the flip");
         tag(77, 10, 20, 2);
-        assert_eq!(take_tag(77, 10, 20), 2);
-        assert_eq!(take_tag(77, 10, 20), 0);
-        assert_eq!(take_tag(78, 10, 20), 0);
+        assert_eq!(take_tag(77, 10, 20, &mut wait_ns), 2);
+        assert_eq!(take_tag(77, 10, 20, &mut wait_ns), 0);
+        assert_eq!(take_tag(78, 10, 20, &mut wait_ns), 0);
+        run(true);
     }
 }
