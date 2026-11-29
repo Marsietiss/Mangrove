@@ -3693,6 +3693,26 @@ fn land_never(shadow: &crate::shadow::Shadow, lo: usize, hi: usize) -> bool {
     true
 }
 
+/// `attr_skip` (`crate::perf::ATTR_SKIP`): whether the piece `[lo, hi)` of
+/// `shadow` lies in memory the title said only the CPU writes and the GPU
+/// reads, or that it maps write-combined, and is not fetched back. Only the
+/// fetch is left out: the write guard and the watch of the copy stay.
+fn attr_skipped(shadow: &crate::shadow::Shadow, lo: usize, hi: usize) -> bool {
+    crate::allocclass::skip_back(shadow.span().0 as usize + lo, hi.saturating_sub(lo))
+}
+
+/// `attr_skip` 3: the pieces fetched of the kinds it would leave out
+/// (one in eight) against the CPU side's bytes, counting those that differ.
+/// `gpu` gives the fetched bytes of a piece (copy, start, end, offset).
+fn attr_verify<'a>(pieces: impl Iterator<Item = (&'a crate::shadow::Shadow, usize, usize, &'a [u8])>) {
+    for (shadow, lo, _hi, gpu) in pieces {
+        let address = shadow.span().0 as usize + lo;
+        if crate::allocclass::skippable(2, crate::allocclass::kind_at(address)) {
+            crate::allocclass::verify(address, shadow.card_differs(lo, gpu));
+        }
+    }
+}
+
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -8277,7 +8297,7 @@ impl Host {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if land_never(&r.shadow, lo, hi) {
+                        if land_never(&r.shadow, lo, hi) || attr_skipped(&r.shadow, lo, hi) {
                             continue;
                         }
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
@@ -8419,6 +8439,13 @@ impl Host {
         }
         COPY_BACK_WAIT[0].fetch_add(us, Ordering::Relaxed);
         COPY_BACK_WAIT[1].fetch_add(total, Ordering::Relaxed);
+        if crate::allocclass::verifying() {
+            // SAFETY: the mapping of the fetched bytes, `total` of them; the
+            // copy into it has run.
+            attr_verify(pieces.iter().map(|(shadow, lo, hi, at)| {
+                (&**shadow, *lo, *hi, unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) })
+            }));
+        }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
@@ -8685,7 +8712,7 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                if land_never(&r.shadow, lo, hi) {
+                if land_never(&r.shadow, lo, hi) || attr_skipped(&r.shadow, lo, hi) {
                     continue;
                 }
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
@@ -8740,6 +8767,12 @@ impl Host {
             }
             COPY_BACK_WAIT[0].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             COPY_BACK_WAIT[1].fetch_add(total, Ordering::Relaxed);
+            if crate::allocclass::verifying() {
+                // SAFETY: the mapping of the fetched bytes; the copy into it has run.
+                attr_verify(pieces.iter().map(|&(i, lo, hi, at)| {
+                    (&*plan.ranges[i].shadow, lo, hi, unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) })
+                }));
+            }
             if wide_merge() && pieces.len() >= 8 {
                 // The pieces are apart from one another (each its own bytes
                 // of its copy and of title memory): several at a time.

@@ -343,6 +343,15 @@ impl Module {
         }
     }
 
+    /// How many calls of the function `name` the module holds.
+    #[cfg(test)]
+    pub fn call_count(&self, name: &str) -> usize {
+        self.insts
+            .iter()
+            .filter(|i| matches!(&i.op, Op::Call(f, _) if self.funcs[*f as usize].name == name))
+            .count()
+    }
+
     /// A function declaration (or `main` with `body`), found by name.
     pub fn function(&mut self, name: &str, ty: Ty, attr: Option<Attr>, body: bool) -> V {
         if let Some(&i) = self.func_ids.get(name) {

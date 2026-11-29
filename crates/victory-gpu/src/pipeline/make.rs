@@ -53,6 +53,24 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// The frame of its first draw-time request (`u64::MAX`: none yet).
+    first_frame: AtomicU64,
+    /// The latest frame a draw found it still pending, past its first
+    /// ([`demand`]; only with `pso_demand_first`).
+    demand_frame: AtomicU64,
+    /// In [`Queue::demand`] now.
+    in_demand: AtomicBool,
+    /// Taken by a worker from [`Queue::demand`].
+    from_demand: AtomicBool,
+    /// [`now_us`] when first requested by a draw, and when first put in
+    /// [`Queue::demand`] (0: not yet): the claim waits of [`stats`].
+    asked_us: AtomicU64,
+    demand_us: AtomicU64,
+    /// Draws dropped for it on `blocked_frame` and on the frame before that
+    /// one ([`note_blocked`]; the order of `pso_demand_most`).
+    blocked_frame: AtomicU64,
+    blocked_now: AtomicU64,
+    blocked_last: AtomicU64,
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -139,6 +157,15 @@ impl Pending {
             done: (Mutex::new(()), Condvar::new()),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            first_frame: AtomicU64::new(u64::MAX),
+            demand_frame: AtomicU64::new(0),
+            in_demand: AtomicBool::new(false),
+            from_demand: AtomicBool::new(false),
+            asked_us: AtomicU64::new(0),
+            demand_us: AtomicU64::new(0),
+            blocked_frame: AtomicU64::new(0),
+            blocked_now: AtomicU64::new(0),
+            blocked_last: AtomicU64::new(0),
         }
     }
 
@@ -159,6 +186,7 @@ impl Pending {
                 }
             };
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            note_stage(Stage::Make, began.elapsed());
             made
         });
         // Taking the lock keeps a waiter from missing the wake between
@@ -291,10 +319,364 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        let frame = crate::frame::current();
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        let _ = p.first_frame.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+        if crate::perf::pso_demand_first() {
+            demand(p, frame);
+        }
+        wait(p, frame);
+        if p.made.get().is_none() {
+            note_pending_drop(frame);
+            note_blocked(p, frame);
+        }
     }
     p.made.get()?.as_ref()
+}
+
+/// A draw on `frame` found `p` still pending, requested on an earlier frame
+/// and not taken by a worker yet: the title is still waiting for it (its
+/// draws are being dropped), unlike a pipeline asked for once and not since,
+/// or a sample-mask twin whose draws have their plain pipeline meanwhile
+/// ([`made_or_start`]). Such pipelines go to [`Queue::demand`], before the
+/// requested FIFO (BLACKOUT-1: a cutscene's lighting waited 11.7-20.3 s
+/// there behind ~700 others while its own make took 38-149 ms, and its
+/// frames were black). Passes over the screen have their own lane already.
+fn demand(p: &Arc<Pending>, frame: u64) {
+    if p.screen && screens_first() {
+        return;
+    }
+    if frame <= p.first_frame.load(Ordering::Relaxed) || p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+        return;
+    }
+    p.demand_frame.fetch_max(frame, Ordering::Relaxed);
+    if p.in_demand.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.push_demand(p, now_us()) {
+        AVAILABLE.notify_all();
+    }
+}
+
+/// Counts a draw dropped for `p` on `frame`: the score of the demand lane's
+/// most-blocking order ([`blocked`]). Races between recording threads only
+/// blur the order, never what is made.
+fn note_blocked(p: &Pending, frame: u64) {
+    let at = p.blocked_frame.load(Ordering::Relaxed);
+    if at != frame && p.blocked_frame.compare_exchange(at, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let n = p.blocked_now.swap(0, Ordering::Relaxed);
+        p.blocked_last.store(if at + 1 == frame { n } else { 0 }, Ordering::Relaxed);
+    }
+    p.blocked_now.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Draws `p` dropped in its last two frames of drops, if the later is
+/// within a frame of `frame`; else 0.
+fn blocked(p: &Pending, frame: u64) -> u64 {
+    if p.blocked_frame.load(Ordering::Relaxed).saturating_add(1) < frame {
+        return 0;
+    }
+    p.blocked_now.load(Ordering::Relaxed) + p.blocked_last.load(Ordering::Relaxed)
+}
+
+/// What a pipeline job spends its time on (PSO-THROUGHPUT-1), always counted.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    /// A worker's whole job: claim to made (wall).
+    Job,
+    /// Its thread's CPU time over the same span (`GetThreadTimes`): far
+    /// below `Job` = the worker waited (a lock, another's translation, or
+    /// no core to run on).
+    JobCpu,
+    /// `Pending::make`'s pipeline creation, by whatever thread runs it.
+    Make,
+    /// A shader's translation (or its read from the shader cache), once a shader.
+    Translate,
+    /// A pipeline's wait for its shaders' translations (its own, or one
+    /// another thread is running).
+    TranslateWait,
+    /// The pipeline library's load (a miss on a cold cache).
+    LibraryLoad,
+    /// The driver's `Create*PipelineState`.
+    Driver,
+    /// The pipeline library's store.
+    LibraryStore,
+}
+
+const STAGES: usize = 8;
+const STAGE_STAT_NAMES: [[&str; 4]; STAGES] = [
+    ["pso_job_n", "pso_job_p50_ms", "pso_job_p99_ms", "pso_job_total_s"],
+    ["pso_job_cpu_n", "pso_job_cpu_p50_ms", "pso_job_cpu_p99_ms", "pso_job_cpu_total_s"],
+    ["pso_make_n", "pso_make_p50_ms", "pso_make_p99_ms", "pso_make_total_s"],
+    ["pso_translate_n", "pso_translate_p50_ms", "pso_translate_p99_ms", "pso_translate_total_s"],
+    ["pso_translate_wait_n", "pso_translate_wait_p50_ms", "pso_translate_wait_p99_ms", "pso_translate_wait_total_s"],
+    ["pso_library_load_n", "pso_library_load_p50_ms", "pso_library_load_p99_ms", "pso_library_load_total_s"],
+    ["pso_driver_n", "pso_driver_p50_ms", "pso_driver_p99_ms", "pso_driver_total_s"],
+    ["pso_library_store_n", "pso_library_store_p50_ms", "pso_library_store_p99_ms", "pso_library_store_total_s"],
+];
+/// Each stage's durations (us) since the start, at most a million each.
+static STAGE_US: [Mutex<Vec<u32>>; STAGES] = [const { Mutex::new(Vec::new()) }; STAGES];
+
+pub(crate) fn note_stage(stage: Stage, took: Duration) {
+    let mut v = STAGE_US[stage as usize].lock().unwrap_or_else(|e| e.into_inner());
+    if v.len() < 1 << 20 {
+        v.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
+    }
+}
+
+/// (count, p50 ms, p99 ms, sum s) of stage `i`.
+fn stage_stats(i: usize) -> (usize, f64, f64, f64) {
+    let mut v = STAGE_US[i].lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let sum: u64 = v.iter().map(|&u| u64::from(u)).sum();
+    let p50 = f64::from(quantile(&mut v, 0.5)) / 1000.0;
+    (v.len(), p50, f64::from(quantile(&mut v, 0.99)) / 1000.0, sum as f64 / 1e6)
+}
+
+/// This thread's CPU time (kernel + user), for [`Stage::JobCpu`].
+fn thread_cpu() -> Duration {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let (mut a, mut b, mut kernel, mut user) =
+        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: a plain call on this thread's pseudo handle with four out structures.
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut kernel, &mut user) }.is_err() {
+        return Duration::ZERO;
+    }
+    let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    Duration::from_nanos((t(kernel) + t(user)) * 100)
+}
+
+/// Jobs workers finished: in all, and the [`now_us`] of those in the last
+/// 10 s (jobs per second).
+static JOBS_DONE: AtomicU64 = AtomicU64::new(0);
+static JOB_TIMES: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+
+fn note_job_done() {
+    JOBS_DONE.fetch_add(1, Ordering::Relaxed);
+    let now = now_us();
+    let mut t = JOB_TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    t.push_back(now);
+    while t.front().is_some_and(|&f| f + 10_000_000 < now) {
+        t.pop_front();
+    }
+}
+
+fn jobs_per_s() -> f64 {
+    let now = now_us();
+    let t = JOB_TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    t.iter().filter(|&&f| f + 10_000_000 >= now).count() as f64 / 10.0
+}
+
+/// Title pipelines created with the key of one still alive, in all, and how
+/// many of them shared its job (`pso_dedupe`).
+static DUP_KEYS: AtomicU64 = AtomicU64::new(0);
+static DUP_SHARED: AtomicU64 = AtomicU64::new(0);
+/// Requested pipelines not claimed by a worker yet.
+static REQ_BACKLOG: AtomicU64 = AtomicU64::new(0);
+
+type Live = std::collections::HashMap<String, std::sync::Weak<Pending>>;
+
+/// The live job for `p`'s key if there is one (counted as a duplicate) and
+/// `pso_dedupe` is on, else `p` itself, kept for later ones.
+pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+    static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    shared_in(live.get_or_insert_default(), p, crate::perf::pso_dedupe())
+}
+
+fn shared_in(live: &mut Live, p: Pending, dedupe: bool) -> Arc<Pending> {
+    if let Some(alive) = live.get(&p.key).and_then(std::sync::Weak::upgrade) {
+        DUP_KEYS.fetch_add(1, Ordering::Relaxed);
+        if dedupe {
+            DUP_SHARED.fetch_add(1, Ordering::Relaxed);
+            return alive;
+        }
+        // Off: its own job, as before; the first stays the one shared.
+        return Arc::new(p);
+    }
+    // Now and then, the keys of jobs no title pipeline holds any more go.
+    if live.len() >= 4096 && live.len().is_power_of_two() {
+        live.retain(|_, w| w.strong_count() > 0);
+    }
+    let p = Arc::new(p);
+    live.insert(p.key.clone(), Arc::downgrade(&p));
+    p
+}
+
+/// Microseconds since the first call, never 0 (claim waits).
+fn now_us() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// Draw-time lookups that found their pipeline still pending (the draw or
+/// dispatch is dropped): in all, frames that had any, the last such frame
+/// finished and the worst; and the frame being counted.
+static DROPS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DROP_FRAMES: AtomicU64 = AtomicU64::new(0);
+static DROPS_LAST: AtomicU64 = AtomicU64::new(0);
+static DROPS_WORST: AtomicU64 = AtomicU64::new(0);
+static DROPS_NOW: AtomicU64 = AtomicU64::new(0);
+static DROP_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn note_pending_drop(frame: u64) {
+    DROPS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let at = DROP_FRAME.load(Ordering::Relaxed);
+    if at != frame && DROP_FRAME.compare_exchange(at, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let n = DROPS_NOW.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            DROPS_LAST.store(n, Ordering::Relaxed);
+            DROPS_WORST.fetch_max(n, Ordering::Relaxed);
+        }
+        DROP_FRAMES.fetch_add(1, Ordering::Relaxed);
+        log_stats();
+    }
+    DROPS_NOW.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Request -> claim waits (ms) of pipelines a draw asked for, and demand ->
+/// claim waits of those taken from [`Queue::demand`], since the start
+/// (capped at a million each).
+static REQUEST_WAITS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static DEMAND_WAITS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn note_claim(p: &Pending, now: u64) {
+    let push = |to: &Mutex<Vec<u32>>, since: u64| {
+        if since != 0 {
+            let mut v = to.lock().unwrap_or_else(|e| e.into_inner());
+            if v.len() < 1 << 20 {
+                v.push((now.saturating_sub(since) / 1000).min(u64::from(u32::MAX)) as u32);
+            }
+        }
+    };
+    push(&REQUEST_WAITS, p.asked_us.load(Ordering::Relaxed));
+    if p.from_demand.load(Ordering::Relaxed) {
+        push(&DEMAND_WAITS, p.demand_us.load(Ordering::Relaxed));
+    }
+}
+
+/// The `q` quantile (0..=1) of `v`, sorted in place; 0 for none.
+fn quantile(v: &mut [u32], q: f64) -> u32 {
+    if v.is_empty() {
+        return 0;
+    }
+    v.sort_unstable();
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+/// (count, p50, p99) of the waits in `of`, ms.
+fn waits(of: &Mutex<Vec<u32>>) -> (usize, u32, u32) {
+    let mut v = of.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let p50 = quantile(&mut v, 0.5);
+    (v.len(), p50, quantile(&mut v, 0.99))
+}
+
+/// For `get_stats`: the pending-drop counters and the claim waits.
+pub(crate) fn stats() -> [(&'static str, f64); 11] {
+    let (claims, req50, req99) = waits(&REQUEST_WAITS);
+    let (demands, dem50, dem99) = waits(&DEMAND_WAITS);
+    [
+        ("pso_pending_drops_total", DROPS_TOTAL.load(Ordering::Relaxed) as f64),
+        ("pso_pending_frames", DROP_FRAMES.load(Ordering::Relaxed) as f64),
+        ("pso_pending_drops_last_frame", DROPS_LAST.load(Ordering::Relaxed) as f64),
+        ("pso_pending_drops_worst_frame", DROPS_WORST.load(Ordering::Relaxed) as f64),
+        ("pso_request_claims", claims as f64),
+        ("pso_request_wait_p50_ms", f64::from(req50)),
+        ("pso_request_wait_p99_ms", f64::from(req99)),
+        ("pso_demand_claims", demands as f64),
+        ("pso_demand_wait_p50_ms", f64::from(dem50)),
+        ("pso_demand_wait_p99_ms", f64::from(dem99)),
+        ("pso_queued", WAITING.load(Ordering::Relaxed) as f64),
+    ]
+}
+
+/// For `get_stats`: throughput (PSO-THROUGHPUT-1): jobs, jobs/s over the
+/// last 10 s, backlog, workers, duplicates, and each stage's count, p50 and
+/// p99 ms and total s.
+pub(crate) fn throughput_stats() -> Vec<(&'static str, f64)> {
+    let mut out = vec![
+        ("pso_jobs_done", JOBS_DONE.load(Ordering::Relaxed) as f64),
+        ("pso_jobs_per_s", jobs_per_s()),
+        ("pso_request_backlog", REQ_BACKLOG.load(Ordering::Relaxed) as f64),
+        ("pso_compiling", COMPILING.load(Ordering::Relaxed) as f64),
+        ("pso_workers", BASE_WORKERS.load(Ordering::Relaxed) as f64),
+        ("pso_extra_spawned", EXTRA_SPAWNED.load(Ordering::Relaxed) as f64),
+        ("pso_dup_keys", DUP_KEYS.load(Ordering::Relaxed) as f64),
+        ("pso_dup_shared", DUP_SHARED.load(Ordering::Relaxed) as f64),
+    ];
+    for (i, names) in STAGE_STAT_NAMES.iter().enumerate() {
+        let (n, p50, p99, sum) = stage_stats(i);
+        out.extend([(names[0], n as f64), (names[1], p50), (names[2], p99), (names[3], sum)]);
+    }
+    out
+}
+
+/// At most every 10 s while workers finish jobs: the throughput line.
+fn log_throughput() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = now_us();
+    let last = LAST.load(Ordering::Relaxed);
+    if (last != 0 && now.saturating_sub(last) < 10_000_000)
+        || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let f = |i: usize| {
+        let (n, p50, p99, sum) = stage_stats(i);
+        format!("{n}/{p50:.1}/{p99:.1}/{sum:.1}")
+    };
+    tracing::info!(
+        jobs_done = JOBS_DONE.load(Ordering::Relaxed),
+        jobs_per_s = jobs_per_s(),
+        backlog = REQ_BACKLOG.load(Ordering::Relaxed),
+        queued = WAITING.load(Ordering::Relaxed),
+        compiling = COMPILING.load(Ordering::Relaxed),
+        workers = BASE_WORKERS.load(Ordering::Relaxed),
+        extra = EXTRA_SPAWNED.load(Ordering::Relaxed).min(crate::perf::pso_extra_workers() as u64),
+        boost = crate::perf::pso_boost(),
+        demand_most = crate::perf::pso_demand_most(),
+        dup_keys = DUP_KEYS.load(Ordering::Relaxed),
+        dup_shared = DUP_SHARED.load(Ordering::Relaxed),
+        job = %f(0),
+        job_cpu = %f(1),
+        make = %f(2),
+        translate = %f(3),
+        translate_wait = %f(4),
+        library_load = %f(5),
+        driver = %f(6),
+        library_store = %f(7),
+        "pso throughput (stages: n/p50 ms/p99 ms/total s)"
+    );
+}
+
+/// At most every 10 s, at a frame with pending drops: the line that says
+/// whether draws still wait for pipelines (BLACKOUT-1).
+fn log_stats() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = now_us();
+    let last = LAST.load(Ordering::Relaxed);
+    if (last != 0 && now.saturating_sub(last) < 10_000_000)
+        || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let s = stats();
+    tracing::info!(
+        demand_first = crate::perf::pso_demand_first(),
+        drops_total = s[0].1 as u64,
+        frames = s[1].1 as u64,
+        last_frame = s[2].1 as u64,
+        worst_frame = s[3].1 as u64,
+        request_claims = s[4].1 as u64,
+        request_p50_ms = s[5].1 as u64,
+        request_p99_ms = s[6].1 as u64,
+        demand_claims = s[7].1 as u64,
+        demand_p50_ms = s[8].1 as u64,
+        demand_p99_ms = s[9].1 as u64,
+        queued = s[10].1 as u64,
+        "pso pending: draws dropped waiting for pipelines, request/demand -> claim waits"
+    );
 }
 
 /// The host pipeline if it is made; otherwise queues it (on first use) and
@@ -489,6 +871,23 @@ const EARLY: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+/// A demand-lane entry not asked for in this many frames is left to the
+/// requested FIFO it is still in.
+const DEMAND_FRESH_FRAMES: u64 = 4;
+
+/// What a worker takes from [`Queue::demand`] (`pso_demand_first`), with the
+/// title's frame now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Demand {
+    /// Not used: as before the switch.
+    Off,
+    /// Before the requested FIFO.
+    First(u64),
+    /// Only it (and passes over the screen): the one general worker kept
+    /// for pipelines the title is waiting for.
+    Only(u64),
+}
+
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
 /// change of the translator or the driver) the early list begins with
@@ -531,6 +930,11 @@ struct Queue {
     /// How many non-screen general workers are currently compiling a pipeline.
     active_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Requested pipelines draws are still waiting for ([`demand`]); each
+    /// is in `requested` too (taken from either, skipped in the other).
+    demand: VecDeque<Arc<Pending>>,
+    /// `pso_demand_most`: [`Queue::pop_demand`] gives out the most-blocking.
+    most: bool,
 }
 
 impl Queue {
@@ -542,7 +946,65 @@ impl Queue {
             slow_now: 0,
             active_now: 0,
             requested: VecDeque::new(),
+            demand: VecDeque::new(),
+            most: false,
         }
+    }
+
+    /// Puts a requested, unclaimed pipeline in the demand lane once;
+    /// whether it was put there.
+    fn push_demand(&mut self, p: &Arc<Pending>, now: u64) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED || p.in_demand.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let _ = p.demand_us.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        self.demand.push_back(p.clone());
+        true
+    }
+
+    /// The first demand entry still unclaimed and asked for within
+    /// [`DEMAND_FRESH_FRAMES`] of `frame`; the others leave the lane.
+    fn pop_demand(&mut self, frame: u64) -> Option<Arc<Pending>> {
+        if self.most {
+            return self.pop_most_blocking(frame);
+        }
+        while let Some(p) = self.demand.pop_front() {
+            p.in_demand.store(false, Ordering::Relaxed);
+            if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+                continue;
+            }
+            if p.demand_frame.load(Ordering::Relaxed).saturating_add(DEMAND_FRESH_FRAMES) < frame {
+                continue;
+            }
+            p.from_demand.store(true, Ordering::Relaxed);
+            return Some(p);
+        }
+        None
+    }
+
+    /// [`Queue::pop_demand`] with `pso_demand_most`: the same entries leave
+    /// the lane, and of the rest the one with the most draws dropped in its
+    /// last two frames ([`blocked`]) is given out; ties: the earliest.
+    fn pop_most_blocking(&mut self, frame: u64) -> Option<Arc<Pending>> {
+        self.demand.retain(|p| {
+            let keep = p.queue_state.load(Ordering::Relaxed) == REQUESTED
+                && p.demand_frame.load(Ordering::Relaxed).saturating_add(DEMAND_FRESH_FRAMES) >= frame;
+            if !keep {
+                p.in_demand.store(false, Ordering::Relaxed);
+            }
+            keep
+        });
+        let mut best: Option<(usize, u64)> = None;
+        for (i, p) in self.demand.iter().enumerate() {
+            let score = blocked(p, frame);
+            if best.is_none_or(|(_, b)| score > b) {
+                best = Some((i, score));
+            }
+        }
+        let p = self.demand.remove(best?.0)?;
+        p.in_demand.store(false, Ordering::Relaxed);
+        p.from_demand.store(true, Ordering::Relaxed);
+        Some(p)
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -560,6 +1022,10 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        if priority == REQUESTED {
+            let _ = p.asked_us.compare_exchange(0, now_us(), Ordering::Relaxed, Ordering::Relaxed);
+            REQ_BACKLOG.fetch_add(1, Ordering::Relaxed);
+        }
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
@@ -574,7 +1040,7 @@ impl Queue {
 
     #[cfg(test)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        self.pop_with(screens_only, slow_limit, usize::MAX, true)
+        self.pop_with(screens_only, slow_limit, usize::MAX, true, Demand::Off)
     }
 
     fn pop_with(
@@ -583,6 +1049,7 @@ impl Queue {
         slow_limit: usize,
         active_limit: usize,
         allow_prewarm: bool,
+        demand: Demand,
     ) -> Option<Arc<Pending>> {
         if !screens_only && self.active_now >= active_limit.max(1) {
             return None;
@@ -593,7 +1060,18 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front();
+            if let Demand::First(frame) | Demand::Only(frame) = demand {
+                p = self.pop_demand(frame);
+            }
+            if p.is_none() && matches!(demand, Demand::Only(_)) {
+                return None;
+            }
+        }
+        if p.is_none() && !screens_only {
+            // With the demand lane, some here were taken from it already
+            // (never otherwise: all are `REQUESTED`, as before).
+            p = std::iter::from_fn(|| self.requested.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
             if p.is_none() && allow_prewarm {
                 p = unclaimed(&mut self.early);
                 if p.is_none() && self.slow_now < slow_limit {
@@ -609,7 +1087,9 @@ impl Queue {
         if !screens_only {
             self.active_now += 1;
         }
-        p.queue_state.store(MAKING, Ordering::Relaxed);
+        if p.queue_state.swap(MAKING, Ordering::Relaxed) == REQUESTED {
+            let _ = REQ_BACKLOG.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        }
         Some(p)
     }
 }
@@ -649,22 +1129,53 @@ pub(crate) fn wake_workers() {
     AVAILABLE.notify_all();
 }
 
-fn next(screens_only: bool, total_workers: usize) -> Arc<Pending> {
+/// Which pipeline worker a thread is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Worker {
+    /// [`SCREEN_WORKERS`]: passes over the screen only.
+    Screen,
+    /// The general workers ([`worker_count`]); `reserved`: the first, kept
+    /// for the demand lane with `pso_demand_first`.
+    General { reserved: bool },
+    /// The `n`th of `pso_extra_workers` (from 0): pipelines draws asked for
+    /// only (screen, demand, requested FIFO), while `n` is below the switch.
+    Extra(usize),
+}
+
+/// Whether the `n`th extra worker may take work with `pso_extra_workers` at `now`.
+fn extra_on(n: usize, now: usize) -> bool {
+    n < now
+}
+
+fn next(worker: Worker, total_workers: usize) -> Arc<Pending> {
+    let screens_only = worker == Worker::Screen;
+    let reserved = worker == (Worker::General { reserved: true });
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let (active_limit, allow_prewarm) = if screens_only {
+        let (active_limit, mut allow_prewarm) = if screens_only {
             (usize::MAX, false)
         } else {
             crate::residency::pipeline_limits(total_workers)
         };
-        if let Some(p) = queue.pop_with(screens_only, slow_limit(), active_limit, allow_prewarm) {
-            return p;
+        let extra_off = matches!(worker, Worker::Extra(n) if !extra_on(n, crate::perf::pso_extra_workers()));
+        if matches!(worker, Worker::Extra(_)) {
+            allow_prewarm = false;
+        }
+        queue.most = crate::perf::pso_demand_most();
+        let demand = demand_lane(screens_only, reserved, total_workers);
+        if !extra_off {
+            if let Some(p) = queue.pop_with(screens_only, slow_limit(), active_limit, allow_prewarm, demand) {
+                note_claim(&p, now_us());
+                return p;
+            }
         }
         let throttled = !screens_only
             && ((!allow_prewarm && (!queue.early.is_empty() || !queue.slow.is_empty()))
                 || (queue.active_now >= active_limit.max(1)
                     && (!queue.screen.is_empty() || !queue.requested.is_empty())));
-        queue = if throttled {
+        // (The demand lane's workers look again soon: for the switch too;
+        // an extra worker switched off looks at the switch again.)
+        queue = if throttled || extra_off || demand != Demand::Off {
             AVAILABLE
                 .wait_timeout(queue, Duration::from_millis(250))
                 .unwrap_or_else(|e| e.into_inner())
@@ -673,6 +1184,16 @@ fn next(screens_only: bool, total_workers: usize) -> Arc<Pending> {
             AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner())
         };
     }
+}
+
+/// What a worker takes from the demand lane: nothing with the switch off; the
+/// first general worker (`reserved`, of two or more) only it.
+fn demand_lane(screens_only: bool, reserved: bool, total_workers: usize) -> Demand {
+    if screens_only || !crate::perf::pso_demand_first() {
+        return Demand::Off;
+    }
+    let frame = crate::frame::current();
+    if reserved && total_workers > 1 { Demand::Only(frame) } else { Demand::First(frame) }
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
@@ -690,10 +1211,15 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+/// The general workers started ([`workers`]) and the extra ones spawned so
+/// far ([`spawn_extra`]).
+static BASE_WORKERS: AtomicU64 = AtomicU64::new(0);
+static EXTRA_SPAWNED: AtomicU64 = AtomicU64::new(0);
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
-    *RUNNING.get_or_init(|| {
+    let running = *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
@@ -703,52 +1229,108 @@ fn workers() -> bool {
             crate::residency::limited_host_ram(),
         );
         tracing::info!(workers, "pipeline workers");
+        BASE_WORKERS.store(workers as u64, Ordering::Relaxed);
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
-            let screens_only = i >= workers;
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
-                .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only, workers);
-                        COMPILING.fetch_add(1, Ordering::Relaxed);
-                        p.make();
-                        COMPILING.fetch_sub(1, Ordering::Relaxed);
-                        if !screens_only || p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            if !screens_only {
-                                queue.active_now = queue.active_now.saturating_sub(1);
-                            }
-                            if p.was_slow.load(Ordering::Relaxed) {
-                                queue.slow_now = queue.slow_now.saturating_sub(1);
-                            }
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
-            }
+            let worker = if i >= workers { Worker::Screen } else { Worker::General { reserved: i == 0 } };
+            running |= spawn_worker(i, worker, workers);
         }
         running
-    })
+    });
+    if running {
+        spawn_extra();
+    }
+    running
+}
+
+/// Spawns the extra workers `pso_extra_workers` asks for beyond those
+/// spawned already (none while it is 0: as before).
+fn spawn_extra() {
+    let want = crate::perf::pso_extra_workers() as u64;
+    let mut have = EXTRA_SPAWNED.load(Ordering::Relaxed);
+    while have < want {
+        match EXTRA_SPAWNED.compare_exchange(have, have + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                let base = BASE_WORKERS.load(Ordering::Relaxed) as usize;
+                if spawn_worker(base + 100 + have as usize, Worker::Extra(have as usize), base) {
+                    if have + 1 == want {
+                        tracing::info!(extra = want, "pipeline workers: extra ones for draw-requested pipelines (pso_extra_workers)");
+                    }
+                } else {
+                    EXTRA_SPAWNED.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+                have += 1;
+            }
+            Err(now) => have = now,
+        }
+    }
+}
+
+/// Sets this thread's priority.
+fn set_priority(priority: windows::Win32::System::Threading::THREAD_PRIORITY) {
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
+/// One worker thread named after `i`; whether it started.
+fn spawn_worker(i: usize, worker: Worker, workers: usize) -> bool {
+    let screens_only = worker == Worker::Screen;
+    let spawned = std::thread::Builder::new()
+        .name(format!("victory-pipelines-{i}"))
+        .spawn(move || {
+            use windows::Win32::System::Threading::*;
+            // Below the title's own threads (loading, recording),
+            // and the streaming one, which is below normal itself
+            // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            let base = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+            set_priority(base);
+            loop {
+                let p = next(worker, workers);
+                // `pso_boost`: a pipeline a draw asked for at normal priority.
+                let boost = crate::perf::pso_boost() && p.asked_us.load(Ordering::Relaxed) != 0;
+                if boost {
+                    set_priority(THREAD_PRIORITY_NORMAL);
+                }
+                COMPILING.fetch_add(1, Ordering::Relaxed);
+                let (began, cpu) = (Instant::now(), thread_cpu());
+                p.make();
+                note_stage(Stage::Job, began.elapsed());
+                note_stage(Stage::JobCpu, thread_cpu().saturating_sub(cpu));
+                COMPILING.fetch_sub(1, Ordering::Relaxed);
+                if boost {
+                    set_priority(base);
+                }
+                note_job_done();
+                log_throughput();
+                if !screens_only || p.was_slow.load(Ordering::Relaxed) {
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    if !screens_only {
+                        queue.active_now = queue.active_now.saturating_sub(1);
+                    }
+                    if p.was_slow.load(Ordering::Relaxed) {
+                        queue.slow_now = queue.slow_now.saturating_sub(1);
+                    }
+                    AVAILABLE.notify_all();
+                }
+                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    drained();
+                } else {
+                    super::library::save(false);
+                }
+            }
+        });
+    match spawned {
+        Err(e) => {
+            tracing::warn!(error = %e, "no pipeline worker");
+            false
+        }
+        Ok(_) => true,
+    }
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -958,30 +1540,223 @@ mod tests {
         assert_eq!(queue.push_as(&screen, REQUESTED, false), Some(true));
 
         // Dedicated screen workers are never blocked by the general active worker cap.
-        assert!(Arc::ptr_eq(&queue.pop_with(true, 1, 1, false).unwrap(), &screen));
+        assert!(Arc::ptr_eq(&queue.pop_with(true, 1, 1, false, Demand::Off).unwrap(), &screen));
         assert_eq!(queue.active_now, 0);
 
         // With active_limit = 1 and allow_prewarm = false, one requested pipeline runs,
         // and the second waits until the first general worker finishes.
-        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 1, false).unwrap(), &req1));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 1, false, Demand::Off).unwrap(), &req1));
         assert_eq!(queue.active_now, 1);
-        assert!(queue.pop_with(false, 1, 1, false).is_none());
+        assert!(queue.pop_with(false, 1, 1, false, Demand::Off).is_none());
 
         // First general worker finishes: the second requested pipeline can now run.
         queue.active_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 1, false).unwrap(), &req2));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 1, false, Demand::Off).unwrap(), &req2));
         queue.active_now -= 1;
 
         // Speculative early and slow entries stay paused while allow_prewarm is false.
-        assert!(queue.pop_with(false, 1, 2, false).is_none());
+        assert!(queue.pop_with(false, 1, 2, false, Demand::Off).is_none());
 
         // Promoting an early entry on draw makes it eligible immediately even while prewarming is paused.
         assert_eq!(queue.push_as(&early, REQUESTED, false), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 2, false).unwrap(), &early));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 2, false, Demand::Off).unwrap(), &early));
         queue.active_now -= 1;
 
         // Once pressure clears (allow_prewarm = true), remaining prewarm entries resume.
-        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 2, true).unwrap(), &slow));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, 2, true, Demand::Off).unwrap(), &slow));
         assert_eq!(queue.slow_now, 1);
+    }
+
+    fn demanded(frame: u64) -> Arc<Pending> {
+        let p = Pending::new(Vec::new(), None);
+        p.first_frame.store(frame.saturating_sub(1), Ordering::Relaxed);
+        p.demand_frame.store(frame, Ordering::Relaxed);
+        Arc::new(p)
+    }
+
+    /// BLACKOUT-1: a pipeline draws are still waiting for goes before the
+    /// requested FIFO, is made once, and the FIFO keeps its order.
+    #[test]
+    fn demanded_pipelines_jump_the_requested_fifo_once() {
+        let (a, b, c) = (demanded(10), demanded(10), demanded(10));
+        let mut queue = Queue::new();
+        for p in [&a, &b, &c] {
+            assert_eq!(queue.push(p, REQUESTED), Some(true));
+        }
+        assert!(queue.push_demand(&c, 5));
+        assert!(!queue.push_demand(&c, 6), "in the lane once");
+        assert_eq!(c.demand_us.load(Ordering::Relaxed), 5);
+        let take = |q: &mut Queue| q.pop_with(false, 1, usize::MAX, true, Demand::First(10));
+        assert!(Arc::ptr_eq(&take(&mut queue).unwrap(), &c));
+        assert!(c.from_demand.load(Ordering::Relaxed));
+        assert!(!c.in_demand.load(Ordering::Relaxed));
+        assert!(Arc::ptr_eq(&take(&mut queue).unwrap(), &a));
+        assert!(Arc::ptr_eq(&take(&mut queue).unwrap(), &b));
+        assert!(take(&mut queue).is_none(), "c is not taken again from the FIFO");
+        assert!(!a.from_demand.load(Ordering::Relaxed));
+    }
+
+    /// With the switch off the lane is not looked at: the FIFO as before.
+    #[test]
+    fn demand_off_keeps_the_requested_order() {
+        let (a, c) = (demanded(10), demanded(10));
+        let mut queue = Queue::new();
+        queue.push(&a, REQUESTED);
+        queue.push(&c, REQUESTED);
+        queue.push_demand(&c, 1);
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &a));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &c));
+        assert!(!c.from_demand.load(Ordering::Relaxed));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// The kept worker takes passes over the screen and demanded pipelines,
+    /// never the requested FIFO or prewarming.
+    #[test]
+    fn the_kept_worker_takes_only_what_draws_wait_for() {
+        let mut screen = Pending::new(Vec::new(), None);
+        screen.screen = true;
+        let screen = Arc::new(screen);
+        let (asked, early, wanted) = (demanded(10), demanded(10), demanded(10));
+        let mut queue = Queue::new();
+        queue.push_as(&early, EARLY, false);
+        queue.push(&asked, REQUESTED);
+        queue.push(&wanted, REQUESTED);
+        queue.push(&screen, REQUESTED);
+        let only = |q: &mut Queue| q.pop_with(false, 1, usize::MAX, true, Demand::Only(10));
+        assert!(Arc::ptr_eq(&only(&mut queue).unwrap(), &screen));
+        assert!(only(&mut queue).is_none(), "nothing demanded: the FIFO is left to the others");
+        assert_eq!(queue.active_now, 1);
+        queue.push_demand(&wanted, 1);
+        assert!(Arc::ptr_eq(&only(&mut queue).unwrap(), &wanted));
+        assert!(only(&mut queue).is_none());
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, usize::MAX, true, Demand::First(10)).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop_with(false, 1, usize::MAX, true, Demand::First(10)).unwrap(), &early));
+    }
+
+    /// A demanded pipeline no draw asked for lately, or one claimed or not
+    /// requested, leaves the lane; it is still made from the FIFO.
+    #[test]
+    fn stale_or_claimed_demand_leaves_the_lane() {
+        let (stale, fresh) = (demanded(10), demanded(18));
+        let mut queue = Queue::new();
+        queue.push(&stale, REQUESTED);
+        queue.push(&fresh, REQUESTED);
+        assert!(queue.push_demand(&stale, 1));
+        assert!(queue.push_demand(&fresh, 1));
+        let first = |q: &mut Queue| q.pop_with(false, 1, usize::MAX, true, Demand::First(20));
+        assert!(Arc::ptr_eq(&first(&mut queue).unwrap(), &fresh), "frame 10 is past 4 frames before 20");
+        assert!(!stale.in_demand.load(Ordering::Relaxed), "can come back if asked for again");
+        assert!(queue.demand.is_empty());
+        assert!(Arc::ptr_eq(&first(&mut queue).unwrap(), &stale));
+        // Not requested yet, or already being made: not put in the lane.
+        let early = demanded(20);
+        queue.push_as(&early, EARLY, false);
+        assert!(!queue.push_demand(&early, 1));
+        assert!(!queue.push_demand(&stale, 1));
+    }
+
+    /// PSO-THROUGHPUT-1: with `pso_demand_most` the lane gives out the
+    /// pipeline that dropped the most draws in its last two frames; ties go
+    /// in entry order; stale entries still leave.
+    #[test]
+    fn most_blocking_demand_goes_first() {
+        let (a, b, c, stale) = (demanded(10), demanded(10), demanded(10), demanded(2));
+        for _ in 0..3 {
+            note_blocked(&a, 9);
+        }
+        note_blocked(&a, 10); // a: 3 + 1
+        for _ in 0..7 {
+            note_blocked(&b, 10); // b: 7
+        }
+        for _ in 0..50 {
+            note_blocked(&stale, 2); // many, but long ago
+        }
+        note_blocked(&c, 10); // c: 1
+        let mut queue = Queue::new();
+        for p in [&stale, &c, &a, &b] {
+            queue.push(p, REQUESTED);
+            assert!(queue.push_demand(p, 1));
+        }
+        queue.most = true;
+        let take = |q: &mut Queue| q.pop_with(false, 1, usize::MAX, true, Demand::First(10));
+        assert!(Arc::ptr_eq(&take(&mut queue).unwrap(), &b));
+        assert!(Arc::ptr_eq(&take(&mut queue).unwrap(), &a));
+        assert!(!stale.in_demand.load(Ordering::Relaxed), "stale left the lane");
+        assert!(Arc::ptr_eq(&take(&mut queue).unwrap(), &c));
+        assert!(c.from_demand.load(Ordering::Relaxed));
+        assert!(queue.demand.is_empty());
+        // Then the FIFO, without the ones taken from the lane.
+        assert!(Arc::ptr_eq(&take(&mut queue).unwrap(), &stale));
+        assert!(take(&mut queue).is_none());
+    }
+
+    /// Equal scores (none counted): the lane's entry order, as without the switch.
+    #[test]
+    fn most_blocking_ties_keep_entry_order() {
+        let (a, b) = (demanded(10), demanded(10));
+        let mut queue = Queue::new();
+        queue.most = true;
+        for p in [&a, &b] {
+            queue.push(p, REQUESTED);
+            queue.push_demand(p, 1);
+        }
+        let take = |q: &mut Queue| q.pop_with(false, 1, usize::MAX, true, Demand::First(10));
+        assert!(Arc::ptr_eq(&take(&mut queue).unwrap(), &a));
+        assert!(Arc::ptr_eq(&take(&mut queue).unwrap(), &b));
+    }
+
+    #[test]
+    fn blocked_counts_the_last_two_frames() {
+        let p = demanded(10);
+        assert_eq!(blocked(&p, 10), 0);
+        note_blocked(&p, 5);
+        note_blocked(&p, 5);
+        assert_eq!(blocked(&p, 6), 2);
+        assert_eq!(blocked(&p, 7), 0, "two frames on: not blocking now");
+        note_blocked(&p, 6);
+        assert_eq!(blocked(&p, 6), 3);
+        note_blocked(&p, 9); // a gap: the earlier frames do not count
+        assert_eq!(blocked(&p, 9), 1);
+    }
+
+    /// Identical title pipelines share one job with `pso_dedupe`; off, each
+    /// has its own (counted); a key no title pipeline holds is not reused.
+    #[test]
+    fn identical_pipelines_share_one_job_only_when_asked() {
+        let mut live = Live::new();
+        let first = shared_in(&mut live, Pending::new(Vec::new(), None), true);
+        let off = shared_in(&mut live, Pending::new(Vec::new(), None), false);
+        assert!(!Arc::ptr_eq(&first, &off));
+        let on = shared_in(&mut live, Pending::new(Vec::new(), None), true);
+        assert!(Arc::ptr_eq(&first, &on));
+        drop((first, on));
+        let again = shared_in(&mut live, Pending::new(Vec::new(), None), true);
+        assert!(!Arc::ptr_eq(&again, &off), "the first is gone; the new one is kept");
+        let other = Pending::new(Vec::new(), Some(Box::new(GraphicsState::default())));
+        assert!(!Arc::ptr_eq(&shared_in(&mut live, other, true), &again), "another key");
+    }
+
+    /// Extra workers take work only while their number is below the switch,
+    /// and never the speculative prewarm.
+    #[test]
+    fn extra_workers_follow_the_switch_and_skip_prewarm() {
+        assert!(!extra_on(0, 0));
+        assert!(extra_on(3, 4));
+        assert!(!extra_on(4, 4));
+        let early = demanded(10);
+        let mut queue = Queue::new();
+        queue.push_as(&early, EARLY, false);
+        assert!(queue.pop_with(false, 1, usize::MAX, false, Demand::First(10)).is_none());
+    }
+
+    #[test]
+    fn claim_wait_quantiles() {
+        assert_eq!(quantile(&mut [], 0.5), 0);
+        let mut v: Vec<u32> = (1..=100).rev().collect();
+        assert_eq!(quantile(&mut v, 0.5), 51);
+        assert_eq!(quantile(&mut v, 0.99), 99);
+        assert_eq!(quantile(&mut v, 1.0), 100);
+        assert_eq!(quantile(&mut [7], 0.99), 7);
     }
 }

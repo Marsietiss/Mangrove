@@ -849,8 +849,9 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
-/// Returns the console's barrier "actions" (none).
-extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+/// Returns the console's barrier "actions": a 64-bit set of flushes the
+/// title may act on (none).
+extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u64 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1489,6 +1490,185 @@ extern "system" fn clear_rtv(
     let _ = (this, handle, color, count, rects);
 }
 
+/// Unordered-access clears the title made, since the last present, and in
+/// the frame before it (`get_stats`: `uav_clears`).
+static UAV_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UAV_CLEARS_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// At a present: the clears of the frame that ended become the last frame's.
+pub(crate) fn uav_clears_frame() {
+    use std::sync::atomic::Ordering::Relaxed;
+    UAV_CLEARS_LAST.store(UAV_CLEARS.swap(0, Relaxed), Relaxed);
+}
+
+/// The unordered-access clears of the last frame.
+pub(crate) fn uav_clears_last() -> u64 {
+    UAV_CLEARS_LAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Descriptors the clears' views take turns in. A recorded list names its
+/// slot until it has run: this many clears must not be in flight at once.
+#[cfg(windows)]
+const UAV_CLEAR_RING: u32 = 512;
+
+/// A shader-visible heap and a CPU-only one of [`UAV_CLEAR_RING`]
+/// descriptors: a clear names a view in both (the host wants a GPU handle
+/// in the bound heap and the same view's CPU handle in a heap that is not
+/// shader-visible).
+#[cfg(windows)]
+struct UavRing {
+    views: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    cpu: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    size: usize,
+    next: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(windows)]
+fn uav_ring(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<&'static UavRing> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static RING: std::sync::OnceLock<Option<UavRing>> = std::sync::OnceLock::new();
+    RING.get_or_init(|| {
+        let make = |flags| {
+            // SAFETY: plain heap creation.
+            unsafe {
+                device
+                    .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: UAV_CLEAR_RING,
+                        Flags: flags,
+                        NodeMask: 0,
+                    })
+                    .ok()
+            }
+        };
+        let (views, cpu) = (make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?, make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?);
+        // SAFETY: a plain query.
+        let size = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+        Some(UavRing { views, cpu, size, next: std::sync::atomic::AtomicU32::new(0) })
+    })
+    .as_ref()
+}
+
+#[cfg(windows)]
+static SAID_FORMAT: std::sync::Once = std::sync::Once::new();
+
+/// `ClearUnorderedAccessViewUint` and `...Float`, slots 0x1a8 and 0x1b0
+/// `(gpu handle, cpu handle, resource, values, rect count, rects)`. As on
+/// the PC: the handles name the title's descriptor, from which the host
+/// makes its own view of the texture (the title's description of it, else
+/// the texture's default) and clears through that. The texture goes to the
+/// unordered-access state first, and the list's descriptor heaps and root
+/// tables are given again at its next draw. A buffer is not cleared: its
+/// memory is the title's, written by shaders on the card, and a clear at
+/// the right place in the list's order is not made yet (counted, said once).
+/// shortcut: buffers; the ring's slots are reused after 512 clears.
+fn clear_uav(this: This, gpu: u64, cpu: u64, resource: This, values: *const [u32; 4], count: u32, rects: *const Rect, float: bool) {
+    UAV_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let record = crate::descriptor::view(cpu).or_else(|| crate::descriptor::view(gpu));
+        let desc = match &record {
+            Some(crate::descriptor::View::Unordered(_, _, desc)) => *desc,
+            _ => None,
+        };
+        // The title's resource, else the one its view names.
+        let resource = match &record {
+            Some(crate::descriptor::View::Unordered(r, ..)) if resource.is_null() => *r as This,
+            _ => resource,
+        };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let (Some(list), Some(host)) = (host_list(this), crate::host::host()) else {
+            return;
+        };
+        let Some(texture) = crate::resource::host_resource(resource) else {
+            SAID.call_once(|| {
+                tracing::info!(resource = format_args!("{resource:p}"), float, "a clear of a buffer view is not made (only textures are)")
+            });
+            return;
+        };
+        // SAFETY: the title passes four values (null is tolerated).
+        let Some(values) = (unsafe { values.as_ref() }) else {
+            return;
+        };
+        let Some(ring) = uav_ring(&host.device) else {
+            return;
+        };
+        let rects = (count > 0 && !rects.is_null()).then(|| {
+            // SAFETY: the title passes `count` rectangles, laid out as the host's.
+            unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
+        });
+        let slot = ring.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % UAV_CLEAR_RING;
+        let at = slot as usize * ring.size;
+        // SAFETY: slots of our heaps; a live texture; a description laid out
+        // as the host's (the title's own, read as it is stored).
+        unsafe {
+            let desc = desc.map(|d| d.as_ptr().cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned());
+            let (visible, hidden) = (ring.views.GetCPUDescriptorHandleForHeapStart(), ring.cpu.GetCPUDescriptorHandleForHeapStart());
+            let (visible, hidden) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: visible.ptr + at }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: hidden.ptr + at });
+            host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, desc.as_ref().map(|d| d as *const _), hidden);
+            host.device.CopyDescriptorsSimple(1, visible, hidden, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            SAID_FORMAT.call_once(|| {
+                let d = texture.GetDesc();
+                tracing::info!(
+                    float,
+                    texture_format = d.Format.0,
+                    view_format = desc.as_ref().map(|d| d.Format.0),
+                    width = d.Width,
+                    height = d.Height,
+                    "the title clears an unordered access view"
+                )
+            });
+            let gpu_handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: ring.views.GetGPUDescriptorHandleForHeapStart().ptr + at as u64 };
+            const UNORDERED_ACCESS: u32 = 0x8;
+            if let Some((_, before, _)) = list.transition(resource, UNORDERED_ACCESS) {
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+                list.list.ResourceBarrier(&[crate::host::transition(texture, State(before as i32), State(UNORDERED_ACCESS as i32))]);
+            }
+            list.keep(&ring.views);
+            list.list.SetDescriptorHeaps(&[Some(ring.views.clone())]);
+            let rects = rects.unwrap_or(&[]);
+            if float {
+                list.list.ClearUnorderedAccessViewFloat(gpu_handle, hidden, texture, &values.map(f32::from_bits), rects);
+            } else {
+                list.list.ClearUnorderedAccessViewUint(gpu_handle, hidden, texture, values, rects);
+            }
+        }
+        // The heaps and the tables set on the host list are not the draws' now.
+        with_state(this, |_, state| state.host_rebound());
+    }
+    #[cfg(not(windows))]
+    let _ = (this, gpu, cpu, resource, values, count, rects, float);
+}
+
+/// `ClearUnorderedAccessViewUint(gpu handle, cpu handle, resource, values,
+/// count, rects)`, slot 0x1a8.
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, gpu, cpu, resource, values, count, rects, false);
+}
+
+/// `ClearUnorderedAccessViewFloat`, slot 0x1b0: the same with four floats
+/// (their bits are passed on as they are).
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, gpu, cpu, resource, values, count, rects, true);
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -2102,6 +2282,9 @@ pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
+    /// Bits of the value that count (a 32-bit wait's mask; all of them for
+    /// a 64-bit one).
+    mask: u64,
     wide: bool,
 }
 
@@ -2169,6 +2352,8 @@ impl ValueWait {
         } else {
             (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
         };
+        // Only the masked bits of the memory are compared with the reference.
+        let value = value & self.mask;
         match self.comparison {
             1 => false,
             2 => value < reference,
@@ -2226,11 +2411,21 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+/// The engine a wait names (`D3D12XBOX_WAIT_FLAGS`: PFP or CE) changes
+/// which front-end unit stalls, not what is waited for: noted once.
+fn wait_flags_noted(flags: u32) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if flags != 0 {
+        ONCE.call_once(|| tracing::info!(flags = format_args!("{flags:#x}"), "a list's value wait names an engine; the wait is the same"));
+    }
+}
+
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: u64, wide: bool) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
+        mask,
         wide,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2264,11 +2459,16 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+/// `Wait32BitValueX(address, comparison, reference, mask, flags)`: the
+/// reference and mask are 32 bits (the upper halves of their registers are
+/// not the title's), and only the masked bits of the value are compared.
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u32, mask: u32, flags: u32) {
+    wait_flags_noted(flags);
+    wait_for(this, address, comparison, u64::from(reference), u64::from(mask), false);
 }
-extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64, flags: u32) {
+    wait_flags_noted(flags);
+    wait_for(this, address, comparison, reference, u64::MAX, true);
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2395,7 +2595,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2436,6 +2636,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -2519,6 +2721,17 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A 32-bit wait compares the masked bits of the value with the
+    /// reference; a 64-bit one all of them.
+    #[test]
+    fn a_wait_compares_the_masked_bits() {
+        let wait = |mask, wide| ValueWait { address: 0, comparison: 3, reference: 0x5, mask, wide };
+        assert!(wait(0xff, false).holds_for(0xabcd_0105));
+        assert!(!wait(0xffff_ffff, false).holds_for(0xabcd_0105));
+        assert!(wait(u64::MAX, true).holds_for(5));
+        assert!(!wait(u64::MAX, true).holds_for(0x1_0000_0005));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

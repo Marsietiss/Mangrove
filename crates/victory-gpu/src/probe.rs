@@ -11,6 +11,9 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
 
+mod class;
+pub(crate) use class::{open_range, reads_after_write_total, reads_per_frame, reads_total, roll};
+
 const PAGE: usize = 4096;
 /// Distinct code addresses kept, by hash.
 const SLOTS: usize = 256;
@@ -42,6 +45,9 @@ fn wanted() -> Option<u64> {
 /// A copy of title memory at `start`, `len` bytes long: the first one of the
 /// wanted length starts the probe.
 pub(crate) fn saw(start: u64, len: u64) {
+    if class::mask() != 0 {
+        class::start();
+    }
     let Some(want) = wanted() else { return };
     if len != want || AT[1].load(Relaxed) != 0 {
         return;
@@ -98,7 +104,9 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
     }
     let (start, len) = (AT[0].load(Relaxed), AT[1].load(Relaxed));
     let address = r.ExceptionInformation[1];
-    if len == 0 || address < start || address >= start + len {
+    // A page the by-class probe armed, or a page of the copy watched by length.
+    let armed = class::take(address);
+    if armed.is_none() && (len == 0 || address < start || address >= start + len) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let page = address & !(PAGE - 1);
@@ -134,7 +142,7 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
     chain[0] = code;
     let key = chain.iter().fold(0usize, |h, &f| (h ^ f).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
     let write = r.ExceptionInformation[0] == 1;
-    let offset = address - start;
+    let offset = address.wrapping_sub(start);
     let code = key;
     let mut slot = (code.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) % SLOTS;
     for _ in 0..SLOTS {
@@ -154,8 +162,13 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
         }
     }
     if write { &WRITES[slot] } else { &READS[slot] }.fetch_add(1, Relaxed);
-    LOW[slot].fetch_min(offset, Relaxed);
-    HIGH[slot].fetch_max(offset, Relaxed);
+    if let Some(entry) = armed {
+        let origin = class::origin(&chain, class::where_is);
+        class::note(slot, entry, address, write, origin);
+    } else {
+        LOW[slot].fetch_min(offset, Relaxed);
+        HIGH[slot].fetch_max(offset, Relaxed);
+    }
     EXCEPTION_CONTINUE_EXECUTION
 }
 

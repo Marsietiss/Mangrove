@@ -699,6 +699,8 @@ fn demanded(s: &mut State, pages: u64) {
 /// Windows about the pages): its pages ahead are landed. Not on a thread
 /// holding a slot's lock (its own code touches no page ahead).
 pub(crate) fn land_range(at: usize, len: usize, who: Who) {
+    // (The by-class reader probe gives back the pages it armed there.)
+    crate::probe::open_range(at, len);
     if len == 0 || ACTIVE.load(Ordering::Acquire) == 0 || INSIDE.get() != 0 {
         return;
     }

@@ -40,6 +40,7 @@ mod cores;
 mod oomrec;
 pub mod descriptor;
 pub mod device;
+mod deser;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;

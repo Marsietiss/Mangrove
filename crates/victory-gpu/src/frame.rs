@@ -464,6 +464,8 @@ mod pace {
                 alternations = s.alternations,
                 "frame pacing: times between frame beginnings (bands <12, <20, <28, <38, <55, <70, more ms)"
             );
+            #[cfg(feature = "diagnostics")]
+            crate::deser::report();
             s.since = now;
             s.bands = [0; 7];
             s.sum_ms = 0.0;

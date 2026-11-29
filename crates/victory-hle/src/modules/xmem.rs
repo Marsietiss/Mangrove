@@ -50,6 +50,44 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// What the title holds through its own calls, for the working-set
+/// statistics: bytes of `XMemAllocDefault` blocks, bytes of committed
+/// `XMemVirtualAlloc` blocks (with their sizes, for the free that names
+/// none), and the highest total seen. Physical pages are counted from the
+/// page table.
+static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+static VIRTUAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+static VIRTUAL_BLOCKS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+static USED_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes the title holds now by its own calls: heap blocks, committed
+/// virtual blocks, physical pages it allocated. Also raises the peak.
+fn title_used() -> usize {
+    let pages = PAGES.read().unwrap_or_else(|e| e.into_inner()).pages.len();
+    let used = HEAP_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(VIRTUAL_BYTES.load(Ordering::Relaxed))
+        .saturating_add(pages.saturating_mul(PAGE));
+    USED_PEAK.fetch_max(used, Ordering::Relaxed);
+    used
+}
+
+fn track_virtual(at: usize, size: usize) {
+    if let Some(old) = VIRTUAL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, size) {
+        VIRTUAL_BYTES.fetch_sub(old.min(VIRTUAL_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+    VIRTUAL_BYTES.fetch_add(size, Ordering::Relaxed);
+    if size >= MIB {
+        title_used();
+    }
+}
+
+fn untrack_virtual(at: usize) {
+    if let Some(size) = VIRTUAL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) {
+        VIRTUAL_BYTES.fetch_sub(size.min(VIRTUAL_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -189,6 +227,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+        if base.is_null() && asked_kind & MEM_COMMIT != 0 {
+            track_virtual(at as usize, size);
+        }
     }
     note_protection(asked, kind, flags, at as usize, size);
     if !at.is_null() && base.is_null() {
@@ -513,6 +554,10 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+    if layout.size() >= MIB {
+        title_used();
+    }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -536,11 +581,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            untrack_virtual(address as usize);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        HEAP_BYTES.fetch_sub(size.min(HEAP_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
         if align & WATCHED_BIT != 0 {
             let align = align & !WATCHED_BIT;
             victory_gpu::title_memory_freed(user.sub(align) as usize, size);
@@ -2090,8 +2137,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     }
 }
 
-/// The oldest layout we know; newer titles pass other flag values (Minecraft
-/// 0x20000001) and read the same leading fields.
+/// `XMEM_WORKING_SET_STATISTICS` (0x78 bytes): the fields in the order of
+/// the console's header, each of those we do not model zero.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct WorkingSet {
@@ -2107,46 +2154,64 @@ pub struct WorkingSet {
     pub tools_gpu_optimal_used: usize,
     pub kernel_pool_used: u32,
     pub kernel_pool_limit: u32,
+    pub direct_storage_used: u32,
+    pub frame_preserve_buffer: u32,
+    pub title_used_peak: usize,
+    pub gpu_page_table: u32,
+    pub cpu_page_table: u32,
+    pub reserved: [usize; 2],
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
-// shortcut: all fields are filled whatever the flags ask for, and use is
-// not split by bandwidth class (GPU-optimal use reads 0); track
-// allocations per class if a title budgets from that field.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+/// The selector bit of the title's own figures (`XMEM_WORKING_SET_TITLE`).
+const WORKING_SET_TITLE: u32 = 1;
+
+/// The title's budget and the bytes it holds through its own calls (heap
+/// blocks, committed virtual blocks, physical pages: not the process's
+/// commit, which holds the layer's and the card's memory too). The whole
+/// 0x78-byte structure is written; what we do not model (tools memory,
+/// stack, kernel pool, page tables, DirectStorage) reads zero. The
+/// call takes no size, so there is no shorter buffer to respect. The title's
+/// own figures are filled when the selector asks for them or names nothing.
+// shortcut: use is not split by bandwidth class (GPU-optimal use reads
+// 0); track allocations per class if a title budgets from that field.
+pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
-    let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
-        gpu_optimal_limit: gpu_optimal,
-        ..Default::default()
-    };
+    let mut stats = WorkingSet::default();
+    if which & 0x1f == 0 || which & WORKING_SET_TITLE != 0 {
+        let used = title_used();
+        let pages = PAGES.read().unwrap_or_else(|e| e.into_inner()).pages.len();
+        stats = WorkingSet {
+            title_limit: (gpu_optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Relaxed)),
+            title_used: used,
+            physical_pages: u32::try_from(pages).unwrap_or(u32::MAX),
+            gpu_optimal_limit: gpu_optimal,
+            title_used_peak: USED_PEAK.load(Ordering::Relaxed).max(used),
+            ..Default::default()
+        };
+    }
     // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // 1,024th, with the process's commit for comparison (it holds the
+    // layer's own memory and the card's too: 27 GB in run 60's gameplay
+    // against a limit of 13.5 GB, what this used to report as "used").
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
         tracing::info!(
             asked = asked + 1,
-            which = _which,
+            which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            peak_mb = stats.title_used_peak >> 20,
+            process_commit_mb = counters.PagefileUsage >> 20,
             "the title asks how much memory it uses"
         );
     }
@@ -2183,6 +2248,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+    }
+    if kind & MEM_RELEASE != 0 {
+        untrack_virtual(address as usize);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -2398,7 +2466,13 @@ mod tests {
     fn transfers_shrink_the_title_budget() {
         let mut before = WorkingSet::default();
         assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
-        assert!(before.title_used > 0);
+        let block = XMemAllocDefault(3 * MIB, 0);
+        assert!(!block.is_null());
+        let mut held = WorkingSet::default();
+        XMemGetWorkingSetStatistics(0x2000_0001, &mut held);
+        assert!(held.title_used >= before.title_used + 3 * MIB);
+        assert!(held.title_used_peak >= held.title_used);
+        XMemFreeDefault(block, 0);
         assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
         assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
         let standard = victory_gpu::console::current().title_memory().1;
@@ -2410,9 +2484,28 @@ mod tests {
 
     #[test]
     fn statistics_have_the_console_layout() {
-        assert_eq!(size_of::<WorkingSet>(), 0x50);
+        assert_eq!(size_of::<WorkingSet>(), 0x78);
         assert_eq!(size_of::<BasicInformation>(), 0x40);
+        assert_eq!(std::mem::offset_of!(WorkingSet, stack_used), 0x20);
         assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
+        assert_eq!(std::mem::offset_of!(WorkingSet, kernel_pool_used), 0x48);
+        assert_eq!(std::mem::offset_of!(WorkingSet, direct_storage_used), 0x50);
+        assert_eq!(std::mem::offset_of!(WorkingSet, title_used_peak), 0x58);
+        assert_eq!(std::mem::offset_of!(WorkingSet, gpu_page_table), 0x60);
+        assert_eq!(std::mem::offset_of!(WorkingSet, reserved), 0x68);
+    }
+
+    /// The whole structure is written: a caller's old bytes are gone, and
+    /// what is not modelled reads zero.
+    #[test]
+    fn statistics_overwrite_the_whole_structure() {
+        // SAFETY: plain integers.
+        let mut stats: WorkingSet = unsafe { std::mem::zeroed() };
+        // SAFETY: the structure's own bytes.
+        unsafe { std::ptr::write_bytes((&raw mut stats).cast::<u8>(), 0xcd, size_of::<WorkingSet>()) };
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_001f, &mut stats), 1);
+        assert_eq!((stats.tools_used, stats.stack_used, stats.kernel_pool_limit), (0, 0, 0));
+        assert_eq!((stats.direct_storage_used, stats.gpu_page_table, stats.cpu_page_table, stats.reserved), (0, 0, 0, [0, 0]));
     }
 
     #[test]

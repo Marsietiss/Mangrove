@@ -683,12 +683,108 @@ pub(crate) static SEND_FREE_FIRST: Live = Live::new(
 /// Whether a texture read-back puts only the bytes that differ from title
 /// memory (`VICTORY_TEXBACK_SAME`, default 0: all, as before). After
 /// trustno1-coder/VIctory-NVIDIA#1714 (101Leafy): `texback::land_with`.
+/// Leave it off: on it causes white and black flashes.
 pub(crate) static TEXBACK_SAME: Live = Live::new(
     "texback_same",
     "VICTORY_TEXBACK_SAME",
     ON_OFF_ALT,
     "Texture read-backs write only the differing bytes (VICTORY_TEXBACK_SAME)",
 );
+
+/// Which memory the fetch back from the card leaves alone, by what the title
+/// said of it (`VICTORY_ATTR_SKIP`, default 0: all that differs is fetched, as
+/// before; 1: memory only the CPU writes and the GPU reads, `XMemAlloc` types
+/// 2, 4, 5, 6, 0xB, 0xC; 2: write-combined memory too; 3: as 2, but one piece
+/// in eight is fetched anyway and compared with the CPU side's bytes, to count
+/// `attr_skip_mismatch`). Unsafe: memory the GPU reads can still change on the
+/// CPU side, so leave it at 0. The write guard and watch stay as they are. Needs a
+/// diagnostics build (the allocation classes): otherwise nothing is left out.
+pub(crate) static ATTR_SKIP: Live = Live::new(
+    "attr_skip",
+    "VICTORY_ATTR_SKIP",
+    &["0", "1", "2", "3"],
+    "Fetch back nothing from GPU-read-only (1) / and write-combined (2) memory; 3 verifies (VICTORY_ATTR_SKIP)",
+);
+
+/// [`ATTR_SKIP`] in effect now.
+pub(crate) fn attr_skip() -> u8 {
+    ATTR_SKIP.now_text().parse().unwrap_or(0)
+}
+
+/// Whether pipelines a draw is still asking for on a later frame than its
+/// first request (its draws dropped as pending meanwhile) are made before the
+/// other requested and prewarm jobs, with one general worker kept for them
+/// (`VICTORY_PSO_DEMAND_FIRST`, default 0: one requested FIFO, as before).
+/// `pipeline::make` (BLACKOUT-1).
+pub(crate) static PSO_DEMAND_FIRST: Live = Live::new(
+    "pso_demand_first",
+    "VICTORY_PSO_DEMAND_FIRST",
+    ON_OFF_ALT,
+    "Pipelines that draws keep waiting for are made first (VICTORY_PSO_DEMAND_FIRST)",
+);
+
+pub(crate) fn pso_demand_first() -> bool {
+    PSO_DEMAND_FIRST.now_text() == "1"
+}
+
+/// Extra pipeline workers (beyond `VICTORY_PIPELINE_WORKERS`' count) that take
+/// only pipelines draws asked for (screen, demand, requested FIFO; never the
+/// speculative prewarm), so they are idle without a draw backlog
+/// (`VICTORY_PSO_EXTRA_WORKERS`, default 0: none, as before). Spawned the first
+/// time the value rises; lowered, the ones past it take nothing more.
+/// `pipeline::make` (PSO-THROUGHPUT-1).
+pub(crate) static PSO_EXTRA_WORKERS: Live = Live::new(
+    "pso_extra_workers",
+    "VICTORY_PSO_EXTRA_WORKERS",
+    &["0", "4", "8", "16"],
+    "Extra pipeline workers for draw-requested pipelines (VICTORY_PSO_EXTRA_WORKERS)",
+);
+
+pub(crate) fn pso_extra_workers() -> usize {
+    PSO_EXTRA_WORKERS.now_text().parse().unwrap_or(0)
+}
+
+/// Whether a pipeline worker runs a pipeline a draw asked for at normal
+/// thread priority (prewarm jobs stay at the workers' low priority)
+/// (`VICTORY_PSO_BOOST`, default 0: all at the workers' priority, as before).
+pub(crate) static PSO_BOOST: Live = Live::new(
+    "pso_boost",
+    "VICTORY_PSO_BOOST",
+    ON_OFF_ALT,
+    "Draw-requested pipelines made at normal thread priority (VICTORY_PSO_BOOST)",
+);
+
+pub(crate) fn pso_boost() -> bool {
+    PSO_BOOST.now_text() == "1"
+}
+
+/// With `pso_demand_first`: the demand lane gives out the pipeline that
+/// dropped the most draws in its last two frames first (ties: the earliest)
+/// (`VICTORY_PSO_DEMAND_MOST`, default 0: the lane in entry order, as before).
+pub(crate) static PSO_DEMAND_MOST: Live = Live::new(
+    "pso_demand_most",
+    "VICTORY_PSO_DEMAND_MOST",
+    ON_OFF_ALT,
+    "Demand lane: most-blocking pipeline first (VICTORY_PSO_DEMAND_MOST)",
+);
+
+pub(crate) fn pso_demand_most() -> bool {
+    PSO_DEMAND_MOST.now_text() == "1"
+}
+
+/// Title pipelines created with the same key (shaders and state) as one still
+/// alive share its host pipeline job instead of making their own
+/// (`VICTORY_PSO_DEDUPE`, default 0: one job per title pipeline, as before).
+pub(crate) static PSO_DEDUPE: Live = Live::new(
+    "pso_dedupe",
+    "VICTORY_PSO_DEDUPE",
+    &["0", "1"],
+    "Identical title pipelines share one host pipeline job (VICTORY_PSO_DEDUPE)",
+);
+
+pub(crate) fn pso_dedupe() -> bool {
+    PSO_DEDUPE.now_text() == "1"
+}
 
 pub(crate) fn settle_unlocked() -> bool {
     SETTLE_UNLOCKED.now_text() == "1"
@@ -703,7 +799,7 @@ pub(crate) fn texback_same() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 29] = [
+pub(crate) static ALL: [&Live; 35] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -733,6 +829,12 @@ pub(crate) static ALL: [&Live; 29] = [
     &SETTLE_UNLOCKED,
     &SEND_FREE_FIRST,
     &TEXBACK_SAME,
+    &ATTR_SKIP,
+    &PSO_DEMAND_FIRST,
+    &PSO_EXTRA_WORKERS,
+    &PSO_BOOST,
+    &PSO_DEMAND_MOST,
+    &PSO_DEDUPE,
 ];
 
 /// The switch named `name`.
@@ -898,6 +1000,11 @@ mod tests {
         assert_eq!(SETTLE_UNLOCKED.choices[0], "0");
         assert_eq!(SEND_FREE_FIRST.choices[0], "0");
         assert_eq!(TEXBACK_SAME.choices[0], "0");
+        assert_eq!(PSO_DEMAND_FIRST.choices[0], "0");
+        assert_eq!(PSO_EXTRA_WORKERS.choices[0], "0");
+        assert_eq!(PSO_BOOST.choices[0], "0");
+        assert_eq!(PSO_DEMAND_MOST.choices[0], "0");
+        assert_eq!(PSO_DEDUPE.choices[0], "0");
         assert!(find("late_wait_lists").is_none());
     }
 }

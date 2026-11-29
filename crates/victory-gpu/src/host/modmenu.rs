@@ -419,7 +419,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 47] = [
+pub(crate) const SWITCHES: [Switch; 53] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -473,6 +473,12 @@ pub(crate) const SWITCHES: [Switch; 47] = [
     Switch { name: "settle_unlocked", var: "VICTORY_SETTLE_UNLOCKED", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "send_free_first", var: "VICTORY_SEND_FREE_FIRST", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "texback_same", var: "VICTORY_TEXBACK_SAME", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "attr_skip", var: "VICTORY_ATTR_SKIP", choices: &["0", "1", "2", "3"] },
+    Switch { name: "pso_demand_first", var: "VICTORY_PSO_DEMAND_FIRST", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "pso_extra_workers", var: "VICTORY_PSO_EXTRA_WORKERS", choices: &["0", "4", "8", "16"] },
+    Switch { name: "pso_boost", var: "VICTORY_PSO_BOOST", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "pso_demand_most", var: "VICTORY_PSO_DEMAND_MOST", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "pso_dedupe", var: "VICTORY_PSO_DEDUPE", choices: &["0", "1"] },
 ];
 
 /// Where `now` (a [`switch_value`]) stands in `choices`: the choice itself,
@@ -880,6 +886,38 @@ impl Stats {
             members.push((["alloc_class_1", "alloc_class_2", "alloc_class_3", "alloc_class_4"][i], json::s(name)));
             members.push((["alloc_class_1_up_mb", "alloc_class_2_up_mb", "alloc_class_3_up_mb", "alloc_class_4_up_mb"][i], n(round(up, 100.0))));
             members.push((["alloc_class_1_fetched_mb", "alloc_class_2_fetched_mb", "alloc_class_3_fetched_mb", "alloc_class_4_fetched_mb"][i], n(round(back, 100.0))));
+        }
+        members.push(("uav_clears", n(crate::list::uav_clears_last() as f64)));
+        // Fetched back a frame by the kind of memory (the last traffic
+        // line), and what `attr_skip` left out.
+        for (name, mb) in
+            ["copy_back_mb_wc", "copy_back_mb_gpu_ro", "copy_back_mb_cached", "copy_back_mb_cpu_heap", "copy_back_mb_unknown"]
+                .into_iter()
+                .zip(crate::allocclass::back_by_kind())
+        {
+            members.push((name, n(round(mb, 100.0))));
+        }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let s = &crate::allocclass::SKIPPED;
+            members.extend([
+                ("attr_skip_pieces", n(s[crate::allocclass::SKIPPED_PIECES].load(Relaxed) as f64)),
+                ("attr_skip_mb", n((s[crate::allocclass::SKIPPED_BYTES].load(Relaxed) >> 20) as f64)),
+                ("attr_skip_verified", n(s[crate::allocclass::VERIFIED].load(Relaxed) as f64)),
+                ("attr_skip_mismatch", n(s[crate::allocclass::MISMATCH].load(Relaxed) as f64)),
+                ("attr_skip_cpu_reads", n(round(crate::probe::reads_per_frame(), 100.0))),
+                ("attr_skip_cpu_reads_total", n(crate::probe::reads_total() as f64)),
+                ("attr_skip_cpu_reads_written_total", n(crate::probe::reads_after_write_total() as f64)),
+            ]);
+        }
+        // Draws dropped for pending pipelines, request / demand -> claim
+        // waits (BLACKOUT-1, `pso_demand_first`).
+        for (name, v) in crate::pipeline::pso_stats() {
+            members.push((name, n(v)));
+        }
+        // Pipeline job throughput and stage times (PSO-THROUGHPUT-1).
+        for (name, v) in crate::pipeline::pso_throughput_stats() {
+            members.push((name, n(v)));
         }
         obj(members)
     }

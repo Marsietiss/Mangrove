@@ -574,6 +574,49 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     })
 }
 
+/// A DXBC container with one `ACCC` part holding an `FSPX` compute program
+/// built from the four buffers a serialized compute pipeline stores: the
+/// pipeline packet (kind 0), the pipeline metadata (kind 1), the GPU code
+/// (kind 6) and the shader metadata (kind 7). Same layout as [`fspx_program`]
+/// reads.
+pub fn fspx_compute_container(packet: &[u8], pipeline_meta: &[u8], code: &[u8], shader_meta: &[u8]) -> Vec<u8> {
+    let parts: [(u32, &[u8]); 4] = [(0, packet), (1, pipeline_meta), (6, code), (7, shader_meta)];
+    let mut at = FSPX_HEADER + 16 * parts.len();
+    let mut out = Vec::new();
+    let mut table = Vec::new();
+    for (kind, d) in parts {
+        at = at.next_multiple_of(4);
+        table.extend_from_slice(&kind.to_le_bytes());
+        table.extend_from_slice(&(at as u32).to_le_bytes());
+        table.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        out.resize(at - FSPX_HEADER - 16 * parts.len(), 0);
+        out.extend_from_slice(d);
+        at += d.len();
+    }
+    let total = (FSPX_HEADER + table.len() + out.len()) as u32;
+    let mut fspx = Vec::with_capacity(total as usize);
+    fspx.extend_from_slice(b"FSPX");
+    fspx.extend_from_slice(&FSPX_VERSION.to_le_bytes());
+    fspx.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+    fspx.extend_from_slice(&total.to_le_bytes());
+    fspx.extend_from_slice(&table);
+    fspx.extend_from_slice(&out);
+    // DXBC: magic, zero digest, version 1.0, total size, one part at +0x24.
+    let mut out = Vec::with_capacity(0x24 + 8 + fspx.len());
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0; 16]);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&((0x24 + 8 + fspx.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0x24u32.to_le_bytes());
+    out.extend_from_slice(b"ACCC");
+    out.extend_from_slice(&(fspx.len() as u32).to_le_bytes());
+    out.extend_from_slice(&fspx);
+    out
+}
+
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
     data.get(at..at + 2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -869,6 +912,26 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fspx_compute_container_round_trips() {
+        let mut packet = [0u8; 0x1c];
+        packet[0x0c..0x0e].copy_from_slice(&8u16.to_le_bytes());
+        packet[0x0e..0x10].copy_from_slice(&8u16.to_le_bytes());
+        packet[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+        let code = [0x11u8; 12];
+        let mut meta = vec![0u8; 0x18 + 32];
+        meta[8..12].copy_from_slice(&3u32.to_le_bytes());
+        meta[0x18..0x1c].copy_from_slice(&0x43u32.to_le_bytes());
+        let bytes = fspx_compute_container(&packet, &[7; 0x14], &code, &meta);
+        let c = crate::dxbc::Container::parse(&bytes).unwrap();
+        let part = c.part(crate::dxbc::FourCC::ACCC).unwrap();
+        let programs = native_programs(part.data).unwrap();
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].code, code);
+        assert_eq!(programs[0].stage, HwStage::Cs);
+    }
+
     use super::*;
 
     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];

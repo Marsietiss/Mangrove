@@ -35,6 +35,10 @@ pub(super) fn moved(way: usize, span: (u64, u64), ranges: impl Iterator<Item = (
             m.pieces[way].extend(first..=end);
         }
         last = end;
+        if way == FETCHED {
+            // (Each range by the kind of memory it lies in.)
+            crate::allocclass::count_back_kind(span.0 as usize + from, (to - from) as u64);
+        }
     }
     drop(all);
     // (By the class of the copy's title memory: `crate::allocclass`.)

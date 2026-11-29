@@ -569,15 +569,51 @@ extern "system" fn element_offset(
     }
 }
 
-/// Slots the title does not call: size, alignment, offsets, coordinates,
-/// view descriptor, tiled-resource query.
+/// Slot 0x18 `GetResourceSizeBytes`: the total size, as the layout says.
+extern "system" fn size_bytes(this: This) -> u64 {
+    computer(this).texture.size
+}
+
+/// Slot 0x20 `GetResourceBaseAlignmentBytes`.
+extern "system" fn base_alignment_bytes(this: This) -> u64 {
+    u64::from(computer(this).texture.alignment)
+}
+
+/// Slot 0x28 `GetMipLevelOffsetBytes(plane, mip)`: the mip's offset from the
+/// resource's start, as `GetResourceLayout` gives it; 0 outside the
+/// texture (the call has no way to fail).
+extern "system" fn mip_offset_bytes(this: This, plane: u32, mip: u32) -> u64 {
+    let c = computer(this);
+    match c.texture.planes.get(plane as usize) {
+        Some(p) if (mip as usize) < p.layout.mips.len() => p.offset + mip_out(&c.desc, &p.layout, mip as usize).offset,
+        _ => 0,
+    }
+}
+
+/// Slot 0x60 `IsTiledResource`: a `bool` result. Textures here are never
+/// the tiled-resource kind.
+extern "system" fn is_tiled(_this: This) -> u8 {
+    0
+}
+
+/// Slot 0x68 `GetSwizzlePatternInfo`: not implemented; noted once.
+extern "system" fn swizzle_pattern_info(this: This, plane: u32, _info: *mut u8) -> HRESULT {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::warn!(plane, desc = ?computer(this).desc, "GetSwizzlePatternInfo is not implemented"));
+    E_NOTIMPL
+}
+
+/// Slots the title does not call: coordinates, view descriptor.
 extern "system" fn unused(this: This) -> HRESULT {
     tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
     E_NOTIMPL
 }
 
 #[repr(C)]
-struct Vtable([*const (); 13]);
+struct Vtable([*const (); VTABLE_SLOTS]);
+
+/// The class's methods, `GetSwizzlePatternInfo` the last.
+const VTABLE_SLOTS: usize = 14;
 // SAFETY: function addresses only.
 unsafe impl Sync for Vtable {}
 
@@ -585,16 +621,17 @@ static VTABLE: Vtable = Vtable([
     add_ref as *const (),   // 0x00
     release as *const (),   // 0x08
     layout as *const (),    // 0x10
-    unused as *const (),    // 0x18 size
-    unused as *const (),    // 0x20 alignment
-    unused as *const (),    // 0x28 mip offset
+    size_bytes as *const (), // 0x18
+    base_alignment_bytes as *const (), // 0x20
+    mip_offset_bytes as *const (), // 0x28
     element_offset as *const (), // 0x30
     unused as *const (),    // 0x38 element coordinate
     copy_into as *const (), // 0x40
     copy_from as *const (), // 0x48
     tiling as *const (),    // 0x50
     unused as *const (),    // 0x58 view descriptor
-    unused as *const (),    // 0x60 tiled resource?
+    is_tiled as *const (),  // 0x60
+    swizzle_pattern_info as *const (), // 0x68
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -651,6 +688,20 @@ mod tests {
         assert_eq!(bit, 0);
         assert_eq!(offset(c, 0, 0, 128, 0, 0, 0, std::ptr::null_mut()), 0);
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+    }
+
+    /// Size, alignment and mip offsets come back as 64-bit values from the
+    /// layout; the table reaches the last method.
+    #[test]
+    fn size_alignment_and_mip_offsets_are_wide() {
+        let c = create(&desc(256, 256, 0, 98, 0x10a));
+        assert_eq!(VTABLE.0.len(), 14);
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(c, 3)(c), 131072);
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(c, 4)(c), 65536);
+        let offset: extern "system" fn(This, u32, u32) -> u64 = slot(c, 5);
+        assert_eq!((offset(c, 0, 0), offset(c, 0, 1), offset(c, 0, 99), offset(c, 3, 0)), (65536, 32768, 0, 0));
+        assert_eq!(slot::<extern "system" fn(This) -> u8>(c, 12)(c), 0);
+        assert_eq!(slot::<extern "system" fn(This, u32, *mut u8) -> HRESULT>(c, 13)(c, 0, std::ptr::null_mut()), E_NOTIMPL);
     }
 
     #[test]
