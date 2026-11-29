@@ -250,8 +250,11 @@ impl Shader {
                     }
                     make::note_stage(make::Stage::Translate, began.elapsed());
                     // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                    // translated (`.dxil`), by the hash crash reports name it with
-                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                    // translated (`.dxil`), by the hash crash reports name it with.
+                    // `VICTORY_SHADER_SAVE_ONLY=<hash>,...`: only those it names ([`save_named`]).
+                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
+                        && save_named(std::env::var_os("VICTORY_SHADER_SAVE_ONLY").as_deref(), &self.hash)
+                    {
                         let dir = std::path::PathBuf::from(dir);
                         let _ = std::fs::create_dir_all(&dir);
                         let stem = format!("{}.{}", self.hash, self.stage);
@@ -1308,8 +1311,23 @@ pub(crate) fn wake_workers() {
     make::wake_workers();
 }
 
+/// Whether `VICTORY_SHADER_SAVE` saves the shader logged as `hash`: every shader when `only`
+/// (`VICTORY_SHADER_SAVE_ONLY`) is unset, else those whose whole logged hash it lists.
+fn save_named(only: Option<&std::ffi::OsStr>, hash: &str) -> bool {
+    only.is_none_or(|list| list.to_string_lossy().split(',').any(|h| h.trim().eq_ignore_ascii_case(hash)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shader_save_is_limited_to_the_hashes_listed() {
+        let named = |list: Option<&str>, hash| super::save_named(list.map(std::ffi::OsStr::new), hash);
+        assert!(named(None, "0123456789abcdef"));
+        assert!(named(Some("0011223344556677, 0123456789ABCDEF"), "0123456789abcdef"));
+        assert!(!named(Some("0123456789abcde"), "0123456789abcdef"));
+        assert!(!named(Some(""), "0123456789abcdef"));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
