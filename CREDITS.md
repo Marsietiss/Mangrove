@@ -18,7 +18,10 @@ upstream repositories linked below.
   #423, #45, #72, and others. Since 0.2.0-dev.6: #1299 (mrp1no; byte patch),
   #1831 (Ondra97; same idea, applied to our tree), #1407 (atk3001; sample-mask
   coverage fix), #1400, #1403 (qlfu; batched dirty marks, overlapped send
-  copies), #1392 (Card::before part only).
+  copies), #1392 (Card::before part only), #1802, #1728, #1714 (101Leafy; texture
+  read-back and copy-back work), #1891 (Melow-code; shader fix), #1860
+  (cloph-dsp; shader fix with the upstream quad guard). #1969 was looked at and
+  not ported.
 - **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** (cool_fox): base
   settings and fixes, e.g. #136; and **DoubleGhosty/cool_fox** memory ports.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: many

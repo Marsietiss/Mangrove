@@ -945,6 +945,7 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::list::uav_clears_frame();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -1269,8 +1270,13 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// Slots of a queue's table: the newer layout has 38 (the last two are
+/// EnableLiveDebuggingX 36 and WaitX 37, ours only as logged stubs), rounded
+/// up so a call past them lands in a stub, not outside the table.
+const QUEUE_SLOTS: usize = 40;
+
+const fn queue_table(newer: bool) -> [*const (); QUEUE_SLOTS] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, QUEUE_SLOTS>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1280,8 +1286,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1353,6 +1359,19 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    /// The table covers the newer layout's last slots (36 and 37) with the
+    /// logged stubs, which are not null and not our methods.
+    #[test]
+    fn the_queue_table_reaches_the_newest_slots() {
+        let new = queue_table(true);
+        assert!(new.len() >= 38);
+        for i in [36, 37, 38, 39] {
+            assert!(!new[i].is_null() && new[i] != execute_x as *const ());
+        }
+        assert_eq!(new[16], signal as *const ());
+        assert_eq!(FUNCTIONS.0.len(), NEWER_FUNCTIONS.0.len());
     }
 
     #[test]

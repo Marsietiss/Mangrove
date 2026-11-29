@@ -5596,6 +5596,18 @@ impl Shadow {
         entry.3 += written as u64;
     }
 
+    /// Whether `gpu`, the card's bytes at offset `at`, differ from the CPU
+    /// side's (a read only: `attr_skip`'s verify mode).
+    pub(crate) fn card_differs(&self, at: usize, gpu: &[u8]) -> bool {
+        if self.card.is_none() || at + gpu.len() > self.len as usize {
+            return false;
+        }
+        // SAFETY: inside the mapping (checked above); read only, and a stale
+        // read only skews a count.
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(at), gpu.len()) };
+        first_difference(gpu, held).is_some()
+    }
+
     /// After a submission, for a copy in the card's memory: `gpu` is what
     /// the card's side holds at offset `at` on, in a piece the compare
     /// found differing. The bytes shaders wrote (those that differ from the

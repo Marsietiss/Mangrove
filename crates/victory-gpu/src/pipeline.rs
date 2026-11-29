@@ -163,6 +163,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::deser::note_created(bytes);
             #[cfg(windows)]
             let compute = stage == "compute";
             Arc::new(Shader {
@@ -238,9 +240,15 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                let began = std::time::Instant::now();
                 let done = {
                     let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
                     let done = translate(&container, self.masked);
+                    #[cfg(feature = "diagnostics")]
+                    if done.is_ok() {
+                        crate::deser::note_translated(&container);
+                    }
+                    make::note_stage(make::Stage::Translate, began.elapsed());
                     // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                     // translated (`.dxil`), by the hash crash reports name it with
                     if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -784,7 +792,7 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
             let n = MASKED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             tracing::info!(masked_pipelines = n, pixel = %shaders[ps].hash, "sample-mask pipeline queued (VICTORY_COVERAGE_FIX)");
-            let twin = Arc::new(make::Pending::new(shaders, graphics));
+            let twin = make::shared(make::Pending::new(shaders, graphics));
             #[cfg(feature = "diagnostics")]
             TWINS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&twin));
             Some(twin)
@@ -976,7 +984,7 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = make::shared(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
@@ -1060,6 +1068,40 @@ pub(crate) extern "system" fn create_compute_x(
     out: *mut This,
 ) -> HRESULT {
     create_compute(this, desc, iid, out)
+}
+
+/// Device method 0x218, `DeserializeComputePipelineStateX`, with
+/// `VICTORY_DESERIALIZE_COMPUTE=1`: the title's own cache of a compute
+/// pipeline (root signature, packet, metadata, then the code and its
+/// metadata, each a pointer and a size) is wrapped as the container the
+/// translator takes from `CreateComputePipelineStateX` ([`victory_shader::native::fspx_compute_container`]).
+/// `None` when the switch is off or the description cannot be read; the
+/// caller then answers as it did.
+#[cfg(windows)]
+pub(crate) fn deserialize_compute(desc: *const u8, iid: *const Iid, out: *mut This) -> Option<HRESULT> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_DESERIALIZE_COMPUTE").is_ok_and(|v| v.trim() == "1")) {
+        return None;
+    }
+    let mut raw = [0u8; 8 * 9];
+    if desc.is_null() || !crate::host::read_into(desc, &mut raw) {
+        return None;
+    }
+    let word = |i: usize| u64::from_le_bytes(raw[8 * i..8 * i + 8].try_into().unwrap_or_default()) as usize;
+    let blob = |ptr: usize, size: usize| -> Option<Vec<u8>> {
+        if ptr == 0 || size == 0 || size > 1 << 24 {
+            return None;
+        }
+        let mut b = vec![0u8; size];
+        crate::host::read_into(ptr as *const u8, &mut b).then_some(b)
+    };
+    let packet = blob(word(1), word(2))?;
+    let meta = blob(word(3), word(4))?;
+    let code = blob(word(5), word(6))?;
+    let shader_meta = blob(word(7), word(8))?;
+    let container = victory_shader::native::fspx_compute_container(&packet, &meta, &code, &shader_meta);
+    // The translator rejects what does not parse, once, when the pipeline is made.
+    Some(hand_out(vec![shader("compute", &container)], None, iid, out))
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
@@ -1157,12 +1199,23 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
+/// Slot 0x58 `SetOptionX(type, extra flags, size, data)`: tuning of the
+/// console shader's registers (private scratch, VGPR count, LDS size,
+/// exception enables) that does nothing for the host's own pipeline. Accepted;
+/// the first type is noted.
+extern "system" fn set_option(_this: This, kind: u32, _flags: u64, size: u32, _data: *const u8) -> HRESULT {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!(kind, size, "a pipeline state's console option is accepted and left out"));
+    crate::object::S_OK
+}
+
 /// IUnknown 3, object 4, device child 1, pipeline 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    f[11] = set_option as *const (); // 0x58
     Table(f)
 };
 
@@ -1206,6 +1259,19 @@ pub(crate) fn trim_library() {
 #[cfg(windows)]
 pub(crate) fn counts() -> (u64, u64) {
     make::counts()
+}
+
+/// Draws dropped for a pipeline still pending, and request / demand -> claim
+/// waits (`get_stats`, BLACKOUT-1).
+#[cfg(windows)]
+pub(crate) fn pso_stats() -> [(&'static str, f64); 11] {
+    make::stats()
+}
+
+/// Pipeline job throughput and stage times (`get_stats`, PSO-THROUGHPUT-1).
+#[cfg(windows)]
+pub(crate) fn pso_throughput_stats() -> Vec<(&'static str, f64)> {
+    make::throughput_stats()
 }
 
 /// Saves of the whole pipeline library since the start: their number,
@@ -1329,6 +1395,8 @@ mod tests {
             &pipeline(p).shaders[1],
             &pipeline(q).shaders[1]
         ));
+        let option: extern "system" fn(This, u32, u64, u32, *const u8) -> HRESULT = slot(p, 0x58);
+        assert_eq!(option(p, 1, 0, 4, std::ptr::null()), S_OK);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 

@@ -460,8 +460,8 @@ plain! {
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
-    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
+    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u32, mask: u32, flags: u32);
+    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64, flags: u32);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
     SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
 }
@@ -488,6 +488,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+const CLEAR_UAV: u64 = after(18);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -678,6 +679,51 @@ extern "system" fn clear_dsv(
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
 }
+/// A descriptor slot's tag, index and generation as they are now (zeros for
+/// no handle), so that the slot may be written again: the copy stands for it.
+fn view_words(handle: u64) -> [u64; 2] {
+    let mut words = [0u64; 2];
+    if handle != 0 {
+        // SAFETY: a descriptor slot the title passes (twelve bytes are read).
+        unsafe { std::ptr::copy_nonoverlapping(handle as *const u8, words.as_mut_ptr().cast(), 12) };
+    }
+    words
+}
+fn clear_uav_put(this: This, gpu: u64, cpu: u64, resource: This, values: *const [u32; 4], count: u32, rects: *const Rect, float: bool) {
+    if values.is_null() {
+        return;
+    }
+    let count = if rects.is_null() { 0 } else { count };
+    let present = u64::from(gpu != 0) | u64::from(cpu != 0) << 1;
+    let (gpu, cpu) = (view_words(gpu), view_words(cpu));
+    front(this).put_with(
+        CLEAR_UAV,
+        &[u64::from(count) | u64::from(float) << 32, resource as u64, present],
+        &[bytes_of(gpu.as_ptr(), 2), bytes_of(cpu.as_ptr(), 2), bytes_of(values, 1), bytes_of(rects, count as usize)],
+    );
+}
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav_put(this, gpu, cpu, resource, values, count, rects, false);
+}
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav_put(this, gpu, cpu, resource, values, count, rects, true);
+}
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -808,6 +854,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at(w, 3 + RECORD, n),
                 );
             }
+            CLEAR_UAV => {
+                let (gpu, cpu) = (w[3..].as_ptr() as u64, w[5..].as_ptr() as u64);
+                super::clear_uav(
+                    list,
+                    if w[2] & 1 != 0 { gpu } else { 0 },
+                    if w[2] & 2 != 0 { cpu } else { 0 },
+                    w[1] as This,
+                    at_or(w, 7),
+                    w[0] as u32,
+                    at(w, 9, w[0] as u32 as usize),
+                    w[0] >> 32 != 0,
+                );
+            }
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
@@ -845,7 +904,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -881,6 +940,8 @@ const MINE: [(usize, *const ()); 50] = [
     (50, targets as *const ()),
     (51, clear_dsv as *const ()),
     (52, clear_rtv as *const ()),
+    (53, clear_uav_uint as *const ()),
+    (54, clear_uav_float as *const ()),
     (59, execute_indirect as *const ()),
     (60, copy_memory as *const ()),
     (68, depth_bounds as *const ()),

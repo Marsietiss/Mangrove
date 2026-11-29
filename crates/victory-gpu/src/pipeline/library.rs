@@ -635,9 +635,13 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    use super::make::{Stage, note_stage};
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        let began = std::time::Instant::now();
+        let made = create();
+        note_stage(Stage::Driver, began.elapsed());
+        return made;
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -646,6 +650,7 @@ pub(crate) fn pipeline(
         let _call = call("load", name);
         load(&library.library, PCWSTR(wide.as_ptr()))
     };
+    note_stage(Stage::LibraryLoad, began.elapsed());
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
     TRIMMED.store(false, Ordering::Relaxed);
@@ -671,7 +676,10 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        let began = std::time::Instant::now();
+        let made = create();
+        note_stage(Stage::Driver, began.elapsed());
+        made?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
@@ -681,15 +689,18 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
+    let stored_at = std::time::Instant::now();
     let _all = one_call();
     if stores_later() {
         let made = Later(wide, pso.clone());
         let stored = |Later(wide, pso)| store(library, &wide, &pso);
         store_or_defer(&library.saving, &LATER, made, stored);
+        note_stage(Stage::LibraryStore, stored_at.elapsed());
         return Ok(pso);
     }
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     store(library, &wide, &pso);
+    note_stage(Stage::LibraryStore, stored_at.elapsed());
     Ok(pso)
 }
 
