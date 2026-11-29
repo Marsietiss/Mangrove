@@ -528,6 +528,19 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// `VICTORY_NEUTRAL_UNMAKE=1` (default off, = the old path byte for byte):
+/// a slot made null again ([`HostHeap::unmake`]), or a dynamic slot whose
+/// view the host cannot make yet ([`HostHeap::make_at`], a texture waiting
+/// for its upload), shows the neutral texture ([`neutral_for`]) instead of
+/// a null view for 2D textures and arrays. A null view reads (0, 0, 0, 0),
+/// which a YCoCg or BC5 chroma decode (0.5 subtracted) turns into saturated
+/// green, where the neutral 0x80 gives gray. Port of trustno1-coder/
+/// VIctory-NVIDIA PR #1179 (EduardoMFOliveira), part 3.
+fn neutral_unmake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NEUTRAL_UNMAKE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
@@ -3010,14 +3023,16 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        let mut stand_in = None;
         match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) if neutral_unmake() => stand_in = neutral_for(&view, self.at(index)),
             Some(view) => null_for(&view, self.at(index)),
             None => null_view(self.at(index)),
         }
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep(index, stand_in);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3276,13 +3291,18 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
+        let mut stand_in = None;
         if kept.is_none() {
-            null_for(view, self.at(index));
+            if neutral_unmake() {
+                stand_in = neutral_for(view, self.at(index));
+            } else {
+                null_for(view, self.at(index));
+            }
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.keep(index, kept.flatten());
+        self.keep(index, kept.flatten().or(stand_in));
     }
 
     /// Makes slot `index` (a dynamic one) a null view of `view`'s kind and
@@ -3923,14 +3943,19 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            let mut stand_in = None;
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+                if neutral_unmake() {
+                    stand_in = neutral_for(&view, self.at(index));
+                } else {
+                    null_for(&view, self.at(index));
+                }
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -5829,6 +5854,14 @@ mod tests {
         assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
         // (Two levels the copy has not.)
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+    }
+
+    /// `VICTORY_NEUTRAL_UNMAKE` is off unless set to 1: the old null path.
+    #[test]
+    fn neutral_unmake_is_off_by_default() {
+        if std::env::var_os("VICTORY_NEUTRAL_UNMAKE").is_none() {
+            assert!(!neutral_unmake());
+        }
     }
 
     /// 2D textures and arrays have a neutral stand-in, others a null view.
