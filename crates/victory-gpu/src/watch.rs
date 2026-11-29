@@ -2128,6 +2128,14 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 #[track_caller]
 fn guards() -> Held {
     let site = std::panic::Location::caller();
+    // `map_decouple=2` ([`UrgentGuards`]); with it off no thread is urgent
+    // and none waits as such: one thread-local and one relaxed load.
+    if URGENT.get() {
+        return guards_urgent(site);
+    }
+    if URGENT_WAITERS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        let_the_urgent_go_first();
+    }
     if !lock_profile() {
         if let Ok(g) = GUARDS.try_lock() {
             return Held::new(g, None).noted(site);
@@ -2197,6 +2205,205 @@ fn take_spinning<T>(m: &Mutex<T>, spin: std::time::Duration) -> std::sync::Mutex
         }
     }
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// MAX-FREEZE `map_decouple` (`crate::perf::MAP_DECOUPLE`, live, default 0:
+// all as before). 1: a free of a whole allocation finds the allocation's
+// end before it takes the guards' lock ([`title_memory_freed`]), and the
+// runtime's batches of page-mapping copies take the views' lock one range
+// at a time (`victory_hle` `map_aliases`). 2: that, and the takes of the
+// guards' lock made by mapping calls (which hold the views' lock the
+// title's next mapping call waits for) and by kernel writes into title
+// memory ([`writing`], [`kernel_writing`]) go before the others
+// ([`UrgentGuards`]). What the notices of a mapping call do under the
+// guards' lock, and that they are done before the call returns, is the
+// same at every level.
+
+thread_local! {
+    /// Tests: this thread's `map_decouple`, in place of the live switch.
+    static DECOUPLE_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// This thread's takes of the guards' lock go first ([`UrgentGuards`]).
+    static URGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many takes of the guards' lock this thread holds.
+    static IN_GUARDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Tests: per walk of [`allocation_end`] on this thread, the takes of
+    /// the guards' lock it held then.
+    static WALKS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The `map_decouple` level in effect for this thread: 0, 1 or 2.
+pub fn map_decouple() -> u8 {
+    if let Some(level) = DECOUPLE_HERE.get() {
+        return level;
+    }
+    crate::perf::MAP_DECOUPLE.now() as u8
+}
+
+/// Tests (of this crate and of the runtime's): this thread's
+/// [`map_decouple`] level, or `None` for the live switch's.
+#[doc(hidden)]
+pub fn map_decouple_here(level: Option<u8>) {
+    DECOUPLE_HERE.set(level);
+}
+
+/// Threads waiting for the guards' lock as urgent ([`guards_urgent`]).
+static URGENT_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// With `map_decouple=2`, until dropped: this thread's takes of the guards'
+/// lock go before those of threads that are not urgent. A mapping call holds
+/// the views' lock while its notices take the guards' lock, and the title's
+/// next mapping call waits for the views' lock; a kernel write into title
+/// memory holds up the title's file or streaming request. Below 2: nothing.
+pub struct UrgentGuards(Option<bool>);
+
+/// [`UrgentGuards`] for this thread, from now.
+pub fn urgent_guards() -> UrgentGuards {
+    if map_decouple() >= 2 { UrgentGuards(Some(URGENT.replace(true))) } else { UrgentGuards(None) }
+}
+
+impl Drop for UrgentGuards {
+    fn drop(&mut self) {
+        if let Some(was) = self.0 {
+            URGENT.set(was);
+        }
+    }
+}
+
+/// [`guards`] for an urgent thread: if the lock is held, it is tried again
+/// and again rather than slept for, while threads that are not urgent hold
+/// back ([`let_the_urgent_go_first`]): a sleeping waiter of the lock can be
+/// passed over by spinning takers again and again.
+fn guards_urgent(site: &'static std::panic::Location<'static>) -> Held {
+    let asked = std::time::Instant::now();
+    let (g, contended) = match GUARDS.try_lock() {
+        Ok(g) => (g, false),
+        Err(_) => {
+            let waiting = crate::holders::waiting(crate::holders::Lock::Guards, true, site);
+            URGENT_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let g = waited(3, || take_urgent(&GUARDS));
+            URGENT_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            drop(waiting);
+            split_note(SPLIT_WAITS, asked);
+            (g, true)
+        }
+    };
+    let took = std::time::Instant::now();
+    if contended {
+        let ns = (took - asked).as_nanos() as u64;
+        DECOUPLED[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DECOUPLED[9].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        DECOUPLED[10].fetch_max(ns, std::sync::atomic::Ordering::Relaxed);
+    }
+    let since = lock_profile().then(|| (site, took, (took - asked).as_nanos() as u64, contended));
+    Held::new(g, since).noted(site)
+}
+
+/// `m`, tried until taken: spinning for 200 us, then giving the processor
+/// up between tries, after 20 ms sleeping a moment between them.
+fn take_urgent<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    use std::sync::TryLockError;
+    let began = std::time::Instant::now();
+    let mut pause = 4u32;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return g,
+            Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let waited = began.elapsed();
+        if waited < std::time::Duration::from_micros(200) {
+            for _ in 0..pause {
+                std::hint::spin_loop();
+            }
+            pause = (pause * 2).min(256);
+        } else if waited < std::time::Duration::from_millis(20) {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+}
+
+/// A thread that is not urgent, while an urgent one waits for the guards'
+/// lock: holds back for up to 1 ms first.
+fn let_the_urgent_go_first() {
+    let began = std::time::Instant::now();
+    while URGENT_WAITERS.load(std::sync::atomic::Ordering::Relaxed) != 0
+        && began.elapsed() < std::time::Duration::from_millis(1)
+    {
+        std::thread::yield_now();
+    }
+}
+
+/// With `map_decouple` on, since the last line: 0 mapping calls, 1 their
+/// wait for the views' lock (ns), 2 the longest such wait, 3 the longest
+/// hold of it, 4 batches of page-mapping copies taken a range at a time, 5
+/// their ranges, 6 frees of a whole allocation walked before the guards'
+/// lock, 7 the longest walk (ns), 8 urgent takes of the guards' lock that
+/// found it held, 9 their wait (ns), 10 the longest.
+static DECOUPLED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+/// The runtime: a mapping call with `map_decouple` on waited `waited` ns
+/// for the views' lock and held it `held` ns.
+pub fn map_decouple_noted(waited: u64, held: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DECOUPLED[0].fetch_add(1, Relaxed);
+    DECOUPLED[1].fetch_add(waited, Relaxed);
+    DECOUPLED[2].fetch_max(waited, Relaxed);
+    DECOUPLED[3].fetch_max(held, Relaxed);
+}
+
+/// The runtime: a batch of page-mapping copies took the views' lock once
+/// for each of its `ranges`.
+pub fn map_decouple_batch(ranges: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DECOUPLED[4].fetch_add(1, Relaxed);
+    DECOUPLED[5].fetch_add(ranges as u64, Relaxed);
+}
+
+/// When the last [`map_decouple_say`] line was said (ms from the first ask).
+static DECOUPLE_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With `map_decouple` on, at most once a second and only if anything was
+/// counted: the line of what it did since the last one (target
+/// `victory_hle::modules::dstorage`, on in every launcher's log).
+pub fn map_decouple_say() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let level = map_decouple();
+    if level == 0 {
+        return;
+    }
+    static FROM: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = FROM.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let last = DECOUPLE_SAID.load(Relaxed);
+    if now < last + 1000 || DECOUPLE_SAID.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let n: [u64; 11] = std::array::from_fn(|i| DECOUPLED[i].swap(0, Relaxed));
+    if n.iter().all(|&n| n == 0) {
+        return;
+    }
+    let ms = |ns: u64| ns as f64 / 1e6;
+    tracing::info!(
+        target: "victory_hle::modules::dstorage",
+        "map decouple={level} per {:.1} s: {} mapping calls, the views' lock waited {:.2} ms (the longest {:.2} ms), held at most {:.2} ms; {} page-mapping copy batches as {} ranges one at a time; {} whole frees walked before the guards' lock (the longest walk {:.2} ms); {} urgent guards' takes found it held, waited {:.2} ms (the longest {:.2} ms)",
+        (now - last) as f64 / 1000.0,
+        n[0],
+        ms(n[1]),
+        ms(n[2]),
+        ms(n[3]),
+        n[4],
+        n[5],
+        n[6],
+        ms(n[7]),
+        n[8],
+        ms(n[9]),
+        ms(n[10]),
+    );
 }
 
 /// How long a thread that finds the guards' lock held tries again before
@@ -2289,6 +2496,8 @@ type Since = (&'static std::panic::Location<'static>, std::time::Instant, u64, b
 
 impl Held {
     fn new(g: std::sync::MutexGuard<'static, Guards>, since: Option<Since>) -> Self {
+        #[cfg(test)]
+        IN_GUARDS.set(IN_GUARDS.get() + 1);
         Self { g: std::mem::ManuallyDrop::new(g), since, holder: (crate::holders::Token::none(), None) }
     }
 
@@ -2315,6 +2524,8 @@ impl Held {
         let (holder, noted_at) = std::mem::replace(&mut self.holder, (crate::holders::Token::none(), None));
         drop(holder);
         std::mem::forget(self);
+        #[cfg(test)]
+        IN_GUARDS.set(IN_GUARDS.get() - 1);
         let g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
         let again = Held::new(g, since.map(|(site, ..)| (site, std::time::Instant::now(), 0, false)));
         match noted_at {
@@ -2342,6 +2553,8 @@ impl Drop for Held {
         let held = self.since.map(|(_, took, ..)| took.elapsed().as_nanos() as u64);
         // SAFETY: dropped once, here (`wait` forgets what it takes).
         unsafe { std::mem::ManuallyDrop::drop(&mut self.g) };
+        #[cfg(test)]
+        IN_GUARDS.set(IN_GUARDS.get() - 1);
         if let (Some((site, _, waited, contended)), Some(held)) = (self.since, held) {
             // Noted with the lock let go (`HELD_AT` is a leaf: nothing is
             // taken under it).
@@ -3636,6 +3849,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    let _urgent = urgent_guards();
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3677,6 +3891,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    let _urgent = urgent_guards();
     crate::lazy::land_range(at, len, crate::lazy::Who::KernelFile);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
@@ -3709,6 +3924,7 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
+        let _urgent = urgent_guards();
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -4232,6 +4448,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if map_decouple() != 0 {
+        title_memory_freed_walked_first(at, len);
+        map_decouple_say();
+        return;
+    }
     remap_invalidate(at, len);
     // Tile lists kept there go with the memory (with no length: the whole
     // allocation, asked of the system only while any is kept; at least the
@@ -4292,6 +4513,77 @@ pub fn title_memory_freed(at: usize, len: usize) {
     open(&mut g, at, end * BLOCK);
 }
 
+/// [`title_memory_freed`] with `map_decouple` on: the same, but with no
+/// length the end of the allocation is asked of the system once, before
+/// the guards' lock is taken, not under it. That walk goes region by region
+/// to the allocation's end (tens of thousands of regions for guarded or
+/// view memory) and held the lock every other thread waits for. Only the
+/// freeing thread changes that allocation, so its end stays where it is.
+fn title_memory_freed_walked_first(at: usize, len: usize) {
+    remap_invalidate(at, len);
+    let whole = if len != 0 {
+        at
+    } else {
+        let began = std::time::Instant::now();
+        let end = allocation_end(at, at);
+        let ns = began.elapsed().as_nanos() as u64;
+        DECOUPLED[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DECOUPLED[7].fetch_max(ns, std::sync::atomic::Ordering::Relaxed);
+        end
+    };
+    if crate::tile_lists::held() {
+        let end = if len != 0 { at.saturating_add(len) } else { whole.max(at.saturating_add(1)) };
+        crate::tile_lists::let_go(at, end);
+    }
+    if len != 0 {
+        views_forget(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
+        views_forget(at / BLOCK, whole.div_ceil(BLOCK).max(at / BLOCK + 1));
+    }
+    crate::lazy::freed(at, len);
+    let first = at / BLOCK;
+    let mut g = guards();
+    while OPENING_N.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        let end = if len != 0 { at.saturating_add(len) } else { whole };
+        let end = end.div_ceil(BLOCK).max(first + 1);
+        if !opening_any(first, end) {
+            break;
+        }
+        drop(g);
+        wait_opening(first, end);
+        g = guards();
+    }
+    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+    let Some(noted) = noted.into_iter().flatten().min() else {
+        return;
+    };
+    let end = if len != 0 { at.saturating_add(len).div_ceil(BLOCK) } else { end_within(at, whole, noted * BLOCK).div_ceil(BLOCK) };
+    if noted >= end {
+        return;
+    }
+    let absent: Vec<usize> = g.absent.range(first..end).collect();
+    for block in absent {
+        g.unabsent(block);
+        if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+    }
+    let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
+    for block in foreign {
+        g.foreign.remove(&block);
+    }
+    // (Memory that is still a view is not freed by that call, which fails:
+    // it must not stay read-only.)
+    open(&mut g, at, end * BLOCK);
+}
+
+/// [`allocation_end`]`(at, inside)` from the end `whole` of the allocation
+/// at `at` (`allocation_end(at, at)`): `whole` if `inside` (or `at`, if
+/// before it) lies in the allocation, else `at`.
+fn end_within(at: usize, whole: usize, inside: usize) -> usize {
+    if inside.max(at) < whole { whole } else { at }
+}
+
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
 fn allocation_end(at: usize, inside: usize) -> usize {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
@@ -4303,6 +4595,8 @@ fn allocation_end(at: usize, inside: usize) -> usize {
         (n != 0 && info.AllocationBase as usize == at)
             .then(|| (info.BaseAddress as usize).saturating_add(info.RegionSize))
     };
+    #[cfg(test)]
+    WALKS.with(|w| w.borrow_mut().push(IN_GUARDS.get()));
     let mut end = at;
     let mut next = ask(inside.max(at));
     while let Some(to) = next {
@@ -5151,6 +5445,184 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    /// `map_decouple` (every level): memory the title frees leaves no note
+    /// of its blocks, as [`freed_memory_leaves_no_notes`] with the switch
+    /// off.
+    #[test]
+    fn freed_memory_leaves_no_notes_at_every_decouple_level() {
+        for level in [0u8, 1, 2] {
+            map_decouple_here(Some(level));
+            let p = placeholder(3);
+            let noted = |block: usize| {
+                let g = guards();
+                let block = p / BLOCK + block;
+                g.protected.contains(block) || g.clean.contains(block) || g.absent.contains(block)
+            };
+            assert!(guard(p, p + 3 * BLOCK).is_some());
+            assert!(noted(0) && noted(1) && noted(2), "level {level}");
+            title_memory_freed(p + BLOCK, 0);
+            assert!(noted(0) && !noted(1) && noted(2), "level {level}");
+            title_memory_freed(p, BLOCK);
+            assert!(!noted(0) && noted(2), "level {level}");
+            title_memory_freed(p + BLOCK, 0);
+            assert!(noted(2), "level {level}");
+            title_memory_freed(p + 2 * BLOCK, 0);
+            assert!(!noted(2), "level {level}");
+            // SAFETY: our placeholders.
+            unsafe {
+                for block in 0..3 {
+                    VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
+                }
+            }
+        }
+        map_decouple_here(None);
+    }
+
+    /// The walk made before the lock tells what the walk under it told:
+    /// [`end_within`] is [`allocation_end`] for every place, in an
+    /// allocation of several regions, before it, after it, and with no
+    /// allocation at `at`.
+    #[test]
+    fn the_walk_before_the_lock_ends_where_the_one_under_it_did() {
+        // SAFETY: fresh memory of ours: four blocks reserved, the first and
+        // the last two committed (three regions), and one block after.
+        let q = unsafe { VirtualAlloc(std::ptr::null(), 5 * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(q, 0);
+        // SAFETY: ours; freed and reserved again as two allocations.
+        unsafe {
+            VirtualFree(q as *mut _, 0, MEM_RELEASE);
+            assert_eq!(VirtualAlloc(q as *const _, 4 * BLOCK, MEM_RESERVE, PAGE_READWRITE) as usize, q);
+            assert!(!VirtualAlloc(q as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(!VirtualAlloc((q + 2 * BLOCK) as *const _, 2 * BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
+        }
+        let whole = allocation_end(q, q);
+        assert_eq!(whole, q + 4 * BLOCK);
+        for inside in [0, 1, BLOCK, BLOCK + 8, 2 * BLOCK, 4 * BLOCK - 1, 4 * BLOCK, 5 * BLOCK, 9 * BLOCK] {
+            assert_eq!(end_within(q, whole, q + inside), allocation_end(q, q + inside), "{inside:#x}");
+        }
+        assert_eq!(end_within(q, whole, q - BLOCK), allocation_end(q, q - BLOCK));
+        // Not an allocation's base: the end is `at` either way.
+        let not = q + BLOCK;
+        let none = allocation_end(not, not);
+        assert_eq!(none, not);
+        for inside in [0, BLOCK, 2 * BLOCK] {
+            assert_eq!(end_within(not, none, not + inside), allocation_end(not, not + inside), "{inside:#x}");
+        }
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(q as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `map_decouple` on: a free with no length walks the allocation's
+    /// regions before it takes the guards' lock, never under it. Off: the
+    /// walk to the noted block's end is under the lock, as before.
+    #[test]
+    fn whole_free_walks_outside_the_guards() {
+        for level in [0u8, 1, 2] {
+            map_decouple_here(Some(level));
+            let p = placeholder(3);
+            assert!(guard(p, p + 3 * BLOCK).is_some());
+            WALKS.with(|w| w.borrow_mut().clear());
+            title_memory_freed(p + BLOCK, 0);
+            let walks = WALKS.with(|w| w.take());
+            if level == 0 {
+                assert!(walks.iter().any(|&held| held > 0), "off: under the lock {walks:?}");
+            } else {
+                assert!(!walks.is_empty() && walks.iter().all(|&held| held == 0), "level {level}: {walks:?}");
+            }
+            assert_eq!(IN_GUARDS.get(), 0);
+            title_memory_freed(p, 0);
+            title_memory_freed(p + 2 * BLOCK, 0);
+            // SAFETY: our placeholders.
+            unsafe {
+                for block in 0..3 {
+                    VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
+                }
+            }
+        }
+        map_decouple_here(None);
+    }
+
+    /// [`urgent_guards`] marks this thread only at `map_decouple=2`, nests,
+    /// and gives the mark back when dropped.
+    #[test]
+    fn urgent_guards_only_at_level_two() {
+        for level in [0u8, 1] {
+            map_decouple_here(Some(level));
+            let _u = urgent_guards();
+            assert!(!URGENT.get(), "level {level}");
+        }
+        map_decouple_here(Some(2));
+        {
+            let _u = urgent_guards();
+            assert!(URGENT.get());
+            {
+                let _again = urgent_guards();
+                assert!(URGENT.get());
+            }
+            assert!(URGENT.get());
+            drop(guards());
+        }
+        assert!(!URGENT.get());
+        map_decouple_here(None);
+    }
+
+    /// `map_decouple=2`: eight threads take and let go of the guards' lock
+    /// as fast as they can; an urgent taker (a mapping call's notices, a
+    /// kernel write) still gets it within a few milliseconds every time.
+    #[test]
+    fn an_urgent_taker_is_not_starved_by_spinners() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let stop = Arc::new(AtomicBool::new(false));
+        let hammers: Vec<_> = (0..8)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut takes = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let g = guards();
+                        let held = Instant::now();
+                        while held.elapsed() < Duration::from_micros(20) {
+                            std::hint::spin_loop();
+                        }
+                        drop(g);
+                        takes += 1;
+                    }
+                    takes
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(20));
+        map_decouple_here(Some(2));
+        let urgent = urgent_guards();
+        let mut waits: Vec<Duration> = (0..1000)
+            .map(|_| {
+                let asked = Instant::now();
+                let g = guards();
+                let waited = asked.elapsed();
+                drop(g);
+                let free = Instant::now();
+                while free.elapsed() < Duration::from_micros(50) {
+                    std::hint::spin_loop();
+                }
+                waited
+            })
+            .collect();
+        drop(urgent);
+        map_decouple_here(None);
+        stop.store(true, Ordering::Relaxed);
+        let takes: u64 = hammers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(takes > 1000, "the others took it too: {takes}");
+        waits.sort();
+        let (p99, longest) = (waits[989], waits[999]);
+        assert_eq!(URGENT_WAITERS.load(Ordering::SeqCst), 0);
+        // (Other tests of this process take the lock too, some for longer:
+        // the longest is bounded loosely, the 99th of 100 tightly.)
+        assert!(p99 < Duration::from_millis(5), "p99 {p99:?}, longest {longest:?}");
+        assert!(longest < Duration::from_millis(100), "p99 {p99:?}, longest {longest:?}");
     }
 
     /// What a submission's standing asking holds is as old as that asking:

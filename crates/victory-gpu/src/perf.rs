@@ -937,6 +937,23 @@ pub(crate) static TILE_LISTS: Live = Live::new(
     "GPU tile lists kept from title bytes / fenced (VICTORY_TILE_LISTS)",
 );
 
+/// The choices of [`MAP_DECOUPLE`].
+pub(crate) const MAP_DECOUPLE_CHOICES: &[&str] = &["0", "1", "2"];
+
+/// MAX-FREEZE: how mapping calls and frees meet the guards' lock and the
+/// views' lock (`VICTORY_MAP_DECOUPLE`, default 0: as before). `1`: a free
+/// of a whole allocation finds its end before it takes the guards' lock,
+/// and a batch of page-mapping copies takes the views' lock one range at a
+/// time; `2`: that, and the takes of the guards' lock made by mapping calls
+/// and by kernel writes into title memory go before the others
+/// (`crate::watch::map_decouple`).
+pub(crate) static MAP_DECOUPLE: Live = Live::new(
+    "map_decouple",
+    "VICTORY_MAP_DECOUPLE",
+    MAP_DECOUPLE_CHOICES,
+    "Mapping calls and frees off the guards' lock (VICTORY_MAP_DECOUPLE)",
+);
+
 /// [`MESH_YZ_OLD`] in effect now.
 pub(crate) fn mesh_yz_old() -> bool {
     MESH_YZ_OLD.now_text() == "1"
@@ -958,7 +975,7 @@ pub(crate) fn let_go_stamp_kept() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 44] = [
+pub(crate) static ALL: [&Live; 45] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1003,6 +1020,7 @@ pub(crate) static ALL: [&Live; 44] = [
     &LET_GO_STAMP_KEPT,
     &A0_COUNT,
     &TILE_LISTS,
+    &MAP_DECOUPLE,
 ];
 
 /// The switch named `name`.
@@ -1189,6 +1207,7 @@ mod tests {
         assert_eq!(GUARD_LOCK_SPLIT.choices[0], "0");
         assert_eq!(PSO_EXTRA_PREWARM.choices[0], "0");
         assert_eq!(PSO_BASE_FIRST.choices[0], "0");
+        assert_eq!(MAP_DECOUPLE.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

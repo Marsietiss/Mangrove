@@ -838,12 +838,19 @@ pub(crate) fn stream_notice() -> bool {
 /// those take (the host maps, commits and unmaps under it).
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
 
+/// Threads waiting for [`PHYSICAL`] now (counted only: a batch of
+/// page-mapping copies with `map_decouple` on lets them go first between
+/// its ranges, [`let_the_waiters_in`]).
+static PHYSICAL_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[track_caller]
 fn physical() -> Noted<MutexGuard<'static, Physical>> {
     use victory_gpu::holders::{Lock, holding, waiting};
     let site = std::panic::Location::caller();
     let waiter = waiting(Lock::Views, true, site);
+    PHYSICAL_WAITERS.fetch_add(1, Ordering::SeqCst);
     let g = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    PHYSICAL_WAITERS.fetch_sub(1, Ordering::SeqCst);
     drop(waiter);
     Noted { g, _holder: holding(Lock::Views, true, site) }
 }
@@ -1361,6 +1368,44 @@ pub(crate) fn lift_thread() {
     }
 }
 
+/// With `map_decouple` on (`victory_gpu::map_decouple`): a mapping call's
+/// wait for [`PHYSICAL`] and its hold of it, told when dropped (declared
+/// before the lock, so dropped after it), with the line said at most once
+/// a second. Off: `None`, nothing timed.
+struct Decoupled {
+    asked: std::time::Instant,
+    took: Option<std::time::Instant>,
+}
+
+impl Decoupled {
+    fn begin() -> Option<Decoupled> {
+        (victory_gpu::map_decouple() != 0).then(|| Decoupled { asked: std::time::Instant::now(), took: None })
+    }
+
+    fn took(this: &mut Option<Decoupled>) {
+        if let Some(d) = this {
+            d.took = Some(std::time::Instant::now());
+        }
+    }
+}
+
+impl Drop for Decoupled {
+    fn drop(&mut self) {
+        if let Some(took) = self.took {
+            let waited = (took - self.asked).as_nanos() as u64;
+            victory_gpu::map_decouple_noted(waited, took.elapsed().as_nanos() as u64);
+        }
+        victory_gpu::map_decouple_say();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: each range of a page-mapping copy sleeps this long (ms) with
+    /// the views' lock held, as a slow host unmap would.
+    static RANGE_SLEEP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A partial unmap removes whole old views, so the stripes (`VICTORY_MAPPING_STRIPES`)
 /// a change takes are those of the ranges and of the views their ends cut.
 /// The caller holds the view table.
@@ -1397,7 +1442,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
+    // `map_decouple=2`: its notices' takes of the guards' lock go first.
+    let _urgent = victory_gpu::urgent_guards();
+    let mut decoupled = Decoupled::begin();
     let mut physical = physical();
+    Decoupled::took(&mut decoupled);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -1495,6 +1544,8 @@ fn view_matches(physical: &Physical, at: usize, len: usize, slice: &Slice) -> bo
 }
 
 fn map_alias_coalesced(physical: &mut Physical, to: usize, from: usize, len: usize) -> bool {
+    #[cfg(test)]
+    std::thread::sleep(std::time::Duration::from_millis(RANGE_SLEEP.get()));
     let aligned_len = len - len % PAGE;
     if aligned_len == 0 {
         return true;
@@ -1540,6 +1591,18 @@ fn map_alias_coalesced(physical: &mut Physical, to: usize, from: usize, len: usi
     true
 }
 
+/// Between two ranges of a batch of page-mapping copies (`map_decouple`):
+/// a thread waiting for [`PHYSICAL`] (the title's mapping call) gets it
+/// before the next range is begun, rather than the batch taking it again
+/// at once (a lock let go and taken again by the same thread is seldom
+/// given to the one asleep on it). At most 2 ms.
+fn let_the_waiters_in() {
+    let began = std::time::Instant::now();
+    while PHYSICAL_WAITERS.load(Ordering::SeqCst) != 0 && began.elapsed() < std::time::Duration::from_millis(2) {
+        std::thread::yield_now();
+    }
+}
+
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
 /// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`):
@@ -1549,7 +1612,10 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
+    let _urgent = victory_gpu::urgent_guards();
+    let mut decoupled = Decoupled::begin();
     let mut physical = physical();
+    Decoupled::took(&mut decoupled);
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping_in(|| changing_ranges(&physical, [(to, len)]));
     if page_map_coalesce() && to % PAGE == 0 && (from == 0 || from % PAGE == 0) {
@@ -1575,11 +1641,36 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
+    let _urgent = victory_gpu::urgent_guards();
     if page_map_coalesce()
         && ranges
             .iter()
             .all(|&(to, from, len)| to as usize % PAGE == 0 && (from == 0 || from as usize % PAGE == 0) && len as usize % PAGE == 0)
     {
+        if victory_gpu::map_decouple() != 0 {
+            // `map_decouple`: the views' lock and the stripes one range at
+            // a time, in the batch's order, so that the title's own mapping
+            // calls go between ranges instead of waiting for the whole
+            // batch (one batch held the lock across 467 host unmaps, 1.74
+            // s). On the console the GPU makes these changes on its own
+            // timeline and the calling thread only queues them. A reader
+            // in place still never meets a range's gap: each range holds
+            // its stripes from before its unmap to after its map, as
+            // `map_alias` does for each range.
+            victory_gpu::map_decouple_batch(ranges.len());
+            return ranges.iter().enumerate().all(|(i, &(to, from, len))| {
+                let (to, from, len) = (to as usize, from as usize, len as usize);
+                if i != 0 {
+                    let_the_waiters_in();
+                }
+                let _busy = Busy::begin();
+                let mut decoupled = Decoupled::begin();
+                let mut physical = physical();
+                Decoupled::took(&mut decoupled);
+                let _changing = victory_gpu::title_memory_remapping_in(|| changing_ranges(&physical, [(to, len)]));
+                map_alias_coalesced(&mut physical, to, from, len)
+            });
+        }
         let _busy = Busy::begin();
         let mut physical = physical();
         let _changing = victory_gpu::title_memory_remapping_in(|| {
@@ -1632,11 +1723,14 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 fn scatter(wanted: &[(usize, usize)]) -> bool {
     let mut ok = true;
     let mut at = 0;
+    let _urgent = victory_gpu::urgent_guards();
     while at < wanted.len() {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
+        let mut decoupled = Decoupled::begin();
         let mut physical = physical();
+        Decoupled::took(&mut decoupled);
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -2825,6 +2919,103 @@ mod tests {
         assert!((0..2 * N).all(|k| query(at(k)).host.State == MEM_RESERVE));
         assert!(physical().views.range(a..a + 2 * N * PAGE).next().is_none());
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// `map_decouple` on: a batch of page-mapping copies takes the views'
+    /// lock one range at a time, so the title's mapping call made during
+    /// the batch waits for one range, not for the whole batch (off: for the
+    /// rest of the batch, as before).
+    #[test]
+    fn copy_page_mappings_lets_a_title_map_run_between_ranges() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+        for level in [0u8, 1] {
+            let pages = allocate(5);
+            let a = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            let b = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!a.is_null() && !b.is_null());
+            let at = |k: usize| a as usize + k * PAGE;
+            assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
+            for k in 0..4 {
+                // SAFETY: mapped read-write.
+                unsafe { (at(k) as *mut u8).write(k as u8 + 1) };
+            }
+            // Four ranges of a page each, each 100 ms under the views' lock.
+            let ranges: Vec<(u64, u64, u64)> = (0..4).map(|k| (at(4 + k) as u64, at(k) as u64, PAGE as u64)).collect();
+            let begun = Arc::new(Barrier::new(2));
+            let copy = {
+                let begun = begun.clone();
+                std::thread::spawn(move || {
+                    victory_gpu::map_decouple_here(Some(level));
+                    RANGE_SLEEP.set(100);
+                    begun.wait();
+                    assert!(map_aliases(&ranges));
+                    RANGE_SLEEP.set(0);
+                    victory_gpu::map_decouple_here(None);
+                })
+            };
+            begun.wait();
+            // In the batch's second range.
+            std::thread::sleep(Duration::from_millis(120));
+            victory_gpu::map_decouple_here(Some(level));
+            let asked = Instant::now();
+            assert_eq!(XMemMapPhysicalPages(b, 1, pages[4..].as_ptr()), b);
+            let waited = asked.elapsed();
+            victory_gpu::map_decouple_here(None);
+            copy.join().unwrap();
+            if level == 0 {
+                assert!(waited > Duration::from_millis(200), "off: behind the whole batch, {waited:?}");
+            } else {
+                assert!(waited < Duration::from_millis(180), "on: behind one range, {waited:?}");
+            }
+            // The batch did what it does either way.
+            for k in 0..4 {
+                // SAFETY: mapped read-write.
+                assert_eq!(unsafe { (at(4 + k) as *const u8).read() }, k as u8 + 1, "level {level} page {k}");
+            }
+            assert_eq!(XMemMapPhysicalPages(a, 8, std::ptr::null()), a);
+            assert_eq!(XMemMapPhysicalPages(b, 1, std::ptr::null()), b);
+            assert_eq!(XMemFreePhysicalPages(5, pages.as_ptr()), 1);
+        }
+    }
+
+    /// Every `map_decouple` level makes the same views of the same pages
+    /// from one script of maps, unmaps, scatters and page-mapping copies
+    /// (level 0 is the old code).
+    #[test]
+    fn every_decouple_level_maps_the_same() {
+        let pages = allocate(6);
+        let mut first: Option<Vec<(usize, usize, usize, usize)>> = None;
+        for level in [0u8, 1, 2] {
+            victory_gpu::map_decouple_here(Some(level));
+            let a = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!a.is_null());
+            let at = |k: usize| a as usize + k * PAGE;
+            assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
+            // SAFETY: mapped read-write.
+            unsafe { (at(1) as *mut u8).write(11) };
+            assert!(map_aliases(&[(at(4) as u64, at(0) as u64, 2 * PAGE as u64), (at(6) as u64, at(2) as u64, PAGE as u64)]));
+            let addresses = [at(1) as *mut c_void, at(7) as *mut c_void];
+            assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages[4..].as_ptr()), 1);
+            assert_eq!(XMemMapPhysicalPages(at(3) as *mut c_void, 1, std::ptr::null()), at(3) as *mut c_void);
+            assert!(map_alias(at(2) as u64, at(5) as u64, PAGE as u64));
+            // SAFETY: at(2) now shows the page at(5) shows, page 1.
+            assert_eq!(unsafe { (at(2) as *const u8).read() }, 11, "level {level}");
+            let made: Vec<(usize, usize, usize, usize)> = physical()
+                .views
+                .range(at(0)..at(8))
+                .map(|(&base, (size, slice))| (base - at(0), *size, Arc::as_ptr(&slice.section) as usize, slice.index))
+                .collect();
+            let states: Vec<u32> = (0..8).map(|k| query(at(k) as *const c_void).host.State).collect();
+            assert_eq!(states[3], MEM_RESERVE, "level {level}");
+            match &first {
+                None => first = Some(made),
+                Some(was) => assert_eq!(&made, was, "level {level}"),
+            }
+            assert_eq!(XMemMapPhysicalPages(a, 8, std::ptr::null()), a);
+        }
+        victory_gpu::map_decouple_here(None);
+        assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
 
     #[test]

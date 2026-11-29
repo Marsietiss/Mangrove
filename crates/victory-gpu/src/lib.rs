@@ -167,6 +167,10 @@ pub use watch::{
     MappingRanges, kernel_writing, mapping_stripes, title_memory_remapping_in, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,};
+#[cfg(windows)]
+pub use watch::{
+    UrgentGuards, map_decouple, map_decouple_batch, map_decouple_here, map_decouple_noted, map_decouple_say, urgent_guards,
+};
 
 /// `VICTORY_WATCH_LARGE_XMEM` (live switch `watch_large_xmem`, default off):
 /// whether `XMemAllocDefault` reserves blocks of 1 MiB or more with write
