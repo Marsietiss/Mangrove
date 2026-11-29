@@ -31,9 +31,13 @@ pub enum Lock {
     Guards = 2,
     /// `xmem` `PAGES`: the title's page numbers, read under the views' lock.
     Pages = 3,
+    /// Not a lock: a block a write fault opens outside the guards' lock
+    /// (`watch` `OPENING`, with `map_decouple=3`), held by the faulting
+    /// thread until the block is writable; who needs the block waits for it.
+    Opening = 4,
 }
 
-pub const LOCKS: [Lock; 4] = [Lock::Views, Lock::Mapping, Lock::Guards, Lock::Pages];
+pub const LOCKS: [Lock; 5] = [Lock::Views, Lock::Mapping, Lock::Guards, Lock::Pages, Lock::Opening];
 
 impl Lock {
     pub fn name(self) -> &'static str {
@@ -42,6 +46,7 @@ impl Lock {
             Lock::Mapping => "the mapping lock",
             Lock::Guards => "the guards' lock",
             Lock::Pages => "the page table's lock",
+            Lock::Opening => "an opening outside the guards' lock",
         }
     }
 
@@ -120,7 +125,7 @@ impl Table {
     }
 }
 
-static TABLES: [Mutex<Table>; 4] = [const { Mutex::new(Table::new()) }; 4];
+static TABLES: [Mutex<Table>; 5] = [const { Mutex::new(Table::new()) }; 5];
 
 fn table(lock: Lock) -> std::sync::MutexGuard<'static, Table> {
     TABLES[lock as usize].lock().unwrap_or_else(|e| e.into_inner())
@@ -132,6 +137,12 @@ static ON: AtomicU8 = AtomicU8::new(0);
 /// `VICTORY_FREEZE_HOLDER`'s value as [`on`] takes it: on only for `1`.
 fn parse(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Tests (of this crate): holders noted from now, as with the switch.
+#[cfg(test)]
+pub(crate) fn on_for_tests() {
+    ON.store(2, Relaxed);
 }
 
 /// Whether holders are noted (`VICTORY_FREEZE_HOLDER=1`).

@@ -2986,7 +2986,7 @@ mod tests {
     fn every_decouple_level_maps_the_same() {
         let pages = allocate(6);
         let mut first: Option<Vec<(usize, usize, usize, usize)>> = None;
-        for level in [0u8, 1, 2] {
+        for level in [0u8, 1, 2, 3] {
             victory_gpu::map_decouple_here(Some(level));
             let a = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
             assert!(!a.is_null());

@@ -938,14 +938,17 @@ pub(crate) static TILE_LISTS: Live = Live::new(
 );
 
 /// The choices of [`MAP_DECOUPLE`].
-pub(crate) const MAP_DECOUPLE_CHOICES: &[&str] = &["0", "1", "2"];
+pub(crate) const MAP_DECOUPLE_CHOICES: &[&str] = &["0", "1", "2", "3"];
 
 /// MAX-FREEZE: how mapping calls and frees meet the guards' lock and the
 /// views' lock (`VICTORY_MAP_DECOUPLE`, default 0: as before). `1`: a free
 /// of a whole allocation finds its end before it takes the guards' lock,
 /// and a batch of page-mapping copies takes the views' lock one range at a
 /// time; `2`: that, and the takes of the guards' lock made by mapping calls
-/// and by kernel writes into title memory go before the others
+/// and by kernel writes into title memory go before the others;
+/// `3`: that, and a write fault on one guarded block no other view shows
+/// changes its protection after it lets go of the guards' lock (the path
+/// of `guard_lock_split`), and waits for such an opening sleep after 20 ms
 /// (`crate::watch::map_decouple`).
 pub(crate) static MAP_DECOUPLE: Live = Live::new(
     "map_decouple",

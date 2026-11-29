@@ -173,8 +173,11 @@ fn stall(n: u32, most: u32, still: Duration, frames: u64, before: Option<(Instan
     let snap = holders::snapshot();
     let now = Instant::now();
     let ms = |e: &Entry| now.saturating_duration_since(e.since).as_millis();
+    // (An opening outside the guards' lock, `map_decouple=3`, only when
+    // there is one: the line stays as it was at the other levels.)
     let locks: Vec<String> = snap
         .iter()
+        .filter(|s| s.lock != Lock::Opening || !s.holders.is_empty() || !s.waiters.is_empty())
         .map(|s| {
             let list = |v: &[Entry]| v.iter().map(|e| format!("{}{} at {}:{} {} ms", e.tid, e.mode(s.lock), e.site.file(), e.site.line(), ms(e))).collect::<Vec<_>>().join(", ");
             format!("{}: held by {} [{}], waited for by {} [{}]", s.lock.name(), s.holders.len(), list(&s.holders), s.waiters.len(), list(&s.waiters))
@@ -240,13 +243,23 @@ fn stacks(n: u32, wanted: &[(u32, String)]) {
     for (tid, role) in wanted {
         // Walked first, named after: no name is looked up while a thread
         // is suspended.
-        let Some((frames, name)) = victory_loader::stack_of(*tid, FRAMES) else {
+        let Some((frames, name, (priority, base, affinity))) = victory_loader::stack_and_priority_of(*tid, FRAMES) else {
             tracing::info!("freeze holder: stall {n} stack of thread {tid} ({role}): gone");
             continue;
         };
         let at: Vec<String> = frames.iter().map(|&pc| victory_gpu::timeline::code_name(pc as usize)).collect();
-        tracing::info!("freeze holder: stall {n} stack of thread {tid} \"{name}\" ({role}): {}", at.join(" <- "));
+        tracing::info!("{}{}", stack_head(n, *tid, &name, role, (priority, base, affinity)), at.join(" <- "));
     }
+}
+
+/// The start of a stall's stack line: the thread, its role, and the
+/// scheduling priority it had when its stack was read (0-31; in a process
+/// of normal priority 1 is a thread at idle and 6 one at lowest, which busy
+/// processors may leave unrun for seconds), its base priority relative to
+/// the process's class (-15 idle, -2 lowest, 0 normal) and its affinity.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn stack_head(n: u32, tid: u32, name: &str, role: &str, (priority, base, affinity): (i32, i32, usize)) -> String {
+    format!("freeze holder: stall {n} stack of thread {tid} \"{name}\" ({role}; priority {priority}, base {base:+} of the class, affinity {affinity:#x}): ")
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -283,6 +296,12 @@ mod tests {
         assert!(r[1].starts_with("waits for the mapping lock as writer (at "), "{r:?}");
         assert_eq!(waits_of(&snap, 5).map(|(l, w)| (l, w.tid)), Some((Lock::Mapping, 5)));
         assert!(waits_of(&snap, 9).is_none());
+    }
+
+    #[test]
+    fn a_stack_line_says_the_threads_priority() {
+        let line = stack_head(2, 36700, "", "holds the guards' lock", (1, -15, 0xffff));
+        assert_eq!(line, "freeze holder: stall 2 stack of thread 36700 \"\" (holds the guards' lock; priority 1, base -15 of the class, affinity 0xffff): ");
     }
 
     #[cfg(feature = "diagnostics")]
