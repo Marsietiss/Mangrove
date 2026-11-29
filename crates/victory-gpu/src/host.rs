@@ -4460,6 +4460,10 @@ fn under_others(by: &[CopyWrites], copy: u64, from: usize, to: usize) -> (usize,
 /// the landing instead of being sent whole from title memory (`split`, `VICTORY_RESEND_SPLIT`;
 /// off, none, only counted for the frame line). Nothing if the line is busy being changed.
 pub(crate) fn resend_cut(copy: u64, from: usize, to: usize, busy: &[(usize, usize)], split: bool) -> Vec<(usize, usize)> {
+    let count = crate::perf::hazard_scan();
+    if !split && !count {
+        return Vec::new();
+    }
     let Ok(line) = LINE.try_lock() else {
         return Vec::new();
     };
@@ -4469,7 +4473,7 @@ pub(crate) fn resend_cut(copy: u64, from: usize, to: usize, busy: &[(usize, usiz
     let cut = hazard::resend_cut(&line.by_copy, copy, from, to, busy);
     drop(line);
     #[cfg(feature = "diagnostics")]
-    if !cut.is_empty() {
+    if count && !cut.is_empty() {
         let bytes = hazard::total(&cut) as usize;
         if split { hazard::resend(cut.len(), bytes, 0) } else { hazard::resend(0, 0, bytes) }
     }
@@ -4972,7 +4976,7 @@ fn line_then_floor(
 /// A window's mark (copy done at fence value `done`) taken whole by a
 /// refresh: counted if only the look before the refreshes let it go
 /// ([`FENCE_FIRST`] would have held it).
-pub(crate) fn fence_let_go(done: u64, bytes: usize) {
+pub(crate) fn fence_let_go(done: u64, bytes: impl FnOnce() -> usize) {
     if refresh_from_writers() && done > FENCE_FIRST.load(Ordering::Acquire) {
         FENCE_LOOKS[2].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
