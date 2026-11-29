@@ -5700,6 +5700,46 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
     matches!(last, Some((at, crate::queue::Written::Value(v), n)) if *at == address && *n >= bytes && wait.holds_for(*v))
 }
 
+/// Since the last frame-rate line ([`crate::perf::send_free_first`]):
+/// submissions cut, the lists sent in front, and all the lists of those
+/// submissions.
+static FREE_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// With `VICTORY_SEND_FREE_FIRST=1` (live switch `send_free_first`, off by
+/// default): before which of `runs` a submission sent ahead is cut, the
+/// first that flights in the air stop, if lists come before it that they
+/// stop in no way (taken together, as a submission of their own). Those go
+/// to the card at once, behind the flights, while the rest waits for them
+/// and is prepared: the card stood with nothing queued during that wait.
+/// After trustno1-coder/VIctory-NVIDIA#1728 (101Leafy). Lists with a step
+/// done at its place on the card ([`Step::Placed`]) are left whole: their
+/// destinations are tracked across the whole submission.
+fn free_cut(runs: &[&HostList]) -> Option<usize> {
+    if !crate::perf::send_free_first() || runs.len() < 2 {
+        return None;
+    }
+    let (written, copies) = {
+        let line = line();
+        if line.blocking().is_empty() {
+            return None;
+        }
+        (line.blocking().clone(), card_steps::copies(&line))
+    };
+    let cut = (0..runs.len()).find(|&n| blocked_by(&written, &runs[n..=n], false).is_some())?;
+    let ahead = &runs[..cut];
+    if cut == 0
+        || ahead.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))
+        || blocked_by(&written, ahead, false).is_some()
+        || card_steps::copied_read(&copies, ahead)
+    {
+        return None;
+    }
+    FREE_FIRST[0].fetch_add(1, Ordering::Relaxed);
+    FREE_FIRST[1].fetch_add(cut as u64, Ordering::Relaxed);
+    FREE_FIRST[2].fetch_add(runs.len() as u64, Ordering::Relaxed);
+    Some(cut)
+}
+
 /// Lists and the order they run in.
 type Run<T> = (Vec<T>, Vec<usize>);
 
@@ -6285,6 +6325,15 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    if crate::perf::send_free_first() {
+        let f: Vec<f64> = FREE_FIRST.iter().map(|f| f.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "submissions cut in front of their first list that waits for flights, per frame (VICTORY_SEND_FREE_FIRST=1): {:.1}, {:.1} lists sent in front of {:.1}",
+            f[0],
+            f[1],
+            f[2]
+        );
+    }
     crate::picked::log(frames);
     log_under_others(frames);
     log_from_writers(frames);
@@ -8777,6 +8826,7 @@ impl Host {
             return;
         }
         late_threads();
+        let mut free = None;
         let preplan = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             match card_steps::cut_or_plan(&runs) {
@@ -8796,9 +8846,24 @@ impl Host {
                     return;
                 }
                 card_steps::CutOrPlan::Plan(plan) => Some(plan),
-                card_steps::CutOrPlan::None => None,
+                card_steps::CutOrPlan::None => {
+                    free = free_cut(&runs);
+                    None
+                }
             }
         };
+        if let Some(cut) = free {
+            match split(lists, order, cut) {
+                Ok([(lists, order), (more, behind)]) => {
+                    let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
+                    let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
+                    self.execute_parts(lists, order, &first);
+                    self.execute_parts(more, behind, &second);
+                }
+                Err((lists, order)) => self.send_late(lists, order, parts, None),
+            }
+            return;
+        }
         self.send_late(lists, order, parts, preplan);
     }
 
