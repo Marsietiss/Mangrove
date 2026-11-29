@@ -470,6 +470,9 @@ pub(crate) const SWITCHES: [Switch; 44] = [
     Switch { name: "wide_each_inline", var: "VICTORY_WIDE_EACH_INLINE", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "watch_large_xmem", var: "VICTORY_WATCH_LARGE_XMEM", choices: &["0", "1"] },
     Switch { name: "texture_held_cap", var: "VICTORY_TEXTURE_HELD_CAP", choices: &["1024", "128", "256"] },
+    Switch { name: "settle_unlocked", var: "VICTORY_SETTLE_UNLOCKED", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "send_free_first", var: "VICTORY_SEND_FREE_FIRST", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "texback_same", var: "VICTORY_TEXBACK_SAME", choices: crate::perf::ON_OFF_ALT },
 ];
 
 /// Where `now` (a [`switch_value`]) stands in `choices`: the choice itself,

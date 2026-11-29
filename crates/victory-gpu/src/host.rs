@@ -3923,6 +3923,10 @@ struct Line {
     /// `written` per host copy it is written through ([`CopyWrites`]), for
     /// the flights in the air and those being landed, as `written`.
     by_copy: Vec<CopyWrites>,
+    /// With [`relay`]: things of the line landed so far, and how many the
+    /// landing under way took ([`crate::perf::settle_unlocked`]).
+    landed_items: u64,
+    taking: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3941,6 +3945,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     in_hand: Vec::new(),
     landing: Vec::new(),
     by_copy: Vec::new(),
+    landed_items: 0,
+    taking: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -5796,6 +5802,19 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
+    if relay() && crate::perf::settle_unlocked() {
+        // What was in the line (and being landed) when this was called: the
+        // thread that lands flights never takes the submission lock, so this
+        // needs none. Flights other threads send meanwhile are not waited
+        // for; nothing orders them before this call anyway. A signal in the
+        // line counts as an item, so fences behind earlier flights are met.
+        let mark = {
+            let line = line();
+            line.landed_items + line.taking + line.line.len() as u64
+        };
+        relay_wait(why, |line| line.landed_items >= mark);
+        return;
+    }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle(&mut submitted, why);
 }
@@ -6025,6 +6044,7 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                line.taking = n as u64;
                 line_moved();
                 landing_from(&items);
                 line.in_hand = items
@@ -8533,9 +8553,12 @@ impl Host {
                 in_hand,
                 landing,
                 by_copy,
+                landed_items,
+                taking,
                 ..
             } = &mut *line;
             kept.extend(landed);
+            *landed_items += std::mem::take(taking);
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.
