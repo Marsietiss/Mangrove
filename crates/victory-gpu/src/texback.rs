@@ -390,6 +390,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 #[derive(Default)]
 struct Scratch {
     pixels: Vec<u8>,
+    /// With [`same`]: title memory as it was read, to find what differs.
+    before: Vec<u8>,
     tiling: victory_formats::texture::TilingCache,
 }
 
@@ -437,6 +439,14 @@ fn land_with(back: &Back, scratch: &mut Scratch) {
     if !crate::host::read_into(at as *const u8, tiled) {
         return;
     }
+    // (Read once: the switch is live.)
+    let only_differing = same();
+    let mut before = Vec::new();
+    if only_differing {
+        before = std::mem::take(&mut scratch.before);
+        before.clear();
+        before.extend_from_slice(tiled);
+    }
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
@@ -461,7 +471,21 @@ fn land_with(back: &Back, scratch: &mut Scratch) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    // With `same`: only from the first to the last byte that differs from
+    // title memory as it was read, and nothing when none does.
+    let (from, to) = if only_differing { differing(&before, tiled).unwrap_or((0, 0)) } else { (0, size) };
+    if size <= KEPT_MOST {
+        scratch.before = before;
+    }
+    if to > from {
+        crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+    }
+    if only_differing {
+        PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
+        if to == from {
+            SAME.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let mut landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
     let copied = back.subresources.len() as u64;
     let every = u64::from(back.layout.desc.mips.max(1)) * u64::from(slices(&back.layout));
@@ -480,13 +504,74 @@ fn land_with(back: &Back, scratch: &mut Scratch) {
             skipped_subresources = landed.skipped_subresources,
             "texture readback landed"
         );
+        if only_differing {
+            let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
+            tracing::info!(unchanged, put_mb = put as f64 / 1e6, "texture readbacks put only the differing bytes (VICTORY_TEXBACK_SAME=1)");
+        }
     }
+}
+
+/// Bytes put into title memory, and landings that put none ([`same`]).
+static PUT: AtomicU64 = AtomicU64::new(0);
+static SAME: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a landing puts only the bytes that differ from title memory
+/// (`VICTORY_TEXBACK_SAME`, live switch `texback_same`, off by default: all,
+/// as before). After trustno1-coder/VIctory-NVIDIA#1714 (101Leafy).
+fn same() -> bool {
+    crate::perf::texback_same()
+}
+
+/// The first byte at which `a` and `b` (of one length) differ and the end of
+/// the last that does, or `None` if they are equal.
+fn differing(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+    const BLOCK: usize = 4096;
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let first = a
+        .chunks(BLOCK)
+        .zip(b.chunks(BLOCK))
+        .position(|(x, y)| x != y)
+        .map(|c| c * BLOCK + a[c * BLOCK..].iter().zip(&b[c * BLOCK..]).position(|(x, y)| x != y).unwrap_or(0))?;
+    let last = a[first..]
+        .rchunks(BLOCK)
+        .zip(b[first..].rchunks(BLOCK))
+        .position(|(x, y)| x != y)
+        .map(|c| {
+            let end = n - c * BLOCK;
+            end - a[first..end].iter().zip(&b[first..end]).rev().position(|(x, y)| x != y).unwrap_or(0)
+        })
+        .unwrap_or(first + 1);
+    Some((first, last))
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn differing_finds_the_first_and_the_end_of_the_last_changed_byte() {
+        let a = vec![7u8; 10_000];
+        assert_eq!(differing(&a, &a), None);
+        assert_eq!(differing(&[], &[]), None);
+        for (i, j) in [(0, 9_999), (5, 5), (4095, 4096), (4096, 8191), (3, 9_000), (9_999, 9_999), (8192, 8192)] {
+            let mut b = a.clone();
+            b[i] ^= 1;
+            b[j] ^= 1;
+            // Equal places (i == j) flip the byte twice: no difference.
+            if i == j {
+                assert_eq!(differing(&a, &b), None);
+                continue;
+            }
+            let (from, to) = differing(&a, &b).unwrap();
+            assert_eq!((from, to), (i.min(j), i.max(j) + 1), "{i} {j}");
+        }
+        let mut b = a.clone();
+        b[1234] = 0;
+        assert_eq!(differing(&a, &b), Some((1234, 1235)));
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {
