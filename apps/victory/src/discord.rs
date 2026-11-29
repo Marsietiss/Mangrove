@@ -12,6 +12,10 @@ pub(crate) fn start() {
     else {
         return;
     };
+    let assets = assets(
+        std::env::var("VICTORY_DISCORD_IMAGE").ok().as_deref(),
+        std::env::var("VICTORY_DISCORD_HOVER").ok().as_deref(),
+    );
     let _ = std::thread::Builder::new()
         .name("victory-discord".into())
         .spawn(move || {
@@ -28,14 +32,35 @@ pub(crate) fn start() {
                         .ok()
                 });
                 if let Some(pipe) = pipe {
-                    let _ = presence(pipe, id, std::process::id(), started);
+                    let _ = presence(pipe, id, std::process::id(), started, &assets);
                 }
                 std::thread::sleep(Duration::from_secs(5));
             }
         });
 }
 
-fn presence(mut pipe: impl Read + Write, id: u64, pid: u32, started: u64) -> io::Result<()> {
+/// The activity's image (an asset key of the application or an https link)
+/// and the text shown when the pointer is over it, as a JSON field after
+/// `timestamps`; empty without both, since the text needs an image.
+fn assets(image: Option<&str>, hover: Option<&str>) -> String {
+    let clean = |text: Option<&str>, most: usize| {
+        let text = text?.trim();
+        (text.len() >= 2 && text.len() <= most && text.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\'))
+            .then(|| text.to_owned())
+    };
+    match (clean(image, 256), clean(hover, 128)) {
+        (Some(image), Some(hover)) => format!(r#","assets":{{"large_image":"{image}","large_text":"{hover}"}}"#),
+        _ => String::new(),
+    }
+}
+
+fn presence(
+    mut pipe: impl Read + Write,
+    id: u64,
+    pid: u32,
+    started: u64,
+    assets: &str,
+) -> io::Result<()> {
     let handshake = format!(r#"{{"v":1,"client_id":"{id}"}}"#);
     send(&mut pipe, 0, handshake.as_bytes())?;
     let (opcode, _) = receive(&mut pipe)?;
@@ -44,7 +69,7 @@ fn presence(mut pipe: impl Read + Write, id: u64, pid: u32, started: u64) -> io:
     }
 
     let activity = format!(
-        r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":{{"type":0,"timestamps":{{"start":{started}}}}}}},"nonce":"victory-activity"}}"#
+        r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid},"activity":{{"type":0,"timestamps":{{"start":{started}}}{assets}}}}},"nonce":"victory-activity"}}"#
     );
     send(&mut pipe, 1, activity.as_bytes())?;
     loop {
@@ -87,6 +112,15 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn hover_text_needs_an_image_and_plain_text() {
+        assert_eq!(assets(None, Some("Playing on Mangrove")), "");
+        assert_eq!(assets(Some("icon"), None), "");
+        assert_eq!(assets(Some("icon"), Some("a \"quote\"")), "");
+        assert_eq!(assets(Some("ic\\on"), Some("text")), "");
+        assert_eq!(assets(Some("icon"), Some(&"x".repeat(129))), "");
+    }
+
+    #[test]
     fn presence_sends_handshake_activity_and_pong() {
         struct Pipe {
             incoming: Cursor<Vec<u8>>,
@@ -117,7 +151,8 @@ mod tests {
             incoming: Cursor::new(incoming),
             outgoing: Vec::new(),
         };
-        presence(&mut pipe, 123, 456, 789).unwrap();
+        let assets = assets(Some("icon"), Some("Playing on Mangrove"));
+        presence(&mut pipe, 123, 456, 789, &assets).unwrap();
 
         let mut outgoing = Cursor::new(pipe.outgoing);
         assert_eq!(
@@ -126,7 +161,7 @@ mod tests {
         );
         assert_eq!(
             receive(&mut outgoing).unwrap(),
-            (1, br#"{"cmd":"SET_ACTIVITY","args":{"pid":456,"activity":{"type":0,"timestamps":{"start":789}}},"nonce":"victory-activity"}"#.to_vec())
+            (1, br#"{"cmd":"SET_ACTIVITY","args":{"pid":456,"activity":{"type":0,"timestamps":{"start":789},"assets":{"large_image":"icon","large_text":"Playing on Mangrove"}}},"nonce":"victory-activity"}"#.to_vec())
         );
         assert_eq!(receive(&mut outgoing).unwrap(), (4, b"ping".to_vec()));
     }

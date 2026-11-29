@@ -129,8 +129,9 @@ title's own CPU data from being refreshed later in the session.
 
 - **Discord activity is on by default** in `Play-mangrove.cmd` and
   `Play-mangrove-16gb.cmd`. If Discord is running and activity sharing is on,
-  people who can see your activity see the app's name and how long the game has
-  been running. The game talks only to the Discord app on this PC. To turn it
+  people who can see your activity see the app's name, its icon (with "Playing on
+  Mangrove 0.3.0-dev.1" when hovering over it) and how long the game has been
+  running. The game talks only to the Discord app on this PC. To turn it
   off, put `0` in `play-coolfox/discord-app-id.local.txt`, or set
   `VICTORY_DISCORD_APP_ID=0` first. Use your own app ID there to show your own
   app instead.
