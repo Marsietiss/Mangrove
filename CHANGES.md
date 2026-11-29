@@ -146,13 +146,15 @@ title's own CPU data from being refreshed later in the session.
   remaining pipelines build in the background.
 - Blocks missing in clouds and some flicker of leaves and power lines against
   the sky (cloud ray-tile binning on 32-lane hosts; a fix is in testing).
-- Blocks of light and dark shading can still appear on and around characters,
-  and come and go. `VICTORY_TILE_LISTS=both` made them clear faster but did not
-  stop them. **Unproven workaround, off by default:** set `cascade_alpha` to
-  `skip` in the F8 menu's switches (or `VICTORY_CASCADE_ALPHA_SKIP=1` in a copy
-  of the launcher). In one test the blocks went away after a while. It leaves
-  out one shadow pass, so some shadows can be missing or wrong, and older
-  stair-step shadow edges can come back. Set it to `run` to undo it.
+- Blocks of light and dark shading can still appear on and around characters.
+  Their cause is not known. `VICTORY_TILE_LISTS=both` made them clear faster but
+  did not stop them. **Unproven workaround, on by default** in
+  `Play-mangrove.cmd` and `Play-mangrove-16gb.cmd`: one shadow pass is left out
+  (`VICTORY_CASCADE_ALPHA_SKIP=1`). In one earlier test the blocks went away
+  after a while. Some shadows can be missing or wrong (leaves and fences, for
+  example), and older stair-step shadow edges can come back. To undo it, change
+  `1` to `0` in the launcher, or set `cascade_alpha` to `run` in the F8 menu.
+- Stair-step edges can show underwater. The cause is not known.
 - NPCs can stretch if the number of command lists in flight is raised above 32
   (`VICTORY_LATE_WAIT_LISTS`); 32 is the tested value.
 - 16 GB RAM machines can run out of shared GPU memory; use
