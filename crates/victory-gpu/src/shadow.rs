@@ -3690,16 +3690,40 @@ pub(crate) fn let_go_idle() {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // Short of the PC's shared memory: windows go after 1.5 s unasked.
         let idle_ms = if crate::shared::is_low() { idle_ms.min(1_500) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
+        // Short of RAM (`VICTORY_LOW_RAM`): those idle for 500 ms and
+        // `SHED_IDLE_FRAMES` frames too, the least lately used first, at most
+        // the pass's budget of them; none that shaders write (`shed_keeps`).
+        let shedding = crate::residency::shedding();
+        let (shed_ms, shed_frames) = crate::residency::window_sweep_idle(shedding, idle_ms, IDLE_FRAMES);
+        let idle: Vec<((u64, u64), u64, u64, bool)> = map
             .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            .filter_map(|(key, s)| {
+                let used = s.used.load(Ordering::Relaxed);
+                let old = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+                let take = Arc::strong_count(s) == 1
                     && crate::host::references(&s.buffer) == 1
+                    && (old || (shedding && !shed_keeps(s) && crate::host::long_ago(used, shed_ms, shed_frames)));
+                take.then_some((*key, used, s.len, old))
             })
-            .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let shed_bytes: u64 = idle.iter().filter(|c| !c.3).map(|c| c.2).sum();
+        let budget = (shedding && shed_bytes > 0).then(crate::residency::pass_room);
+        let keys = crate::residency::pick_lru(idle.clone(), budget);
+        let fresh: std::collections::HashSet<(u64, u64)> = idle.iter().filter(|c| !c.3).map(|c| c.0).collect();
+        let mut shed = (0u64, 0u64);
+        let gone: Vec<Arc<Shadow>> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let s = map.remove(&key)?;
+                if fresh.contains(&key) {
+                    shed = (shed.0 + 1, shed.1 + s.len);
+                }
+                crate::residency::note_let_go(s.used.load(Ordering::Relaxed));
+                Some(s)
+            })
+            .collect();
+        crate::residency::note_windows_shed(shed.0, shed.1);
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -7352,8 +7376,16 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    // Short of RAM (`VICTORY_LOW_RAM`): idle windows go first (the table if
+    // free), the least lately used first, within the pass's budget.
+    if crate::residency::shedding() && crate::residency::shed_due() {
+        shed_for_ram(None);
+    }
     host.ensure_shared_room(len.saturating_mul(2), None);
-    let (staging, data) = host.shared_buffer(len)?;
+    let Some((staging, data)) = host.shared_buffer(len) else {
+        crate::residency::note_draw_skipped(len);
+        return None;
+    };
     crate::shared::note(crate::shared::Site::Windows, len);
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
@@ -7392,19 +7424,65 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// go for room in the PC's shared memory ([`crate::shared`]), without the idle
 /// wait. With `held` the table the caller has locked already (`loose`); else
 /// the table is tried and left alone if it is busy. Returns the bytes let go.
+/// (With `VICTORY_LOW_RAM`: not asked for in the last `SHED_IDLE_FRAMES`
+/// frames, `residency::room_frames`.)
 pub(crate) fn let_go_for_room(held: Option<&mut BTreeMap<(u64, u64), Arc<Shadow>>>) -> u64 {
-    fn take(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>) -> Vec<Arc<Shadow>> {
-        let idle: Vec<(u64, u64)> = map
+    let_go_idle_windows(held, crate::residency::room_frames(), None, false)
+}
+
+/// What the shedding keeps whatever its idle time: windows shaders write
+/// (a submission not yet copied back, or one on the card that shaders were
+/// declared to write: its bytes there may be newer than the title's).
+fn shed_keeps(s: &Shadow) -> bool {
+    s.has_pending.load(Ordering::Acquire) || (s.card.is_some() && s.written())
+}
+
+/// Short of RAM (`VICTORY_LOW_RAM`): windows not asked for in the last
+/// `SHED_IDLE_FRAMES` frames, the least lately used first, up to what the
+/// pass may still let go. Returns the bytes let go.
+fn shed_for_ram(held: Option<&mut BTreeMap<(u64, u64), Arc<Shadow>>>) -> u64 {
+    let budget = crate::residency::pass_room();
+    if budget == 0 {
+        return 0;
+    }
+    let (n, bytes) = {
+        let before = WINDOWS_LET_GO.load(Ordering::Relaxed);
+        let bytes = let_go_idle_windows(held, crate::residency::SHED_IDLE_FRAMES, Some(budget), true);
+        (WINDOWS_LET_GO.load(Ordering::Relaxed).saturating_sub(before), bytes)
+    };
+    crate::residency::note_windows_shed(n, bytes);
+    bytes
+}
+
+/// Windows let go by [`let_go_idle_windows`] (for the shedding's count).
+static WINDOWS_LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// Windows nothing holds, not asked for in the last `frames` frames; with a
+/// budget the least lately used first while under it (`shed`: not those
+/// [`shed_keeps`]). Returns the bytes let go.
+fn let_go_idle_windows(
+    held: Option<&mut BTreeMap<(u64, u64), Arc<Shadow>>>,
+    frames: u64,
+    budget: Option<u64>,
+    shed: bool,
+) -> u64 {
+    let take = |map: &mut BTreeMap<(u64, u64), Arc<Shadow>>| -> Vec<Arc<Shadow>> {
+        let idle: Vec<((u64, u64), u64, u64, bool)> = map
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, 1)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, frames)
                     && crate::host::references(&s.buffer) == 1
+                    && !(shed && shed_keeps(s))
             })
-            .map(|(key, _)| *key)
+            .map(|(key, s)| (*key, s.used.load(Ordering::Relaxed), s.len, false))
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
-    }
+        crate::residency::pick_lru(idle, budget)
+            .into_iter()
+            .filter_map(|key| map.remove(&key))
+            .inspect(|s| crate::residency::note_let_go(s.used.load(Ordering::Relaxed)))
+            .collect()
+    };
     let gone = match held {
         Some(map) => take(map),
         None => match LOOSE.try_write() {
@@ -7412,6 +7490,7 @@ pub(crate) fn let_go_for_room(held: Option<&mut BTreeMap<(u64, u64), Arc<Shadow>
             Err(_) => return 0,
         },
     };
+    WINDOWS_LET_GO.fetch_add(gone.len() as u64, Ordering::Relaxed);
     let bytes: u64 = gone.iter().map(|s| s.len).sum();
     crate::shared::freed(gone.len() as u64, bytes);
     for shadow in gone {
@@ -7494,8 +7573,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // Room in the PC's shared memory first: what nothing holds is let go
     // (`map` is locked here, so the sweep takes it as it is).
     let h = host()?;
+    // Short of RAM (`VICTORY_LOW_RAM`): idle windows go first, the least
+    // lately used first and none used in the last frames; past the windows'
+    // cap a new one is made all the same (counted): a window refused was a
+    // draw skipped.
+    if crate::residency::shedding() {
+        if crate::residency::shed_due() {
+            shed_for_ram(Some(&mut *map));
+        }
+        crate::residency::note_new_window(map.len() as u64 * WINDOW);
+    }
     h.ensure_shared_room(len, Some(&mut || let_go_for_room(Some(&mut *map))));
-    let (buffer, data) = h.shared_buffer(len)?;
+    let Some((buffer, data)) = h.shared_buffer(len) else {
+        crate::residency::note_draw_skipped(len);
+        return None;
+    };
     crate::shared::note(crate::shared::Site::Windows, len);
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a

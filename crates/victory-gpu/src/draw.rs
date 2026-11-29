@@ -2649,6 +2649,12 @@ impl State {
         if !list.first_use(gpu as usize | 1) {
             return Some(gpu);
         }
+        // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep`, after Xeltax/VIcky
+        // 3f398f6e): the levels kept of textures an upload landed over after
+        // the title's copy are copied back by this list (off: nothing).
+        if crate::copykeep::on() {
+            crate::copykeep::restore_due(list);
+        }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);

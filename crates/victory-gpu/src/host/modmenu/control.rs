@@ -50,6 +50,23 @@
 //!   shown;
 //! - `write_memory` {`addr`, `hex` | `value` + `type`}: only with
 //!   `VICTORY_CONTROL_WRITE=1` and inside the allow-list (`memory`);
+//! - `get_position`: the player's x, y, z; `teleport` {`x`, `y`, `z`?,
+//!   `heading`? (radians, default 0: the ped's facing), `hold_frames`?};
+//! - `get_camera`: the follow camera's absolute `yaw` (heading) and `pitch`
+//!   in radians (and degrees) as the native mouse hook last saw them
+//!   (`valid` false until the hook has; needs `VICTORY_NATIVE_MOUSE` on),
+//!   `accum_yaw`/`accum_pitch` (all look deltas summed since the first look
+//!   call: a relative value that also moves with the pad), `looks` (look
+//!   calls seen), `locked` (a `set_camera` still being applied);
+//! - `set_camera` {`yaw` | `heading`, `pitch`, `degrees` (false), `hold_ms`
+//!   (0), `clear`}: turns the camera to those absolute angles by injecting
+//!   the missing delta through the mouse hook's look block (once per new
+//!   observation, learning the block's sign from the first correction), and
+//!   with `hold_ms` keeps correcting for about that long (16 ms a look call)
+//!   against drift (the title's follow camera falling in behind a walking
+//!   player). `pitch` alone or `yaw` alone leaves the other as it is.
+//!   `clear` true drops a pending one. Pair it with `teleport`: move, then
+//!   `set_camera` with the angles `get_camera` gave before;
 //! - `hello`: the run folder, the log's path, the port's version, the
 //!   image's base and whether writes are on.
 
@@ -162,6 +179,8 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
         "write_memory" => super::memory::write_command(request),
         "get_position" => Ok(get_position()),
         "teleport" => teleport_command(request),
+        "get_camera" => Ok(get_camera()),
+        "set_camera" => set_camera_command(request),
         "get_stats" => Ok(super::stats().json()),
         "list_switches" => Ok(switches()),
         "set_switch" => {
@@ -197,7 +216,7 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
         "screenshot" => screenshot().map(|path| obj(vec![("path", s(path.display().to_string()))])),
         "capture_frames" => capture_frames(request),
         other => Err(format!(
-            "unknown cmd {other:?} (hello, get_stats, list_switches, set_switch, get_log_tail, press_keys, screenshot, capture_frames, read_memory, scan_memory, write_memory, get_position, teleport)"
+            "unknown cmd {other:?} (hello, get_stats, list_switches, set_switch, get_log_tail, press_keys, screenshot, capture_frames, read_memory, scan_memory, write_memory, get_position, teleport, get_camera, set_camera)"
         )),
     }
 }
@@ -220,6 +239,75 @@ fn get_position() -> Value {
             ("z", Value::Null),
         ]),
     }
+}
+
+fn get_camera() -> Value {
+    let o = victory_core::camera::observed();
+    let (yaw, pitch) = o.angles.map_or((Value::Null, Value::Null), |(h, p)| (n(f64::from(h)), n(f64::from(p))));
+    let (yaw_deg, pitch_deg) = o
+        .angles
+        .map_or((Value::Null, Value::Null), |(h, p)| (n(f64::from(h.to_degrees())), n(f64::from(p.to_degrees()))));
+    obj(vec![
+        ("valid", Value::Bool(o.angles.is_some())),
+        ("yaw", yaw),
+        ("pitch", pitch),
+        ("yaw_deg", yaw_deg),
+        ("pitch_deg", pitch_deg),
+        ("accum_yaw", n(f64::from(o.accum.0))),
+        ("accum_pitch", n(f64::from(o.accum.1))),
+        ("observations", n(o.seq as f64)),
+        ("looks", n(o.looks as f64)),
+        ("locked", Value::Bool(victory_core::camera::is_locked())),
+    ])
+}
+
+/// `set_camera`'s target `(yaw, pitch)` in radians from the request; a
+/// missing one is `None` (kept as it is).
+pub(crate) fn camera_target(request: &Value) -> Result<(Option<f32>, Option<f32>), String> {
+    let degrees = matches!(request.get("degrees"), Some(Value::Bool(true)));
+    let angle = |keys: &[&str]| -> Result<Option<f32>, String> {
+        for k in keys {
+            match request.get(k) {
+                None | Some(Value::Null) => {}
+                Some(Value::Num(v)) if v.is_finite() => {
+                    let r = if degrees { v.to_radians() } else { *v };
+                    return Ok(Some(r as f32));
+                }
+                Some(_) => return Err(format!("{k} must be a finite number")),
+            }
+        }
+        Ok(None)
+    };
+    let yaw = angle(&["yaw", "heading"])?;
+    let pitch = angle(&["pitch"])?;
+    if let Some(p) = pitch
+        && p.abs() > 1.6
+    {
+        return Err("pitch must be within -1.6..=1.6 radians".into());
+    }
+    Ok((yaw, pitch))
+}
+
+fn set_camera_command(request: &Value) -> Result<Value, String> {
+    if matches!(request.get("clear"), Some(Value::Bool(true))) {
+        victory_core::camera::clear();
+        return Ok(get_camera());
+    }
+    let (yaw, pitch) = camera_target(request)?;
+    if yaw.is_none() && pitch.is_none() {
+        return Err("set_camera needs \"yaw\" and/or \"pitch\" (or \"clear\": true)".into());
+    }
+    let hold_ms = match request.get("hold_ms") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Num(v)) if v.is_finite() && *v >= 0.0 => (*v as u32).min(60_000),
+        Some(_) => return Err("hold_ms must be a non-negative number (0..=60000)".into()),
+    };
+    let o = victory_core::camera::observed();
+    let Some((cur_yaw, cur_pitch)) = o.angles else {
+        return Err("camera angles not seen yet (native mouse hook off, or no camera update since launch)".into());
+    };
+    victory_core::camera::set(yaw.unwrap_or(cur_yaw), pitch.unwrap_or(cur_pitch), hold_ms, None);
+    Ok(get_camera())
 }
 
 fn teleport_command(request: &Value) -> Result<Value, String> {
@@ -636,6 +724,20 @@ mod tests {
         assert_eq!(r.get("result").and_then(|v| v.get("valid")), Some(&Value::Bool(false)));
         let r = reply(r#"{"cmd":"teleport","x":0,"y":0}"#);
         assert_eq!(r.get("ok"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn camera_commands() {
+        let (y, p) = camera_target(&json::parse(r#"{"yaw":90,"pitch":-10,"degrees":true}"#).unwrap()).unwrap();
+        assert!((y.unwrap() - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((p.unwrap() + 10f32.to_radians()).abs() < 1e-5);
+        assert_eq!(camera_target(&json::parse(r#"{"heading":1.5}"#).unwrap()), Ok((Some(1.5), None)));
+        assert!(camera_target(&json::parse(r#"{"pitch":3}"#).unwrap()).is_err());
+        assert!(camera_target(&json::parse(r#"{"yaw":"x"}"#).unwrap()).is_err());
+        let r = reply(r#"{"cmd":"set_camera"}"#);
+        assert_eq!(r.get("ok"), Some(&Value::Bool(false)));
+        let r = reply(r#"{"cmd":"get_camera"}"#);
+        assert_eq!(r.get("ok"), Some(&Value::Bool(true)));
     }
 
     #[test]

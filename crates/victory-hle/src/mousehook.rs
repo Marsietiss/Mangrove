@@ -170,7 +170,22 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
 
     let (dx, dy) = native::take_for_block(block as usize);
-    if dx == 0 && dy == 0 {
+    // `set_camera` (control port): a delta toward the wanted heading/pitch.
+    let fix = if victory_core::camera::is_locked() {
+        let base = BASE.load(Ordering::Relaxed);
+        // SAFETY: `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+        let now_ms = unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() };
+        victory_core::camera::correction(now_ms)
+    } else {
+        None
+    };
+    if dx == 0 && dy == 0 && fix.is_none() {
+        // SAFETY: `block` is the live `LookInputBlock` (`+0x00`, `+0x04`).
+        unsafe {
+            let h = (block as *const u8).cast::<f32>().read_unaligned();
+            let p = (block as *const u8).add(0x04).cast::<f32>().read_unaligned();
+            victory_core::camera::note_look(h, p);
+        }
         return;
     }
 
@@ -205,8 +220,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
             let cur_p = pitch_ptr.read_unaligned();
-            let new_h = if cur_h.is_finite() { cur_h + dh } else { dh };
-            let new_p = if cur_p.is_finite() { cur_p + dp } else { dp };
+            let (fh, fp) = fix.unwrap_or((0.0, 0.0));
+            let new_h = if cur_h.is_finite() { cur_h + dh + fh } else { dh + fh };
+            let new_p = if cur_p.is_finite() { cur_p + dp + fp } else { dp + fp };
+            victory_core::camera::note_look(new_h, new_p);
             heading_ptr.write_unaligned(new_h);
             pitch_ptr.write_unaligned(new_p);
 
@@ -253,9 +270,28 @@ unsafe fn apply_auto_center_hold(ac: u64, cur_h: f32, cur_p: f32) {
     }
 }
 
+/// Publishes the follow camera's absolute heading and pitch (`+0xd8` and
+/// `+0xe0` point at the floats) for `get_camera` / `set_camera`.
+fn observe_camera(ac: u64) {
+    if !ptr_ok(ac) {
+        return;
+    }
+    // SAFETY: `ac` is a live `camFollowAutoCenter` (as in `auto_center_before`).
+    let (h_ptr, p_ptr) = unsafe {
+        (((ac + 0xd8) as *const u64).read_unaligned(), ((ac + 0xe0) as *const u64).read_unaligned())
+    };
+    if !ptr_ok(h_ptr) || !ptr_ok(p_ptr) {
+        return;
+    }
+    // SAFETY: both pointers were checked just above.
+    let (h, p) = unsafe { ((h_ptr as *const f32).read_unaligned(), (p_ptr as *const f32).read_unaligned()) };
+    victory_core::camera::observe(h, p);
+}
+
 unsafe extern "C" fn auto_center_before(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
+    observe_camera(regs.rcx);
     if !vehicle_auto_center_disabled()
         || (regs.rdx & 0xff) != 0
         || vehicle_seat() == VehicleSeat::None

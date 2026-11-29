@@ -43,7 +43,9 @@ impl Pool {
 }
 
 pub(super) enum Slot {
-    Owned(OnceLock<Option<Prelude>>),
+    /// The list's own; one that could not be made is tried again at the next
+    /// record (a memory spike must not leave the list without one for good).
+    Owned(Mutex<Option<Prelude>>),
     Pooled(Mutex<Option<Prelude>>),
 }
 
@@ -53,19 +55,18 @@ impl Slot {
         if lazy && enabled() {
             return Self::Pooled(Mutex::new(None));
         }
-        let owned = OnceLock::new();
-        if !lazy {
-            let _ = owned.set(owner.make_prelude());
-        }
-        Self::Owned(owned)
+        Self::Owned(Mutex::new(if lazy { None } else { owner.make_prelude() }))
     }
 
     pub(super) fn record<T>(&self, pool: &Pool, record: impl FnOnce(&Prelude) -> T) -> Option<T> {
         match self {
-            Self::Owned(owned) => owned
-                .get_or_init(|| host().and_then(Host::make_prelude))
-                .as_ref()
-                .map(record),
+            Self::Owned(owned) => {
+                let mut owned = owned.lock().unwrap_or_else(|e| e.into_inner());
+                if owned.is_none() {
+                    *owned = host().and_then(Host::make_prelude);
+                }
+                owned.as_ref().map(record)
+            }
             Self::Pooled(held) => {
                 let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
                 if held.is_none() {

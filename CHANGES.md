@@ -1,5 +1,30 @@
 # Changes
 
+## 0.2.0-dev.22
+
+Low-RAM shedding (`VICTORY_LOW_RAM`): when free RAM drops under a floor, the
+residency pass sheds cold texture data, windows and (optionally) pipelines
+before the system pages. Off by default; `auto` turns it on at 20 GB RAM or
+less. `Play-mangrove-16gb.cmd` sets `VICTORY_LOW_RAM=1` with default thresholds
+(`VICTORY_LOW_RAM_FLOOR_MB`, `_TARGET_MB`, `_SHED_MB`, `_WINDOWS_MB`,
+`_TEXTURES_MB`; `VICTORY_LOW_RAM_PIPELINES=1` also sheds pipelines, off).
+`VICTORY_SIMULATE_RAM_MB` tests it on a larger machine.
+
+## 0.2.0-dev.21
+
+On by default: conformance fixes (copy footprints, clock calibration, state
+write handling kept to the switches below); the per-key shader-cache gate after
+#2072 (ArturoWolff): concurrent misses on one key convert once. Frame pacing
+measured at host presents (PR #4, fever308; merged in dev.20).
+
+Camera control port: `get_camera` / `set_camera` with an optional hold, for
+repeatable test frames (diagnostic use; nothing changes unless called).
+
+Behind switches (off unless set): `VICTORY_COPY_DEST_KEEP=1` keeps what a card
+copy wrote into a texture the title would otherwise overwrite by a late upload
+(ported from Xeltax/VIcky 3f398f6e and a125ffce; the three `Play-mangrove*.cmd`
+launchers set it); `VICTORY_STATE_WRITE_ALONE`; `VICTORY_FOOTPRINT_PLACEMENT=256`.
+
 ## 0.2.0-dev.20
 
 Recommended launcher settings (set in the sanitized `play-coolfox/Play-mangrove*.cmd`):

@@ -30,6 +30,8 @@ mod grab;
 #[cfg(feature = "diagnostics")]
 mod flicker;
 pub mod console;
+#[cfg(windows)]
+mod copykeep;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]

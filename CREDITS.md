@@ -20,7 +20,8 @@ upstream repositories linked below.
   coverage fix), #1400, #1403 (qlfu; batched dirty marks, overlapped send
   copies), #1392 (Card::before part only), #1802, #1728, #1714 (101Leafy; texture
   read-back and copy-back work), #1891 (Melow-code; shader fix), #1860
-  (cloph-dsp; shader fix with the upstream quad guard). #1969 was looked at and
+  (cloph-dsp; shader fix with the upstream quad guard), #2072 (ArturoWolff;
+  per-key shader-cache gate). #1969 was looked at and
   not ported.
 - **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** (cool_fox): base
   settings and fixes, e.g. #136; and **DoubleGhosty/cool_fox** memory ports.
@@ -29,7 +30,8 @@ upstream repositories linked below.
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)** (Vice-Tay):
   #396, #397, #166 and related work.
 - **[fever308/victory-corgi](https://github.com/fever308/victory-corgi)**
-  (fever308): card-to-card work, wave64 mask copy, water list, retire/guard ports.
+  (fever308): card-to-card work, wave64 mask copy, water list, retire/guard ports;
+  PR #4 (frame pacing measured at host presents).
 - **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**:
   frame uncap and AMD-line fixes.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
@@ -43,7 +45,8 @@ upstream repositories linked below.
   **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)**,
   **[maren-halv/VIctory-DXR](https://github.com/maren-halv/VIctory-DXR)**,
   **[Nereziel/Vertex](https://github.com/Nereziel/Vertex)**,
-  **[Xeltax/VIcky](https://github.com/Xeltax/VIcky)**,
+  **[Xeltax/VIcky](https://github.com/Xeltax/VIcky)** (copy-keep, 3f398f6e and
+  a125ffce, ported in 0.2.0-dev.21),
   **[PiloteCode/PiloteBox](https://github.com/PiloteCode/PiloteBox)**,
   **[Peppacodes/playablegames-peppa](https://github.com/Peppacodes/playablegames-peppa)**:
   ideas and ports referenced in code comments by PR number.

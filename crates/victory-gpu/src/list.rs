@@ -1055,6 +1055,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep`, after Xeltax/VIcky
+            // 3f398f6e): the levels are kept if an upload recorded before may
+            // land after.
+            if crate::copykeep::on() && crate::texture::title_written(to) {
+                crate::copykeep::copied(list, dst, to, None);
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1066,8 +1072,49 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _ = (this, dst, src);
 }
 
-extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+extern "system" fn copy_resource_x(this: This, dst: This, src: This, flags: u32) {
+    note_copy_flags(CopyKind::Resource, flags);
     copy_resource(this, dst, src);
+}
+
+/// The console copies that take flags, for [`note_copy_flags`].
+#[derive(Clone, Copy)]
+enum CopyKind {
+    Resource = 0,
+    TextureRegion = 1,
+    Memory = 2,
+}
+
+/// The flag bits each console copy has been given so far.
+static COPY_FLAGS_SEEN: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+/// Says once per new flag bit what a console copy was asked for beyond a
+/// plain copy. We copy plainly whatever the flags say; most only steer the
+/// console's compression metadata (nothing to do here), but some change the
+/// result: depth or stencil samples copied into the red (and green) channel
+/// of a colour texture, flags 0x80, 0x100, 0x180 and 0x200 (kit
+/// 10.0.26100.9661 headers), would need a conversion we do not do. The line
+/// tells a run whether the title uses them. Changes nothing else.
+fn note_copy_flags(kind: CopyKind, flags: u32) {
+    if flags == 0 {
+        return;
+    }
+    let before = COPY_FLAGS_SEEN[kind as usize].fetch_or(flags, std::sync::atomic::Ordering::Relaxed);
+    if before | flags != before {
+        const SAMPLE_TO_COLOUR: u32 = 0x80 | 0x100 | 0x200;
+        let name = match kind {
+            CopyKind::Resource => "CopyResourceX",
+            CopyKind::TextureRegion => "CopyTextureRegionX",
+            CopyKind::Memory => "CopyMemoryToMemoryX",
+        };
+        tracing::info!(
+            copy = name,
+            flags = format_args!("{flags:#x}"),
+            new_bits = format_args!("{:#x}", flags & !before),
+            depth_or_stencil_to_colour = flags & SAMPLE_TO_COLOUR != 0,
+            "a console copy with flags (copied plainly)"
+        );
+    }
 }
 
 /// A copy location as titles pass it, laid out as the host's: a resource,
@@ -1284,6 +1331,12 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep`, after Xeltax/VIcky
+        // 3f398f6e): the level is kept if an upload recorded before may land
+        // after.
+        if crate::copykeep::on() && dst.kind != FOOTPRINT && crate::texture::title_written(to) {
+            crate::copykeep::copied(list, dst.resource, to, Some(dst.footprint.offset as u32));
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1362,8 +1415,9 @@ extern "system" fn copy_texture_region_x(
     z: u32,
     src: *const CopyLocation,
     source_box: *const [u32; 6],
-    _flags: u32,
+    flags: u32,
 ) {
+    note_copy_flags(CopyKind::TextureRegion, flags);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1718,7 +1772,8 @@ extern "system" fn clear_dsv(
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
-extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, flags: u32) {
+    note_copy_flags(CopyKind::Memory, flags);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -2721,6 +2776,16 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn console_copy_flags_are_remembered() {
+        use std::sync::atomic::Ordering::Relaxed;
+        note_copy_flags(CopyKind::Memory, 0);
+        assert_eq!(COPY_FLAGS_SEEN[CopyKind::Memory as usize].load(Relaxed), 0);
+        note_copy_flags(CopyKind::Memory, 0x800);
+        note_copy_flags(CopyKind::Memory, 0x880);
+        assert_eq!(COPY_FLAGS_SEEN[CopyKind::Memory as usize].load(Relaxed), 0x880);
+    }
 
     /// A 32-bit wait compares the masked bits of the value with the
     /// reference; a 64-bit one all of them.

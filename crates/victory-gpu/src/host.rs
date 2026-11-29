@@ -134,14 +134,9 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 }
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+/// (`VICTORY_SIMULATE_RAM_MB`: as a PC with that much RAM would have.)
 pub(crate) fn available_physical_ram() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    crate::residency::memory_status().map(|m| m.ullAvailPhys)
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -1405,6 +1400,22 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn write_states_stand_alone_when_asked() {
+        use super::{legal_for, write_alone_with};
+        // Copy source with copy destination (console: copies inside one
+        // subresource): kept as is by default, the write alone when asked.
+        assert_eq!(write_alone_with(0xc00, false), 0xc00);
+        assert_eq!(write_alone_with(0xc00, true), 0x400);
+        // Read-only combinations and single states are never changed.
+        assert_eq!(write_alone_with(0x20 | 0x40 | 0x80, true), 0xe0);
+        assert_eq!(write_alone_with(0x8, true), 0x8);
+        assert_eq!(write_alone_with(0, true), 0);
+        // A forbidden write is dropped first, so the reads stay
+        // (render target on a texture without the flag).
+        assert_eq!(legal_for(0, 0x4 | 0x80), 0x80);
+    }
+
     #[test]
     fn ballast_parses_and_splits() {
         assert_eq!(super::ballast_from(None), None);
@@ -6345,6 +6356,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    crate::copykeep::line();
     if crate::perf::send_free_first() {
         let f: Vec<f64> = FREE_FIRST.iter().map(|f| f.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -10922,31 +10934,74 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
-        self.prelude
-            .record(&prelude_pool::IDLE, |(allocator, list)| {
-                // SAFETY: the prelude is not executing (every submission is
-                // waited for); the textures are live.
-                let recorded = unsafe {
-                    allocator.Reset().and_then(|()| {
-                        list.Reset(allocator, None)?;
-                        if !to_copy.is_empty() {
-                            list.ResourceBarrier(&to_copy);
-                        }
-                        for (depth, twin, colour) in &syncs {
-                            record_twin_copy(list, &depth.texture, twin, *colour);
-                        }
-                        if !barriers.is_empty() {
-                            list.ResourceBarrier(&barriers);
-                        }
-                        list.Close()
-                    })
-                };
-                if let Err(e) = recorded {
-                    fail(format_args!("a host state prelude did not record ({e})"));
+        let record = |(allocator, list): &Prelude| -> windows::core::Result<Option<ID3D12CommandList>> {
+            // SAFETY: the prelude is not executing (every submission is
+            // waited for); the textures are live.
+            unsafe {
+                allocator.Reset().and_then(|()| {
+                    list.Reset(allocator, None)?;
+                    if !to_copy.is_empty() {
+                        list.ResourceBarrier(&to_copy);
+                    }
+                    for (depth, twin, colour) in &syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
+                    if !barriers.is_empty() {
+                        list.ResourceBarrier(&barriers);
+                    }
+                    list.Close()
+                })?;
+            }
+            Ok(list.cast().ok())
+        };
+        // Out of memory for it (a 16 GB PC's spike: LOWRAM-3): what is idle
+        // is given back and what landed freed, and it is tried again, at
+        // most PRELUDE_TRIES times 16 ms apart; then this list runs without
+        // it (its textures not moved to the states it starts with: a frame
+        // that may look wrong, not the end of the run). The list itself
+        // still runs: its steps were taken already (read-backs into title
+        // memory among them).
+        const PRELUDE_TRIES: u32 = 8;
+        let mut last: Option<windows::core::Error> = None;
+        for tries in 0..=PRELUDE_TRIES {
+            match self.prelude.record(&prelude_pool::IDLE, &record) {
+                Some(Ok(list)) => {
+                    if tries > 0 {
+                        tracing::warn!(tries, frame = crate::frame::current(), "a state prelude made after a memory shortage");
+                    }
+                    return list;
                 }
-                list.cast().ok()
-            })
-            .unwrap_or_else(|| fail(format_args!("no host list for a state prelude")))
+                Some(Err(e)) => last = Some(e),
+                None => {}
+            }
+            let Some(h) = host() else { break };
+            if tries == 0 {
+                crate::oomrec::state(
+                    h,
+                    crate::oomrec::StateKind::PreludeFailed,
+                    last.as_ref().map(|e| e.code().0).or(Some(crate::oomrec::E_OUTOFMEMORY)),
+                );
+            }
+            if tries == PRELUDE_TRIES {
+                break;
+            }
+            h.trim_shared(u64::MAX, None);
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let dropped = crate::residency::LOW_RAM_COUNTS[4].fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped <= 20 || dropped.is_multiple_of(100) {
+            let (physical, commit) = crate::residency::memory_status()
+                .map_or((0, 0), |m| (m.ullAvailPhys >> 20, m.ullAvailPageFile >> 20));
+            tracing::error!(
+                dropped,
+                frame = crate::frame::current(),
+                physical_free_mb = physical,
+                commit_left_mb = commit,
+                error = %last.map_or_else(|| "no host list for a state prelude".to_string(), |e| e.to_string()),
+                "state prelude dropped after {PRELUDE_TRIES} tries: the list runs without it (was the end of the run)"
+            );
+        }
+        None
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -14183,10 +14238,52 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         (0x2, false, 0x10 | 0x20),
         (0x8, true, 0x40 | 0x80),
     ];
-    FORBIDDEN
+    let state = FORBIDDEN
         .iter()
         .filter(|&&(flag, deny, _)| (flags & flag != 0) == deny)
-        .fold(state, |s, &(_, _, bits)| s & !bits)
+        .fold(state, |s, &(_, _, bits)| s & !bits);
+    write_alone(state)
+}
+
+/// The host's write states: render target, unordered access, depth write,
+/// copy destination and resolve destination.
+const WRITE_STATES: [u32; 5] = [0x4, 0x8, 0x10, 0x400, 0x1000];
+
+/// A write state combined with other bits, as the console allows (its
+/// barriers accept copy source with copy destination, for copies inside one
+/// subresource) and the host does not: on the PC a write state has to stand
+/// alone (public D3D12 docs, D3D12_RESOURCE_STATES: "write states" cannot
+/// be combined). Counted and said once whatever the switch; with
+/// `VICTORY_STATE_WRITE_ALONE=1` the write state alone is kept (our copies
+/// and draws move the texture to the state each use needs anyway). Off by
+/// default: the host gets the combination as before.
+fn write_alone(state: u32) -> u32 {
+    write_alone_with(state, write_alone_on())
+}
+
+fn write_alone_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STATE_WRITE_ALONE").is_some_and(|v| v == "1"))
+}
+
+/// Combined write states seen so far (see [`write_alone`]).
+pub(crate) static WRITE_COMBINED_STATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_alone_with(state: u32, on: bool) -> u32 {
+    let Some(&write) = WRITE_STATES.iter().find(|&&w| state & w != 0) else {
+        return state;
+    };
+    if state == write {
+        return state;
+    }
+    if WRITE_COMBINED_STATES.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            state = format_args!("{state:#x}"),
+            kept = format_args!("{:#x}", if on { write } else { state }),
+            "a write state combined with others (allowed on the console, not on the host); VICTORY_STATE_WRITE_ALONE=1 keeps the write state alone"
+        );
+    }
+    if on { write } else { state }
 }
 
 impl Host {
@@ -14450,11 +14547,26 @@ impl Host {
             }
         }
         if count <= 50 || count % 100 == 0 {
+            // (-1: unknown; the window table busy.)
+            let (physical, commit) = crate::residency::memory_status()
+                .map_or((-1, -1), |m| ((m.ullAvailPhys >> 20) as i64, (m.ullAvailPageFile >> 20) as i64));
+            let (windows, window_mb) =
+                crate::shadow::windows_try().map_or((-1, -1), |(n, b)| (n as i64, (b >> 20) as i64));
+            let low = crate::residency::low_ram_counts();
             tracing::warn!(
                 count,
                 size,
                 what,
                 frame = crate::frame::current(),
+                physical_free_mb = physical,
+                commit_left_mb = commit,
+                windows,
+                window_mb,
+                texture_copies = crate::resource::KINDS[0].load(Ordering::Relaxed),
+                texture_copy_mb = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                shedding = crate::residency::shedding(),
+                windows_shed = low[crate::residency::WINDOWS_SHED],
+                draws_without_window = low[crate::residency::DRAWS_SKIPPED],
                 "shared memory full: trimmed {} MB, retry {}",
                 freed >> 20,
                 if ok { "ok" } else { "failed" }
