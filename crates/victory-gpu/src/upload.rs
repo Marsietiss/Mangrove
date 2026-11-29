@@ -287,7 +287,10 @@ mod tests {
                     })
                 })
                 .collect();
-            threads.into_iter().map(|t| t.join().unwrap()).map(|(p, held)| { drop(held); p }).collect()
+            // All are joined before any is dropped: a place given back while
+            // another thread still asks may rightly be handed out again.
+            let done: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            done.into_iter().map(|(p, held)| { drop(held); p }).collect()
         });
         let mut all: Vec<(usize, usize)> = got.into_iter().flatten().collect();
         all.sort_unstable();

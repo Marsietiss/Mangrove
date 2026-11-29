@@ -666,6 +666,8 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
+    sample_mask: Option<u64>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -743,6 +745,9 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// The flicker counters of this recording ([`crate::flicker`]).
+    #[cfg(feature = "diagnostics")]
+    flick: crate::flicker::Counts,
 }
 
 impl Drop for State {
@@ -754,6 +759,62 @@ impl Drop for State {
 
 impl State {
     const DYNAMIC_SLAB: u32 = 128;
+
+    /// The flicker counts this recording wrote, for its submission; `None`
+    /// if nothing was counted (nothing collects, or no draw).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn flicker_take(&mut self) -> Option<crate::flicker::Counts> {
+        (self.flick.epoch != 0).then(|| std::mem::take(&mut self.flick))
+    }
+
+    /// Counts a draw under a sample mask: honoured with the twin or the plain
+    /// pipeline (and why), or ignored (and why). The epoch is not 0.
+    #[cfg(feature = "diagnostics")]
+    fn flicker_mask(&mut self, pixel_mask: Option<u32>, twin_used: bool) {
+        use crate::flicker::{C, Twin};
+        if self.sample_mask.is_none() {
+            return;
+        }
+        let this = self.pipeline as This;
+        match pixel_mask {
+            None if !crate::pipeline::coverage_fix() => self.flick.add(C::MaskIgnoredFixOff),
+            None => self.flick.fallback(C::MaskIgnoredPixelsFull, crate::pipeline::flicker_hash(this)),
+            Some(_) => {
+                self.flick.add(C::MaskedDraws);
+                if twin_used {
+                    self.flick.add(C::TwinUsed);
+                    return;
+                }
+                let hash = crate::pipeline::flicker_hash(this);
+                match crate::pipeline::twin_peek(this) {
+                    // (A twin made since the draw asked is counted as pending.)
+                    Twin::Made | Twin::Pending => self.flick.fallback(C::PlainTwinPending, hash),
+                    Twin::Refused => self.flick.fallback(C::PlainTwinRefused, hash),
+                    Twin::LeftOut | Twin::NoPixelShader => self.flick.fallback(C::PlainNoTwin, hash),
+                }
+            }
+        }
+    }
+
+    /// Counts a draw that is not made, under `c`, against its pipeline.
+    #[cfg(feature = "diagnostics")]
+    fn flicker_skip(&mut self, epoch: u64, c: crate::flicker::C) {
+        if epoch != 0 {
+            self.flick.bind(epoch);
+            self.flick.skip(c, crate::pipeline::flicker_hash(self.pipeline as This));
+        }
+    }
+
+    /// An indirect draw refused before it is made (`c`); dispatches (kind 2)
+    /// are not counted.
+    #[cfg(feature = "diagnostics")]
+    fn flicker_indirect(&mut self, kind: u32, c: crate::flicker::C) {
+        let epoch = crate::flicker::epoch();
+        if epoch != 0 && kind != 2 {
+            self.flick.bind(epoch);
+            self.flick.skip(c, crate::pipeline::flicker_hash(self.pipeline as This));
+        }
+    }
 
     fn alloc_dynamic(
         &mut self,
@@ -1471,8 +1532,38 @@ impl State {
         };
     }
 
+    /// `OMSetSampleMaskX(mask)`: the mask later draws are made under
+    /// ([`State::pixel_mask`]).
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.sample_mask = (mask != u64::MAX).then_some(mask);
+    }
+
+    /// The pixels of each 2x2 quad the sample mask keeps, as the masked
+    /// pixel shaders read them (`victory_shader::emit::USER_PIXEL_MASK`):
+    /// bit `i` is sample 0 of pixel `i` (16 mask bits a pixel). `None` when
+    /// it keeps all four.
+    fn pixel_mask(&self) -> Option<u32> {
+        if !crate::pipeline::coverage_fix() {
+            return None;
+        }
+        let mask = self.sample_mask?;
+        let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+        (pixels != 0xf).then_some(pixels)
+    }
+
+    /// `SetPipelineState`: a graphics pipeline restores its own sample mask,
+    /// so an `OMSetSampleMaskX` override ends; a compute bind leaves it.
+    /// (Per the public `OMSetSampleMaskX` API reference.)
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.pipeline = pipeline as usize;
+        let graphics = !pipeline.is_null() && !crate::pipeline::is_compute(pipeline);
+        self.bind_pipeline(pipeline as usize, graphics);
+    }
+
+    fn bind_pipeline(&mut self, pipeline: usize, graphics: bool) {
+        self.pipeline = pipeline;
+        if graphics {
+            self.sample_mask = None;
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1749,6 +1840,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask().unwrap_or(0xf);
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -1873,15 +1967,40 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        // Flicker counters: the epoch is 0 unless something collects (one
+        // relaxed load); counting never changes what is drawn.
+        #[cfg(feature = "diagnostics")]
+        let epoch = crate::flicker::epoch();
+        #[cfg(feature = "diagnostics")]
+        if epoch != 0 {
+            self.flick.bind(epoch);
+            self.flick.add(crate::flicker::C::Draws);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            self.flicker_skip(epoch, crate::flicker::C::SkipSkippedShader);
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        // Under a sample mask: the pipeline whose pixel shader discards the
+        // pixels it leaves out, once made (the plain one meanwhile).
+        let pixel_mask = self.pixel_mask();
+        let masked = pixel_mask.and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
+        if masked.is_some() {
+            crate::pipeline::note_masked_draw();
+        }
+        #[cfg(feature = "diagnostics")]
+        if epoch != 0 {
+            self.flicker_mask(pixel_mask, masked.is_some());
+        }
+        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
+            #[cfg(feature = "diagnostics")]
+            self.flicker_skip(epoch, crate::flicker::C::SkipNoPipeline);
             return false;
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            #[cfg(feature = "diagnostics")]
+            self.flicker_skip(epoch, crate::flicker::C::SkipWrongKind);
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -1889,21 +2008,34 @@ impl State {
             once!("a rectangle pipeline drawn with another topology");
         }
         if !self.bind(list, p, false) {
+            #[cfg(feature = "diagnostics")]
+            self.flicker_skip(epoch, crate::flicker::C::SkipBindFailed);
             return false;
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
+        // (Flicker counters: this draw has a slot with no buffer / no shadow.)
+        #[cfg(feature = "diagnostics")]
+        let (mut unbound, mut no_shadow) = (false, false);
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
             if p.slots & 1 << slot == 0 {
                 continue;
             }
             count = slot + 1;
             if v.address == 0 || v.size == 0 {
+                #[cfg(feature = "diagnostics")]
+                {
+                    unbound = true;
+                }
                 continue;
             }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                #[cfg(feature = "diagnostics")]
+                {
+                    no_shadow = true;
+                }
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -1912,6 +2044,16 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 StrideInBytes: v.stride,
             };
+        }
+        #[cfg(feature = "diagnostics")]
+        if epoch != 0 {
+            // Drawn anyway, with an empty view in the slot; one count a draw.
+            if no_shadow {
+                self.flicker_skip(epoch, crate::flicker::C::VertexShadowMissing);
+            }
+            if unbound {
+                self.flick.add(crate::flicker::C::VertexSlotUnbound);
+            }
         }
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
@@ -1922,6 +2064,8 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                #[cfg(feature = "diagnostics")]
+                self.flicker_skip(epoch, crate::flicker::C::SkipIndexShadow);
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -4906,6 +5050,10 @@ impl State {
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        #[cfg(feature = "diagnostics")]
+        if ready && !ran {
+            self.flicker_skip(crate::flicker::epoch(), crate::flicker::C::SkipRects);
+        }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -5041,6 +5189,16 @@ impl State {
         let lost = self.topology == RECTANGLES && !self.completes_rects();
         if lost {
             once!("indexed rectangles not drawn");
+            // (Never reaches `prepare_for`: counted as a draw here.)
+            #[cfg(feature = "diagnostics")]
+            {
+                let epoch = crate::flicker::epoch();
+                if epoch != 0 {
+                    self.flick.bind(epoch);
+                    self.flick.add(crate::flicker::C::Draws);
+                    self.flicker_skip(epoch, crate::flicker::C::SkipRects);
+                }
+            }
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
@@ -5144,13 +5302,27 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // Flicker counters: a maximum of 0 draws nothing, known without a readback.
+        #[cfg(feature = "diagnostics")]
+        {
+            let epoch = crate::flicker::epoch();
+            if epoch != 0 && kind != 2 {
+                self.flick.bind(epoch);
+                if max == 0 {
+                    self.flick.add(crate::flicker::C::IndirectMaxZero);
+                }
+            }
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
+            self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            #[cfg(feature = "diagnostics")]
+            self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
             return false;
         }
         const DRAW: u32 = 0;
@@ -5163,7 +5335,10 @@ impl State {
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            {
+                crate::pipeline::note_drop(self.pipeline as This);
+                self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
+            }
             return false;
         };
         // The alpha cascade pass skipped (live `cascade_alpha`): before the
@@ -5199,11 +5374,15 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
+            #[cfg(feature = "diagnostics")]
+            self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
+            #[cfg(feature = "diagnostics")]
+            self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
             return false;
         };
         let counter = match count {
@@ -5211,6 +5390,8 @@ impl State {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
+                    #[cfg(feature = "diagnostics")]
+                    self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
                     return false;
                 }
             },
@@ -5221,10 +5402,14 @@ impl State {
             .flatten()
         else {
             why("no host signature");
+            #[cfg(feature = "diagnostics")]
+            self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
             return false;
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+            #[cfg(feature = "diagnostics")]
+            self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
             return false;
         }
         // A console group of two waves run as two host groups doubles X in
@@ -5308,6 +5493,8 @@ impl State {
                 let Some(bounded) = bounded else {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    #[cfg(feature = "diagnostics")]
+                    self.flicker_indirect(kind, crate::flicker::C::IndirectUnbounded);
                     return false;
                 };
                 self.host_pipeline = 0;
@@ -5345,6 +5532,14 @@ impl State {
         });
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        #[cfg(feature = "diagnostics")]
+        {
+            let epoch = crate::flicker::epoch();
+            if epoch != 0 && kind != DISPATCH {
+                self.flick.bind(epoch);
+                self.flick.add(crate::flicker::C::IndirectIssued);
+            }
+        }
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
@@ -5773,7 +5968,7 @@ fn zero_views(hash: &str) -> Few<(u8, u32), 4> {
 /// The water's tiled transmission volumetrics (`CS_TransmissionVolumetrics_Tiled` 5dc3b259,
 /// `_Tiled_LocalLights` 6f225b64) and their table entry `s1+80`: a 640x360 R11G11B10 colour
 /// texture they add to their in-scatter (`k1 * (k0 * tex(s1+80) + raymarch)`) that no pass
-/// writes in any frame we dumped (TRANSMISSION-CAUSE.md), so stale or aliased memory: the
+/// writes in any frame we dumped, so stale or aliased memory: the
 /// light turquoise sea once those passes run (mod6b 144205, paired Wave64). Neither still
 /// refused program can be its writer: 02384a60 and 6b82bc7d store only to buffers.
 const WATER_INSCATTER: [(&str, u8, u32); 2] = [("5dc3b259", 1, 80), ("6f225b64", 1, 80)];
@@ -5817,9 +6012,9 @@ pub(crate) fn zero_views_of(hash: &str) -> Vec<(u8, u32)> {
 
 /// `water_shading:CS_Transmission` (cad2edef) and its table entry `s1+40`: the in-scatter
 /// it adds to the water (`k1 * (k0 * scene * T + k0 * I)`), the temporal output of what
-/// 5dc3b259 / 6f225b64 make (TRANSMISSION-CAUSE.md 1-3). Read as black (live
+/// 5dc3b259 / 6f225b64 make. Read as black (live
 /// `water_scatter=null`, the default since PERF7: it removes the turquoise and grey tiles,
-/// 15:12 WORKBOARD) the water is `scene * T` alone; `title` keeps the title's term.
+/// measured) the water is `scene * T` alone; `title` keeps the title's term.
 const WATER_SCATTER: (&str, u8, u32) = ("cad2edef", 1, 40);
 
 static WATER_SCATTER_NULL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
@@ -6196,5 +6391,18 @@ mod record_hash_tests {
         // No records at all: the constants' own.
         put(&mut constants, 0x7c, 2);
         assert_eq!(bake_named(&constants, 0, record), ((100..105).collect(), (0, 0)));
+    }
+
+    #[test]
+    fn graphics_bind_clears_the_sample_mask_override_compute_keeps_it() {
+        let mut state = super::State::default();
+        state.bind_pipeline(0x10, true);
+        state.set_sample_mask(0x0001_0001_0001_0001 & !0xffff_0000);
+        assert!(state.sample_mask.is_some());
+        state.bind_pipeline(0x20, false);
+        assert!(state.sample_mask.is_some(), "compute bind keeps the override");
+        state.bind_pipeline(0x30, true);
+        assert!(state.sample_mask.is_none(), "graphics bind restores the pipeline's mask");
+        assert_eq!(state.pipeline, 0x30);
     }
 }

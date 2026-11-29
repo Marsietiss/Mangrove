@@ -5,7 +5,8 @@
 //! presenting or submitting threads hold for long: the numbers are atomics
 //! the frame line stores, the switches atomics, the keys a list the input
 //! poll reads, and a screenshot is the screen's copy of the window (GDI),
-//! not the title's frames.
+//! not the title's frames: it shows whatever is on the screen over the
+//! game, including other windows. `capture_frames` is the private way.
 //!
 //! A request is one object a line: `{"id": any, "cmd": "<name>", ...}`, and
 //! the reply `{"id": .., "ok": true, "result": ..}` or `{"id": .., "ok":
@@ -19,8 +20,27 @@
 //!   the run's log (`VICTORY_CONTROL_LOG`, else `VICTORY_RUN_DIR\victory.log`);
 //! - `press_keys` {`keys`: ["Enter", "A"] or "Enter,A", `hold_ms` (200),
 //!   `gap_ms` (100)}: through the scripted keys' path (`VICTORY_KEYS`);
-//! - `screenshot`: the window as the screen shows it, to a PNG in the run
-//!   folder (`VICTORY_RUN_DIR`, else beside the exe); its path;
+//! - `screenshot`: WARNING, it copies the SCREEN (GDI BitBlt of the window's
+//!   area, with CAPTUREBLT): any window over the game, a private one too, is
+//!   in the picture. A PNG in the run folder (`VICTORY_RUN_DIR`, else beside
+//!   the exe); its path. Use `capture_frames` to see only our own output;
+//! - `capture_frames` {`count` (1, 1-16), `every` (1, 1-8 presents), `crop`
+//!   as `x`,`y`,`w`,`h` (all four, else the whole frame)}: our composed
+//!   image read back from the GPU in the present, before the swap chain
+//!   (`crate::grab`); never the screen, a window or the desktop. Without
+//!   that readback (no diagnostics build, a non-8-bit format) it is an
+//!   error, with no screen fallback. Lossless PNGs and `frames.json`
+//!   (frame number, size, format, crop) go in a new `capture-<secs>-<n>`
+//!   folder of the run folder. Our menu panel is not in them; the title's
+//!   own interface plane is when `composed` is true. The title's own
+//!   temporal anti-aliasing and upscaling (FidelityFX), and ours (DLSS
+//!   Super Resolution, which runs in place of the title's FidelityFX
+//!   dispatch inside the title's own command list: `streamline::upscale`),
+//!   come BEFORE this point and are IN the frames. Only frame generation's
+//!   extra frames (made inside the swap chain's Present) and the desktop's
+//!   own composition come after and are not. Each frame's entry also has
+//!   `flicker_counters` (draw counts, `crate::flicker`) with a `basis` that
+//!   says which lists they cover. At most 400 MiB of RGB is held per request;
 //! - `read_memory` {`addr`, `len` (64, at most 64 KiB)}: title memory as
 //!   hex (`??` where a page cannot be read);
 //! - `scan_memory` {`value`, `type` (u8/u32/i32/f32), `start`/`end` (else
@@ -175,8 +195,9 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
             Ok(obj(vec![("keys", n(keys.len() as f64)), ("takes_ms", n(took.as_millis() as f64))]))
         }
         "screenshot" => screenshot().map(|path| obj(vec![("path", s(path.display().to_string()))])),
+        "capture_frames" => capture_frames(request),
         other => Err(format!(
-            "unknown cmd {other:?} (hello, get_stats, list_switches, set_switch, get_log_tail, press_keys, screenshot, read_memory, scan_memory, write_memory, get_position, teleport)"
+            "unknown cmd {other:?} (hello, get_stats, list_switches, set_switch, get_log_tail, press_keys, screenshot, capture_frames, read_memory, scan_memory, write_memory, get_position, teleport)"
         )),
     }
 }
@@ -319,7 +340,92 @@ pub(crate) fn tail(path: &Path, lines: usize, filter: Option<&str>) -> std::io::
     Ok(picked.into_iter().rev().collect())
 }
 
-/// The title's window as the screen shows it, saved; its path.
+/// `capture_frames`: our own composed frames, read back in the present.
+fn capture_frames(request: &Value) -> Result<Value, String> {
+    let number = |key: &str| request.get(key).and_then(Value::as_f64);
+    let crop = match request.get("crop") {
+        Some(c @ Value::Obj(_)) => ["x", "y", "w", "h"].map(|k| c.get(k).and_then(Value::as_f64)),
+        Some(Value::Null) | None => ["x", "y", "w", "h"].map(number),
+        Some(_) => return Err("crop is an object {x, y, w, h}".into()),
+    };
+    let req = crate::grab::parse_request(number("count"), number("every"), crop)?;
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = req;
+        Err("capture_frames needs a diagnostics build (it reads our own frame back); the screenshot command copies the screen instead and is not used as a fallback".into())
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let dir = run_dir()
+            .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+            .unwrap_or_default();
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let folder = dir.join(format!("capture-{secs}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let rx = crate::grab::start(req)?;
+        // Flicker counters for the frames taken; ends when this returns.
+        let flicker = crate::flicker::Capture::begin(crate::queue::presented());
+        // Frames can only come when the title presents; wait a bounded time.
+        let wait = Duration::from_secs(30 + u64::from(req.count) * u64::from(req.every) * 2);
+        let taken = match rx.recv_timeout(wait) {
+            Ok(Ok(frames)) => frames,
+            Ok(Err(why)) => return Err(why),
+            Err(_) => {
+                crate::grab::cancel();
+                return Err(format!("no frames after {} s: is the title presenting?", wait.as_secs()));
+            }
+        };
+        let numbers: Vec<u64> = taken.iter().map(|t| t.frame).collect();
+        let counters = flicker.reports(&numbers);
+        let thin = crate::list::thin::on();
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let mut files = Vec::new();
+        let mut meta = Vec::new();
+        for (i, t) in taken.iter().enumerate() {
+            let name = format!("cap-{i:02}-f{}.png", t.frame);
+            let png = crate::capture::png(t.crop.w, t.crop.h, &t.rgb);
+            std::fs::write(folder.join(&name), png).map_err(|e| format!("{name}: {e}"))?;
+            files.push(s(folder.join(&name).display().to_string()));
+            meta.push(obj(vec![
+                ("file", s(name)),
+                ("index", n(i as u32)),
+                ("frame", n(t.frame as f64)),
+                ("width", n(t.crop.w)),
+                ("height", n(t.crop.h)),
+                ("source_width", n(t.source_width)),
+                ("source_height", n(t.source_height)),
+                ("format", s(t.format)),
+                ("crop", obj(vec![("x", n(t.crop.x)), ("y", n(t.crop.y)), ("w", n(t.crop.w)), ("h", n(t.crop.h))])),
+                ("title_interface_plane_included", Value::Bool(t.composed)),
+                ("flicker_counters", counters.get(i).and_then(|c| json::parse(&c.to_json(thin)).ok()).unwrap_or(Value::Null)),
+            ]));
+        }
+        let index = obj(vec![
+            (
+                "source",
+                s("our composed image, read back from the GPU in the present before the swap chain; not the screen"),
+            ),
+            ("our_menu_panel_included", Value::Bool(false)),
+            (
+                "captured_after",
+                s("the title's temporal AA and upscaling, and DLSS Super Resolution if on; frame generation's extra frames are not in these images"),
+            ),
+            ("every", n(req.every)),
+            ("frames", Value::Arr(meta)),
+        ]);
+        std::fs::write(folder.join("frames.json"), index.to_json()).map_err(|e| format!("frames.json: {e}"))?;
+        Ok(obj(vec![
+            ("folder", s(folder.display().to_string())),
+            ("index", s(folder.join("frames.json").display().to_string())),
+            ("count", n(files.len() as u32)),
+            ("files", Value::Arr(files)),
+            ("our_menu_panel_included", Value::Bool(false)),
+        ]))
+    }
+}
+
+/// The title's window as the screen shows it, saved; its path. This
+/// copies the SCREEN: windows over the game are in it.
 fn screenshot() -> Result<PathBuf, String> {
     let hwnd = super::game_window();
     if hwnd == 0 {
@@ -456,6 +562,26 @@ mod tests {
         assert_eq!(listed("late_wait_lists"), "32");
         crate::host::set_late_most(launched);
         assert_eq!(crate::host::late_most_asked(), launched);
+    }
+
+    /// A frame's `flicker_counters` entry parses as JSON with the key names
+    /// the meter reads (`tools/flicker_meter.py`).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn flicker_counters_entry_is_json() {
+        let mut counts = crate::flicker::Counts::default();
+        counts.bind(1);
+        counts.add(crate::flicker::C::Draws);
+        counts.skip(crate::flicker::C::SkipIndexShadow, 0xfeed);
+        let report = crate::flicker::Report { frame: 77, counts, twins: Some([4, 3, 1, 0, 0]), partial_start: true, kept: true };
+        let v = json::parse(&report.to_json(false)).unwrap();
+        assert_eq!(v.get("draws"), Some(&n(1)));
+        assert_eq!(v.get("skip_index_shadow"), Some(&n(1)));
+        assert_eq!(v.get("partial_start"), Some(&Value::Bool(true)));
+        assert!(v.get("basis").and_then(Value::as_str).unwrap().contains("ExecuteCommandLists"));
+        assert_eq!(v.get("twins").and_then(|t| t.get("made")), Some(&n(3)));
+        let Some(Value::Arr(list)) = v.get("skipped_or_unshadowed_pipelines") else { panic!("{v:?}") };
+        assert_eq!(list[0].get("pipeline").and_then(Value::as_str), Some("000000000000feed"));
     }
 
     #[test]

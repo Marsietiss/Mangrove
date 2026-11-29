@@ -24,6 +24,11 @@ mod ambient;
 mod capture;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod grab;
+#[cfg(feature = "diagnostics")]
+mod flicker;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
@@ -31,6 +36,8 @@ mod copystat;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+#[cfg(windows)]
+mod oomrec;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -85,6 +92,8 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+mod shared;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

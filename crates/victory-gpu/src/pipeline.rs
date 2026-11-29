@@ -83,6 +83,12 @@ pub(crate) struct Shader {
     pub(crate) is_activate_rays: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A pixel shader translated for draws under the console's sample mask
+    /// ([`Shader::masked`]).
+    #[cfg(windows)]
+    masked: bool,
+    #[cfg(windows)]
+    masked_twin: OnceLock<Arc<Shader>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -175,6 +181,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 is_activate_rays: compute && names(bytes, b"CS_ScreenProbes_ActivateRays"),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
             })
         })
         .clone()
@@ -230,7 +240,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                    let done = translate(&container);
+                    let done = translate(&container, self.masked);
                     // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                     // translated (`.dxil`), by the hash crash reports name it with
                     if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -274,6 +284,30 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// This pixel shader as translated for draws under the console's sample
+    /// mask (`victory_shader::emit::with_pixel_mask`): another shader to
+    /// pipelines and the pipeline library (its hash ends in "-mask").
+    pub(crate) fn masked(&self) -> Arc<Shader> {
+        self.masked_twin
+            .get_or_init(|| {
+                Arc::new(Shader {
+                    stage: self.stage,
+                    hash: format!("{}-mask", self.hash),
+                    full_hash: self.full_hash,
+                    container_len: self.container_len,
+                    container: Mutex::new(self.container_bytes()),
+                    ambient: None,
+                    builder: OnceLock::from(false),
+                    is_rt_resolve: false,
+                    is_activate_rays: false,
+                    translated: OnceLock::new(),
+                    masked: true,
+                    masked_twin: OnceLock::new(),
+                })
+            })
+            .clone()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -285,7 +319,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -294,7 +328,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if masked {
+        crate::shader_cache::host_shader_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -527,6 +565,12 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether the title's pipeline `this` is a compute pipeline.
+#[cfg(windows)]
+pub(crate) fn is_compute(this: This) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| s.stage == "compute")
+}
+
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]
@@ -641,6 +685,11 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The host pipeline with its pixel shader translated for the console's
+    /// sample mask, made on the first draw under one ([`host_pipeline_masked`]);
+    /// `None` without a pixel shader.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -680,6 +729,120 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// `VICTORY_COVERAGE_FIX` (default on; `0`: `OMSetSampleMaskX` is ignored as
+/// before): draws under a mask that leaves pixels out take the pipeline whose
+/// pixel shader discards them. Read once at launch; the masked translations
+/// are cached apart from the plain ones, so both variants share one cache.
+#[cfg(windows)]
+pub(crate) fn coverage_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_COVERAGE_FIX").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "VICTORY_COVERAGE_FIX (sample-mask discard for LOD crossfade)");
+        on
+    })
+}
+
+/// Pipelines that got a sample-mask twin, and draws that used a made one.
+#[cfg(windows)]
+static MASKED_PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static MASKED_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a draw made with a masked pipeline; logs at each power of two.
+#[cfg(windows)]
+pub(crate) fn note_masked_draw() {
+    let n = MASKED_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            masked_draws = n,
+            masked_pipelines = MASKED_PIPELINES.load(std::sync::atomic::Ordering::Relaxed),
+            "sample-mask draws so far"
+        );
+    }
+}
+
+/// The host pipeline of a title pipeline for a draw under the console's
+/// sample mask: its pixel shader discards the pixels the mask leaves out
+/// (`victory_shader::emit::with_pixel_mask`). `None` while it is being made
+/// (its first use starts that) or when there is none; the draw then takes
+/// [`host_pipeline`].
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = p
+        .masked
+        .get_or_init(|| {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
+            let mut shaders = p.shaders.clone();
+            shaders[ps] = shaders[ps].masked();
+            let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+            let n = MASKED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            tracing::info!(masked_pipelines = n, pixel = %shaders[ps].hash, "sample-mask pipeline queued (VICTORY_COVERAGE_FIX)");
+            let twin = Arc::new(make::Pending::new(shaders, graphics));
+            #[cfg(feature = "diagnostics")]
+            TWINS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&twin));
+            Some(twin)
+        })
+        .as_ref()?;
+    make::made_or_start(masked)
+}
+
+/// The masked twins made so far (diagnostics: the flicker counters).
+#[cfg(all(windows, feature = "diagnostics"))]
+static TWINS: std::sync::Mutex<Vec<std::sync::Weak<make::Pending>>> = std::sync::Mutex::new(Vec::new());
+
+/// The masked twins: queued, made, refused, still being made, left out of
+/// the host. A look that starts and waits for nothing.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn twin_totals() -> [u32; 5] {
+    use crate::flicker::Twin;
+    let twins = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = [twins.len() as u32, 0, 0, 0, 0];
+    for twin in twins.iter().filter_map(std::sync::Weak::upgrade) {
+        match make::peek(&twin) {
+            Twin::Made => t[1] += 1,
+            Twin::Refused => t[2] += 1,
+            Twin::Pending => t[3] += 1,
+            Twin::LeftOut => t[4] += 1,
+            Twin::NoPixelShader => {}
+        }
+    }
+    t
+}
+
+/// How far the masked twin of a pipeline is, for a draw under a mask that
+/// took the plain pipeline ([`host_pipeline_masked`] has run for it): looks
+/// only, starts nothing (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn twin_peek(this: This) -> crate::flicker::Twin {
+    use crate::flicker::Twin;
+    if this.is_null() {
+        return Twin::NoPixelShader;
+    }
+    match pipeline(this).masked.get() {
+        Some(Some(twin)) => make::peek(twin),
+        _ => Twin::NoPixelShader,
+    }
+}
+
+/// The pipeline's hash for the flicker counters: its pixel shader's (else its
+/// first shader's) first 8 bytes of BLAKE3, as the logs print them in hex.
+/// A loop over a few shaders, no allocation; asked only when something is
+/// counted against a pipeline.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn flicker_hash(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let p = pipeline(this);
+    let shader = p.shaders.iter().find(|s| s.stage == "pixel").or_else(|| p.shaders.first());
+    shader.map_or(0, |s| u64::from_be_bytes([s.full_hash[0], s.full_hash[1], s.full_hash[2], s.full_hash[3], s.full_hash[4], s.full_hash[5], s.full_hash[6], s.full_hash[7]]))
 }
 
 /// Host pipelines queued and not made yet.
@@ -832,6 +995,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,
@@ -1035,6 +1200,12 @@ mod make;
 pub(crate) fn trim_library() {
     library::trim();
     library::save_if_due();
+}
+
+/// (pipelines being made right now, pipelines queued), lock-free.
+#[cfg(windows)]
+pub(crate) fn counts() -> (u64, u64) {
+    make::counts()
 }
 
 /// Saves of the whole pipeline library since the start: their number,

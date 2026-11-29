@@ -9,7 +9,8 @@ JSON-RPC goes to stdout; diagnostics go to stderr.
 Tools that talk to the running emulator use its control port
 (VICTORY_CONTROL=1, 127.0.0.1:VICTORY_CONTROL_PORT, default 47800; see
 crates/victory-gpu/src/host/modmenu/control.rs): get_stats, list_switches,
-set_switch, get_log_tail, press_keys, screenshot, read_memory, scan_memory,
+set_switch, get_log_tail, press_keys, screenshot (copies the screen), capture_frames
+(our own frames), read_memory, scan_memory,
 write_memory (VICTORY_CONTROL_WRITE=1 and an allow-list). Session tools work on the
 rig: session_status, launch_session (a Play-*.cmd in play-coolfox, refused
 while a game runs), stop_session (play-coolfox\\STOP-RUN, the rig's stop).
@@ -309,6 +310,24 @@ def t_press_keys(args):
     return control("press_keys", **request)
 
 
+def t_capture_frames(args):
+    request = {}
+    for key, low, high in (("count", 1, 16), ("every", 1, 8)):
+        v = args.get(key)
+        if v is not None:
+            if isinstance(v, bool) or not isinstance(v, int) or not low <= v <= high:
+                raise ValueError(f"{key}: a whole number {low} to {high}")
+            request[key] = v
+    crop = args.get("crop")
+    if crop is not None:
+        if not isinstance(crop, dict) or set(crop) != {"x", "y", "w", "h"} or any(
+                isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in crop.values()) or crop["w"] < 1 or crop["h"] < 1:
+            raise ValueError("crop: {x, y, w, h} whole numbers, w and h at least 1")
+        request["crop"] = crop
+    wait = 40.0 + 2.0 * request.get("count", 1) * request.get("every", 1)
+    return control("capture_frames", timeout=wait + 30.0, **request)
+
+
 def t_screenshot(args):
     result = control("screenshot", timeout=20.0)
     path = result.get("path") if isinstance(result, dict) else None
@@ -495,8 +514,26 @@ TOOLS = [
      {"type": "object", "properties": {"keys": {"type": "array", "items": {"type": "string"}},
                                        "hold_ms": {"type": "integer"}, "gap_ms": {"type": "integer"}},
       "required": ["keys"], "additionalProperties": False}, t_press_keys),
-    ("screenshot", "Capture the game window as the screen shows it to a PNG in the run folder; returns its path "
-                   "(inline=true also returns the image).",
+    ("capture_frames", "Capture our OWN presented frames (not the screen): the composed image read back from the "
+                       "GPU before it reaches the swap chain or desktop, so no other window can appear. count 1-16, "
+                       "every 1-8 presents, optional crop {x,y,w,h}. Lossless PNGs plus frames.json (frame number, "
+                       "size, format, crop) in a new capture-* folder of the run folder; feed it to tools/flicker_meter.py. "
+                       "Our menu panel is left out; the title's own interface plane is in (see title_interface_plane_included). "
+                       "Taken after the title's own TAA/upscaling and DLSS Super Resolution (both are in the image); "
+                       "frame generation's extra frames are not. Each frame also has flicker_counters (draw counts with a basis). "
+                       "Needs a diagnostics build; otherwise an error (no screen fallback). Holds at most 400 MiB.",
+     {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 16},
+                                       "every": {"type": "integer", "minimum": 1, "maximum": 8},
+                                       "crop": {"type": "object",
+                                                "properties": {"x": {"type": "integer", "minimum": 0},
+                                                               "y": {"type": "integer", "minimum": 0},
+                                                               "w": {"type": "integer", "minimum": 1},
+                                                               "h": {"type": "integer", "minimum": 1}},
+                                                "required": ["x", "y", "w", "h"], "additionalProperties": False}},
+      "additionalProperties": False}, t_capture_frames),
+    ("screenshot", "WARNING: copies the SCREEN (the game window's area as the desktop shows it), so any window over "
+                   "the game, including private ones, is in the picture. PNG in the run folder; returns its path "
+                   "(inline=true also returns the image). Prefer capture_frames.",
      {"type": "object", "properties": {"inline": {"type": "boolean"}}, "additionalProperties": False}, t_screenshot),
     ("read_memory", "Read title memory (at most 64 KiB) as hex; '??' where a page cannot be read (never faults). "
                     "addr \"0x...\" or \"image+0x...\"; type (u8/u32/i32/f32) also decodes the values.",
@@ -575,7 +612,7 @@ def handle(message):
                       "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": SERVER,
                       "instructions": "Drive a VIctory (console emulator) session: launch_session Play-mod1.cmd, "
-                                      "get_stats, set_switch, press_keys, screenshot, stop_session; Play-mod2.cmd adds "
+                                      "get_stats, set_switch, press_keys, capture_frames, stop_session; Play-mod2.cmd adds "
                                       "read_memory/scan_memory/write_memory. One game at a time."}
         elif method == "ping":
             result = {}

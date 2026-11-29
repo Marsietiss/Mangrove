@@ -419,7 +419,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 42] = [
+pub(crate) const SWITCHES: [Switch; 44] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -445,6 +445,8 @@ pub(crate) const SWITCHES: [Switch; 42] = [
     Switch { name: "list_copy_batch", var: "VICTORY_LIST_COPY_BATCH", choices: crate::perf::ON_FIRST_ALT },
     Switch { name: "copy_run_mirror", var: "VICTORY_COPY_RUN_MIRROR", choices: crate::perf::ON_FIRST_ALT },
     Switch { name: "upload_reserve_unlocked", var: "VICTORY_UPLOAD_RESERVE_UNLOCKED", choices: crate::perf::ON_FIRST_ALT },
+    Switch { name: "send_overlap", var: "VICTORY_SEND_OVERLAP", choices: crate::perf::ON_FIRST_ALT },
+    Switch { name: "under_lockfree", var: "VICTORY_UNDER_LOCKFREE", choices: crate::perf::ON_FIRST_ALT },
     Switch { name: "send_one_pass", var: "VICTORY_SEND_ONE_PASS", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "land_on_helper", var: "VICTORY_LAND_ON_HELPER", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "batch_retire", var: "VICTORY_BATCH_RETIRE", choices: crate::perf::ON_OFF_ALT },

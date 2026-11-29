@@ -849,7 +849,7 @@ const MERGE_HELD_OUT: usize = 9;
 /// needs `VICTORY_JOIN_PARTS` of 2 or more, which bounds a gathering as it
 /// does without it).
 ///
-/// The idea is LooperSalty/AnyXboxX's, pull request 337 by Skyfrye (one host
+/// The idea is LooperSalty's, pull request 337 by Skyfrye (one host
 /// submission for consecutive title submissions: there, 28 a frame became
 /// about 10.5 and preparing went from 48-52 to 40-46 ms a frame). Here the
 /// line does the holding already ([`Lane`]) and a part takes along what

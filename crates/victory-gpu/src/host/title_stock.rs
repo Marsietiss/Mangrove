@@ -116,7 +116,7 @@ impl Host {
                     if stock.stopped.load(Relaxed) {
                         break "pressure";
                     }
-                    if !room(owner.video_memory())
+                    if !room(owner.video_memory()) || !owner.shared_room(BATCH as u64 * BYTES)
                         || crate::residency::pressured()
                         || crate::residency::critical_commit()
                         || super::available_physical_ram().is_none_or(|n| n < 3 << 30)
@@ -153,12 +153,28 @@ impl Host {
         }
     }
 
+    /// The bytes of buffers the prewarm holds.
+    pub(crate) fn title_stock_bytes(&self) -> u64 {
+        self.title_stock.ready.load(Relaxed) as u64 * BYTES
+    }
+
+    /// Stops the prewarm and drops the buffers it holds; the bytes.
+    pub(super) fn drop_title_stock(&self) -> u64 {
+        let held = self.title_stock.ready.load(Relaxed) as u64 * BYTES;
+        if self.title_stock.started.load(Relaxed) {
+            self.title_stock.stop();
+        }
+        held
+    }
+
     pub(crate) fn title_shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         if size == BYTES
             && let Some(Fresh(b, p)) = self.title_stock.take()
         {
             return Some((b, p));
         }
+        self.ensure_shared_room(size, None);
+        crate::shared::note(crate::shared::Site::Stock, size);
         self.shared_buffer(size)
     }
 
