@@ -744,15 +744,30 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // `VICTORY_DSTORAGE_PRIORITY=below`: workers below normal, behind the
+        // frame threads. `VICTORY_DSTORAGE_BOOST_MS` ([`boost_ms`]) lifts them
+        // again while requests wait, and works only from this base.
+        let below = std::env::var("VICTORY_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim() == "below");
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        let mut priority = 0;
+                        if below {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            priority = THREAD_PRIORITY_BELOW_NORMAL;
+                            // SAFETY: the pseudo-handle of the calling thread.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
+                        work(scheduler, priority)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, below, boost_ms = boost_ms(), "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -886,15 +901,56 @@ pub(crate) mod stream_log {
     }
 }
 
+/// How long a request may wait for a worker before the workers leave their
+/// low priority (`VICTORY_DSTORAGE_BOOST_MS=<ms>`, 16 is a frame; unset or 0:
+/// never, as before). Only for workers below normal
+/// (`VICTORY_DSTORAGE_PRIORITY=below`): the low priority keeps the frame's
+/// threads ahead of the unpacking, but on a processor the frame keeps busy it
+/// starves the streaming (requests waited 61 ms at the 90th percentile and
+/// 618 ms at most, with 11 of 12 workers preempted). While requests wait
+/// longer than this, a worker runs at normal priority; it goes back down once
+/// they wait less than a quarter.
+fn boost_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_DSTORAGE_BOOST_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Whether a worker at the `boosted` state runs at normal priority for a
+/// request that waited `waited` ms ([`boost_ms`] `boost`).
+fn boost_wanted(boost: u64, waited: u64, boosted: bool) -> bool {
+    boost > 0 && (waited >= boost || boosted && waited.saturating_mul(4) >= boost)
+}
+
+/// Times a worker went up to normal priority for waiting requests, and the
+/// most a request waited for a worker (ms), since the last 5-second line.
+static BOOSTS: AtomicU64 = AtomicU64::new(0);
+static MOST_WAITED: AtomicU64 = AtomicU64::new(0);
+
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, base: i32) {
     let mut lanes = scheduler.lock();
+    let mut boosted = false;
     loop {
         let Some(job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        let boost = boost_ms();
+        if boost > 0 && base < 0 {
+            let waited = job.note.submitted.map_or(0, |t| t.elapsed().as_millis() as u64);
+            MOST_WAITED.fetch_max(waited, Ordering::Relaxed);
+            let want = boost_wanted(boost, waited, boosted);
+            if want != boosted {
+                boosted = want;
+                if want {
+                    BOOSTS.fetch_add(1, Ordering::Relaxed);
+                }
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), if want { 0 } else { base }) };
+            }
+        }
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
@@ -943,6 +999,13 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            if boost_ms() > 0 {
+                tracing::info!(
+                    boosts = BOOSTS.swap(0, Ordering::Relaxed),
+                    most_waited_ms = MOST_WAITED.swap(0, Ordering::Relaxed),
+                    "dstorage: workers leaving low priority for waiting requests"
+                );
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1223,7 +1286,7 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
+        if trace() > 0 || stream_log::on() || boost_ms() > 0 {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
@@ -2749,6 +2812,15 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn workers_leave_low_priority_while_requests_wait() {
+        assert!(!boost_wanted(0, 10_000, false)); // switch off: never
+        assert!(!boost_wanted(16, 15, false));
+        assert!(boost_wanted(16, 16, false));
+        assert!(boost_wanted(16, 4, true)); // stays up until a quarter
+        assert!(!boost_wanted(16, 3, true));
     }
 
     #[test]
