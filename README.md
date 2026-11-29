@@ -76,6 +76,19 @@ about half busy.
 About 87 % of refresh flushes find nothing new to copy, so the biggest levers
 are copy-back, the in-flight cap wait and the empty refresh work.
 
+**Frames** (each row = one launch; draws = draws per frame at the spot,
+which move frame time by about 1-1.5 ms per 1,000 draws, so compare rows at
+similar draw counts)
+
+| Build | Upscaler | ms/frame | fps | Draws |
+|---|---|---|---|---|
+| 0.2.0-dev.12 | FidelityFX | 47.1 | 21.3 | 6,000 |
+| 0.2.0-dev.12 | FidelityFX | 48.4 | 20.7 | 7,260 |
+| 0.2.0-dev.15 | FidelityFX | 45.5 | 22.0 | 6,890 |
+| 0.2.0-dev.15 | FidelityFX | 46.3 | 21.6 | 6,280 |
+| 0.2.0-dev.15 | title TAA | 41.4 | 24.2 | 5,370 |
+| 0.2.0-dev.15 | title TAA | 33.8 | 29.6 | 3,320 (different view) |
+
 **A/B results**
 
 | Change | Result |
