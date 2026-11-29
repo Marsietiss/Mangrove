@@ -123,6 +123,8 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod title_raise;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -170,6 +172,10 @@ pub use watch::{
 #[cfg(windows)]
 pub use watch::{
     UrgentGuards, map_decouple, map_decouple_batch, map_decouple_here, map_decouple_noted, map_decouple_say, urgent_guards,
+};
+#[cfg(windows)]
+pub use title_raise::{
+    RAISED_TO, TitleRaise, title_priority_forget, title_priority_given, title_priority_set, title_raise, title_raise_here,
 };
 
 /// `VICTORY_WATCH_LARGE_XMEM` (live switch `watch_large_xmem`, default off):

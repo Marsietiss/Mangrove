@@ -2570,6 +2570,10 @@ struct Held {
     /// With `VICTORY_FREEZE_HOLDER=1`: this thread as the holder, and where
     /// it took the lock ([`crate::holders`]).
     holder: (crate::holders::Token, Option<&'static std::panic::Location<'static>>),
+    /// With `title_raise` on: a title thread below normal runs at above
+    /// normal while it holds the lock (put back after it is let go: the
+    /// field is dropped after [`Held`]'s own drop lets go of the lock).
+    raised: Option<crate::title_raise::TitleRaise>,
 }
 
 /// With [`lock_profile`], of a take of the guards' lock: where it was taken,
@@ -2580,7 +2584,7 @@ impl Held {
     fn new(g: std::sync::MutexGuard<'static, Guards>, since: Option<Since>) -> Self {
         #[cfg(test)]
         IN_GUARDS.set(IN_GUARDS.get() + 1);
-        Self { g: std::mem::ManuallyDrop::new(g), since, holder: (crate::holders::Token::none(), None) }
+        Self { g: std::mem::ManuallyDrop::new(g), since, holder: (crate::holders::Token::none(), None), raised: Some(crate::title_raise::title_raise()) }
     }
 
     /// Noted as this thread's, taken at `site` (`VICTORY_FREEZE_HOLDER=1`; off: nothing).
@@ -2605,11 +2609,15 @@ impl Held {
         // with the lock (forgetting `self` would keep its slot).
         let (holder, noted_at) = std::mem::replace(&mut self.holder, (crate::holders::Token::none(), None));
         drop(holder);
+        // (Not forgotten with `self`: its count of raises would stay.)
+        let raised = self.raised.take();
         std::mem::forget(self);
         #[cfg(test)]
         IN_GUARDS.set(IN_GUARDS.get() - 1);
         let g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
         let again = Held::new(g, since.map(|(site, ..)| (site, std::time::Instant::now(), 0, false)));
+        // (The raise taken again with it: this one ends without a change.)
+        drop(raised);
         match noted_at {
             Some(site) => again.noted(site),
             None => again,
@@ -3914,6 +3922,71 @@ fn open_alone_note(g: &mut Guards, block: usize) {
     OPENING.set(block);
 }
 
+/// Whether a block whose mapping is smaller than the block opens the pages
+/// that exist, one run at a time (`VICTORY_SMALL_MAP_OPEN=1`; unset: as
+/// before, a failed protection change over the whole block is not looked at
+/// again, the write faults again and again).
+fn small_map_open() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SMALL_MAP_OPEN").is_ok_and(|v| v == "1"))
+}
+
+/// `VirtualProtect` over all of `block` failed: part of it is not committed
+/// (the title's mapping there is smaller than a block). Gives write access
+/// to the committed read-only runs inside the block, the block's own and no
+/// further; whether any opened.
+fn open_small_map(block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    let (start, end) = (block * BLOCK, block * BLOCK + BLOCK);
+    let mut page = start;
+    let mut any = false;
+    while page < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let asked = unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) };
+        let next = if asked == 0 {
+            page + 4096
+        } else {
+            (info.BaseAddress as usize).saturating_add(info.RegionSize).max(page + 4096)
+        };
+        if asked != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READONLY {
+            let run = next.min(end) - page;
+            let mut old = 0;
+            // SAFETY: committed read-only pages inside our block, asked about
+            // just above.
+            if unsafe { VirtualProtect(page as *const _, run, PAGE_READWRITE, &mut old) } != 0 {
+                any = true;
+            }
+        }
+        page = next;
+    }
+    any
+}
+
+/// Log only: write faults at one block base in a row ([`note_refault`]).
+static REFAULT_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static REFAULT_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts the write faults one after another at the same block base, and
+/// says so at 8, 16, 32 ... of them: a block whose protection change did not
+/// take (a mapping smaller than the block, `VICTORY_SMALL_MAP_OPEN`) writes
+/// and faults again at once. Returns the count. Counts only, changes nothing.
+fn note_refault(block: usize) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if REFAULT_BASE.swap(block * BLOCK, Relaxed) != block * BLOCK {
+        REFAULT_N.store(1, Relaxed);
+        return 1;
+    }
+    let n = REFAULT_N.fetch_add(1, Relaxed) + 1;
+    if n >= 8 && n.is_power_of_two() {
+        tracing::warn!(base = format_args!("{:#x}", block * BLOCK), "a write fault at the same block base refaulted {n} times");
+    }
+    n
+}
+
 /// [`unguard`]'s protection change for `block`, with no lock held, after
 /// [`open_alone_note`].
 fn open_alone_finish(block: usize) {
@@ -3925,10 +3998,12 @@ fn open_alone_finish(block: usize) {
     // SAFETY: a block we made read-only; nobody guards it again or maps
     // other memory there before `OPENING` is cleared.
     unsafe {
-        if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-            && !crate::lazy::guardable(block * BLOCK, old)
-        {
-            VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+        if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0 {
+            if !crate::lazy::guardable(block * BLOCK, old) {
+                VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+            }
+        } else if small_map_open() {
+            open_small_map(block);
         }
         crate::lazy::keep_ahead(block * BLOCK, BLOCK);
     }
@@ -3976,12 +4051,14 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         slow_open_in_test(block);
         // SAFETY: a block we made read-only.
         unsafe {
-            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !crate::lazy::guardable(block * BLOCK, old)
-            {
-                // Not what we left there: the address is other memory's
-                // (code's, say), which keeps its protection.
-                VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0 {
+                if !crate::lazy::guardable(block * BLOCK, old) {
+                    // Not what we left there: the address is other memory's
+                    // (code's, say), which keeps its protection.
+                    VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+                }
+            } else if small_map_open() {
+                open_small_map(block);
             }
             crate::lazy::keep_ahead(block * BLOCK, BLOCK);
         }
@@ -4879,6 +4956,12 @@ pub(crate) fn install() {
             if wait_opening(block, block + 1) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
+            // `title_raise`: a title thread below normal runs this at above
+            // normal from its take of the guards' lock until the block is
+            // writable, the opening outside the lock (level 3) included.
+            // (Not while it waits for another's opening above: a raised
+            // waiter there would only spin.)
+            let _raised = crate::title_raise::title_raise();
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
             // (Let go again before the next look: the runtime wants the
@@ -4917,6 +5000,7 @@ pub(crate) fn install() {
                         DECOUPLED[11].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
+                note_refault(block);
                 if tells_textures() {
                     tell_textures(block);
                 }
@@ -4997,6 +5081,35 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn a_block_with_a_smaller_mapping_opens_the_pages_that_exist() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        // Two blocks reserved; only the first two 4 KiB pages of the first
+        // are committed (read-only, as guarded): a protection change over the
+        // whole block fails.
+        // SAFETY: a fresh allocation, freed at the end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(base % BLOCK, 0);
+        // SAFETY: inside our reservation.
+        unsafe {
+            assert!(!VirtualAlloc(base as _, 8192, MEM_COMMIT, PAGE_READWRITE).is_null());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(base as _, 8192, PAGE_READONLY, &mut old), 0);
+            assert_eq!(VirtualProtect(base as _, BLOCK, PAGE_READWRITE, &mut old), 0, "the whole block fails");
+        }
+        assert!(!writable(base));
+        assert!(open_small_map(base / BLOCK));
+        assert!(writable(base) && writable(base + 4096));
+        // Nothing left to open.
+        assert!(!open_small_map(base / BLOCK));
+        // The counter only counts (other tests' faults share it: no exact
+        // numbers here).
+        assert!((0..8).all(|_| note_refault(base / BLOCK) >= 1));
+        // SAFETY: ours.
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
@@ -6624,6 +6737,170 @@ mod tests {
             unsafe {
                 assert_eq!(((view + BLOCK + 8) as *const u64).read_volatile(), 0x1111, "the first write");
                 assert_eq!(((view + BLOCK + 16) as *const u64).read_volatile(), 0x2222, "the second write");
+            }
+            drop_views(section, &[view], SIZE);
+        }
+    }
+
+    /// This thread's priority now.
+    fn priority_here() -> i32 {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        // SAFETY: a plain query of this thread.
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+
+    /// This thread as a title thread the shim gave `p`, and `title_raise`
+    /// on for it.
+    fn title_thread_at(p: i32) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority};
+        // SAFETY: plain calls on this thread.
+        let tid = unsafe { GetCurrentThreadId() };
+        crate::title_raise::title_priority_forget(tid);
+        crate::title_raise::title_raise_here(Some(true));
+        // SAFETY: as above.
+        assert_eq!(crate::title_raise::title_priority_set(tid, p, |p| unsafe { SetThreadPriority(GetCurrentThread(), p) }), 1);
+        assert_eq!(priority_here(), p);
+    }
+
+    /// `title_raise`: a title thread below normal holds the guards' lock at
+    /// above normal, and is back where the shim left it once it lets go
+    /// (an outer raise kept: back only at the outermost end).
+    #[test]
+    fn a_title_thread_below_normal_holds_the_guards_raised() {
+        std::thread::spawn(|| {
+            title_thread_at(-15);
+            {
+                let g = guards();
+                assert_eq!(priority_here(), crate::title_raise::RAISED_TO);
+                drop(g);
+            }
+            assert_eq!(priority_here(), -15);
+            {
+                let _outer = crate::title_raise::title_raise();
+                drop(guards());
+                assert_eq!(priority_here(), crate::title_raise::RAISED_TO, "the outer raise stands");
+                drop(guards_timed());
+            }
+            assert_eq!(priority_here(), -15);
+            // Off: as before.
+            crate::title_raise::title_raise_here(Some(false));
+            drop(guards());
+            let g = guards();
+            assert_eq!(priority_here(), -15);
+            drop(g);
+            crate::title_raise::title_raise_here(None);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// `title_raise` with `map_decouple=3`: a title thread at idle that
+    /// faults on a guarded block runs at above normal while it opens the
+    /// block outside the guards' lock, and is at idle again after.
+    #[test]
+    fn a_title_thread_at_idle_opens_its_block_raised_and_comes_back() {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        use windows_sys::Win32::System::Threading::GetThreadPriority;
+        const SIZE: usize = 2 * BLOCK;
+        // SAFETY: a fresh pagefile section mapped once; closed by `drop_views`.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            assert_ne!(view, 0);
+            crate::inplace::title_memory_view(view, SIZE, section as usize, 0);
+            (section as usize, view)
+        };
+        let b = view / BLOCK + 1;
+        assert!(guard(view, view + SIZE).is_some());
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        assert!(!writable(view + BLOCK));
+        SLOW_OPEN_TEST[1].store(300, SeqCst);
+        SLOW_OPEN_TEST[0].store(b, SeqCst);
+        let began = Instant::now();
+        let writer = std::thread::spawn(move || {
+            title_thread_at(-15);
+            map_decouple_here(Some(3));
+            // SAFETY: our view; the handler opens the block.
+            unsafe { ((view + BLOCK + 8) as *mut u64).write_volatile(0x3333) };
+            let after = priority_here();
+            crate::title_raise::title_raise_here(None);
+            after
+        });
+        while !opening(b) && !writer.is_finished() {
+            assert!(began.elapsed() < Duration::from_secs(5), "the fault never began its opening");
+            std::thread::yield_now();
+        }
+        // SAFETY: the writer's handle, alive until joined.
+        let during = unsafe { GetThreadPriority(writer.as_raw_handle() as _) };
+        let was_opening = opening(b);
+        let after = writer.join().unwrap();
+        SLOW_OPEN_TEST[0].store(0, SeqCst);
+        assert!(was_opening, "read while the block was being opened");
+        assert_eq!(during, crate::title_raise::RAISED_TO, "raised while it opened the block");
+        assert_eq!(after, -15, "back at idle after the fault");
+        // SAFETY: our view, writable now.
+        assert_eq!(unsafe { ((view + BLOCK + 8) as *const u64).read_volatile() }, 0x3333);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// `title_raise`: title threads at idle that fault again and again on
+    /// blocks guarded again and again (level 3 and level 0) each end at
+    /// idle, none still counted as raised, and every write is there.
+    #[test]
+    fn raised_faulting_threads_all_come_back_to_idle() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Arc;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        const BLOCKS: usize = 4;
+        const SIZE: usize = BLOCKS * BLOCK;
+        for level in [3u8, 0] {
+            // SAFETY: a fresh pagefile section mapped once; closed by `drop_views`.
+            let (section, view) = unsafe {
+                let section =
+                    CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+                assert!(!section.is_null());
+                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+                assert_ne!(view, 0);
+                crate::inplace::title_memory_view(view, SIZE, section as usize, 0);
+                (section as usize, view)
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let writers: Vec<_> = (0..6usize)
+                .map(|w| {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        title_thread_at(-15);
+                        map_decouple_here(Some(level));
+                        let mut n = 0u64;
+                        while !stop.load(SeqCst) || n < 64 {
+                            n += 1;
+                            let at = view + (n as usize % BLOCKS) * BLOCK + w * 8;
+                            // SAFETY: our view; the handler opens a guarded block.
+                            unsafe { (at as *mut u64).write_volatile(n) };
+                        }
+                        let after = (priority_here(), crate::title_raise::depth_here());
+                        crate::title_raise::title_raise_here(None);
+                        (n, after)
+                    })
+                })
+                .collect();
+            for _ in 0..200 {
+                let _ = guard(view, view + SIZE);
+                std::thread::yield_now();
+            }
+            stop.store(true, SeqCst);
+            for (w, writer) in writers.into_iter().enumerate() {
+                let (n, after) = writer.join().unwrap();
+                assert_eq!(after, (-15, 0), "writer {w} at level {level}: back at idle, no raise left");
+                let last = view + (n as usize % BLOCKS) * BLOCK + w * 8;
+                // SAFETY: our view.
+                assert_eq!(unsafe { (last as *const u64).read_volatile() }, n, "writer {w}'s last write at level {level}");
             }
             drop_views(section, &[view], SIZE);
         }

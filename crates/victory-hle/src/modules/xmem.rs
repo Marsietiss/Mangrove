@@ -763,6 +763,60 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// Numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
+    /// last given while they fit the title's 21 bits (as before), then the
+    /// lowest run of `n` freed ones. `None` if there is no such run.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("VICTORY_PAGE_RECYCLE").is_ok_and(|v| v == "1"));
+        self.take_with(n, on)
+    }
+
+    /// [`Self::take`] with the switch given: off, numbers only grow.
+    fn take_with(&mut self, n: usize, recycle: bool) -> Option<usize> {
+        if !recycle {
+            let first = self.next_page;
+            self.next_page += n * FRAMES;
+            return Some(first);
+        }
+        let len = n.checked_mul(FRAMES)?;
+        let end = self.next_page.checked_add(len);
+        if let Some(end) = end.filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static REUSING: std::sync::Once = std::sync::Once::new();
+        REUSING.call_once(|| {
+            tracing::info!("page numbers reach the title's 21 bits: freed ones given again");
+        });
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        free_run(used, len)
+    }
+}
+
+/// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
+/// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
+/// (sorted).
+fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
+}
+
 /// Where the title sees its pages: [`Physical::views`] the other way.
 /// Locked apart from them, and only for a moment ([`PAGES`]).
 #[derive(Default)]
@@ -847,19 +901,25 @@ static PHYSICAL_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 fn physical() -> Noted<MutexGuard<'static, Physical>> {
     use victory_gpu::holders::{Lock, holding, waiting};
     let site = std::panic::Location::caller();
+    // `title_raise`: a title thread below normal waits for and holds the
+    // views' lock at above normal.
+    let raised = victory_gpu::title_raise();
     let waiter = waiting(Lock::Views, true, site);
     PHYSICAL_WAITERS.fetch_add(1, Ordering::SeqCst);
     let g = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
     PHYSICAL_WAITERS.fetch_sub(1, Ordering::SeqCst);
     drop(waiter);
-    Noted { g, _holder: holding(Lock::Views, true, site) }
+    Noted { g, _holder: holding(Lock::Views, true, site), _raised: raised }
 }
 
 /// A lock guard and, with `VICTORY_FREEZE_HOLDER=1`, this thread noted as
-/// its holder (`victory_gpu::holders`); the guard is let go first.
+/// its holder (`victory_gpu::holders`); the guard is let go first. With
+/// `title_raise` on, a title thread below normal runs at above normal while
+/// it holds it (put back last, after the lock is let go).
 struct Noted<G> {
     g: G,
     _holder: victory_gpu::holders::Token,
+    _raised: victory_gpu::TitleRaise,
 }
 
 impl<G: std::ops::Deref> std::ops::Deref for Noted<G> {
@@ -882,8 +942,8 @@ impl<G: std::ops::DerefMut> std::ops::DerefMut for Noted<G> {
 /// where both are.
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
-        // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        // Page numbers are opaque to titles.
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -892,20 +952,22 @@ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
 fn page_table() -> Noted<RwLockReadGuard<'static, Pages>> {
     use victory_gpu::holders::{Lock, holding, waiting};
     let site = std::panic::Location::caller();
+    let raised = victory_gpu::title_raise();
     let waiter = waiting(Lock::Pages, false, site);
     let g = PAGES.read().unwrap_or_else(|e| e.into_inner());
     drop(waiter);
-    Noted { g, _holder: holding(Lock::Pages, false, site) }
+    Noted { g, _holder: holding(Lock::Pages, false, site), _raised: raised }
 }
 
 #[track_caller]
 fn page_table_mut() -> Noted<RwLockWriteGuard<'static, Pages>> {
     use victory_gpu::holders::{Lock, holding, waiting};
     let site = std::panic::Location::caller();
+    let raised = victory_gpu::title_raise();
     let waiter = waiting(Lock::Pages, true, site);
     let g = PAGES.write().unwrap_or_else(|e| e.into_inner());
     drop(waiter);
-    Noted { g, _holder: holding(Lock::Pages, true, site) }
+    Noted { g, _holder: holding(Lock::Pages, true, site), _raised: raised }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -963,8 +1025,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take(n) else {
+        drop(table);
+        // The title keeps 21 bits of a number (`FRAMES`).
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+        // SAFETY: checked non-null. The section goes with `section`.
+        unsafe { count.write(0) };
+        return 0;
+    };
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -2659,6 +2727,32 @@ mod tests {
             assert!(report.contains("Windows paging file size"));
         }
         assert!(!fallback.contains("System commit:"));
+    }
+
+    #[test]
+    fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
+        let mut table = Pages {
+            next_page: PAGE_LIMIT - 2 * FRAMES,
+            pages: HashMap::new(),
+        };
+        // The last numbers that fit, as before.
+        assert_eq!(table.take_with(2, true), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(table.next_page, PAGE_LIMIT);
+        // Then the lowest free run, still packed into 21 bits.
+        assert_eq!(table.take_with(3, true), Some(FIRST_PAGE));
+        assert_eq!(table.take_with(usize::MAX, true), None);
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        assert_eq!(free_run([f(0), f(1), f(3)], FRAMES), Some(f(2)));
+        assert_eq!(free_run([f(0), f(1), f(3)], 2 * FRAMES), Some(f(4)));
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE), Some(FIRST_PAGE));
+        assert_eq!(free_run([f(0)], PAGE_LIMIT - FIRST_PAGE), None);
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
+        let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
+        assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+        // Switch off: numbers only grow, as before.
+        let mut old = Pages { next_page: PAGE_LIMIT - FRAMES, pages: HashMap::new() };
+        assert_eq!(old.take_with(2, false), Some(PAGE_LIMIT - FRAMES));
+        assert_eq!(old.next_page, PAGE_LIMIT + FRAMES);
     }
 
     #[test]

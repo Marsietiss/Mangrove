@@ -974,6 +974,17 @@ pub(crate) static ENTRY_BURST: Live = Live::new(
     "World-entry memory burst: stock kept, windows off the table lock (VICTORY_ENTRY_BURST)",
 );
 
+/// MAX-THREADS: a title thread our priority shim left below normal runs
+/// at above normal while it is inside our locked code, and goes back to
+/// what the shim gave it after (`VICTORY_TITLE_RAISE`, default 0: as
+/// before; `crate::title_raise`).
+pub(crate) static TITLE_RAISE: Live = Live::new(
+    "title_raise",
+    "VICTORY_TITLE_RAISE",
+    ON_OFF_ALT,
+    "Title threads below normal run our locked code at above normal (VICTORY_TITLE_RAISE)",
+);
+
 /// [`MESH_YZ_OLD`] in effect now.
 pub(crate) fn mesh_yz_old() -> bool {
     MESH_YZ_OLD.now_text() == "1"
@@ -995,7 +1006,7 @@ pub(crate) fn let_go_stamp_kept() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 46] = [
+pub(crate) static ALL: [&Live; 47] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1042,6 +1053,7 @@ pub(crate) static ALL: [&Live; 46] = [
     &TILE_LISTS,
     &MAP_DECOUPLE,
     &ENTRY_BURST,
+    &TITLE_RAISE,
 ];
 
 /// The switch named `name`.

@@ -199,6 +199,12 @@ fn stall(n: u32, most: u32, still: Duration, frames: u64, before: Option<(Instan
             if st == 5 {
                 text += &format!(" on {}", reason(why));
             }
+            // Every thread's priority, running and ready ones too (not only
+            // those whose stacks are taken): who could have had the holder's
+            // processor.
+            if let Some(&(now_at, base)) = s.priorities.get(&id) {
+                text += &priority_part(now_at, base);
+            }
             if let Some((at, b)) = &before
                 && let Some(&(_, _, was)) = b.threads.get(&id)
             {
@@ -252,6 +258,13 @@ fn stacks(n: u32, wanted: &[(u32, String)]) {
     }
 }
 
+/// A stall's thread line's priority: now and base, both 0-31 (the system's
+/// list of threads; in an above-normal process 1 is a thread at idle, 8 one
+/// at lowest, 10 normal).
+fn priority_part(now: i32, base: i32) -> String {
+    format!(", priority {now} (base {base})")
+}
+
 /// The start of a stall's stack line: the thread, its role, and the
 /// scheduling priority it had when its stack was read (0-31; in a process
 /// of normal priority 1 is a thread at idle and 6 one at lowest, which busy
@@ -302,6 +315,18 @@ mod tests {
     fn a_stack_line_says_the_threads_priority() {
         let line = stack_head(2, 36700, "", "holds the guards' lock", (1, -15, 0xffff));
         assert_eq!(line, "freeze holder: stall 2 stack of thread 36700 \"\" (holds the guards' lock; priority 1, base -15 of the class, affinity 0xffff): ");
+    }
+
+    #[test]
+    fn every_thread_line_says_its_priority() {
+        assert_eq!(priority_part(1, 1), ", priority 1 (base 1)");
+        // From the system's list: this thread runs at its base or above.
+        let mut buf = vec![0u8; 1 << 20];
+        let s = sample(&mut buf).expect("this process is in the list");
+        // SAFETY: a plain query.
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as usize;
+        let (now, base) = s.priorities[&me];
+        assert!((base..=31).contains(&now) && (1..=31).contains(&base), "{now} {base}");
     }
 
     #[cfg(feature = "diagnostics")]
