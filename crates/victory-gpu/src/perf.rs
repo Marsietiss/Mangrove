@@ -916,8 +916,37 @@ pub(crate) static STRETCH_FIX: Live = Live::new(
     "Stretch fixes above 32 lists: 1 first fence look + cut wait, 2 + full read set (VICTORY_STRETCH_FIX)",
 );
 
+/// STRETCH-CAP-2.md: CPU reads wait for every declared write in the air, not
+/// the narrowed set, until none is left (`VICTORY_FULL_WAIT`, default 0 = as
+/// before; `crate::host::life`).
+pub(crate) static FULL_WAIT: Live = Live::new(
+    "full_wait",
+    "VICTORY_FULL_WAIT",
+    &["0", "1"],
+    "CPU reads wait for every declared write in the air (VICTORY_FULL_WAIT)",
+);
+
+/// STRETCH-CAP-2.md: a refresh of another host copy behind a placed copy left
+/// to the landing waits for it (`VICTORY_PLACED_REFRESH_WAIT`, default 0 = as
+/// before; `crate::host::life`).
+pub(crate) static PLACED_REFRESH_WAIT: Live = Live::new(
+    "placed_refresh_wait",
+    "VICTORY_PLACED_REFRESH_WAIT",
+    &["0", "1"],
+    "Refreshes of another copy behind a placed copy wait for flights (VICTORY_PLACED_REFRESH_WAIT)",
+);
+
+/// STRETCH-CAP-2.md: counts both classes and the lists in flight, without a
+/// wait (`VICTORY_LIFE_CHECK`, default 0; `crate::host::life`).
+pub(crate) static LIFE_CHECK: Live = Live::new(
+    "life_check",
+    "VICTORY_LIFE_CHECK",
+    &["0", "1"],
+    "Count title reads no wait covers, and lists in flight (VICTORY_LIFE_CHECK)",
+);
+
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 42] = [
+pub(crate) static ALL: [&Live; 45] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -960,6 +989,9 @@ pub(crate) static ALL: [&Live; 42] = [
     &FILL_ON_CARD,
     &STRETCH_CHECK,
     &STRETCH_FIX,
+    &FULL_WAIT,
+    &PLACED_REFRESH_WAIT,
+    &LIFE_CHECK,
 ];
 
 /// The switch named `name`.
@@ -1163,6 +1195,12 @@ mod tests {
         assert_eq!(KEEP_AHEAD.choices[0], "0");
         assert_eq!(CARD_FILL_COPY.choices[0], "0");
         assert_eq!(RESEND_SPLIT.choices[0], "0");
+        assert_eq!(HAZARD_SCAN.choices[0], "0");
+        assert_eq!(FILL_COPY_LEAN.choices[0], "0");
+        assert_eq!(FILL_ON_CARD.choices[0], "0");
+        assert_eq!(FULL_WAIT.choices[0], "0");
+        assert_eq!(PLACED_REFRESH_WAIT.choices[0], "0");
+        assert_eq!(LIFE_CHECK.choices[0], "0");
         assert_eq!(HOST_TEXTURE_SCOPE.choices[0], "0");
         assert_eq!(BAKE_PASS_SKIP.choices[0], "0");
         assert_eq!(WIDE_EACH_INLINE.choices[0], "0");

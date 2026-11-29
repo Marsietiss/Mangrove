@@ -6442,6 +6442,7 @@ fn late_line(frames: f64) {
     crate::picked::log(frames);
     log_under_others(frames);
     stretch::log(frames);
+    life::log(frames);
     #[cfg(feature = "diagnostics")]
     {
         hazard::log(frames);
@@ -6464,6 +6465,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod hazard;
 pub(crate) mod stretch;
+mod life;
 mod fill_copy;
 pub(crate) mod awake;
 mod title_stock;
@@ -9020,6 +9022,7 @@ impl Host {
             let Line { line: items, lists: flying, target, by_copy, .. } = &mut *line;
             add_copy_writes(by_copy, &sent.back, &sent.texture_back_ranges);
             *flying += order.len();
+            life::sent(*flying);
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number: sent.number,
@@ -9742,6 +9745,11 @@ impl Host {
                 wait.finished(began.elapsed());
             }
         }
+        // STRETCH-CAP-2.md (`full_wait`, `placed_refresh_wait`; nothing with
+        // both off): the reads that wait does not cover.
+        if late {
+            redo |= life::wait(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+        }
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
@@ -9988,6 +9996,7 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        life::note(runs, &air, this_submission, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
