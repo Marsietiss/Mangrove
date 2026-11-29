@@ -188,6 +188,11 @@ pub(crate) struct Snapshot {
     pub(crate) pools: Option<u64>,
     pub(crate) compiling: Option<u64>,
     pub(crate) queued: Option<u64>,
+    /// Host copies of textures the title fills (alive, bytes).
+    pub(crate) textures: Option<(u64, u64)>,
+    /// `VICTORY_LOW_RAM`: (on, shedding now, free RAM as it sees it,
+    /// [`crate::residency::LOW_RAM_COUNTS`]).
+    pub(crate) low: Option<(bool, bool, u64, [u64; crate::residency::LOW_RAM_N])>,
 }
 
 fn mb(v: Option<u64>) -> String {
@@ -221,7 +226,7 @@ impl Snapshot {
         format!(
             "RAM {} MB total, {} MB free, load {}%; commit {} MB used of {} MB limit ({} MB left); process private {} MB, working set {} MB; \
              DXGI local (card) {}; DXGI non-local (shared) {}{}; shared parts: windows {} MB ({} alive), title stock {} MB, list scratch {} MB ({} spare), staging {} MB, upload pools {} MB, other {} MB; \
-             pipelines {} compiling now, {} queued",
+             pipelines {} compiling now, {} queued; host texture copies {} MB ({} alive); low RAM: {}",
             mb(self.phys_total),
             mb(self.phys_free),
             self.load.map_or_else(|| "unknown".to_string(), |l| l.to_string()),
@@ -246,6 +251,21 @@ impl Snapshot {
             mb(self.other()),
             count(self.compiling),
             count(self.queued),
+            mb(self.textures.map(|t| t.1)),
+            count(self.textures.map(|t| t.0)),
+            match self.low {
+                None => "unknown".to_string(),
+                Some((on, shedding, free, c)) => format!(
+                    "{}, {} MB free as it sees it, {}",
+                    match (on, shedding) {
+                        (false, _) => "off (VICTORY_LOW_RAM)",
+                        (true, false) => "on, not shedding",
+                        (true, true) => "on, SHEDDING",
+                    },
+                    free >> 20,
+                    crate::residency::counts_text(&c)
+                ),
+            },
         )
     }
 }
@@ -444,6 +464,8 @@ pub(crate) fn emit(r: &Record) {
 pub(crate) enum StateKind {
     CloseFailed,
     DeviceRemoved,
+    /// A state prelude could not be made or recorded (retried, then dropped).
+    PreludeFailed,
 }
 
 impl StateKind {
@@ -451,11 +473,12 @@ impl StateKind {
         match self {
             StateKind::CloseFailed => "a command list did not close",
             StateKind::DeviceRemoved => "the device was removed",
+            StateKind::PreludeFailed => "a state prelude could not be made or recorded",
         }
     }
 }
 
-static STATE_SEEN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static STATE_SEEN: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 /// True the first time for each kind.
 pub(crate) fn first_of(kind: StateKind) -> bool {
@@ -528,6 +551,16 @@ pub(crate) fn take(host: Option<&crate::host::Host>) -> Snapshot {
         pools: crate::host::upload_pool_try(),
         compiling: Some(compiling),
         queued: Some(queued),
+        textures: Some((
+            crate::resource::KINDS[0].load(Ordering::Relaxed),
+            crate::resource::KINDS[1].load(Ordering::Relaxed),
+        )),
+        low: Some((
+            crate::residency::low_ram_on(),
+            crate::residency::shedding(),
+            crate::residency::memory_status().map_or(0, |m| m.ullAvailPhys),
+            crate::residency::low_ram_counts(),
+        )),
         ..Snapshot::default()
     };
     if let Some(h) = host {
@@ -687,8 +720,18 @@ mod tests {
             pools: Some(0),
             compiling: Some(8),
             queued: Some(736),
+            textures: Some((22329, 1841 * MIB)),
+            low: Some((true, true, 83 * MIB, [12, 48 * MIB, 0, 3, 1, 5, 20 * MIB, 0, 7, 2])),
         };
         let text = s.text();
+        for want in [
+            "host texture copies 1841 MB (22329 alive)",
+            "low RAM: on, SHEDDING, 83 MB free as it sees it, windows shed 12 (48 MB), textures shed 5 (20 MB), used lately when let go 0, \
+             draws without their window 0, made past the caps 3 windows / 7 texture copies, pauses 2, preludes dropped 1",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in {text}");
+        }
+        assert!(Snapshot::default().text().contains("host texture copies unknown MB (unknown alive); low RAM: unknown"));
         assert_eq!(s.other(), Some((6600 - 2464 - 100 - 36) * MIB));
         for want in [
             "RAM 16384 MB total, 386 MB free, load 98%",

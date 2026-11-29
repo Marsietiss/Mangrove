@@ -305,18 +305,76 @@ fn text(name: *const c_char) -> String {
         .into_owned()
 }
 
+/// The queue description of the first factory's `CreateQueue` (0x18 bytes:
+/// the extended one without its options).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BaseQueueDesc {
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    name: *const c_char,
+}
+
+/// Factory slot 0x18, `CreateQueue`: as `CreateQueue1` with no options.
+/// Only the base description is read (the title's may end there).
+extern "system" fn create_queue_base(
+    factory: Factory,
+    desc: *const BaseQueueDesc,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: the title passes its description (null tolerated).
+    let Some(base) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let full = QueueDesc {
+        source_type: base.source_type,
+        capacity: base.capacity,
+        priority: base.priority,
+        name: base.name,
+        options: 0,
+    };
+    create_queue(factory, &full, iid, out)
+}
+
+/// Factory slot 0x30, `SetCpuAffinity`: our readers are host threads the
+/// system schedules; the mask is taken and changes nothing.
+extern "system" fn set_cpu_affinity(_: Factory, affinity: u64) -> HRESULT {
+    tracing::info!(affinity = format_args!("{affinity:#x}"), "dstorage: CPU affinity (not applied)");
+    S_OK
+}
+
+/// Factory slot 0x38, `SetDebugFlags`: debug output choices; none apply.
+extern "system" fn set_debug_flags(_: Factory, _flags: u32) {}
+
+/// Size of the statistics `GetStats` fills: four per-priority blocks of
+/// 0x30 bytes, then two bytes and fifteen 32-bit counters (kit
+/// 10.0.26100.9661 layout).
+const STATS_BYTES: usize = 0x100;
+
+/// Factory slot 0x48 (`IDStorageFactoryX1::GetStats`): no counters are
+/// kept in that form, so all read zero rather than whatever the title's
+/// memory held.
+extern "system" fn get_stats(_: Factory, stats: *mut u8) {
+    if !stats.is_null() {
+        // SAFETY: the title passes room for the whole structure.
+        unsafe { stats.write_bytes(0, STATS_BYTES) };
+    }
+}
+
 static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),            // 0x18 (2020: queue creation)
+    create_queue_base as *const (),       // 0x18
     open_file as *const (),               // 0x20
     create_status_array as *const (),     // 0x28
-    missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
-    missing::<7> as *const (),            // 0x38 (2020: debug flags)
+    set_cpu_affinity as *const (),        // 0x30
+    set_debug_flags as *const (),         // 0x38
     set_staging_buffer_size as *const (), // 0x40
-    missing::<9> as *const (),
-    create_queue as *const (), // 0x50
+    get_stats as *const (),               // 0x48 (X1)
+    create_queue as *const (), // 0x50 (X2)
     missing::<11> as *const (),
     missing::<12> as *const (),
     missing::<13> as *const (),
@@ -1707,6 +1765,74 @@ extern "system" fn query1(this: QueueRef, info: *mut QueueInfo1) {
     unsafe { info.write(out) };
 }
 
+/// `IDStorageQueueX::Query` (queue slot 0x58): [`query1`] with the base
+/// description (no options), 0x20 bytes.
+#[repr(C)]
+struct QueueInfo {
+    desc: BaseQueueDesc,
+    empty_slot_count: u16,
+    request_count_until_auto_submit: u16,
+}
+
+extern "system" fn query(this: QueueRef, info: *mut QueueInfo) {
+    if info.is_null() {
+        return;
+    }
+    let mut full = std::mem::MaybeUninit::<QueueInfo1>::zeroed();
+    query1(this, full.as_mut_ptr());
+    // SAFETY: zeroed or filled by `query1`; all fields are plain data.
+    let full = unsafe { full.assume_init() };
+    let out = QueueInfo {
+        desc: BaseQueueDesc {
+            source_type: full.desc.source_type,
+            capacity: full.desc.capacity,
+            priority: full.desc.priority,
+            name: full.desc.name,
+        },
+        empty_slot_count: full.empty_slot_count,
+        request_count_until_auto_submit: full.request_count_until_auto_submit,
+    };
+    // SAFETY: the title passes room for the structure.
+    unsafe { info.write(out) };
+}
+
+/// `CancelRequestsWithTag(mask, value)` (queue slot 0x38). The interface
+/// lets a cancelled request still complete its read, and a cancelled one
+/// counts as no failure: running every request to its end, as here, is one
+/// of the allowed outcomes. Logged once.
+extern "system" fn cancel_with_tag(_: QueueRef, mask: u64, value: u64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            mask = format_args!("{mask:#x}"),
+            value = format_args!("{value:#x}"),
+            "dstorage: cancel by tag asked (requests run to their end, which the interface allows)"
+        );
+    });
+}
+
+/// `GetErrorEvent` (queue slot 0x48): an event set when a request fails.
+/// Failures are reported through the status entries only, so the event
+/// (one for all queues, manual reset) is never set.
+extern "system" fn error_event(_: QueueRef) -> *mut c_void {
+    static EVENT: OnceLock<usize> = OnceLock::new();
+    *EVENT.get_or_init(|| {
+        // SAFETY: a plain event, never closed (it lives as long as the
+        // process, as queues may hand it out at any time).
+        unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) as usize }
+    }) as *mut c_void
+}
+
+/// `RetrieveErrorRecord` (queue slot 0x50): to be called after the error
+/// event is set, which it never is: a record of no failures (the count, the
+/// first 4 bytes, is 0; the rest describes the first failure only).
+extern "system" fn error_record(_: QueueRef, record: *mut u32) {
+    if !record.is_null() {
+        // SAFETY: the title passes room for the record.
+        unsafe { record.write(0) };
+    }
+}
+
 /// Ends the queue whatever its reference count: what was not started never
 /// completes, and this returns once the reads already running have
 /// finished. The title calls this, not `Release`.
@@ -2089,11 +2215,11 @@ static QUEUE_VTABLE: Methods<14> = Methods([
     enqueue_status as *const (),  // 0x20
     missing::<5> as *const (),    // 0x28 (2020: fence signal)
     submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
+    cancel_with_tag as *const (), // 0x38
     close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    error_event as *const (),     // 0x48
+    error_record as *const (),    // 0x50
+    query as *const (),           // 0x58
     enqueue_event as *const (),   // 0x60 (X1: EnqueueSetEvent)
     query1 as *const (),          // 0x68 (X2: Query1)
 ]);
@@ -2244,6 +2370,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
         assert_eq!(size_of::<QueueDesc>(), 0x20);
         assert_eq!(size_of::<QueueInfo1>(), 0x28);
+        assert_eq!(size_of::<BaseQueueDesc>(), 0x18);
+        assert_eq!(size_of::<QueueInfo>(), 0x20);
+        assert_eq!(std::mem::offset_of!(QueueInfo, empty_slot_count), 0x18);
         assert_eq!(std::mem::offset_of!(QueueInfo1, empty_slot_count), 0x20);
     }
 
@@ -3050,6 +3179,46 @@ mod tests {
             let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
             assert_eq!(scheduler().unwrap().lock().lanes[&id].auto_submit_disabled, disabled);
         }
+    }
+
+    #[test]
+    fn the_first_factory_and_queue_slots_answer() {
+        // 0x18: the base description only (0x18 bytes), no options.
+        let create: extern "system" fn(*mut c_void, *const BaseQueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x18);
+        let desc = BaseQueueDesc { source_type: 0, capacity: 8, priority: 0, name: c"b".as_ptr() };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+        // SAFETY: a queue we created.
+        let id = unsafe { &*queue.cast::<Instance<Queue>>() }.state.id;
+        assert!(!scheduler().unwrap().lock().lanes[&id].auto_submit_disabled);
+        // 0x58: the base information (0x20 bytes).
+        let query: extern "system" fn(*mut c_void, *mut QueueInfo) = call(queue, 0x58);
+        let mut info = std::mem::MaybeUninit::<QueueInfo>::zeroed();
+        query(queue, info.as_mut_ptr());
+        // SAFETY: filled by the call.
+        let info = unsafe { info.assume_init() };
+        assert_eq!((info.desc.capacity, info.empty_slot_count, info.request_count_until_auto_submit), (8, 7, 4));
+        // 0x30 / 0x38 / 0x48: affinity and debug flags accepted, statistics zeroed.
+        let affinity: extern "system" fn(*mut c_void, u64) -> HRESULT = call(factory(), 0x30);
+        assert_eq!(affinity(factory(), 0xff), S_OK);
+        let debug: extern "system" fn(*mut c_void, u32) = call(factory(), 0x38);
+        debug(factory(), 1);
+        let stats: extern "system" fn(*mut c_void, *mut u8) = call(factory(), 0x48);
+        let mut bytes = [0xcd_u8; STATS_BYTES + 1];
+        stats(factory(), bytes.as_mut_ptr());
+        assert!(bytes[..STATS_BYTES].iter().all(|&b| b == 0) && bytes[STATS_BYTES] == 0xcd);
+        // 0x48 / 0x50 on the queue: an event that is not set, a record of no failures.
+        let event: extern "system" fn(*mut c_void) -> *mut c_void = call(queue, 0x48);
+        let handle = event(queue);
+        assert!(!handle.is_null() && handle == event(queue));
+        let record: extern "system" fn(*mut c_void, *mut u32) = call(queue, 0x50);
+        let mut count = 7u32;
+        record(queue, &mut count);
+        assert_eq!(count, 0);
+        // 0x38: cancel is accepted (requests run to their end).
+        let cancel: extern "system" fn(*mut c_void, u64, u64) = call(queue, 0x38);
+        cancel(queue, u64::MAX, 1);
     }
 
     #[test]

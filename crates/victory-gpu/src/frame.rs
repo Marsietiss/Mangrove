@@ -102,8 +102,8 @@ pub(crate) extern "system" fn set_interval(
     _: This,
     _output: This,
     length: u32,
-    _period: u32,
-    _flags: u32,
+    period: u32,
+    flags: u32,
 ) -> HRESULT {
     let asked_by_title = match length {
         0 => SIXTIETH,
@@ -117,7 +117,10 @@ pub(crate) extern "system" fn set_interval(
     let interval = live()
         .or(asked())
         .unwrap_or(if playing { Duration::from_micros(33_333) } else { asked_by_title });
-    tracing::info!(?interval, title = ?asked_by_title, "frame interval");
+    // The period (intervals from a frame's start to its display, 1 to 4 on
+    // the console, which refuses others) is the title's own pipelining
+    // depth: logged, not yet used (CONFORMANCE-1 item 13).
+    tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()

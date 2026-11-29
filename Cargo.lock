@@ -709,6 +709,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-gpu",
  "victory-loader",

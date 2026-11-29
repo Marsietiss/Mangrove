@@ -771,6 +771,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
+        // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep`): counted.
+        if crate::copykeep::on() {
+            crate::copykeep::refused();
+        }
         return;
     }
     // Once a list for each first level; not again for one that the list's
@@ -785,6 +789,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     let texture = &copy.texture;
+    // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep` (b), after Xeltax/VIcky
+    // 3f398f6e): a texture over the memory of one the card copied into, in
+    // its shape, while title memory is what it was at the copy: the card's
+    // bytes, by a copy on the card, and no upload.
+    if crate::copykeep::on() && crate::copykeep::from_card(list, resource, texture).is_some() {
+        return;
+    }
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
         return;
@@ -857,6 +868,18 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_texture(staging);
         return;
     }
+    // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep` (a)): not into a texture
+    // the card copied into since this was asked; else the upload is counted
+    // as on its way until this list is submitted or reset, so that a copy
+    // the title records meanwhile keeps its levels.
+    let on_its_way = if crate::copykeep::on() {
+        let Some(pending) = crate::copykeep::upload_recorded(resource) else {
+            return;
+        };
+        Some(pending)
+    } else {
+        None
+    };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
     if no_wait() && !first_wait() && fill_unlocked() {
@@ -867,6 +890,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.expected.store(there, Relaxed);
     }
     record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
+    if let Some(pending) = on_its_way {
+        list.defer_host(move || pending.submitted());
+    }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).

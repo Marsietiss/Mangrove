@@ -448,6 +448,22 @@ def t_get_position(args):
     return control("get_position")
 
 
+def t_get_camera(args):
+    return control("get_camera")
+
+
+def t_set_camera(args):
+    request = {}
+    for k in ("yaw", "heading", "pitch", "hold_ms"):
+        if k in args and args[k] is not None:
+            request[k] = check_number(args[k], k)
+    if args.get("degrees"):
+        request["degrees"] = True
+    if args.get("clear"):
+        request["clear"] = True
+    return control("set_camera", **request)
+
+
 def t_teleport(args):
     x = check_number(args.get("x"), "x")
     y = check_number(args.get("y"), "y")
@@ -558,6 +574,13 @@ TOOLS = [
       "required": ["addr"], "additionalProperties": False}, t_write_memory),
     ("get_position", "Read the live local player world coordinates (x, y, z) and whether the teleport hook is active.",
      S, t_get_position),
+    ("get_camera", "Follow camera absolute yaw/pitch (radians and degrees) as the native mouse hook last saw them, plus accumulated look deltas.",
+     S, t_get_camera),
+    ("set_camera", "Turn the camera to absolute yaw/pitch (radians, or degrees with degrees=true) through the mouse hook look block; "
+                   "hold_ms keeps correcting against drift. clear=true cancels. Use after teleport to restore a saved view.",
+     {"type": "object", "properties": {"yaw": {"type": "number"}, "pitch": {"type": "number"}, "degrees": {"type": "boolean"},
+                                       "hold_ms": {"type": "integer", "minimum": 0, "maximum": 60000}, "clear": {"type": "boolean"}},
+      "additionalProperties": False}, t_set_camera),
     ("teleport", "Teleport the local player ped to (x, y, optional z) on the main game thread. "
                  "If z is omitted, samples the world fallback heightmap (+3 m). "
                  "Optional heading (radians) and hold_frames (0..600) to pin while collision streams in.",

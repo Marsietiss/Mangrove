@@ -784,7 +784,39 @@ pub(crate) extern "system" fn copyable_footprints(
     row_sizes: *mut u64,
     total: *mut u64,
 ) {
-    const PLACEMENT: u64 = 512;
+    copyable_footprints_placed(desc, first, count, base, layouts, rows, row_sizes, total, footprint_placement());
+}
+
+/// Where each subresource of [`copyable_footprints`] starts: a multiple of
+/// 512 bytes, the PC's texture data placement alignment (public D3D12 docs,
+/// "D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT"). The console's headers set
+/// that constant to 256; `VICTORY_FOOTPRINT_PLACEMENT=256` answers with the
+/// console's (our copies read the title's buffer at whatever offset it
+/// gives, so either works for them; a title that sizes its staging by its
+/// own constant and places by our answer needs the console's). Default 512,
+/// as before.
+fn footprint_placement() -> u64 {
+    static PLACEMENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PLACEMENT.get_or_init(|| {
+        match std::env::var("VICTORY_FOOTPRINT_PLACEMENT").ok().as_deref().map(str::trim) {
+            Some("256") => 256,
+            _ => 512,
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copyable_footprints_placed(
+    desc: *const ResourceDesc,
+    first: u32,
+    count: u32,
+    base: u64,
+    layouts: *mut PlacedFootprint,
+    rows: *mut u32,
+    row_sizes: *mut u64,
+    total: *mut u64,
+    placement: u64,
+) {
     // SAFETY: the title passes a description (null is tolerated).
     let desc = unsafe { desc.as_ref() };
     let mut end = base;
@@ -793,7 +825,7 @@ pub(crate) extern "system" fn copyable_footprints(
         let one = desc.and_then(|d| subresource(d, first + i));
         let (layout, row_count, row_size) = match one {
             Some((mut footprint, row_count, row_size)) => {
-                footprint.offset = end.next_multiple_of(PLACEMENT);
+                footprint.offset = end.next_multiple_of(placement);
                 let pitch = u64::from(footprint.row_pitch);
                 let lines = u64::from(row_count) * u64::from(footprint.depth);
                 end = footprint.offset + pitch * lines.saturating_sub(1) + row_size;
@@ -1717,6 +1749,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    // Short of RAM (`VICTORY_LOW_RAM`): past its cap counted, never refused
+    // (a texture left waiting is drawn as nothing).
+    crate::residency::texture_copy_room(filled);
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -2307,6 +2342,7 @@ pub(crate) fn let_go_idle() {
                 SWEEP_BRIEF[6].fetch_add(u64::from(set), Relaxed);
             }
             if idle {
+                crate::residency::note_let_go(r.host.used.load(Relaxed));
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
@@ -2338,6 +2374,7 @@ pub(crate) fn let_go_idle() {
         SWEEP_BRIEF[2].fetch_add(bytes, Relaxed);
         SWEEP_BRIEF[3].fetch_add(u64::from(bytes < most), Relaxed);
     }
+    crate::residency::note_textures_shed(went, bytes);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -3077,6 +3114,12 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        // `VICTORY_COPY_DEST_KEEP` (after Xeltax/VIcky 3f398f6e): out of its
+        // tables before the host copy is taken, under their locks (off:
+        // nothing).
+        if self.desc.dimension != BUFFER {
+            crate::copykeep::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
@@ -4112,6 +4155,18 @@ mod tests {
         assert_eq!(l[1].offset, (512 * 59 + 400u64).next_multiple_of(512));
         assert_eq!((l[1].width, l[1].height, r[1]), (50, 30, 30));
         assert_eq!(t, l[1].offset + 256 * 29 + 200);
+        // The console's placement (256): 50x61 RGBA8 (200-byte rows, pitch
+        // 256) ends mip 0 at 15,560 bytes: mip 1 at 15,616, not 15,872.
+        for (placement, at) in [(256, 15_616), (512, 15_872)] {
+            let (mut l2, mut r2, mut s2, mut t2) = ([NO_FOOTPRINT; 2], [0; 2], [0; 2], 0);
+            copyable_footprints_placed(
+                &texture(50, 61, 28, 2), 0, 2, 0,
+                l2.as_mut_ptr(), r2.as_mut_ptr(), s2.as_mut_ptr(), &mut t2, placement,
+            );
+            assert_eq!((l2[0].row_pitch, r2[0], s2[0]), (256, 61, 200));
+            assert_eq!((l2[1].offset, r2[1], s2[1]), (at, 30, 100));
+            assert_eq!(t2, at + 256 * 29 + 100);
+        }
         // BC1: rows of 4x4 blocks, 8 bytes each.
         let (_, r, s, _) = footprints(&texture(64, 64, 71, 1), 0, 1);
         assert_eq!((r[0], s[0]), (16, 128));
