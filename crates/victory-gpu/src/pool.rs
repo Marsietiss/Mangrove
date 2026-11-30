@@ -48,7 +48,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(limit, Ordering::Relaxed);
     let staging_limit = if crate::residency::critical_commit() {
         0
-    } else if pressure {
+    } else if pressure || crate::perf::small_host_caches() {
         1
     } else {
         limit
@@ -461,6 +461,13 @@ pub(crate) fn brief() -> ([u64; 7], [u64; 5]) {
     c[5] = pool.resting.len() as u64;
     c[6] = pool.resting.iter().map(|(_, p)| p.len).sum();
     (c, pool.counts)
+}
+
+/// `VICTORY_WINDOW_AUDIT`: blocks of staging buffers, and of them empty.
+pub(crate) fn audit_staging() -> [u64; 2] {
+    let pool = lock(&STAGING);
+    let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+    [pool.blocks() as u64, empty as u64]
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.

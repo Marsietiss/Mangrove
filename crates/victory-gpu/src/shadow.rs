@@ -4177,7 +4177,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
+    let (gone, over): (Vec<Arc<Shadow>>, usize) = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -4187,6 +4187,8 @@ pub(crate) fn let_go_idle() {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // Short of the PC's shared memory: windows go after 1.5 s unasked.
         let idle_ms = if crate::shared::is_low() { idle_ms.min(1_500) } else { idle_ms };
+        // `window_idle_s`: no longer than that, whatever the PC's memory.
+        let idle_ms = crate::perf::window_idle_ms().map_or(idle_ms, |most| idle_ms.min(most));
         // Short of RAM (`VICTORY_LOW_RAM`): those idle for 500 ms and
         // `SHED_IDLE_FRAMES` frames too, the least lately used first, at most
         // the pass's budget of them; none that shaders write (`shed_keeps`).
@@ -4208,7 +4210,7 @@ pub(crate) fn let_go_idle() {
         let keys = crate::residency::pick_lru(idle.clone(), budget);
         let fresh: std::collections::HashSet<(u64, u64)> = idle.iter().filter(|c| !c.3).map(|c| c.0).collect();
         let mut shed = (0u64, 0u64);
-        let gone: Vec<Arc<Shadow>> = keys
+        let mut gone: Vec<Arc<Shadow>> = keys
             .into_iter()
             .filter_map(|key| {
                 let s = map.remove(&key)?;
@@ -4220,13 +4222,45 @@ pub(crate) fn let_go_idle() {
             })
             .collect();
         crate::residency::note_windows_shed(shed.0, shed.1);
-        gone
+        // `window_budget_mb`: over it, the least lately asked for of what is
+        // left and nothing holds go too, whatever their idle time past
+        // [`BUDGET_IDLE_MS`]; not what shaders write ([`shed_keeps`]).
+        let mut over = 0;
+        if let Some(most) = crate::perf::window_budget_bytes() {
+            let total: u64 = map.values().map(|s| s.len).sum();
+            if total > most {
+                let candidates: Vec<((u64, u64), u64, u64)> = map
+                    .iter()
+                    .filter(|(_, s)| {
+                        Arc::strong_count(s) == 1
+                            && crate::host::references(&s.buffer) == 1
+                            && !shed_keeps(s)
+                            && crate::host::long_ago(s.used.load(Ordering::Relaxed), BUDGET_IDLE_MS, IDLE_FRAMES)
+                    })
+                    .map(|(key, s)| (*key, s.used.load(Ordering::Relaxed), s.len))
+                    .collect();
+                for key in over_budget(candidates, total - most) {
+                    if let Some(s) = map.remove(&key) {
+                        crate::residency::note_let_go(s.used.load(Ordering::Relaxed));
+                        gone.push(s);
+                        over += 1;
+                    }
+                }
+            }
+        }
+        (gone, over)
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
+    }
+    // (Those over the budget are the last ones.)
+    let by_time = gone.len() - over;
+    for (i, shadow) in gone.iter().enumerate() {
+        let why = if i < by_time { crate::winaudit::Gone::Idle } else { crate::winaudit::Gone::Budget };
+        crate::winaudit::window_gone(shadow.start, shadow.len, why);
     }
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
@@ -4235,6 +4269,81 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+}
+
+/// The shortest time a window is unasked before `window_budget_mb` may take
+/// it.
+const BUDGET_IDLE_MS: u64 = 500;
+
+/// Of `candidates` (key, last use moment, bytes), the least lately used until
+/// `excess` bytes are among them.
+fn over_budget<K: Copy>(mut candidates: Vec<(K, u64, u64)>, excess: u64) -> Vec<K> {
+    // (A moment is frame << 32 | tenths of a second.)
+    candidates.sort_by_key(|c| c.1);
+    let mut freed = 0u64;
+    candidates
+        .into_iter()
+        .take_while(|c| {
+            let take = freed < excess;
+            freed = freed.saturating_add(c.2);
+            take
+        })
+        .map(|c| c.0)
+        .collect()
+}
+
+/// `VICTORY_WINDOW_AUDIT`: each window copy alive, once.
+pub(crate) fn audit_windows(mut each: impl FnMut(crate::winaudit::Seen)) {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    // A window may stand under several keys.
+    let mut keys: std::collections::HashMap<*const Shadow, usize> = Default::default();
+    for s in loose.values() {
+        *keys.entry(Arc::as_ptr(s)).or_default() += 1;
+    }
+    let now = crate::host::moment();
+    let mut done = std::collections::HashSet::new();
+    for s in loose.values() {
+        if !done.insert(Arc::as_ptr(s)) {
+            continue;
+        }
+        let used = s.used.load(Ordering::Relaxed);
+        let (low, high) = (s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed));
+        each(crate::winaudit::Seen {
+            bytes: s.len,
+            idle_frames: (now >> 32).saturating_sub(used >> 32),
+            idle_ms: (now & 0xffff_ffff).saturating_sub(used & 0xffff_ffff) * 100,
+            held: Arc::strong_count(s) > keys.get(&Arc::as_ptr(s)).copied().unwrap_or(1)
+                || crate::host::references(&s.buffer) > 1,
+            written: s.written(),
+            two_sided: s.card.is_some(),
+            asked: high.min(s.start + s.len).saturating_sub(low.max(s.start)),
+        });
+    }
+}
+
+/// `VICTORY_WINDOW_AUDIT`: the copies of views' own bytes alive and theirs,
+/// and the buffers resting in their pool and theirs.
+pub(crate) fn audit_exact() -> [u64; 4] {
+    let (live, live_bytes) = {
+        let store = EXACT.read().unwrap_or_else(|e| e.into_inner());
+        let bytes = store.map.keys().filter_map(|k| exact_bucket_size(k.1)).map(|(_, size)| size).sum();
+        (store.map.len() as u64, bytes)
+    };
+    let pool = EXACT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pooled = pool.buckets.iter().map(|q| q.len()).sum::<usize>() + pool.small.values().map(|q| q.len()).sum::<usize>();
+    [live, live_bytes, pooled as u64, pool.bytes]
+}
+
+/// `VICTORY_WINDOW_AUDIT`: the bytes of the copies by address alive (one
+/// side's).
+pub(crate) fn audit_by_address() -> u64 {
+    carded_copies().iter().filter(|s| s.window && s.changes_only.load(Ordering::Relaxed)).map(|s| s.len).sum()
+}
+
+/// `VICTORY_WINDOW_AUDIT`: the bytes of private memory the kept snapshots
+/// take.
+pub(crate) fn audit_kept() -> u64 {
+    KEPT_BYTES.load(Ordering::Relaxed)
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -5923,6 +6032,8 @@ impl Shadow {
     /// so never compared as a landing's echo ([`Shadow::take_landed`] is
     /// given what is left).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        // `VICTORY_WRITE_TRACK_AUDIT`: title bytes copied in, and the time.
+        let _timed = crate::wtaudit::copying(from, to.saturating_sub(from));
         if let Some(runs) = self.lazy_runs(from, to) {
             for (a, b) in runs {
                 self.take_now(a, b, known);
@@ -7778,6 +7889,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     for shadow in gone {
+        if shadow.window {
+            crate::winaudit::window_gone(shadow.start, shadow.len, crate::winaudit::Gone::Unmapped);
+        }
         crate::host::retire(shadow);
     }
     n
@@ -8209,6 +8323,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
+    crate::winaudit::window_made(start, len, crate::winaudit::Made::ByAddress);
     // (Counted down with the windows' on the card when it goes.)
     WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
     // SAFETY: a live buffer.
@@ -8306,6 +8421,7 @@ fn let_go_idle_windows(
     let bytes: u64 = gone.iter().map(|s| s.len).sum();
     crate::shared::freed(gone.len() as u64, bytes);
     for shadow in gone {
+        crate::winaudit::window_gone(shadow.start, shadow.len, crate::winaudit::Gone::Room);
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         crate::host::retire(shadow);
@@ -8367,10 +8483,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        crate::winaudit::window_made(start, len, crate::winaudit::Made::Placed);
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
+        crate::winaudit::window_made(start, len, crate::winaudit::Made::Mapped);
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -8499,6 +8617,7 @@ fn new_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     };
     crate::shared::note(crate::shared::Site::Windows, len);
+    crate::winaudit::window_made(start, len, crate::winaudit::Made::Shared);
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -8561,6 +8680,47 @@ const EXACT_POOL_MIN: u64 = 64 << 10;
 const EXACT_POOL_MAX: u64 = 64 << 20;
 const EXACT_POOL_BUCKETS: usize = 11;
 const EXACT_POOL_CAP_BYTES: u64 = 256 << 20;
+/// The same with `host_caches`.
+const EXACT_POOL_SMALL_BYTES: u64 = 64 << 20;
+
+fn exact_pool_cap() -> u64 {
+    if crate::perf::small_host_caches() { EXACT_POOL_SMALL_BYTES } else { EXACT_POOL_CAP_BYTES }
+}
+
+/// `host_caches`: lets go of resting view buffers over the smaller cap, those
+/// whose flights have landed, a front one of each size at a time.
+pub(crate) fn trim_exact_pool() {
+    let landed = crate::host::landed_ticket();
+    let mut gone = Vec::new();
+    {
+        let mut pool = EXACT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = exact_pool_cap();
+        loop {
+            let before = pool.bytes;
+            if before <= cap {
+                break;
+            }
+            let pool = &mut *pool;
+            for (bucket, q) in pool.buckets.iter_mut().enumerate() {
+                if pool.bytes > cap && q.front().is_some_and(|(ticket, _, _)| *ticket <= landed) {
+                    gone.extend(q.pop_front());
+                    pool.bytes = pool.bytes.saturating_sub(EXACT_POOL_MIN << bucket);
+                }
+            }
+            for (&size, q) in pool.small.iter_mut() {
+                if pool.bytes > cap && q.front().is_some_and(|(ticket, _, _)| *ticket <= landed) {
+                    gone.extend(q.pop_front());
+                    pool.bytes = pool.bytes.saturating_sub(size);
+                }
+            }
+            if pool.bytes == before {
+                // The rest is still in the air.
+                break;
+            }
+        }
+    }
+    drop(gone);
+}
 
 fn exact_bucket_size(len: u64) -> Option<(usize, u64)> {
     let min_bytes = len.checked_next_multiple_of(256)?;
@@ -8604,7 +8764,7 @@ impl ExactPool {
     }
 
     fn give(&mut self, bucket: usize, size: u64, ticket: u64, buffer: ID3D12Resource, data: *mut u8) {
-        if self.bytes + size > EXACT_POOL_CAP_BYTES {
+        if self.bytes + size > exact_pool_cap() {
             return;
         }
         self.bytes += size;
@@ -8720,6 +8880,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
+    crate::winaudit::window_made(address, alloc_bytes, crate::winaudit::Made::Exact);
     Some(shadow)
 }
 
@@ -8752,6 +8913,26 @@ mod window_tests {
         CopiedState, WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail,
         resolve_card_limits, tail_of, wide_each, window_of,
     };
+
+    /// `window_budget_mb`: the least lately asked for first, until enough.
+    #[test]
+    fn a_window_budget_takes_the_coldest_until_the_excess_is_covered() {
+        let moment = |frame: u64, tenths: u64| frame << 32 | tenths;
+        let windows = vec![(1, moment(50, 0), 4u64), (2, moment(10, 900), 4), (3, moment(30, 0), 4), (4, moment(40, 5), 4)];
+        assert_eq!(super::over_budget(windows.clone(), 5), [2, 3]);
+        assert_eq!(super::over_budget(windows.clone(), 4), [2]);
+        assert!(super::over_budget(windows.clone(), 0).is_empty());
+        assert_eq!(super::over_budget(windows, u64::MAX), [2, 3, 4, 1]);
+    }
+
+    /// The memory switches: numbers, off first.
+    #[test]
+    fn the_window_switches_start_off_and_take_numbers() {
+        for live in [&crate::perf::WINDOW_IDLE, &crate::perf::WINDOW_BUDGET, &crate::perf::HOST_CACHES] {
+            assert_eq!(live.choices[0], "0", "{}", live.name);
+            assert!(live.choices.iter().all(|c| c.parse::<u64>().is_ok()), "{}", live.name);
+        }
+    }
 
     #[test]
     fn card_limits_scale_with_local_vram_budget() {

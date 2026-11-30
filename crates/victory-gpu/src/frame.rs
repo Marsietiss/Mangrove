@@ -383,6 +383,11 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        #[cfg(windows)]
+        {
+            crate::winaudit::frame_begun();
+            crate::wtaudit::frame_begun();
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

@@ -135,6 +135,9 @@ mod wcnoback;
 mod texback;
 #[cfg(windows)]
 mod title_raise;
+mod winaudit;
+#[cfg(windows)]
+mod wtaudit;
 
 #[cfg(windows)]
 pub use host::on_failure;

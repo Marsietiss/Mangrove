@@ -411,6 +411,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        crate::wtaudit::watch_written(&pages);
         Some(pages)
     })
 }
@@ -3572,6 +3573,7 @@ impl Arming {
                 tally(8, started.elapsed().as_nanos() as u64);
             }
             protection_changed(timed, false);
+            crate::wtaudit::protected(from, to - from, true);
             done
         };
         let mut failed = Vec::new();
@@ -3685,6 +3687,7 @@ impl Arming {
                         }
                         crate::lazy::keep_ahead(block * BLOCK, BLOCK);
                     }
+                    crate::wtaudit::protected(block, 1, false);
                 }
             }
             // Read-only now, those still guarded (`open_unlocked`).
@@ -3858,6 +3861,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         tally(8, started.elapsed().as_nanos() as u64);
     }
     protection_changed(timed, true);
+    crate::wtaudit::protected(block, 1, true);
     if done && crate::lazy::guardable(block * BLOCK, old) {
         crate::lazy::keep_ahead(block * BLOCK, BLOCK);
         g.protected.insert(block);
@@ -3908,6 +3912,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             tally(8, started.elapsed().as_nanos() as u64);
         }
         protection_changed(timed, true);
+        crate::wtaudit::protected(from, to - from, true);
         done
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
@@ -4267,6 +4272,7 @@ fn open_alone_finish(block: usize) {
         crate::lazy::keep_ahead(block * BLOCK, BLOCK);
     }
     protection_changed(timed, false);
+    crate::wtaudit::protected(block, 1, false);
     PROTECTED.clear(block);
     OPENING.clear(block);
     OPENING_N.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -4821,6 +4827,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
             crate::lazy::keep_ahead(block * BLOCK, BLOCK);
         }
         protection_changed(began, true);
+        crate::wtaudit::protected(block, 1, false);
         PROTECTED.clear(block);
     }
     #[cfg(feature = "diagnostics")]
@@ -5832,11 +5839,14 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // `VICTORY_WRITE_TRACK_AUDIT` (read by `install` already).
+        let audit = crate::wtaudit::on().then(std::time::Instant::now);
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
+            crate::wtaudit::beside(at);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // With `map_decouple=3` (read once a fault), the block is opened
@@ -5855,12 +5865,14 @@ pub(crate) fn install() {
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
+                crate::wtaudit::spurious(at);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // Another thread is opening it outside the lock
             // ([`open_alone_note`]): once that is done the write is tried
             // again (and faults again if the block was guarded anew since).
             if wait_opening(block, block + 1) {
+                crate::wtaudit::spurious(at);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // `title_raise`: a title thread below normal runs this at above
@@ -5952,6 +5964,7 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                 }
+                crate::wtaudit::fault(at, audit);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
@@ -5966,6 +5979,8 @@ pub(crate) fn install() {
     }
     // SAFETY: the handler only touches our guard state and protections.
     INSTALLED.call_once(|| unsafe {
+        // (Read the environment here, not first inside the handler.)
+        crate::wtaudit::on();
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }

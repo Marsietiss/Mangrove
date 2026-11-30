@@ -120,7 +120,28 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if crate::perf::small_host_caches() {
+        64 << 20
+    } else if on_card() {
+        256 << 20
+    } else {
+        768 << 20
+    }
+}
+
+/// (buffers, bytes) kept now.
+pub(super) fn spare_held() -> [u64; 2] {
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    [spare.len() as u64, spare.iter().map(|m| m.size).sum()]
+}
+
+/// Lets go of what is kept over [`kept`] (the largest first), as the next
+/// submission to land would.
+pub(super) fn trim_kept() {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+        spare.remove(0);
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

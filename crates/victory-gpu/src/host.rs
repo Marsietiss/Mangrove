@@ -632,6 +632,13 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    // `host_caches`: what rests over the smaller limits goes now, not only
+    // when something is next given back.
+    if crate::perf::small_host_caches() {
+        trim_spare_to(spare_most());
+        send::trim_kept();
+        crate::shadow::trim_exact_pool();
+    }
     trim_upload_pool(upload_pool_budget());
     let host = host();
     let memory = host.and_then(|h| h.video_memory());
@@ -2573,7 +2580,18 @@ fn spare_most() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
     });
-    spare_limit(asked, keep_freed(), crate::residency::limited_host_ram(), crate::perf::list_pool_big())
+    let most = spare_limit(asked, keep_freed(), crate::residency::limited_host_ram(), crate::perf::list_pool_big());
+    if crate::perf::small_host_caches() { most.min(SPARE_MOST) } else { most }
+}
+
+/// `VICTORY_WINDOW_AUDIT`: (buffers, bytes) of submission sends kept.
+pub(crate) fn audit_send_spare() -> [u64; 2] {
+    send::spare_held()
+}
+
+/// `VICTORY_WINDOW_AUDIT`: bytes of list scratch at rest, and alive.
+pub(crate) fn audit_scratch() -> [u64; 2] {
+    [ALIVE[4].load(Ordering::Relaxed), ALIVE[2].load(Ordering::Relaxed)]
 }
 
 fn spare_limit(asked_mb: Option<u64>, keep: bool, limited: bool, big: bool) -> u64 {
@@ -3314,7 +3332,7 @@ static UPLOAD_POOL: Mutex<UploadPool> = Mutex::new(UploadPool { kept: Vec::new()
 fn upload_pool_budget() -> u64 {
     if !crate::perf::upload_pool() || crate::residency::critical_commit() {
         0
-    } else if crate::residency::pressured() {
+    } else if crate::residency::pressured() || crate::perf::small_host_caches() {
         64 << 20
     } else if crate::perf::list_pool_big() || !crate::residency::limited_host_ram() {
         256 << 20
@@ -13788,6 +13806,7 @@ impl Host {
         if self.simulated_full(size) {
             return Err(Staged::ours(Stage::RefusedCap));
         }
+        let _timed = crate::winaudit::creating();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -15036,6 +15055,7 @@ impl Host {
 
     fn shared_buffer_once(&self, size: u64) -> Result<(ID3D12Resource, *mut u8), crate::oomrec::Staged> {
         use crate::oomrec::{Stage, Staged};
+        let _timed = crate::winaudit::creating();
         if self.simulated_full(size) {
             return Err(Staged::ours(Stage::RefusedCap));
         }

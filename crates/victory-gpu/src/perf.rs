@@ -1281,7 +1281,56 @@ pub(crate) fn hash_slices() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 63] = [
+/// Windows of title memory go once unasked for so many seconds, if that is
+/// sooner than the rule for this PC's RAM (`VICTORY_WINDOW_IDLE_S`; default
+/// 0: that rule alone, `crate::host::ram_idle_ms` -- five minutes with more
+/// than 32 GiB of RAM and 12 free, else 10 s or less).
+pub(crate) static WINDOW_IDLE: Live = Live::new(
+    "window_idle_s",
+    "VICTORY_WINDOW_IDLE_S",
+    &["0", "30", "10", "5", "2"],
+    "Let go windows of title memory unasked for N seconds (VICTORY_WINDOW_IDLE_S)",
+);
+
+/// Over so many MB of windows, the least lately asked for that nothing holds
+/// go at the sweep once a second (`VICTORY_WINDOW_BUDGET_MB`; default 0: no
+/// budget).
+pub(crate) static WINDOW_BUDGET: Live = Live::new(
+    "window_budget_mb",
+    "VICTORY_WINDOW_BUDGET_MB",
+    &["0", "4096", "3072", "2048", "1024"],
+    "Windows of title memory over N MB go, coldest first (VICTORY_WINDOW_BUDGET_MB)",
+);
+
+/// Less host memory kept ready while idle (`VICTORY_HOST_CACHES=1`; default
+/// 0, as before): one empty block of staging instead of up to eight (64 MiB
+/// each), 64 MB of submission sends instead of 768, 128 MB of list scratch
+/// instead of 128 MB to 1 GB, 64 MB of list uploads and of view-byte buffers
+/// instead of 256.
+pub(crate) static HOST_CACHES: Live = Live::new(
+    "host_caches",
+    "VICTORY_HOST_CACHES",
+    &["0", "1"],
+    "Keep less idle host memory ready: staging, sends, scratch, uploads (VICTORY_HOST_CACHES)",
+);
+
+/// [`WINDOW_IDLE`] in effect now, in milliseconds; `None`: the usual rule.
+pub(crate) fn window_idle_ms() -> Option<u64> {
+    WINDOW_IDLE.now_text().parse::<u64>().ok().filter(|&s| s > 0).map(|s| s * 1000)
+}
+
+/// [`WINDOW_BUDGET`] in effect now, in bytes; `None`: no budget.
+pub(crate) fn window_budget_bytes() -> Option<u64> {
+    WINDOW_BUDGET.now_text().parse::<u64>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20)
+}
+
+/// [`HOST_CACHES`] in effect now.
+pub(crate) fn small_host_caches() -> bool {
+    HOST_CACHES.on()
+}
+
+/// Every live switch of this module, in the menu's order.
+pub(crate) static ALL: [&Live; 66] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1345,6 +1394,9 @@ pub(crate) static ALL: [&Live; 63] = [
     &WC_NO_BACK,
     &LAND_FREE,
     &ALIAS_PROTECT_UNLOCKED,
+    &WINDOW_IDLE,
+    &WINDOW_BUDGET,
+    &HOST_CACHES,
 ];
 
 /// The switch named `name`.
