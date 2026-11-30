@@ -437,6 +437,35 @@ pub(crate) fn show_after() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
 }
 
+/// Stream fix 3 (`crate::perf::SHOW_NEW_ONLY`, live, default off): with
+/// [`show_after`], whether a slot shows the neutral texture until the upload
+/// has run, for a texture whose host copy was made in frame `made` (`None`:
+/// not made yet, so made by this upload) at frame `frame`. Only a host copy
+/// made in this frame: the losses [`show_after`] is for were page faults in
+/// a texture made and shown at once. A host copy made before is refreshed in
+/// place, and its slot shows it at once, as with [`show_after`] off.
+pub(crate) fn neutral_wanted(made: Option<u64>, frame: u64) -> bool {
+    made.is_none_or(|made| made >= frame)
+}
+
+/// [`neutral_wanted`] of the texture the record at `handle` views, now;
+/// counted for the stream trace. True for a record that views no texture
+/// object (its slot is as before).
+pub(crate) fn neutral_for_new(handle: u64) -> bool {
+    use crate::stream_trace::fix;
+    let resource = super::view(handle).and_then(|view| match placed_texture(&view).or(Some(view)) {
+        Some(View::Shader(resource, _)) => Some(resource as crate::object::This),
+        _ => None,
+    });
+    let Some(resource) = resource else {
+        return true;
+    };
+    let made = crate::resource::made_copy(resource).map(|host| host.made_frame);
+    let wanted = neutral_wanted(made, crate::frame::current());
+    fix::add(if wanted { fix::NEUTRAL_NEW } else { fix::AT_ONCE_OLD }, 1);
+    wanted
+}
+
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
@@ -526,6 +555,19 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             }
         })
         .as_ref()
+}
+
+/// `VICTORY_NEUTRAL_UNMAKE=1` (default off, = the old path byte for byte):
+/// a slot made null again ([`HostHeap::unmake`]), or a dynamic slot whose
+/// view the host cannot make yet ([`HostHeap::make_at`], a texture waiting
+/// for its upload), shows the neutral texture ([`neutral_for`]) instead of
+/// a null view for 2D textures and arrays. A null view reads (0, 0, 0, 0),
+/// which a YCoCg or BC5 chroma decode (0.5 subtracted) turns into saturated
+/// green, where the neutral 0x80 gives gray. Port of trustno1-coder/
+/// VIctory-NVIDIA PR #1179 (EduardoMFOliveira), part 3.
+fn neutral_unmake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NEUTRAL_UNMAKE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
@@ -952,6 +994,44 @@ pub(crate) fn page_written(at: usize, len: usize) {
 /// texture pass last took the ranges ([`remapped`]).
 static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// `stream_first`: title memory a DirectStorage write covered since a
+/// texture pass last took the ranges ([`streamed`]).
+static STREAMED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Stream fix 2 (`crate::perf::STREAM_FIRST`, live, default off: nothing
+/// kept): a DirectStorage request's bytes are in title memory `[at, at +
+/// len)` (where the title sees them). The placed textures there are due at
+/// once at the next texture pass and served before the rest of the queue
+/// ([`HostHeap::texture_slots_remapped`], [`TextureQueue::due_first`]).
+/// The console:
+/// the data of a request is usable once its completion is seen, with no
+/// step between that and the GPU's read. Locks one mutex and calls nothing.
+pub(crate) fn streamed(at: usize, len: usize) {
+    /// Ranges kept until a pass takes them.
+    const MOST: usize = 1 << 15;
+    if len == 0 || !crate::perf::stream_first() {
+        return;
+    }
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    if end <= SPANNED[0].load(std::sync::atomic::Ordering::Relaxed)
+        || start >= SPANNED[1].load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut ranges = STREAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = ranges.last_mut()
+        && last.1 == start
+    {
+        last.1 = end;
+        return;
+    }
+    if ranges.len() >= MOST {
+        // (Their slots are still due, by the remapping ranges.)
+        ranges.clear();
+    }
+    ranges.push((start, end));
+}
+
 /// Title memory the title wrote, told by the guard its write opened
 /// (`crate::watch::tells_textures`), since a texture pass last took the
 /// ranges ([`guard_told`]).
@@ -1197,10 +1277,14 @@ struct Waiting {
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
+    /// `stream_first`: a DirectStorage write covered its memory and it has
+    /// not been looked at since ([`TextureQueue::streamed`]).
+    streamed: bool,
 }
 
 const META_MAPPED: u8 = 1 << 0;
 const META_LOOKED: u8 = 1 << 1;
+const META_STREAMED: u8 = 1 << 2;
 
 #[derive(Clone, Copy)]
 struct SlotMeta {
@@ -1210,7 +1294,7 @@ struct SlotMeta {
 }
 
 fn meta_of(index: u32, w: &Waiting) -> SlotMeta {
-    let flags = u8::from(w.mapped > 0) | (u8::from(w.looks > 0) << 1);
+    let flags = u8::from(w.mapped > 0) | (u8::from(w.looks > 0) << 1) | (u8::from(w.streamed) << 2);
     SlotMeta { index, flags, due: w.due }
 }
 
@@ -1283,7 +1367,7 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), streamed: false });
         if !seen {
             self.prints.remove(&index);
         }
@@ -1354,6 +1438,7 @@ impl TextureQueue {
         if let Some((p, w)) = self.same(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+            w.streamed = false;
             self.meta[p] = meta_of(index, w);
         }
     }
@@ -1395,7 +1480,7 @@ impl TextureQueue {
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some((p, w)) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            (w.due, w.looks, w.mapped, w.streamed) = (due, 0, mapped.max(1), false);
             self.meta[p] = meta_of(index, w);
             self.prints.remove(&index);
         }
@@ -1408,7 +1493,7 @@ impl TextureQueue {
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         if let Some((p, w)) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
+            (w.due, w.looks, w.mapped, w.streamed) = (due, 1, 0, false);
             w.checked = (at.0, at.1, print, looks, uploaded);
             self.meta[p] = meta_of(index, w);
             self.prints.insert(index, (at.0, at.1, print));
@@ -1468,7 +1553,46 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.get(index).map_or(due, |w| w.due.min(due));
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), streamed: false });
+    }
+
+    /// `stream_first`: a DirectStorage write just covered the memory of slot
+    /// `index`'s texture in `frame`: it is due at once, as one written now,
+    /// and served before the others ([`TextureQueue::due_first`]) until it
+    /// is looked at.
+    fn streamed(&mut self, index: u32, frame: u64) {
+        self.changed(index, frame, frame);
+        if let Some(&p) = self.pos.get(&index) {
+            self.entries[p].streamed = true;
+            self.meta[p] = meta_of(index, &self.entries[p]);
+        }
+    }
+
+    /// [`TextureQueue::due`] with the streamed slots ([`TextureQueue::streamed`])
+    /// first: up to `first` of them, the oldest write first (none waits behind
+    /// newer ones), then up to `max` of the others in [`TextureQueue::due`]'s
+    /// order. Also how many streamed slots were due and handed out.
+    fn due_first(&self, frame: u64, max: usize, first: usize) -> (Vec<(u32, u64)>, [u64; 2]) {
+        let mut streamed: Vec<(u64, u32)> = self
+            .meta
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.due <= frame && m.flags & META_STREAMED != 0)
+            .map(|(pos, m)| (self.entries[pos].write, m.index))
+            .collect();
+        streamed.sort_unstable();
+        let due = streamed.len() as u64;
+        streamed.truncate(first);
+        let mut order: Vec<(u32, u64)> = streamed.iter().map(|&(write, index)| (index, write)).collect();
+        let served = order.len() as u64;
+        if max > 0 {
+            let taken: std::collections::HashSet<u32> = order.iter().map(|o| o.0).collect();
+            // (The others' order as without the switch; the streamed ones
+            // not handed out now wait in it at their place.)
+            let rest = self.due(frame, max + order.len());
+            order.extend(rest.into_iter().filter(|o| !taken.contains(&o.0)).take(max));
+        }
+        (order, [due, served])
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2125,7 +2249,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         ..Default::default()
     };
     // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    unsafe { crate::pipeline::create_sampler(&host.device, &desc, at) };
 }
 
 impl HostHeap {
@@ -2192,6 +2316,15 @@ impl HostHeap {
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        // `stream_first`: the streamed slots first, with a cap of their own.
+        // (Not for a run that takes none of the queue's turn, `max` 0.)
+        if max != 0 && crate::perf::stream_first() {
+            use crate::stream_trace::fix;
+            let (order, [due, served]) = textures.due_first(frame, max, crate::perf::stream_first_cap());
+            fix::add(fix::STREAMED_SERVED, served);
+            fix::add(fix::STREAMED_CAPPED, due - served);
+            return (order, textures.census(frame));
+        }
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
     }
 
@@ -2200,7 +2333,10 @@ impl HostHeap {
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN) || noted(&GUARD_TOLD))
+        (
+            writes,
+            noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN) || noted(&GUARD_TOLD) || noted(&STREAMED),
+        )
     }
 
     /// See [`TextureQueue::requeue`].
@@ -2311,6 +2447,37 @@ impl HostHeap {
     /// shortcut: the ranges are kept in one place for all heaps; the heap
     /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
+        let n = self.texture_slots_remapped_ranges(frame);
+        // After them: a slot both name is served first.
+        n + self.texture_slots_streamed(frame)
+    }
+
+    /// `stream_first`: takes the ranges DirectStorage wrote ([`streamed`])
+    /// and makes the slots whose placed texture lies there due at once,
+    /// served first ([`TextureQueue::streamed`]). Slots tables read are left
+    /// to their draws. Returns how many.
+    fn texture_slots_streamed(&self, frame: u64) -> usize {
+        let mut ranges = std::mem::take(&mut *STREAMED.lock().unwrap_or_else(|e| e.into_inner()));
+        if ranges.is_empty() {
+            return 0;
+        }
+        join(&mut ranges);
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in &slots {
+            textures.streamed(slot, frame);
+        }
+        crate::stream_trace::fix::add(crate::stream_trace::fix::STREAMED, slots.len() as u64);
+        slots.len()
+    }
+
+    fn texture_slots_remapped_ranges(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
         self.texture_slots_guard_told(frame);
@@ -2758,6 +2925,8 @@ impl HostHeap {
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
+            // `show_new_only`: and its host copy made in this frame.
+            && (!crate::perf::show_new_only() || neutral_for_new(handle))
         {
             return self.texture_slot_show_after(list, index, handle);
         }
@@ -3010,14 +3179,16 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        let mut stand_in = None;
         match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) if neutral_unmake() => stand_in = neutral_for(&view, self.at(index)),
             Some(view) => null_for(&view, self.at(index)),
             None => null_view(self.at(index)),
         }
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep(index, stand_in);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3276,13 +3447,18 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
+        let mut stand_in = None;
         if kept.is_none() {
-            null_for(view, self.at(index));
+            if neutral_unmake() {
+                stand_in = neutral_for(view, self.at(index));
+            } else {
+                null_for(view, self.at(index));
+            }
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.keep(index, kept.flatten());
+        self.keep(index, kept.flatten().or(stand_in));
     }
 
     /// Makes slot `index` (a dynamic one) a null view of `view`'s kind and
@@ -3923,14 +4099,19 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            let mut stand_in = None;
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+                if neutral_unmake() {
+                    stand_in = neutral_for(&view, self.at(index));
+                } else {
+                    null_for(&view, self.at(index));
+                }
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -5005,13 +5186,13 @@ fn make_twinned(
                     .read_unaligned()
             };
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            unsafe { crate::pipeline::create_sampler(device, &desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            unsafe { crate::pipeline::create_sampler(device, &desc, at) };
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
@@ -5831,6 +6012,14 @@ mod tests {
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
     }
 
+    /// `VICTORY_NEUTRAL_UNMAKE` is off unless set to 1: the old null path.
+    #[test]
+    fn neutral_unmake_is_off_by_default() {
+        if std::env::var_os("VICTORY_NEUTRAL_UNMAKE").is_none() {
+            assert!(!neutral_unmake());
+        }
+    }
+
     /// 2D textures and arrays have a neutral stand-in, others a null view.
     #[test]
     fn a_texture_not_there_yet_has_a_neutral_stand_in() {
@@ -6296,6 +6485,55 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// Stream fix 2: slots a DirectStorage write covered are handed out
+    /// first, the oldest write first and at most the cap of their own; the
+    /// rest follow in the queue's own order, up to `max` of them; a look at
+    /// one ends its turn ahead.
+    /// Stream fix 3: the neutral texture only for a host copy made in
+    /// this frame, or made by the upload itself; one made before is shown at
+    /// once.
+    #[test]
+    fn neutral_only_for_a_host_copy_made_this_frame() {
+        assert!(neutral_wanted(None, 50), "made by this upload");
+        assert!(neutral_wanted(Some(50), 50), "made in this frame");
+        assert!(!neutral_wanted(Some(49), 50), "made a frame before: refreshed in place");
+        assert!(!neutral_wanted(Some(0), 50));
+    }
+
+    #[test]
+    fn streamed_slots_go_first_oldest_first_within_their_cap() {
+        let mut q = TextureQueue::default();
+        for i in 0..10u32 {
+            q.written(i, u64::from(i) + 1, 0, false);
+        }
+        // Covered by writes in this order: 4 (in the middle of the queue),
+        // then 2, then 6.
+        for i in [4u32, 2, 6] {
+            q.streamed(i, 20);
+        }
+        let (order, [due, served]) = q.due_first(20, 100, 2);
+        assert_eq!((due, served), (3, 2));
+        let slots: Vec<u32> = order.iter().map(|o| o.0).collect();
+        assert_eq!(slots[..2], [4, 2]);
+        let mut each = slots.clone();
+        each.sort_unstable();
+        each.dedup();
+        assert_eq!((each.len(), slots.len()), (10, 10), "every slot once");
+        // The others (6 too, past the cap) in the queue's order.
+        let plain: Vec<u32> = q.due(20, 100).into_iter().map(|o| o.0).filter(|i| ![4, 2].contains(i)).collect();
+        assert_eq!(slots[2..], plain[..]);
+        // `max` caps the others only.
+        assert_eq!(q.due_first(20, 3, 2).0.len(), 5);
+        // Slot 4 looked at (nothing to upload yet): its turn ahead is over.
+        let write = order[0].1;
+        q.later(4, write, 20, 4);
+        let (order, [due, _]) = q.due_first(30, 100, 8);
+        assert_eq!(due, 2);
+        assert_eq!(order.iter().take(2).map(|o| o.0).collect::<Vec<_>>(), [2, 6]);
+        // Off (plain `due`): the order is as before, streamed or not.
+        assert_eq!(q.due(30, 100).len(), 10);
     }
 
     /// A decoration bake's source uploaded whole at frame F, whose memory

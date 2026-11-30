@@ -670,6 +670,26 @@ pub(crate) static SETTLE_UNLOCKED: Live = Live::new(
     "Settles wait for landings without the submission lock (VICTORY_SETTLE_UNLOCKED)",
 );
 
+/// With the present sent ahead (`VICTORY_LATE_WAIT` stage 3)
+/// (`VICTORY_PRESENT_DRAIN`, default 0: the present flies with the others,
+/// as before): at 1 every flight in the air is settled at the present,
+/// before the next frame's first submission, so lists overlap freely inside
+/// a frame (up to `late_wait_lists`) and never across a present; at 2 the
+/// title's present returns only once the frame `VICTORY_PRESENT_GATE_FRAMES`
+/// (1) before it has landed, as the console's frame period holds the title
+/// back, and the card still overlaps frames. After
+/// trustno1-coder/VIctory-NVIDIA#2185 (bemfavivaEC807E52, MagroDaniel):
+/// `host::drain`.
+/// [`PRESENT_DRAIN`]'s choices (also the mod menu's).
+pub(crate) const PRESENT_DRAIN_CHOICES: &[&str] = &["0", "1", "2", "alt"];
+
+pub(crate) static PRESENT_DRAIN: Live = Live::new(
+    "present_drain",
+    "VICTORY_PRESENT_DRAIN",
+    PRESENT_DRAIN_CHOICES,
+    "Flights settled at each present (1), or the title held to the landed frame before (2) (VICTORY_PRESENT_DRAIN)",
+);
+
 /// Whether a submission sends the lists in front of the first one that
 /// waits for flights before it waits (`VICTORY_SEND_FREE_FIRST`, default 0:
 /// as before). After trustno1-coder/VIctory-NVIDIA#1728 (101Leafy).
@@ -840,6 +860,11 @@ pub(crate) fn settle_unlocked() -> bool {
     SETTLE_UNLOCKED.now_text() == "1"
 }
 
+/// [`PRESENT_DRAIN`]'s level in effect now (`alt`: 0 and 1 in turn).
+pub(crate) fn present_drain() -> u8 {
+    PRESENT_DRAIN.now_text().parse().unwrap_or(0)
+}
+
 pub(crate) fn send_free_first() -> bool {
     SEND_FREE_FIRST.now_text() == "1"
 }
@@ -937,6 +962,134 @@ pub(crate) static TILE_LISTS: Live = Live::new(
     "GPU tile lists kept from title bytes / fenced (VICTORY_TILE_LISTS)",
 );
 
+/// The choices of [`MAP_DECOUPLE`].
+pub(crate) const MAP_DECOUPLE_CHOICES: &[&str] = &["0", "1", "2", "3"];
+
+/// Freeze fix: how mapping calls and frees meet the guards' lock and the
+/// views' lock (`VICTORY_MAP_DECOUPLE`, default 0: as before). `1`: a free
+/// of a whole allocation finds its end before it takes the guards' lock,
+/// and a batch of page-mapping copies takes the views' lock one range at a
+/// time; `2`: that, and the takes of the guards' lock made by mapping calls
+/// and by kernel writes into title memory go before the others;
+/// `3`: that, and a write fault on one guarded block no other view shows
+/// changes its protection after it lets go of the guards' lock (the path
+/// of `guard_lock_split`), and waits for such an opening sleep after 20 ms
+/// (`crate::watch::map_decouple`).
+pub(crate) static MAP_DECOUPLE: Live = Live::new(
+    "map_decouple",
+    "VICTORY_MAP_DECOUPLE",
+    MAP_DECOUPLE_CHOICES,
+    "Mapping calls and frees off the guards' lock (VICTORY_MAP_DECOUPLE)",
+);
+
+/// The choices of [`ENTRY_BURST`].
+pub(crate) const ENTRY_BURST_CHOICES: &[&str] = &["0", "1", "2"];
+
+/// Entry burst: the world-entry burst of new host memory
+/// (`VICTORY_ENTRY_BURST`, default 0: as before). `1`: the prewarmed title
+/// stock is kept (never trimmed), a line says when it runs out, and the
+/// residency waits are counted by caller site; `2`: that, and new windows
+/// of title memory are made outside the windows' table writer and the
+/// mapping waits spread over queues of their own
+/// (`crate::host::entry_burst`).
+pub(crate) static ENTRY_BURST: Live = Live::new(
+    "entry_burst",
+    "VICTORY_ENTRY_BURST",
+    ENTRY_BURST_CHOICES,
+    "World-entry memory burst: stock kept, windows off the table lock (VICTORY_ENTRY_BURST)",
+);
+
+/// Threads: a title thread our priority shim left below normal runs
+/// at above normal while it is inside our locked code, and goes back to
+/// what the shim gave it after (`VICTORY_TITLE_RAISE`, default 0: as
+/// before; `crate::title_raise`).
+pub(crate) static TITLE_RAISE: Live = Live::new(
+    "title_raise",
+    "VICTORY_TITLE_RAISE",
+    ON_OFF_ALT,
+    "Title threads below normal run our locked code at above normal (VICTORY_TITLE_RAISE)",
+);
+
+/// The choices of [`GATE_ALWAYS`].
+pub(crate) const GATE_ALWAYS_CHOICES: &[&str] = &["0", "1", "2", "3"];
+
+/// Gate: a draw whose drop leaves a hole (compute, depth and shadow
+/// passes, opaque colour, depth-writing blends) waits for its pipeline at
+/// any time, not only in the world-entry gate, within a shared frame budget
+/// (the gate's milliseconds, 250 unset), and its pipeline goes to the front
+/// of the build queue, past the memory policy's worker limit too; a draw that
+/// only blends on top is dropped at once (`VICTORY_GATE_ALWAYS`, default 0:
+/// as before). `2`: as 1, and pipelines known to take long wait from a
+/// quarter budget of their own, so they cannot use up the quick ones' time.
+/// `3` (gate level 3): as 2, and after a loading or fade screen hole draws wait
+/// with no frame budget until their pipeline is made (within a 20 s stall
+/// and a cap of `VICTORY_GATE_MAX_S`, 60 s), and loading screens run the slow
+/// prewarm as before world entry. `pipeline::make` (`wait_always`,
+/// `wait_hold`, `Queue::holes`).
+pub(crate) static GATE_ALWAYS: Live = Live::new(
+    "gate_always",
+    "VICTORY_GATE_ALWAYS",
+    GATE_ALWAYS_CHOICES,
+    "Draws that would leave a hole wait for their pipeline at every scene (VICTORY_GATE_ALWAYS)",
+);
+
+/// Flight capture: with the relay's fetches on the copy
+/// queue (`VICTORY_RELAY_COPY=1`), the compare after each flight's lists
+/// also copies the pieces it flags, of copies in the card's memory that
+/// several flights in the air write, into an arena of ours in the card's
+/// memory; the landing fetches them from there, as the flight left them,
+/// not from the live side later flights are changing
+/// (`VICTORY_FLIGHT_CAPTURE`, default 0: as before; arena
+/// `VICTORY_FLIGHT_CAPTURE_MB`, 64). `crate::host::flight`.
+pub(crate) static FLIGHT_CAPTURE: Live = Live::new(
+    "flight_capture",
+    "VICTORY_FLIGHT_CAPTURE",
+    ON_OFF_ALT,
+    "Landings read card copies as their flight left them (VICTORY_FLIGHT_CAPTURE)",
+);
+
+/// [`GATE_ALWAYS`] in effect now (0: off).
+pub(crate) fn gate_always() -> u8 {
+    GATE_ALWAYS.now() as u8
+}
+
+/// With the relay: a title thread blocked on a fence (`SetEventOnCompletion`
+/// with no event) waits for that value alone, without settling every
+/// flight first; the settle still runs once if the value is not reached in
+/// 250 ms (`VICTORY_FENCE_NARROW`, default 0: it settles first, as before).
+/// The landing thread sets the fence when the flight that signals it has
+/// landed, behind every flight before it, so the settle moved nothing and
+/// only stood (under the submission lock unless `settle_unlocked`). After
+/// trustno1-coder/VIctory-NVIDIA#3500 (SackDipo): `fence::set_event_on_completion`.
+pub(crate) static FENCE_NARROW: Live = Live::new(
+    "fence_narrow",
+    "VICTORY_FENCE_NARROW",
+    ON_OFF_ALT,
+    "Blocking fence waits wait for their value alone, no settle (VICTORY_FENCE_NARROW)",
+);
+
+/// [`FENCE_NARROW`] in effect now.
+pub(crate) fn fence_narrow() -> bool {
+    FENCE_NARROW.now_text() == "1"
+}
+
+/// `watch::wrote` (our writes of title memory while a submission's asking
+/// stands, the title's buffer copies done at submission) marks only the
+/// 4 KiB parts a write met, not the whole 64 KiB page (`VICTORY_WROTE_PARTS`,
+/// default 0: the whole page, as before). After
+/// trustno1-coder/VIctory-NVIDIA#3500 (SackDipo).
+pub(crate) static WROTE_PARTS: Live = Live::new(
+    "wrote_parts",
+    "VICTORY_WROTE_PARTS",
+    ON_OFF_ALT,
+    "Our own writes of title memory mark their 4 KiB parts, not the 64 KiB page (VICTORY_WROTE_PARTS)",
+);
+
+/// [`WROTE_PARTS`] in effect now.
+pub(crate) fn wrote_parts() -> bool {
+    WROTE_PARTS.now_text() == "1"
+}
+
 /// [`MESH_YZ_OLD`] in effect now.
 pub(crate) fn mesh_yz_old() -> bool {
     MESH_YZ_OLD.now_text() == "1"
@@ -957,8 +1110,107 @@ pub(crate) fn let_go_stamp_kept() -> bool {
     LET_GO_STAMP_KEPT.now_text() == "1"
 }
 
+/// Stream fix 1: the title's page-mapping calls do not queue behind
+/// texture refreshes (`VICTORY_MAP_FIRST`, default 0: as before). With it
+/// on, a refresh group lets go of its take of the mapping lock between
+/// textures while a change of mapping waits, and a refresh whose bytes
+/// changed copies them out and lets go before it detiles; a mapping call
+/// leaves the pages that already show the page asked for as they are (the
+/// host unmaps and maps only from the first page that changes to the last),
+/// and a batch of page changes unmaps the pages it cuts out of one larger
+/// view with one unmap (`crate::watch::map_first`).
+pub(crate) static MAP_FIRST: Live = Live::new(
+    "map_first",
+    "VICTORY_MAP_FIRST",
+    ON_OFF_ALT,
+    "Mapping calls go before texture refreshes; same pages kept in place (VICTORY_MAP_FIRST)",
+);
+
+/// Stream fix 2: slots of textures picked by index whose memory a
+/// DirectStorage write just covered are served first, due at once, at most
+/// [`stream_first_cap`] a pass on top of the queue's own cap
+/// (`VICTORY_STREAM_FIRST`, default 0: as before;
+/// `crate::descriptor::host` `TextureQueue::due`).
+pub(crate) static STREAM_FIRST: Live = Live::new(
+    "stream_first",
+    "VICTORY_STREAM_FIRST",
+    ON_OFF_ALT,
+    "Index-picked textures a DirectStorage write just covered go first (VICTORY_STREAM_FIRST)",
+);
+
+/// Stream fix 3: with `VICTORY_SHOW_AFTER=1`, a slot shows the neutral
+/// texture until the upload has run only if its host texture is made in
+/// this frame; a slot of a host texture that exists already shows it at
+/// once, as with `SHOW_AFTER` off (`VICTORY_SHOW_NEW_ONLY`, default 0: as
+/// before; `crate::descriptor::host::neutral_wanted`).
+pub(crate) static SHOW_NEW_ONLY: Live = Live::new(
+    "show_new_only",
+    "VICTORY_SHOW_NEW_ONLY",
+    ON_OFF_ALT,
+    "SHOW_AFTER neutral texture only for host textures made this frame (VICTORY_SHOW_NEW_ONLY)",
+);
+
+/// [`STREAM_FIRST`] in effect now.
+pub(crate) fn stream_first() -> bool {
+    STREAM_FIRST.now_text() == "1"
+}
+
+/// Of [`STREAM_FIRST`]: streamed slots served a pass at most
+/// (`VICTORY_STREAM_FIRST_CAP`, default 1024).
+pub(crate) fn stream_first_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_STREAM_FIRST_CAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024).max(1)
+    })
+}
+
+/// [`SHOW_NEW_ONLY`] in effect now.
+pub(crate) fn show_new_only() -> bool {
+    SHOW_NEW_ONLY.now_text() == "1"
+}
+
+/// DirectStorage requests keep a spare source buffer and a spare zlib
+/// intermediate per worker thread and do not zero them before the read or
+/// the inflate writes over them (`VICTORY_DSTORAGE_OVERWRITE`, default 0: a
+/// fresh zeroed `vec` each, as before). After trustno1 #3607 (tphira612;
+/// his micro numbers: 8 MiB read 1,559 -> 845 us). Read per request.
+pub(crate) static DSTORAGE_OVERWRITE: Live = Live::new(
+    "dstorage_overwrite",
+    "VICTORY_DSTORAGE_OVERWRITE",
+    &["0", "1"],
+    "DirectStorage source and zlib buffers reused, not zeroed first (VICTORY_DSTORAGE_OVERWRITE)",
+);
+
+/// A DirectStorage read holds a reference on its file object from enqueue
+/// until a worker has read it, so a title that releases the file right after
+/// submitting reads of it does not free it under them
+/// (`VICTORY_DSTORAGE_FILE_HOLD`, default 0: no hold, as before). After
+/// trustno1 #3586 (fl4rion). Read at each enqueue.
+pub(crate) static DSTORAGE_FILE_HOLD: Live = Live::new(
+    "dstorage_file_hold",
+    "VICTORY_DSTORAGE_FILE_HOLD",
+    &["0", "1"],
+    "A file released with DirectStorage reads in flight stays open until they are done (VICTORY_DSTORAGE_FILE_HOLD)",
+);
+
+/// The hashes of a card copy's pieces are slices of shared 4 MiB buffers, not
+/// a committed buffer each (`VICTORY_HASH_SLICES`, default 0: a buffer each,
+/// as before). Read when a copy first gets its hashes. After trustno1 #3592
+/// (fl4rion).
+pub(crate) static HASH_SLICES: Live = Live::new(
+    "hash_slices",
+    "VICTORY_HASH_SLICES",
+    &["0", "1"],
+    "Card copies' piece hashes are slices of shared buffers (VICTORY_HASH_SLICES)",
+);
+
+/// [`HASH_SLICES`] in effect now.
+pub(crate) fn hash_slices() -> bool {
+    HASH_SLICES.now_text() == "1"
+}
+
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 44] = [
+pub(crate) static ALL: [&Live; 58] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1003,6 +1255,20 @@ pub(crate) static ALL: [&Live; 44] = [
     &LET_GO_STAMP_KEPT,
     &A0_COUNT,
     &TILE_LISTS,
+    &MAP_DECOUPLE,
+    &ENTRY_BURST,
+    &TITLE_RAISE,
+    &GATE_ALWAYS,
+    &FENCE_NARROW,
+    &WROTE_PARTS,
+    &FLIGHT_CAPTURE,
+    &MAP_FIRST,
+    &STREAM_FIRST,
+    &SHOW_NEW_ONLY,
+    &DSTORAGE_OVERWRITE,
+    &DSTORAGE_FILE_HOLD,
+    &HASH_SLICES,
+    &PRESENT_DRAIN,
 ];
 
 /// The switch named `name`.
@@ -1178,6 +1444,9 @@ mod tests {
         assert_eq!(HOST_TEXTURE_SCOPE.choices[0], "0");
         assert_eq!(BAKE_PASS_SKIP.choices[0], "0");
         assert_eq!(WIDE_EACH_INLINE.choices[0], "0");
+        assert_eq!(DSTORAGE_OVERWRITE.choices[0], "0");
+        assert_eq!(DSTORAGE_FILE_HOLD.choices[0], "0");
+        assert_eq!(HASH_SLICES.choices[0], "0");
         assert_eq!(SETTLE_UNLOCKED.choices[0], "0");
         assert_eq!(SEND_FREE_FIRST.choices[0], "0");
         assert_eq!(TEXBACK_SAME.choices[0], "0");
@@ -1189,6 +1458,16 @@ mod tests {
         assert_eq!(GUARD_LOCK_SPLIT.choices[0], "0");
         assert_eq!(PSO_EXTRA_PREWARM.choices[0], "0");
         assert_eq!(PSO_BASE_FIRST.choices[0], "0");
+        assert_eq!(MAP_DECOUPLE.choices[0], "0");
+        assert_eq!(ENTRY_BURST.choices[0], "0");
+        assert_eq!(GATE_ALWAYS.choices[0], "0");
+        assert_eq!(FENCE_NARROW.choices[0], "0");
+        assert_eq!(WROTE_PARTS.choices[0], "0");
+        assert_eq!(FLIGHT_CAPTURE.choices[0], "0");
+        assert_eq!(MAP_FIRST.choices[0], "0");
+        assert_eq!(STREAM_FIRST.choices[0], "0");
+        assert_eq!(SHOW_NEW_ONLY.choices[0], "0");
+        assert_eq!(PRESENT_DRAIN.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

@@ -205,6 +205,60 @@ impl GraphicsState {
             })
     }
 
+    /// The blend description render target `i` takes.
+    fn target_blend(&self, i: usize) -> &D3D12_RENDER_TARGET_BLEND_DESC {
+        &self.blend.RenderTarget[if self.blend.IndependentBlendEnable.as_bool() { i.min(7) } else { 0 }]
+    }
+
+    /// The render targets its draws write a channel of.
+    fn written_targets(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..(self.targets.NumRenderTargets as usize).min(8)).filter(|&i| self.target_blend(i).RenderTargetWriteMask & 0xf != 0)
+    }
+
+    /// Gate: whether its draws write a colour channel of any target.
+    pub(crate) fn writes_colour(&self) -> bool {
+        self.written_targets().next().is_some()
+    }
+
+    /// Gate: whether its draws write depth.
+    pub(crate) fn writes_depth(&self) -> bool {
+        self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+    }
+
+    /// Whether its draws may write stencil.
+    fn writes_stencil(&self) -> bool {
+        self.depth_format != DXGI_FORMAT_UNKNOWN && self.depth.StencilEnable.as_bool() && self.depth.StencilWriteMask != 0
+    }
+
+    /// Gate: whether it has a depth bias, fixed or slope-scaled (shadow
+    /// map casters; the gate's counts only).
+    pub(crate) fn depth_biased(&self) -> bool {
+        self.rasterizer.DepthBias != 0 || self.rasterizer.SlopeScaledDepthBias != 0.0
+    }
+
+    /// Gate (`VICTORY_GATE_ALWAYS`): whether a draw dropped for want of
+    /// it only leaves out what it adds on top of what is there. It writes no
+    /// depth or stencil and at least one colour channel, and every target it
+    /// writes blends and keeps what the target holds: a format the host
+    /// blends into ([`host_blend`] turns blending off on integer ones) and a
+    /// destination factor other than zero (or a min/max). Stricter than
+    /// [`GraphicsState::only_blends`]: a blend that writes depth (hair,
+    /// foliage cards), one that throws the target away, and targets bound
+    /// with every channel masked off (a depth or shadow pass) are holes.
+    pub(crate) fn adds_on_top(&self) -> bool {
+        if self.writes_depth() || self.writes_stencil() || !self.writes_colour() {
+            return false;
+        }
+        self.written_targets().all(|i| {
+            let t = self.target_blend(i);
+            t.BlendEnable.as_bool()
+                && !integer_format(self.targets.RTFormats[i])
+                && (t.DestBlend != D3D12_BLEND_ZERO || matches!(t.BlendOp, D3D12_BLEND_OP_MIN | D3D12_BLEND_OP_MAX))
+        })
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -1148,8 +1202,11 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         // The host first sees different static samplers in the same order
-        // in every launch (`super::samplers`).
-        super::samplers::before(device, samplers, super::library::dir());
+        // in every launch (`super::samplers`); pipelines with one that may
+        // have another number in the next launch are not kept.
+        if super::samplers::before(device, samplers, super::library::dir()) {
+            super::samplers::late_root(bytes);
+        }
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
 }

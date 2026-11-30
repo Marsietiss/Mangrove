@@ -624,7 +624,35 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize().to_hex()[..32].to_owned()
+    let name = h.finalize().to_hex()[..32].to_owned();
+    // A root signature with a static sampler that may have another number
+    // in the next launch (`super::samplers::late_root`): kept out.
+    if super::samplers::is_late_root(root) {
+        KEPT_OUT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(name.clone());
+    }
+    name
+}
+
+/// Names of pipelines not to store ([`name`]): made in every launch until
+/// one makes their static samplers first.
+static KEPT_OUT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Pipelines made and not stored for that.
+pub(crate) static LATE: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_LIBRARY_LOAD_DELAY_MS` ([`pipeline`]); said once.
+fn load_delay_ms() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_LIBRARY_LOAD_DELAY_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0);
+        if let Some(ms) = ms {
+            tracing::info!(ms, "pipelines loaded from the host pipeline library are handed out late (VICTORY_LIBRARY_LOAD_DELAY_MS)");
+        }
+        ms
+    })
+}
+
+fn kept_out(name: &str) -> bool {
+    KEPT_OUT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(name))
 }
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
@@ -656,6 +684,15 @@ pub(crate) fn pipeline(
     TRIMMED.store(false, Ordering::Relaxed);
     let refused = match loaded {
         Ok(pso) => {
+            // `VICTORY_LIBRARY_LOAD_DELAY_MS=N` (an experiment, off by
+            // default): a loaded pipeline is handed out N ms late, outside
+            // the library's locks, so that a warm launch gets its pipelines
+            // about as late as one that makes them (about 400 ms each on 20
+            // workers took 90 s on 30 Nov), with the library's own blobs.
+            // Tells the timing of a warm launch from the blobs it loads.
+            if let Some(ms) = load_delay_ms() {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             LOADED.fetch_add(1, Ordering::Relaxed);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
@@ -689,6 +726,10 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
+    if kept_out(name) {
+        LATE.fetch_add(1, Ordering::Relaxed);
+        return Ok(pso);
+    }
     let stored_at = std::time::Instant::now();
     let _all = one_call();
     if stores_later() {
@@ -1005,6 +1046,7 @@ pub(crate) fn save(now: bool) {
             loaded = LOADED.load(Ordering::Relaxed),
             not_stored = NOT_STORED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            late_samplers = LATE.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -1465,7 +1507,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("a folder");
         let one = "00000015 00000003 00000004 00000001 bf000000 00000004 00000004 00000001 00000000 41400000\n";
         let two = "00000014 00000003 00000004 00000001 bf000000 00000004 00000004 00000001 00000000 41400000\n";
-        std::fs::write(dir.join("static-samplers.txt"), format!("{one}{two}")).expect("a list");
+        std::fs::write(dir.join(super::super::samplers::list_file()), format!("{one}{two}")).expect("a list");
         // No mark: let go, then nothing more to let go.
         std::fs::write(dir.join(LIBRARY_FILE), b"old").expect("a library");
         assert!(let_go_if_unfit(&dir));
@@ -1475,11 +1517,11 @@ mod tests {
         std::fs::write(dir.join(LIBRARY_FILE), b"new").expect("a library");
         write_mark(&dir).expect("a mark");
         assert!(!let_go_if_unfit(&dir));
-        std::fs::write(dir.join("static-samplers.txt"), format!("{one}{two}{}", one.replace("41400000", "7f7fffff"))).expect("a longer list");
+        std::fs::write(dir.join(super::super::samplers::list_file()), format!("{one}{two}{}", one.replace("41400000", "7f7fffff"))).expect("a longer list");
         assert!(!let_go_if_unfit(&dir));
         assert!(dir.join(LIBRARY_FILE).exists());
         // Another order: let go once.
-        std::fs::write(dir.join("static-samplers.txt"), format!("{two}{one}")).expect("another order");
+        std::fs::write(dir.join(super::super::samplers::list_file()), format!("{two}{one}")).expect("another order");
         assert!(let_go_if_unfit(&dir));
         assert!(!dir.join(LIBRARY_FILE).exists() && !dir.join(MARK_FILE).exists());
         assert!(!let_go_if_unfit(&dir));

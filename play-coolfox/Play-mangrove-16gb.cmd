@@ -1,5 +1,5 @@
 @echo off
-rem Mangrove 0.3.0-dev.1 launcher for PCs with 16 GB of RAM (as Play-mangrove.cmd, plus low-RAM shedding and smaller host-memory pools; untested on a 16 GB PC). Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys).
+rem Mangrove 0.4.0-dev.1 launcher for PCs with 16 GB of RAM (as Play-mangrove.cmd, plus low-RAM shedding and smaller host-memory pools; untested on a 16 GB PC). Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); fast in any place = more GPU work in flight (off by default, see the fast lines below).
 rem Layout: this file sits in play-coolfox\ next to victory.exe; the title goes in game\ beside play-coolfox\; saves, caches and logs go to bvh-runs\ beside it.
 setlocal
 set "W=%~dp0.."
@@ -13,7 +13,7 @@ if not defined DISCORD_APP_ID set "DISCORD_APP_ID=1576370539780645025"
 set "VICTORY_DISCORD_APP_ID=%DISCORD_APP_ID%"
 rem the icon of the default app, and the text shown when hovering over it
 if "%DISCORD_APP_ID%"=="1576370539780645025" set "VICTORY_DISCORD_IMAGE=https://cdn.discordapp.com/app-icons/1576370539780645025/908b497fa32762ba216d76d60fe194e9.png"
-set "VICTORY_DISCORD_HOVER=Playing on Mangrove 0.3.0-dev.1"
+set "VICTORY_DISCORD_HOVER=Playing on Mangrove 0.4.0-dev.1"
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%t"
 set "CONSOLE=series-s"
 if /i "%~1"=="x" set "CONSOLE=series-x"
@@ -36,8 +36,9 @@ if defined GAME_IN set "VICTORY_GAME_DIR=%GAME_IN%"
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" echo The title was not found in "%VICTORY_GAME_DIR%": put your own copy in game\ beside play-coolfox\, or set VICTORY_GAME_DIR to its folder.
 set "VICTORY_DATA_DIR=%W%\bvh-runs\data-9376"
 robocopy "%VICTORY_DATA_DIR%\7952987A\saves" "%W%\bvh-runs\data-9376-backup\%TS%" /e /njh /njs /nfl /ndl >nul
-set "VICTORY_CACHE_DIR=%W%\bvh-runs\cache-0.3.0"
-set "VICTORY_LOG=warn,victory_gpu::bufpool=info,victory_gpu::host=info,victory_gpu::pipeline=info,victory_gpu::lazy=info,victory_hle::mousehook=info,victory_hle::controls=info,victory_hle::modules::dstorage=info,victory_gpu::device=info,victory_gpu::deser=info,victory_gpu::frame=info,victory_gpu::list=info,victory_gpu::queue=info,victory_gpu::copykeep=info,victory_gpu::descriptor=info,victory_gpu::copystat=info"
+rem a cache folder of its own for this version: the first start fills it (slow), later starts load it
+set "VICTORY_CACHE_DIR=%W%\bvh-runs\cache-0.4.0"
+set "VICTORY_LOG=warn,victory_gpu::bufpool=info,victory_gpu::host=info,victory_gpu::pipeline=info,victory_gpu::lazy=info,victory_hle::mousehook=info,victory_hle::controls=info,victory_hle::modules::dstorage=info,victory_gpu::device=info,victory_gpu::deser=info,victory_gpu::frame=info,victory_gpu::list=info,victory_gpu::queue=info,victory_gpu::copykeep=info,victory_gpu::descriptor=info,victory_gpu::copystat=info,victory_gpu::streamline=info,victory_hle::modules::fidelityfx=info"
 set "VICTORY_TIMER_LOG=1"
 rem trustno1 #2783: no address-space walk for the memory map line (diagnostics builds walk it every sixth memory line, 0.15-0.75 s on a thread of its own; its queries hold up other threads' memory calls)
 set "VICTORY_MEMORY_MAP=0"
@@ -54,6 +55,8 @@ if /i "%~2"=="cap" set "VICTORY_DUMP_P10=1"
 if /i "%~2"=="cap" set "VICTORY_DUMP_BUFFERS=0x98343fe00:58368"
 if /i "%~2"=="cap" set "VICTORY_LOG=%VICTORY_LOG%,victory_gpu::capture=info,victory_gpu::ambient=info"
 rem --- switches (rem BAKE-> = judged win, later made the code default; keep the line until that exe is run) ---
+rem prewarm: make the 64 KiB host copies during loading in batches (recipe Vice-Tay #178/#397)
+set "VICTORY_TITLE_PREWARM_COUNT=3584"
 rem water transmission passes (console wave64) as two 32-lane waves: no white "snow" sea on NVIDIA (coolfox-play 00d46122)
 set "VICTORY_WAVE_WIDE_ONLY=6871d6e4b3ac9a10,926c46bab3b86bd6,a10179ab7eda0dc3,369cbe906ea72764,2cc4c197ee29e291"
 rem batch-25 switches (all OFF = unset)
@@ -64,7 +67,7 @@ set "VICTORY_MAPPED_CACHE=1"
 set "VICTORY_UPLOAD_POOL=1"
 set "VICTORY_PRESSURE_PHYSICAL=1"
 set "VICTORY_MAPPING_STRIPES=16"
-set "VICTORY_TEXTURE_KEEP=1"
+rem VICTORY_TEXTURE_KEEP unset (off): with it on, trees flashed white
 rem mod16cr: Chezzuss/VIctory#7 refresh_from_writers (live 0=off / 1=PR #7 / 2=PR #7 + cap-512 fix) + under-others diagnostics
 set "VICTORY_REFRESH_FROM_WRITERS=1"
 rem the title keeps seeing itself as the active window (f8f94cd1; part of the tested baseline)
@@ -84,8 +87,14 @@ set "VICTORY_CARD_CHANGED_LIST=1"
 rem VICTORY_CACHE_CORES off (A/B: ~1.5 ms faster)
 set "VICTORY_DSTORAGE_EXPLICIT=1"
 set "VICTORY_DSTORAGE_EVENTS=1"
-rem best-of: TAA (no leaf flicker, ~4 ms), skip copy-back of write-combine memory (~3.4 ms, safety probe pending)
+rem DLSS Super Resolution (NVIDIA Streamline) in place of the title's upscaler where its files are there (run Get-DLSS.cmd once; nothing from NVIDIA is shipped here). The mode stays quality: never DLAA on Series S.
+rem Without them: the title's own temporal pass (no leaf flicker, as 0.3.0-dev.1); VICTORY_RENDERER_TEMPORAL is not used while DLSS runs.
 set "VICTORY_RENDERER_TEMPORAL=1"
+set "VICTORY_DLSS=1"
+set "VICTORY_DLSS_MODE=quality"
+set "VICTORY_STREAMLINE_PRESENT=1"
+set "VICTORY_STREAMLINE_DIR=%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64"
+if not exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" echo DLSS files not found in "%VICTORY_STREAMLINE_DIR%": the title's own upscaling is used. For DLSS run Get-DLSS.cmd once ^(it downloads from NVIDIA; nothing from NVIDIA is shipped here^).
 set "VICTORY_PSO_DEMAND_FIRST=1"
 set "VICTORY_PSO_EXTRA_WORKERS=8"
 set "VICTORY_PSO_BOOST=1"
@@ -190,7 +199,49 @@ rem 4 the line at world entry: pipelines ready at world entry: X of Y first-scen
 set "VICTORY_WORLD_ENTRY_LINE=1"
 rem SHADOW-TILES: the title's GPU-made shadow and fog/cloud tile lists kept from title bytes and fenced (live: tile_lists)
 set "VICTORY_TILE_LISTS=both"
-rem --- 16 GB RAM (Mangrove 0.2.0-dev.22 Play-mangrove-16gb.cmd) ---
+rem clouds: the cloud ray-tile sort's local-memory atomics in loops fenced and its out-of-range local memory reads 0 (ports of gurvancampion 2d58acc5a = readmet3xt-lab/foxhound 9f8838b, with trustno1 #938's face exemption); held to the cloud sort program by default
+set "VICTORY_LDS_LOOP_ATOMICS=1"
+set "VICTORY_LDS_BOUNDS=1"
+rem world entry: new host memory in one burst (level 2: stock kept, windows off the table lock, 4 queues)
+set "VICTORY_ENTRY_BURST=2"
+rem freezes: the title's mapping calls and frees no longer wait behind the guards' lock; write faults change protection after letting go of it (level 3; live switch map_decouple)
+set "VICTORY_MAP_DECOUPLE=3"
+rem loading: draws that would leave a hole wait for their pipeline at every scene, and after a loading screen with no frame budget (level 3, the load hold; live switch gate_always)
+set "VICTORY_GATE_ALWAYS=3"
+rem freed physical page numbers given out again (Dont-DMCA-ME 108a8971), a block whose mapping is smaller than the block opens the pages that exist (Marker689 454043c5)
+set "VICTORY_PAGE_RECYCLE=1"
+set "VICTORY_SMALL_MAP_OPEN=1"
+rem DirectStorage workers below normal, raised while requests wait (Melsinus b8b55ab5)
+set "VICTORY_DSTORAGE_PRIORITY=below"
+set "VICTORY_DSTORAGE_BOOST_MS=16"
+rem repeat-launch "BAD state" fix: every sampler (static and heap) made through one kept list right after the device (1 is also the exe's default)
+set "VICTORY_SAMPLER_FIRST=1"
+rem the pipeline packet's wave-32 bit and launch settings as the console keeps them
+set "VICTORY_PIPELINE_PACKET=1"
+rem green tree tops: a texture slot with no view yet shows a neutral gray texture, not a null view that turns green (port of trustno1 #1179, EduardoMFOliveira)
+set "VICTORY_NEUTRAL_UNMAKE=1"
+rem streaming: the title's page-mapping calls go before texture refreshes, textures DirectStorage just wrote go first, real-time queues get 3 workers of their own (needs DSTORAGE_PRIORITY=below, set above)
+set "VICTORY_MAP_FIRST=1"
+set "VICTORY_STREAM_FIRST=1"
+set "VICTORY_DSTORAGE_RT_WORKERS=3"
+rem streaming ports: DirectStorage buffers not zeroed before being written over (trustno1 #3607), a file stays open until its reads finish (#3586), shared card-copy piece hashes (#3592)
+set "VICTORY_DSTORAGE_OVERWRITE=1"
+set "VICTORY_DSTORAGE_FILE_HOLD=1"
+set "VICTORY_HASH_SLICES=1"
+rem OFF on purpose: show_new_only (texture flicker), present_drain (clean at 64 lists but no faster than 32), flight_capture (no visible gain), more than 32 lists in the air (64 stretches characters), wrote_parts and fence_narrow (these three are on with the argument fast, below), title_raise, the stream trace and the DirectStorage log
+set "VICTORY_SHOW_NEW_ONLY=0"
+set "VICTORY_PRESENT_DRAIN=0"
+set "VICTORY_FLIGHT_CAPTURE=0"
+rem frame generation (DLSS FG): ready but off; the F8 menu (Graphics, Frame generation) switches it on, or start with the argument fg. The NVIDIA App's frame generation override, if set for victory.exe, wins over this.
+for %%a in (%*) do if /i "%%~a"=="fg" set "VICTORY_FRAMEGEN=1"
+rem fast (off by default): more GPU work in flight: 256 lists in the air instead of 32, our own writes of title memory mark only the 4 KiB parts they met (wrote_parts) and blocking fence waits wait for their own value (fence_narrow; both after trustno1 #3500, SackDipo).
+rem    About 20% faster per draw at our heavy test spot on an RTX 5080, but people and cars can briefly stretch into long spikes, rarely. The F8 lists row still offers only 16 and 32: stepping it leaves 256 until the next launch.
+set "FAST="
+for %%a in (%*) do if /i "%%~a"=="fast" set "FAST=1"
+if defined FAST set "VICTORY_LATE_WAIT_LISTS=256"
+if defined FAST set "VICTORY_WROTE_PARTS=1"
+if defined FAST set "VICTORY_FENCE_NARROW=1"
+rem --- 16 GB RAM (as Mangrove 0.3.0-dev.1 Play-mangrove-16gb.cmd) ---
 rem low-RAM shedding: under 1536 MB free RAM, idle host copies (title memory windows, texture copies) go, least lately used first, up to 256 MB a second, until free RAM is 512 MB above that floor (VICTORY_LOW_RAM_FLOOR_MB / _TARGET_MB / _SHED_MB / _WINDOWS_MB / _TEXTURES_MB; _PIPELINES=1 also slows pipeline making, off)
 set "VICTORY_LOW_RAM=1"
 rem 16 GB RAM preset: smaller host-memory pools so the game does not page; also frees unmapped placed copies

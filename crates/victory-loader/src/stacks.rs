@@ -129,6 +129,38 @@ pub fn dump_stacks() {
     }
 }
 
+/// Thread `id`'s unwound stack (return addresses, the innermost first, at
+/// most `max`) and its name; `None` for the calling thread or one that is
+/// gone. As in [`dump_stacks`], the thread is suspended only while its
+/// context is read and unwound into a buffer allocated beforehand.
+pub fn stack_of(id: u32, max: usize) -> Option<(Vec<u64>, String)> {
+    stack_and_priority_of(id, max).map(|(frames, name, _)| (frames, name))
+}
+
+/// [`stack_of`], and the thread's scheduling priority (0-31), its base
+/// priority relative to the process's class (-15 idle, -2 lowest, 0
+/// normal, 15 time-critical) and its affinity mask, read while it was
+/// suspended (all 0 if they could not be read).
+pub fn stack_and_priority_of(id: u32, max: usize) -> Option<(Vec<u64>, String, (i32, i32, usize))> {
+    // SAFETY: a plain query.
+    if id == unsafe { GetCurrentThreadId() } {
+        return None;
+    }
+    // SAFETY: opens a thread of our own process.
+    let thread = unsafe {
+        OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id)
+    };
+    if thread.is_null() {
+        return None;
+    }
+    let (mut frames, priority) = frames_of(thread);
+    let name = name_of(thread);
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(thread) };
+    frames.truncate(max);
+    Some((frames, name, priority))
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
@@ -238,6 +270,11 @@ mod tests {
         // SAFETY: opened above.
         unsafe { CloseHandle(thread) };
         dump_stacks();
+        // Its priority with the stack: a thread of normal priority's base
+        // is 0 above its process's class.
+        let (frames, _, (priority, base, affinity)) = stack_and_priority_of(id, 8).expect("walked");
+        assert!(!frames.is_empty() && frames.len() <= 8, "{frames:?}");
+        assert!((1..=31).contains(&priority) && base == 0 && affinity != 0, "{priority} {base} {affinity:#x}");
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
     }

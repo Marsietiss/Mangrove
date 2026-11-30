@@ -460,6 +460,13 @@ pub(crate) fn no_drain_here() {
     behind::no_drain_here();
 }
 
+/// With the present drain: presents the line ended at with entries behind
+/// them, and those let through after standing, since the last call.
+#[cfg(windows)]
+pub(crate) fn drain_holds() -> (u64, u64) {
+    behind::drain_holds()
+}
+
 /// Submissions the title made that the host has not begun ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn queued() -> u64 {
@@ -1131,6 +1138,7 @@ extern "system" fn present(
             overlay.map(|(_, copy, state)| (copy, state)),
             Shown { frame, resource },
         );
+        crate::host::drain::gate(frame);
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
@@ -1172,6 +1180,7 @@ extern "system" fn present(
             crate::resource::host_transition(over_res, over_state);
         }
         let _ = host;
+        crate::host::drain::gate(frame);
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);

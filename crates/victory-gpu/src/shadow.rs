@@ -129,7 +129,7 @@ struct Card {
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: std::sync::OnceLock<ID3D12Resource>,
+    before: std::sync::OnceLock<Before>,
     /// Serializes the one-time making of `before` ([`Shadow::card_make_before`]).
     before_lock: Mutex<()>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
@@ -145,6 +145,12 @@ struct Card {
     /// The copy itself, for [`CHANGED`]: set once it is shared
     /// ([`note_carded`]).
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// `VICTORY_FLIGHT_CAPTURE` (`crate::host::flight`): until when
+    /// ([`crate::host::coarse_ms`]) the copy is in the class whose flagged
+    /// pieces the compare captures at each flight's end. Set by title bytes
+    /// put in under ranges several flights declared, and by a fetch found
+    /// not to be what its flight ended with. 0: never.
+    capture_until: AtomicU64,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -456,6 +462,118 @@ pub(crate) fn card_stats() -> [u64; 10] {
 /// has one piece more).
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
+}
+
+/// Where a copy's hashes on the card are, with their GPU virtual address.
+/// With `VICTORY_HASH_SLICES` (live `hash_slices`) a slice of a buffer
+/// shared with other copies' hashes (`class` is its size class; it goes back
+/// to [`HASH_POOL`] when the copy is dropped), else, and for hashes larger
+/// than a shared buffer, a buffer of their own (`class` is `None`), as
+/// before. After trustno1 #3592 (fl4rion): a copy's hashes are a few hundred
+/// bytes, and a committed buffer each (a driver allocation, a residency wait
+/// and 64 KiB of the card's memory at the least) took up to 871 ms of a frame
+/// on the submitting thread as 3,686 copies were made at world entry, and
+/// some 240 MB of the card's memory.
+struct Before {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    class: Option<usize>,
+}
+
+/// The shared buffers' size: one wait for residency per 4 MiB of hashes.
+pub(crate) const HASH_BLOCK: u64 = 4 << 20;
+/// The smallest slice; slices are powers of two from it up to a block, and
+/// start on a multiple of it (root views take any 4-byte aligned
+/// address).
+const HASH_SMALLEST: u64 = 256;
+
+/// Slices of the shared buffers: those given back, by size class, and what
+/// is left of the newest buffer (the buffer, the address of what is left,
+/// and how many bytes). `B` is the buffer (a resource; a number in tests).
+struct HashPool<B> {
+    free: Vec<Vec<(B, u64)>>,
+    rest: Option<(B, u64, u64)>,
+    /// Shared buffers made since the start.
+    blocks: u64,
+}
+
+static HASH_POOL: Mutex<HashPool<ID3D12Resource>> = Mutex::new(HashPool::new());
+
+/// The size class of a slice for `bytes` of hashes, if a block holds it.
+fn hash_class(bytes: u64) -> Option<usize> {
+    let size = bytes.max(HASH_SMALLEST).next_power_of_two();
+    (size <= HASH_BLOCK).then(|| (size / HASH_SMALLEST).trailing_zeros() as usize)
+}
+
+impl<B: Clone> HashPool<B> {
+    const fn new() -> Self {
+        HashPool { free: Vec::new(), rest: None, blocks: 0 }
+    }
+
+    fn list(&mut self, class: usize) -> &mut Vec<(B, u64)> {
+        if self.free.len() <= class {
+            self.free.resize_with(class + 1, Vec::new);
+        }
+        &mut self.free[class]
+    }
+
+    /// A slice for `bytes` of hashes (its buffer, address and class): one
+    /// given back, or cut from the newest shared buffer, or from a new one
+    /// made with `make` (bytes to buffer and its address).
+    fn take(&mut self, bytes: u64, make: impl FnOnce(u64) -> Option<(B, u64)>) -> Option<(B, u64, usize)> {
+        let class = hash_class(bytes)?;
+        let size = HASH_SMALLEST << class;
+        if let Some((buffer, gpu)) = self.list(class).pop() {
+            return Some((buffer, gpu, class));
+        }
+        if self.rest.as_ref().is_none_or(|r| r.2 < size) {
+            let (buffer, gpu) = make(HASH_BLOCK)?;
+            // What is left of the buffer before goes to the free lists, in
+            // the largest slices it holds (each as aligned as its place
+            // allows, and every cut is on a multiple of the smallest).
+            if let Some((old, mut at, mut left)) = self.rest.replace((buffer, gpu, HASH_BLOCK)) {
+                let smallest = HASH_SMALLEST.trailing_zeros() as usize;
+                while left >= HASH_SMALLEST {
+                    let by_left = (63 - left.leading_zeros()) as usize - smallest;
+                    let by_place = (at.trailing_zeros() as usize).saturating_sub(smallest);
+                    let c = by_left.min(by_place);
+                    self.list(c).push((old.clone(), at));
+                    at += HASH_SMALLEST << c;
+                    left -= HASH_SMALLEST << c;
+                }
+            }
+            self.blocks += 1;
+        }
+        let rest = self.rest.as_mut()?;
+        let taken = (rest.0.clone(), rest.1, class);
+        rest.1 += size;
+        rest.2 -= size;
+        Some(taken)
+    }
+
+    fn give(&mut self, class: usize, buffer: B, gpu: u64) {
+        self.list(class).push((buffer, gpu));
+    }
+}
+
+/// A slice for `bytes` of hashes from the shared buffers, or from a new one
+/// made with `make` (bytes to buffer).
+fn hash_take(bytes: u64, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> Option<Before> {
+    let mut pool = HASH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let (buffer, gpu, class) = pool.take(bytes, |block| {
+        let buffer = make(block)?;
+        // SAFETY: a live buffer just made.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    })?;
+    Some(Before { buffer, gpu, class: Some(class) })
+}
+
+/// A slice of class `class` is free again: its copy was dropped, which is
+/// after the card ran the last submission that used it (the submission's
+/// `CardPlan` holds the copies it used until it has run).
+fn hash_give(class: usize, buffer: ID3D12Resource, gpu: u64) {
+    HASH_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, buffer, gpu);
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -1208,6 +1326,23 @@ impl Flights {
         free.sort_unstable();
         free
     }
+
+    /// Whether more than one submission not landed yet declared ranges that
+    /// meet `[from, to)`: one range counted twice, or two ranges declared
+    /// by different submissions (`VICTORY_FLIGHT_CAPTURE`'s class).
+    fn shared(&self, from: usize, to: usize) -> bool {
+        let mut last = None;
+        for (&(a, b), &(count, number)) in &self.0 {
+            if a >= to || b <= from || count == 0 {
+                continue;
+            }
+            if count > 1 || last.is_some_and(|l| l != number) {
+                return true;
+            }
+            last = Some(number);
+        }
+        false
+    }
 }
 
 /// The relay's merge of a stretch of a copy ([`relay`]). `now` is what the
@@ -1312,6 +1447,28 @@ mod relay_tests {
         assert_eq!(flights.done(&[a]), vec![a]);
         // A range never counted is free at once.
         assert_eq!(flights.done(&[b]), vec![b]);
+    }
+
+    /// `VICTORY_FLIGHT_CAPTURE`'s class: a range counted twice, or ranges
+    /// of two submissions that meet, are shared by more than one flight; a
+    /// range one submission declared many times, or ranges that do not
+    /// meet, are not.
+    #[test]
+    fn ranges_of_more_than_one_flight_in_the_air_are_shared() {
+        let mut flights = Flights::default();
+        for _ in 0..4 {
+            flights.declare((0x1000, 0x2000), 7);
+        }
+        assert!(!flights.shared(0x1000, 0x2000), "one submission, many times");
+        flights.declare((0x3000, 0x4000), 8);
+        assert!(!flights.shared(0x1800, 0x2800), "a range of 7 only");
+        assert!(flights.shared(0x1800, 0x3800), "7's and 8's");
+        flights.declare((0x1000, 0x2000), 9);
+        assert!(flights.shared(0x1f00, 0x2000), "counted twice");
+        assert!(!flights.shared(0x2000, 0x3000), "between them");
+        let _ = flights.done(&[(0x1000, 0x2000)]);
+        let _ = flights.done(&[(0x1000, 0x2000)]);
+        assert!(!flights.shared(0x1000, 0x2000), "both landed");
     }
 
     /// The merge moves exactly the bytes the card changed, into title
@@ -1780,6 +1937,10 @@ mod difference_tests {
 
 /// The unit shader writes are looked for and put back in.
 const PIECE: usize = 64 << 10;
+
+/// How long a copy stays in `VICTORY_FLIGHT_CAPTURE`'s class after what put
+/// it there ([`Shadow::capture_mark`]).
+pub(crate) const CAPTURE_HOLD_MS: u64 = 1000;
 
 /// Calls `f` with `[from, to)` cut at multiples of [`PIECE`].
 fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
@@ -3189,8 +3350,11 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().is_some() {
+            if let Some(before) = card.before.take() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                if let Some(class) = before.class {
+                    hash_give(class, before.buffer, before.gpu);
+                }
             }
         }
     }
@@ -4797,6 +4961,12 @@ impl Shadow {
             }
             drop(before);
             drop(merging);
+            // Title bytes went in under a range more than one flight in the
+            // air declared: the class whose pieces are captured at each
+            // flight's end (`VICTORY_FLIGHT_CAPTURE`).
+            if total_runs > 0 && self.card.is_some() && crate::host::flight_capture_on() && self.flights_share(a, e) {
+                self.capture_mark(crate::host::coarse_ms());
+            }
             let mut pages_read = 0u64;
             let mut total_bytes = 0u64;
             {
@@ -5546,12 +5716,20 @@ impl Shadow {
     /// card side's bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<&ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.get();
+        let before = card.before.get().map(|b| &b.buffer);
         Some((&card.staging, before, card.size))
     }
 
+    /// The GPU virtual address of a copy's hashes, if made: the start of its
+    /// slice, which is not the start of its buffer ([`Before`]).
+    pub(crate) fn card_before_gpu(&self) -> Option<u64> {
+        self.card.as_ref()?.before.get().map(|b| b.gpu)
+    }
+
     /// Shader writes are declared for a copy in the card's memory: makes
-    /// its "before" twin with `make` (bytes to buffer) if it has none.
+    /// its hashes' place with `make` (bytes to buffer, the hashes' bytes) if
+    /// it has none: a slice of a shared buffer with `hash_slices`, else a
+    /// buffer of its own.
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
@@ -5568,7 +5746,17 @@ impl Shadow {
         if card.before.get().is_some() {
             return false;
         }
-        let Some(made) = make(card.size) else {
+        let bytes = card_hash_bytes(card.size);
+        let made = if crate::perf::hash_slices() && hash_class(bytes).is_some() {
+            hash_take(bytes, make)
+        } else {
+            make(bytes).map(|buffer| {
+                // SAFETY: `buffer` is a live D3D12 buffer created by `make`.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Before { buffer, gpu, class: None }
+            })
+        };
+        let Some(made) = made else {
             return false;
         };
         let _ = card.before.set(made);
@@ -5598,6 +5786,28 @@ impl Shadow {
     /// The piece that holds offset `at`.
     pub(crate) fn card_piece_of(&self, at: usize) -> u32 {
         self.pieces(at, at + 1).start as u32
+    }
+
+    /// `VICTORY_FLIGHT_CAPTURE`: the copy's flagged pieces are captured at
+    /// each flight's end for [`CAPTURE_HOLD_MS`] from `now` on
+    /// ([`crate::host::coarse_ms`]). A copy in the PC's memory has no card
+    /// side to capture: never.
+    pub(crate) fn capture_mark(&self, now: u64) {
+        if let Some(card) = &self.card {
+            card.capture_until.fetch_max(now + CAPTURE_HOLD_MS, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the copy is in the captured class at `now` ([`Shadow::capture_mark`]).
+    pub(crate) fn capture_wanted(&self, now: u64) -> bool {
+        self.card.as_ref().is_some_and(|card| card.capture_until.load(Ordering::Relaxed) > now)
+    }
+
+    /// Whether more than one flight in the air declared ranges that meet
+    /// title addresses `[from, to)`.
+    fn flights_share(&self, from: usize, to: usize) -> bool {
+        let _pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.flights.lock().unwrap_or_else(|e| e.into_inner()).shared(from, to)
     }
 
     /// The offsets the compare on the card hashes of a piece: what lies of
@@ -5811,6 +6021,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                capture_until: AtomicU64::new(0),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -6135,6 +6346,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                capture_until: std::sync::atomic::AtomicU64::new(0),
             size: len as u64,
         });
         Some(shadow)
@@ -6442,6 +6654,88 @@ mod land_tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         (*seed >> 8) as usize
+    }
+
+    /// `VICTORY_FLIGHT_CAPTURE`: a copy goes into the class for a second
+    /// from what put it there, again from each later mark; a copy in the
+    /// PC's memory never does.
+    #[test]
+    fn the_class_holds_a_second_from_each_mark_and_never_a_pc_copy() {
+        let (a, b) = (memory(PIECE, false), memory(PIECE, false));
+        let card = Shadow::unbacked(a as u64, memory(PIECE, false) as *mut u8, PIECE as u64, true);
+        let plain = Shadow::unbacked(b as u64, memory(PIECE, false) as *mut u8, PIECE as u64, false);
+        assert!(!card.capture_wanted(0), "never marked");
+        card.capture_mark(5_000);
+        plain.capture_mark(5_000);
+        assert!(card.capture_wanted(5_000) && card.capture_wanted(5_999));
+        assert!(!card.capture_wanted(5_000 + super::CAPTURE_HOLD_MS), "a second on");
+        assert!(!plain.capture_wanted(5_500), "no card side");
+        // A later mark holds it longer; an earlier one never shortens it.
+        card.capture_mark(5_800);
+        card.capture_mark(4_000);
+        assert!(card.capture_wanted(6_700) && !card.capture_wanted(6_800));
+    }
+
+    /// `VICTORY_FLIGHT_CAPTURE` (d): merged from what flight
+    /// N left (its capture), behind N's sends, title memory takes exactly the
+    /// bytes N's shaders wrote, whatever went up later (title bytes sent for
+    /// the next flight, already in the CPU's side) and whatever the next
+    /// flight's shaders write meanwhile. The live side, read while the next
+    /// flight is at it, gives title memory what that flight is writing.
+    #[test]
+    fn a_capture_merged_behind_its_sends_changes_only_what_its_flight_wrote() {
+        assert!(crate::safecopy::on());
+        const LEN: usize = 2 * PIECE;
+        let mut seed = 0x51ed_270b_9e37u64;
+        for round in 0..20u32 {
+            let base: Vec<u8> = (0..LEN).map(|_| random(&mut seed) as u8).collect();
+            // N's shaders, the title bytes sent behind N, the next flight's
+            // shaders (a part it cleared and has not filled again).
+            let span = |seed: &mut u64| {
+                let at = random(seed) % (LEN - 1024) / 16 * 16;
+                (at, at + 16 + random(seed) % 900 / 16 * 16)
+            };
+            let (wrote, sent, next) = (span(&mut seed), span(&mut seed), span(&mut seed));
+            let mut end = base.clone();
+            end[wrote.0..wrote.1].iter_mut().for_each(|b| *b = !*b);
+            // The CPU's side and title memory: as before N, with the title's
+            // bytes put in under the flights' writes and sent.
+            let mut before = base.clone();
+            before[sent.0..sent.1].iter_mut().for_each(|b| *b ^= 0x5a);
+            let mut live = end.clone();
+            live[sent.0..sent.1].copy_from_slice(&before[sent.0..sent.1]);
+            live[next.0..next.1].fill(0);
+            for (fetched, exact) in [(&end, true), (&live, false)] {
+                let (title, data) = (memory(LEN, false), memory(LEN, false));
+                // SAFETY: the test's own memory.
+                let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+                crate::watch::writing(title, LEN);
+                bytes(title).copy_from_slice(&before);
+                bytes(data).copy_from_slice(&before);
+                let copy = Shadow::unbacked(title as u64, data as *mut u8, LEN as u64, true);
+                // Sent with 11, behind N's 10.
+                copy.card.as_ref().unwrap().dirty.lock().unwrap().push(sent);
+                copy.send_up(11, 0);
+                let mut scratch = Vec::new();
+                for p in 0..2 {
+                    let (lo, hi) = (p * PIECE, (p + 1) * PIECE);
+                    copy.card_merge_relay(lo, &fetched[lo..hi], 10, &mut scratch);
+                }
+                let mut want = before.clone();
+                want[wrote.0..wrote.1].copy_from_slice(&end[wrote.0..wrote.1]);
+                // (Bytes N wrote and the title sent later stay the title's.)
+                want[sent.0..sent.1].copy_from_slice(&before[sent.0..sent.1]);
+                let changed_outside =
+                    (0..LEN).filter(|&i| bytes(title)[i] != before[i] && !(wrote.0..wrote.1).contains(&i)).count();
+                if exact {
+                    assert!(bytes(title) == &want[..], "round {round}: title memory");
+                    assert!(bytes(data) == &want[..], "round {round}: the CPU's side");
+                    assert_eq!(changed_outside, 0, "round {round}");
+                } else if (next.0..next.1).any(|i| !(sent.0..sent.1).contains(&i) && !(wrote.0..wrote.1).contains(&i) && before[i] != 0) {
+                    assert!(changed_outside > 0, "round {round}: the live side brings the next flight's bytes");
+                }
+            }
+        }
     }
 
     /// [`Shadow::land_card`] leaves title memory and the CPU's side as
@@ -7264,6 +7558,7 @@ fn copied_buffer(start: u64, len: u64, size: u64, buffer: ID3D12Resource, data: 
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                capture_until: AtomicU64::new(0),
                 size,
             };
             (on_card, Some(card))
@@ -7497,6 +7792,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
+        capture_until: AtomicU64::new(0),
         size: len,
     });
     let shadow = Arc::new(shadow);
@@ -7668,6 +7964,104 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         crate::residency::note_new_window(map.len() as u64 * WINDOW);
     }
     h.ensure_shared_room(len, Some(&mut || let_go_for_room(Some(&mut *map))));
+    // `entry_burst` 2: the window (and its card side) is made outside the
+    // table's writer, with a ticket for it alone ([`loose_ticketed`]).
+    if crate::host::entry_burst::level() >= 2 {
+        return loose_ticketed(map, (start, len), &note, || new_window(start, len), || loose(address, end, unsized_ask, any));
+    }
+    let shadow = new_window(start, len)?;
+    if shadow.card.is_some() {
+        note_carded(&shadow);
+    }
+    note(&shadow);
+    map.insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+/// Tickets of windows being made outside [`LOOSE`]'s writer
+/// (`entry_burst` 2), by (start, length): one maker per window; the others
+/// wait for its ticket, not for the table.
+static WINDOW_TICKETS: Mutex<BTreeMap<(u64, u64), Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// `entry_burst` 2, for [`loose`]: the window `key` is not in `map` (the
+/// table, write-locked, its room made). A ticket for `key` is taken under
+/// the writer, the writer let go, and with the ticket alone held the window
+/// and its card side are made (`make`: allocation, residency wait, mapping
+/// wait, [`new_window`]); then under the writer again it is published, unless one
+/// was published meanwhile (that one is taken, and ours dropped unseen).
+/// One that waited for the ticket takes what its maker published. If the
+/// maker made none (no memory), the next to hold the ticket makes it, or,
+/// if its ticket is no longer the window's, starts over (`again`).
+fn loose_ticketed(
+    map: std::sync::RwLockWriteGuard<'_, BTreeMap<(u64, u64), Arc<Shadow>>>,
+    key: (u64, u64),
+    note: &dyn Fn(&Shadow),
+    make: impl FnOnce() -> Option<Arc<Shadow>>,
+    again: impl FnOnce() -> Option<Arc<Shadow>>,
+) -> Option<Arc<Shadow>> {
+    #[cfg(test)]
+    TICKETED_HERE.set(TICKETED_HERE.get() + 1);
+    let ticket = WINDOW_TICKETS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone();
+    drop(map);
+    // Never wait for a ticket while holding the table.
+    let waited = std::time::Instant::now();
+    let only = ticket.lock().unwrap_or_else(|e| e.into_inner());
+    let waited_us = waited.elapsed().as_micros() as u64;
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            crate::host::entry_burst::note_window(false, waited_us);
+            return Some(shadow.clone());
+        }
+    }
+    let current = WINDOW_TICKETS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|t| Arc::ptr_eq(t, &ticket));
+    if !current {
+        drop(only);
+        return again();
+    }
+    let made = make();
+    crate::host::entry_burst::note_window(true, waited_us);
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut tickets = WINDOW_TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        if tickets.get(&key).is_some_and(|t| Arc::ptr_eq(t, &ticket)) {
+            tickets.remove(&key);
+        }
+    }
+    drop(only);
+    // One made meanwhile without a ticket (a thread on the old way, the
+    // switch flipped): it is the window, ours goes unseen.
+    if let Some(there) = map.get(&key) {
+        let there = there.clone();
+        note(&there);
+        drop(map);
+        if let Some(ours) = made {
+            crate::shared::freed(1, ours.len);
+            drop(ours);
+        }
+        return Some(there);
+    }
+    let shadow = made?;
+    if shadow.card.is_some() {
+        note_carded(&shadow);
+    }
+    note(&shadow);
+    map.insert(key, shadow.clone());
+    Some(shadow)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the windows this thread went to [`loose_ticketed`] for.
+    static TICKETED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A new window of title memory `[start, start + len)` in the PC's shared
+/// memory, with its card side if it is to have one ([`window_card_for`]);
+/// not yet in the table. `None` (counted as a draw skipped) if no memory.
+fn new_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let h = host()?;
     let Some((buffer, data)) = h.shared_buffer(len) else {
         crate::residency::note_draw_skipped(len);
         return None;
@@ -7687,6 +8081,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                capture_until: AtomicU64::new(0),
                 size: len,
             };
             (on_card, Some(card))
@@ -7703,13 +8098,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        note_carded(&shadow);
-    }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
+    Some(Arc::new(shadow))
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
@@ -8218,5 +8607,213 @@ mod wide_chunk_tests {
         assert_eq!(super::parse_wide_threads(Some("12"), 32), 12);
         assert_eq!(super::parse_wide_threads(Some("32"), 32), 16);
         assert_eq!(super::parse_wide_threads(Some("0"), 32), 8);
+    }
+}
+
+/// `entry_burst` 2: windows made outside the windows' table writer.
+#[cfg(test)]
+mod entry_window_tests {
+    use super::*;
+    use crate::host::entry_burst::set_here;
+    use std::time::{Duration, Instant};
+
+    /// Title addresses no test touches (nothing reads them: a window's
+    /// bytes are taken only when a list is recorded).
+    const BASE: u64 = 0x7e40_0000_0000;
+
+    fn forget(key: (u64, u64)) {
+        LOOSE.write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
+    #[test]
+    fn a_window_is_made_alike_off_and_on_and_only_on_through_a_ticket() {
+        if host().is_none() {
+            return;
+        }
+        for (i, level) in [0u8, 1, 2].into_iter().enumerate() {
+            set_here(Some(level));
+            let address = BASE + i as u64 * (16 << 20) + 0x1230;
+            let before = TICKETED_HERE.get();
+            let Some(w) = loose(address, address + 256, false, false) else {
+                set_here(None);
+                return;
+            };
+            assert!(w.window, "level {level}");
+            assert_eq!((w.start, w.len), window_of(address, address + 256, window()), "level {level}");
+            let again = loose(address + 512, address + 1024, false, false).unwrap();
+            assert!(Arc::ptr_eq(&w, &again), "level {level}: one window for the cell");
+            assert_eq!(TICKETED_HERE.get() - before, u64::from(level >= 2), "level {level}");
+            let key = (w.start, w.len);
+            assert!(!WINDOW_TICKETS.lock().unwrap().contains_key(&key), "level {level}: no ticket left");
+            assert!(LOOSE.read().unwrap().get(&key).is_some_and(|s| Arc::ptr_eq(s, &w)));
+            forget(key);
+        }
+        set_here(None);
+    }
+
+    #[test]
+    fn makers_of_one_window_make_it_once() {
+        if host().is_none() {
+            return;
+        }
+        let key = (BASE + (64 << 20), WINDOW);
+        let made = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let made = made.clone();
+                std::thread::spawn(move || {
+                    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(there) = map.get(&key) {
+                        return there.clone();
+                    }
+                    let make = || {
+                        made.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        new_window(key.0, key.1)
+                    };
+                    loose_ticketed(map, key, &|_| {}, make, || None).expect("a window")
+                })
+            })
+            .collect();
+        let got: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        assert!(got.iter().all(|w| Arc::ptr_eq(w, &got[0])));
+        assert!(!WINDOW_TICKETS.lock().unwrap().contains_key(&key));
+        forget(key);
+    }
+
+    #[test]
+    fn the_table_is_free_while_a_window_is_made() {
+        if host().is_none() {
+            return;
+        }
+        let key = (BASE + (96 << 20), WINDOW);
+        let slept = Arc::new(AtomicBool::new(false));
+        let (started, at_make) = std::sync::mpsc::channel();
+        let maker = {
+            let slept = slept.clone();
+            std::thread::spawn(move || {
+                let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                let make = || {
+                    started.send(()).unwrap();
+                    // As a residency wait under low memory.
+                    std::thread::sleep(Duration::from_millis(600));
+                    slept.store(true, Ordering::SeqCst);
+                    new_window(key.0, key.1)
+                };
+                loose_ticketed(map, key, &|_| {}, make, || None)
+            })
+        };
+        at_make.recv().unwrap();
+        // The table's writer is free while the window is made (other tests
+        // may hold it a moment: tried until the make is over).
+        let t = Instant::now();
+        let mut free = false;
+        while !slept.load(Ordering::SeqCst) {
+            if LOOSE.try_write().is_ok() && !slept.load(Ordering::SeqCst) {
+                free = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let took = t.elapsed();
+        let w = maker.join().unwrap().expect("a window");
+        assert!(free, "the table was held through the make ({took:?})");
+        assert!(LOOSE.read().unwrap().get(&key).is_some_and(|s| Arc::ptr_eq(s, &w)));
+        forget(key);
+    }
+
+    #[test]
+    fn a_maker_that_made_none_leaves_the_window_to_the_next() {
+        if host().is_none() {
+            return;
+        }
+        let key = (BASE + (128 << 20), WINDOW);
+        let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        assert!(loose_ticketed(map, key, &|_| {}, || None, || None).is_none());
+        assert!(!WINDOW_TICKETS.lock().unwrap().contains_key(&key));
+        assert!(LOOSE.read().unwrap().get(&key).is_none());
+        let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let w = loose_ticketed(map, key, &|_| {}, || new_window(key.0, key.1), || None).expect("a window");
+        assert!(LOOSE.read().unwrap().get(&key).is_some_and(|s| Arc::ptr_eq(s, &w)));
+        forget(key);
+    }
+}
+
+#[cfg(test)]
+mod hash_pool_tests {
+    use super::*;
+
+    /// Slices are powers of two from 256 bytes, up to a shared buffer.
+    #[test]
+    fn hash_classes() {
+        assert_eq!(hash_class(1), Some(0));
+        assert_eq!(hash_class(256), Some(0));
+        assert_eq!(hash_class(257), Some(1));
+        // 288 bytes for a copy of 1 MiB.
+        assert_eq!(hash_class(card_hash_bytes(1 << 20)), Some(1));
+        // The largest copy in the card's memory is under 1 GiB.
+        assert!(hash_class(card_hash_bytes((1 << 30) - 1)).is_some());
+        assert_eq!(hash_class(HASH_BLOCK), Some(14));
+        assert_eq!(hash_class(HASH_BLOCK + 1), None);
+    }
+
+    /// A fake buffer for the pool: block `n` is at address `n << 24`, so an
+    /// address names its block.
+    fn block(n: &mut u64) -> impl FnMut(u64) -> Option<(u64, u64)> + '_ {
+        move |size| {
+            assert_eq!(size, HASH_BLOCK);
+            *n += 1;
+            Some((*n, *n << 24))
+        }
+    }
+
+    /// Slices taken together lie apart (none overlaps another, each on a
+    /// 256-byte boundary inside its block), a few shared buffers hold
+    /// thousands of them, and one given back is the next of its size taken.
+    #[test]
+    fn hash_slices_lie_apart_and_come_back() {
+        let mut pool = HashPool::<u64>::new();
+        let mut made = 0;
+        let mut taken = Vec::new();
+        // 3,000 copies of mixed sizes of hashes.
+        for i in 0..3000u64 {
+            let bytes = [288, 600, 1100, 300][(i % 4) as usize];
+            let (buffer, gpu, class) = pool.take(bytes, block(&mut made)).unwrap();
+            let size = HASH_SMALLEST << class;
+            assert!(size >= bytes && size < 2 * bytes.max(HASH_SMALLEST));
+            assert_eq!(buffer, gpu >> 24);
+            assert_eq!(gpu % HASH_SMALLEST, 0, "on a 256-byte boundary");
+            assert!((gpu & 0xff_ffff) + size <= HASH_BLOCK, "inside its block");
+            taken.push((gpu, gpu + size));
+        }
+        taken.sort_unstable();
+        assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0), "no two overlap");
+        assert_eq!(made, 1, "one shared buffer where a buffer each was 3,000");
+        assert_eq!(pool.blocks, made);
+        let (buffer, gpu, class) = pool.take(288, block(&mut made)).unwrap();
+        pool.give(class, buffer, gpu);
+        let again = pool.take(300, block(&mut made)).unwrap();
+        assert_eq!(again, (buffer, gpu, class));
+    }
+
+    /// What a new block leaves of the one before goes to the free lists,
+    /// whole, in slices that are then taken.
+    #[test]
+    fn the_end_of_a_block_is_not_lost() {
+        let mut pool = HashPool::<u64>::new();
+        let mut made = 0;
+        // 1 MiB twice from block 1, then 4 MiB: no room, a second block, and
+        // the 2 MiB left of the first goes to the free lists.
+        let a = pool.take(1 << 20, block(&mut made)).unwrap();
+        let b = pool.take(1 << 20, block(&mut made)).unwrap();
+        assert_eq!((a.0, b.0, made), (1, 1, 1));
+        let c = pool.take(4 << 20, block(&mut made)).unwrap();
+        assert_eq!((c.0, made), (2, 2));
+        let left: u64 = pool.free.iter().enumerate().map(|(c, l)| l.len() as u64 * (HASH_SMALLEST << c)).sum();
+        assert_eq!(left, 2 << 20, "the 2 MiB left of block 1");
+        let d = pool.take(2 << 20, block(&mut made)).unwrap();
+        assert_eq!((d.0, d.1 & 0xff_ffff), (1, 2 << 20), "taken from the end of block 1");
+        assert_eq!(made, 2);
     }
 }

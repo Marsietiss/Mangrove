@@ -84,6 +84,20 @@ impl Threads {
     }
 }
 
+/// A name for code at `address`, as a timeline's: our own functions by their
+/// names (from the program's symbols beside it, if there), others by their
+/// module and place in it, or `?+address`. For the freeze holder's stacks;
+/// the symbol library is loaded at the first asking.
+pub fn code_name(address: usize) -> String {
+    struct Shared(Names);
+    // SAFETY: the symbol library's process handle (the pseudo-handle of
+    // this process) is used only under the lock below.
+    unsafe impl Send for Shared {}
+    static NAMES: std::sync::Mutex<Option<Shared>> = std::sync::Mutex::new(None);
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    names.get_or_insert_with(|| Shared(Names::new())).0.of(address)
+}
+
 /// Names of addresses.
 pub(super) struct Names {
     known: HashMap<usize, String>,

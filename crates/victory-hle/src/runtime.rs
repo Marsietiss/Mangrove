@@ -272,6 +272,8 @@ pub fn use_console_timers() {
         timeBeginPeriod(1);
     }
     ahead_of_other_programs();
+    crate::freeze_counters::start();
+    crate::freeze_holder::start();
 }
 
 /// The title's streaming thread runs below normal priority (on the console

@@ -486,6 +486,10 @@ mod pace {
 /// screen ~5 ms and the frames around it twice as long: the intro movie
 /// judders on its first seconds.
 pub(crate) fn before_present() {
+    // `VICTORY_STREAM_TRACE=1`: refreshed streamed bytes are on screen.
+    if crate::stream_trace::on() {
+        crate::stream_trace::presented();
+    }
     // `VICTORY_FLIP_HOLD=0` presents at once as before.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("VICTORY_FLIP_HOLD").map_or(true, |v| v.trim() != "0"));

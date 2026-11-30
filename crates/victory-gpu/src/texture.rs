@@ -1210,11 +1210,28 @@ pub(crate) fn group_range(len: usize, group: usize, i: usize) -> std::ops::Range
 /// Refreshes `textures` in turn under one take of the mapping lock
 /// (`VICTORY_REFRESH_BATCH`, trustno1-coder/VIctory-NVIDIA#59): each as
 /// [`Staging::refresh`] does.
+///
+/// With `map_first` (`crate::watch::map_first`): the group's take is let go
+/// before the next texture while a change of mapping waits for it, so that
+/// the title's mapping call waits for one texture at most, not the group.
 pub(crate) fn refresh_group(textures: &[Arc<Staging>]) {
     let mut mapping = None;
+    let first = crate::watch::map_first();
     for texture in textures {
+        if first && mapping.is_some() && crate::watch::remap_waiting() {
+            mapping = None;
+            crate::stream_trace::fix::add(crate::stream_trace::fix::GROUP_LET_GO, 1);
+        }
         texture.refresh_in(&mut mapping);
     }
+}
+
+/// With `map_first`: whether a refresh that holds the mapping lock lets go
+/// of it once it has the texture's bytes, before it detiles them: a change
+/// of mapping waits, and the texture's levels are not on demand (whose
+/// choice of levels at the detiling asks what is mapped, under the lock).
+fn let_go_for_a_change(on_demand: bool, mapping: &Option<crate::watch::Reading>) -> bool {
+    !on_demand && mapping.is_some() && crate::watch::map_first() && crate::watch::remap_waiting()
 }
 
 impl Staging {
@@ -1313,6 +1330,10 @@ impl Staging {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now(mapping);
+        // `VICTORY_STREAM_TRACE=1`: streamed bytes there reach the host copy.
+        if read > 0 && crate::stream_trace::on() {
+            crate::stream_trace::covered(self.memory as usize, self.read);
+        }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
@@ -1504,6 +1525,11 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                // (`map_first`: the bytes are ours now.)
+                if let_go_for_a_change(self.on_demand, mapping) {
+                    *mapping = None;
+                    crate::stream_trace::fix::add(crate::stream_trace::fix::COPY_LET_GO, 1);
+                }
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -1551,7 +1577,19 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
+        if let_go_for_a_change(self.on_demand, mapping) {
+            // `map_first`: a change of mapping waits for this refresh. The
+            // bytes are copied out (a copy is several times quicker than the
+            // detiling), the lock let go, and the copy detiled.
+            with_read(size, |copy| {
+                copy.copy_from_slice(tiled);
+                *mapping = None;
+                crate::stream_trace::fix::add(crate::stream_trace::fix::COPY_LET_GO, 1);
+                self.detile(copy);
+            });
+        } else {
+            self.detile(tiled);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
