@@ -195,8 +195,8 @@ set "VICTORY_PIPELINE_SLOW=%PS%"
 set "VICTORY_PSO_EXTRA_PREWARM=1"
 rem 2 order: compute first, then one pipeline per shader set, variants after; the slow lane runs from the start (live: pso_base_first)
 set "VICTORY_PSO_BASE_FIRST=1"
-rem 3 seeded early list: a hash-only seed (keys, slow ms, shader hashes; no shader code), bundled as early-seed-0.2.0.bin
-set "VICTORY_EARLY_SEED=%~dp0early-seed-0.2.0.bin"
+rem 3 seeded early list: a hash-only seed (keys, slow ms, shader hashes; no shader code), bundled as early-seed-0.4.5.bin; one seed and one order serve both console modes: a run in x asks for the same pipeline keys as runs in s (made from runs in s and one in x with rt, 30 Nov)
+set "VICTORY_EARLY_SEED=%~dp0early-seed-0.4.5.bin"
 rem 4 world-entry gate: once a frame drops 64 draws for pending pipelines, for 60 s draws wait up to 250 ms a frame instead of being dropped
 set "VICTORY_FIRST_FRAMES_WAIT=60,250,64"
 rem PIPE-SPEED-2: first-use order, gentler gate, and prefetch
@@ -204,8 +204,8 @@ rem 1 prefetch at the title's first pipeline (trustno1 #1268 idea): needs this P
 set "VICTORY_PIPELINE_PREFETCH=1"
 rem    slow compiles at once until world entry (0 = no limit; VICTORY_PIPELINE_SLOW after)
 set "VICTORY_PREFETCH_SLOW=0"
-rem 2 first-use order (hash-only keys, bundled as first-use-0.2.0.txt): the first-scene set (menus + new-game opening + first minute) first, later tiers after
-set "VICTORY_PREFETCH_ORDER=%~dp0first-use-0.2.0.txt"
+rem 2 first-use order (hash-only keys, bundled as first-use-0.4.5.txt): the first-scene set (menus + new-game opening + first minute) first, later tiers after
+set "VICTORY_PREFETCH_ORDER=%~dp0first-use-0.4.5.txt"
 rem 3 gentler gate: only draws whose drop leaves a hole wait (compute, depth, opaque); blending ones drop at once; closes when the first-scene set is made
 set "VICTORY_GATE_HOLES=1"
 set "VICTORY_GATE_UNTIL_SCENE=1"

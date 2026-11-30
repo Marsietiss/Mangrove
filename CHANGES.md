@@ -73,6 +73,34 @@ one PC (RTX 5080 16 GB, Series S mode, 1080p output): treat them as rough.
 - `Report-Log.cmd` prints the Windows build, the Direct3D 12 runtime line, the
   upload heap lines and the card-copy cap.
 
+### Starting in X, or with ray-traced lighting
+
+- One pipeline seed and one first-use order for both console modes:
+  `early-seed-0.4.5.bin` and `first-use-0.4.5.txt` (hash-only as before: keys,
+  compile times, shader hashes, no shader code) replace the 0.2.0 pair. They
+  are made from this version's runs in S and one in X with ray-traced
+  lighting. A run in X asks for the same pipelines as runs in S: in our X run,
+  2,247 of the 2,281 pipelines first drawn were already named by the 0.2.0
+  seed (the new one names all 2,281), and X added 11 pipelines to the cache's
+  book. A second pair for X would hold the same keys.
+- What made our first start in X slow was ray-traced lighting, not X. Runs
+  without `rt` never make the ray-tracing resolve and structure-builder
+  programs, so the first start with `rt` on a cache filled without it made
+  453 pipelines on the driver (441 of them those), held frames up to 20 s and
+  finished them about 3 minutes after the world came up (one run, one PC).
+  The new seed carries their compile times, so they are started as slow ones.
+- Launcher window: when the chosen lighting has not yet reached the world with
+  this cache (read from the run folders in `bvh-runs\`), an amber line under
+  the Runs line says its first start makes pipelines and stutters for some
+  minutes, with **Warm up first**: it runs `Warm-mangrove.cmd` with the same
+  words, which makes every pipeline earlier runs asked for, the ray-tracing
+  resolve ones included, without a game window (into the graphics driver's
+  own cache; whether that shortens the next start was not measured yet). An
+  empty cache has nothing to warm up yet: the line says so, without the
+  button.
+- `Warm-mangrove.cmd` writes `exit.txt` in its run folder, as the Play
+  launchers do.
+
 ### Changed default: the safe pair
 
 The launchers start with 32 lists in the air and copy-back by memory class off

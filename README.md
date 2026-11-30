@@ -132,8 +132,9 @@ lists in the air and copy-back by memory class: faster, but known to stretch
 faces and people (the 16 GB launcher keeps 32 lists; `rt` always forces the
 safe pair). `copyall` and `fast` are still accepted and change nothing.
 The early list, the first-use order and the blocks the title was seen reading
-(`early-seed-0.2.0.bin`, `first-use-0.2.0.txt`, `unified-read-blocks.txt`)
-are in the release ZIP, not in this repository.
+(`early-seed-0.4.5.bin`, `first-use-0.4.5.txt`, `unified-read-blocks.txt`)
+are in the release ZIP, not in this repository. One seed and one order serve
+both console modes.
 `Warm-mangrove.cmd all` builds the shader cache once (with the switches of
 `Play-mangrove.cmd`). scripts/coolfox-play
 holds the base launcher and test rig ([README](scripts/coolfox-play/README.md)). Nothing from the game is
