@@ -966,14 +966,42 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked = now;
+    // Live switch `wrote_parts` (after trustno1-coder/VIctory-NVIDIA#3500,
+    // SackDipo): the 4 KiB parts the write met, else the whole page.
+    let by_parts = crate::perf::wrote_parts();
+    let parts = |page: usize| if by_parts { parts_met(page, at, len) } else { WHOLE };
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.note(page, WHOLE, now);
+        j.note(page, parts(page), now);
     }
-    for (_, others) in elsewhere(at, len) {
+    for (page, others) in elsewhere(at, len) {
+        // The same bytes of the page, wherever else it is shown (views
+        // are whole 64 KiB pages at both addresses).
+        let parts = parts(page / PAGE);
         for other in others {
-            j.note(other / PAGE, WHOLE, now);
+            j.note(other / PAGE, parts, now);
         }
     }
+}
+
+/// The 4 KiB parts of page `page` (a number of [`PAGE`]s) that
+/// `[at, at + len)` meets, a bit each ([`WHOLE`] if all); none if it does
+/// not meet the page. Every byte written lies in a part that is named, so a
+/// refresh that takes the named parts again (`parts_written`) loses none.
+///
+/// The title's buffer copies done at submission are many small writes
+/// (about 14,000 a frame of about 480 bytes in #3500's count). Marked
+/// whole, each made the next refresh of every copy holding its page take
+/// all 16 parts again, where one changed. The parts are what the kernel's
+/// answers keep already (`VICTORY_PAGE_PARTS`).
+fn parts_met(page: usize, at: usize, len: usize) -> u16 {
+    let start = page.saturating_mul(PAGE);
+    let (from, to) = (at.max(start), at.saturating_add(len).min(start.saturating_add(PAGE)));
+    if from >= to {
+        return 0;
+    }
+    let (first, last) = ((from - start) / KERNEL_PAGE, (to - 1 - start) / KERNEL_PAGE);
+    let bits = (1u32 << (last + 1)) - (1u32 << first);
+    if bits as u16 == WHOLE { WHOLE } else { bits as u16 }
 }
 
 /// The 64 KiB blocks at other addresses that show pages of `[at, at +
@@ -5071,6 +5099,81 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+
+    /// `wrote_parts` (#3500): the parts a write of ours meets.
+    #[test]
+    fn a_write_of_ours_meets_only_its_parts() {
+        let page = 5;
+        let start = page * PAGE;
+        // 480 bytes inside part 3.
+        assert_eq!(parts_met(page, start + 3 * KERNEL_PAGE + 16, 480), 0b1000);
+        // Across the line between parts 3 and 4.
+        assert_eq!(parts_met(page, start + 4 * KERNEL_PAGE - 8, 16), 0b1_1000);
+        // Ending right at a part's end: that part only.
+        assert_eq!(parts_met(page, start, KERNEL_PAGE), 0b1);
+        // From the page before into part 0, and from part 15 into the next page.
+        assert_eq!(parts_met(page, start - 100, 200), 0b1);
+        assert_eq!(parts_met(page, start + PAGE - 1, 2), 1 << 15);
+        // The whole page, and more.
+        assert_eq!(parts_met(page, start, PAGE), WHOLE);
+        assert_eq!(parts_met(page, start - 1, PAGE + 2), WHOLE);
+        // Not on the page.
+        assert_eq!(parts_met(page, start + PAGE, 64), 0);
+        assert_eq!(parts_met(page, start - 64, 64), 0);
+    }
+
+    /// No lost writes: for any write, every byte's 4 KiB part is named on
+    /// its page, and no part the write does not touch is.
+    #[test]
+    fn every_byte_a_write_of_ours_touched_is_in_a_named_part() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let base = 40 * PAGE;
+        for _ in 0..4000 {
+            let at = base + (next() as usize % (3 * PAGE));
+            let len = 1 + next() as usize % (PAGE + 2 * KERNEL_PAGE);
+            for page in at / PAGE..(at + len).div_ceil(PAGE) {
+                let parts = parts_met(page, at, len);
+                for k in 0..PARTS {
+                    let (lo, hi) = (page * PAGE + k * KERNEL_PAGE, page * PAGE + (k + 1) * KERNEL_PAGE);
+                    let touched = at < hi && lo < at + len;
+                    assert_eq!(parts >> k & 1 != 0, touched, "at {at:#x} len {len} page {page} part {k}");
+                }
+            }
+        }
+    }
+
+    /// A refresh that took the page before our write takes again the parts
+    /// the write met and keeps what was named before it; one taken after
+    /// takes nothing (the journal's side of "no lost writes").
+    #[test]
+    fn a_partial_note_keeps_earlier_parts_due() {
+        let mut j = Journal {
+            written: BTreeMap::new(),
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        };
+        let page = 11;
+        // The kernel named parts 1 and 2 at asking 3; our write met part 9 at 5.
+        j.note(page, 0b110, 3);
+        j.note(page, parts_met(page, page * PAGE + 9 * KERNEL_PAGE + 100, 480), 5);
+        assert_eq!(j.parts_since(page, 2), 0b10_0000_0110);
+        assert_eq!(j.parts_since(page, 4), 1 << 9);
+        assert_eq!(j.parts_since(page, 5), 0);
+        // Written whole before (no parts kept): a partial write after keeps
+        // the earlier whole-page asking for every other part.
+        j.note(page + 1, WHOLE, 7);
+        j.note(page + 1, 1 << 4, 8);
+        assert_eq!(j.parts_since(page + 1, 6), WHOLE);
+        assert_eq!(j.parts_since(page + 1, 7), 1 << 4);
     }
 }
 

@@ -1013,6 +1013,23 @@ pub(crate) fn gate_always() -> u8 {
     GATE_ALWAYS.now() as u8
 }
 
+/// `watch::wrote` (our writes of title memory while a submission's asking
+/// stands, the title's buffer copies done at submission) marks only the
+/// 4 KiB parts a write met, not the whole 64 KiB page (`VICTORY_WROTE_PARTS`,
+/// default 0: the whole page, as before). After
+/// trustno1-coder/VIctory-NVIDIA#3500 (SackDipo).
+pub(crate) static WROTE_PARTS: Live = Live::new(
+    "wrote_parts",
+    "VICTORY_WROTE_PARTS",
+    ON_OFF_ALT,
+    "Our own writes of title memory mark their 4 KiB parts, not the 64 KiB page (VICTORY_WROTE_PARTS)",
+);
+
+/// [`WROTE_PARTS`] in effect now.
+pub(crate) fn wrote_parts() -> bool {
+    WROTE_PARTS.now_text() == "1"
+}
+
 /// [`MESH_YZ_OLD`] in effect now.
 pub(crate) fn mesh_yz_old() -> bool {
     MESH_YZ_OLD.now_text() == "1"
@@ -1034,7 +1051,7 @@ pub(crate) fn let_go_stamp_kept() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 48] = [
+pub(crate) static ALL: [&Live; 49] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1083,6 +1100,7 @@ pub(crate) static ALL: [&Live; 48] = [
     &ENTRY_BURST,
     &TITLE_RAISE,
     &GATE_ALWAYS,
+    &WROTE_PARTS,
 ];
 
 /// The switch named `name`.
@@ -1272,6 +1290,7 @@ mod tests {
         assert_eq!(MAP_DECOUPLE.choices[0], "0");
         assert_eq!(ENTRY_BURST.choices[0], "0");
         assert_eq!(GATE_ALWAYS.choices[0], "0");
+        assert_eq!(WROTE_PARTS.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
