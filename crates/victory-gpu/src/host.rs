@@ -6222,11 +6222,32 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    drain::settled(us);
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     blamed(why, us);
+}
+
+/// With [`relay`]: waits until the line has landed `mark` things
+/// (`Line::landed_items`), or `most` has gone by: whether it has. Not
+/// counted as a settle (`drain::gate`). Nothing this waits for needs the
+/// caller: landings take neither the submission lock nor the title's.
+pub(crate) fn wait_landed(mark: u64, most: std::time::Duration) -> bool {
+    if !relay() {
+        return true;
+    }
+    let until = std::time::Instant::now() + most;
+    let mut line = line();
+    while line.landed_items < mark {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        line = LINE_LANDED.wait_timeout(line, until - now).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -6461,6 +6482,7 @@ fn late_line(frames: f64) {
         s[13],
         s[14],
     );
+    drain::line(late_most());
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
         tracing::info!(
@@ -6564,6 +6586,7 @@ pub(crate) mod awake;
 pub(crate) mod entry_burst;
 mod title_stock;
 pub(crate) mod card_steps;
+pub(crate) mod drain;
 mod mapping_fence;
 mod prelude_pool;
 pub(crate) mod indirects;
@@ -9316,6 +9339,7 @@ impl Host {
             let Line { line: items, lists: flying, target, by_copy, .. } = &mut *line;
             add_copy_writes(by_copy, &sent.back, &sent.texture_back_ranges);
             *flying += order.len();
+            drain::in_air(*flying);
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number: sent.number,
@@ -9372,17 +9396,24 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
+        self.execute_own_marked(list).0
+    }
+
+    /// [`Host::execute_own`], and the line's count of things (with
+    /// [`relay`]: `Line::landed_items`) once it has landed (`drain::gate`).
+    fn execute_own_marked(&self, list: &HostList) -> (u64, u64) {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true, None) else {
-            return 0;
+            return (0, 0);
         };
         let number = sent.number;
-        {
+        let mark = {
             let mut line = line();
             line.joined(&sent.back, &sent.texture_back_ranges);
             let Line { line: items, lists: flying, target, by_copy, .. } = &mut *line;
             add_copy_writes(by_copy, &sent.back, &sent.texture_back_ranges);
             *flying += 1;
+            drain::in_air(*flying);
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number,
@@ -9395,12 +9426,13 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-        }
+            line.landed_items + line.taking + line.line.len() as u64
+        };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, mark)
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -9476,6 +9508,7 @@ impl Host {
                     }
                 }
                 let gpu = waiting.elapsed();
+                drain::settled(gpu.as_micros() as u64);
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -14313,7 +14346,11 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || grab_due;
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            let slot = if late_free_present() && !read_now {
+            // With the drain (`VICTORY_PRESENT_DRAIN`, [`drain`]): the old
+            // way, so this present settles every flight in the air before
+            // the next frame's first submission (trustno1-coder/VIctory-NVIDIA#2185).
+            let drained = late_free_present() && drain::on();
+            let slot = if late_free_present() && !read_now && !drained {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -14455,7 +14492,7 @@ impl Host {
                 })
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() || composed {
+            let probe = if slot.is_some() || composed || drained {
                 None
             } else {
                 crate::capture::probe(&self.device, list, texture)
@@ -14491,15 +14528,28 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let (flown, mark) = self.execute_own_marked(copy);
                     p.ahead[i].1 = flown;
+                    if flown != 0 {
+                        drain::sent_ahead(frame, mark);
+                    }
                     flown
+                }
+                None if drained => {
+                    // Settled first (`submit`, not sent ahead), then run and
+                    // waited for: the drain's wait.
+                    let in_air = line().lists;
+                    drain::at_present(in_air, || self.execute(&[copy]));
+                    0
                 }
                 None => {
                     self.execute(&[copy]);
                     0
                 }
             };
+            if !drained {
+                drain::presented();
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
