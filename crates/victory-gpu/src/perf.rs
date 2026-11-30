@@ -590,6 +590,10 @@ pub(crate) fn refresh_from_writers_mode() -> u8 {
 /// The choices of an on/off switch.
 pub(crate) const ON_OFF_ALT: &[&str] = &["0", "1", "alt"];
 
+/// [`ALIAS_PROTECT_UNLOCKED`]'s: off, both sides, the faults' side alone,
+/// the askings' side alone, both and off in turn.
+pub(crate) const ALIAS_PROTECT_CHOICES: &[&str] = &["0", "1", "fault", "guard", "alt"];
+
 /// Keep refreshes that a narrow title-memory write leaves untouched (Vice-Tay #388).
 pub(crate) static KEEP_AHEAD: Live = Live::new(
     "keep_ahead",
@@ -762,6 +766,22 @@ pub(crate) static LAND_FREE: Live = Live::new(
     "VICTORY_LAND_FREE",
     ON_OFF_ALT,
     "Landing bits of host copies looked at without a lock, a word at a time (VICTORY_LAND_FREE)",
+);
+
+/// MAX-ALIASPROTECT-1: protection changes of guarded blocks whose pages other
+/// views show too go outside the guards' lock (`VICTORY_ALIAS_PROTECT_UNLOCKED`,
+/// default 0: under it, as before). A write fault on such a block (with the
+/// split on, `guard_lock_split` or `map_decouple=3`) notes all its views under
+/// the lock and changes the protection after letting go; an asking (with
+/// `VICTORY_GUARD_OUTSIDE`) arms such runs and their other views outside the
+/// lock. `crate::watch` `open_aliased_note`, `Arming`. After
+/// trustno1-coder/VIctory-NVIDIA #3760 (ScymicX, 2789218a0d6a). `fault` and
+/// `guard` turn one side on alone (to tell their gains apart).
+pub(crate) static ALIAS_PROTECT_UNLOCKED: Live = Live::new(
+    "alias_protect_unlocked",
+    "VICTORY_ALIAS_PROTECT_UNLOCKED",
+    ALIAS_PROTECT_CHOICES,
+    "Aliased blocks change protection outside the guards' lock (VICTORY_ALIAS_PROTECT_UNLOCKED)",
 );
 
 /// [`ATTR_SKIP`] in effect now.
@@ -1261,7 +1281,7 @@ pub(crate) fn hash_slices() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 62] = [
+pub(crate) static ALL: [&Live; 63] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1324,6 +1344,7 @@ pub(crate) static ALL: [&Live; 62] = [
     &PRESENT_DRAIN,
     &WC_NO_BACK,
     &LAND_FREE,
+    &ALIAS_PROTECT_UNLOCKED,
 ];
 
 /// The switch named `name`.
@@ -1527,6 +1548,7 @@ mod tests {
         assert_eq!(PRESENT_DRAIN.choices[0], "0");
         assert_eq!(WC_NO_BACK.choices[0], "0");
         assert_eq!(LAND_FREE.choices[0], "0");
+        assert_eq!(ALIAS_PROTECT_UNLOCKED.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
