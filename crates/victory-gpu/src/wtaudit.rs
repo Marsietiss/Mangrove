@@ -14,9 +14,9 @@
 //! the environment per hook and nothing else. The numbers are for sizing,
 //! not for timing: with it on every copy run is timed.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use crate::allocclass::{ALLOC, Attrs};
@@ -37,7 +37,7 @@ const NAMES: [&str; CLASSES] = [
     "cached, GPU not coherent",
     "cached, GPU coherent",
     "write-combined",
-    "no GPU access",
+    "reserved without GPU access",
     "XMemAlloc cached",
     "not recorded",
 ];
@@ -60,9 +60,60 @@ pub(crate) fn class_of(attrs: Option<Attrs>) -> usize {
     }
 }
 
+/// The title's reservations of address space as `XMemVirtualAlloc` handed
+/// them out: start -> (end, what it asked of them). Its pages, mapped into
+/// them or committed, are reached as the reservation says.
+///
+/// (Pages mapped later into a reservation made without access, as the title's
+/// large and 32-bit ones are, may allow more than it says: "reserved without
+/// GPU access" is about the reservation, and the card does read some of them.)
+///
+/// Why of its own: [`crate::allocclass`] looks back 16 noted ranges from an
+/// address, and tens of thousands are noted, so pages mapped into a large
+/// reservation lose its bits and read as memory without GPU access.
+#[derive(Default)]
+struct Reservations(BTreeMap<usize, (usize, Attrs)>);
+
+impl Reservations {
+    /// (start, end, attributes) of the reservation holding `address`.
+    fn holding(&self, address: usize) -> Option<(usize, usize, Attrs)> {
+        self.0.range(..=address).next_back().filter(|(_, (end, _))| address < *end).map(|(&start, &(end, a))| (start, end, a))
+    }
+}
+
+static VIEWS: RwLock<Reservations> = RwLock::new(Reservations(BTreeMap::new()));
+
+fn views() -> std::sync::RwLockReadGuard<'static, Reservations> {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The title reserved `[at, at + len)` with `attrs`.
+pub(crate) fn reserved(at: usize, len: usize, attrs: Attrs) {
+    if on() && len != 0 {
+        VIEWS.write().unwrap_or_else(|e| e.into_inner()).0.insert(at, (at.saturating_add(len), attrs));
+    }
+}
+
+/// What was reserved at `at` was freed.
+pub(crate) fn released(at: usize) {
+    if on() {
+        VIEWS.write().unwrap_or_else(|e| e.into_inner()).0.remove(&at);
+    }
+}
+
 /// The class at `address`, without waiting: for the fault handler.
 fn class_now(address: usize) -> usize {
-    class_of(crate::allocclass::range_try(address).map(|(_, _, a)| a))
+    let held = VIEWS.try_read().ok().and_then(|v| v.holding(address));
+    class_of(held.map(|(_, _, a)| a).or_else(|| crate::allocclass::range_try(address).map(|(_, _, a)| a)))
+}
+
+/// The class at `address` and the start of the reservation holding it (0:
+/// none).
+fn place_of(address: usize) -> (usize, usize) {
+    match views().holding(address) {
+        Some((start, _, attrs)) => (class_of(Some(attrs)), start),
+        None => (class_of(crate::allocclass::class_at(address)), 0),
+    }
 }
 
 /// What is counted for each class.
@@ -162,7 +213,7 @@ pub(crate) struct Copying {
 impl Drop for Copying {
     fn drop(&mut self) {
         let ns = self.began.elapsed().as_nanos() as u64;
-        let class = class_of(crate::allocclass::class_at(self.from));
+        let class = place_of(self.from).0;
         add(What::CopyRuns, class, 1);
         add(What::CopyBytes, class, self.bytes as u64);
         add(What::CopyNs, class, ns);
@@ -177,32 +228,44 @@ pub(crate) struct Written {
     /// every block written at all.
     in_frames: [u64; CLASSES],
     ever: [HashSet<usize>; CLASSES],
+    /// Blocks written in a frame, summed, per reservation (by its start).
+    places: HashMap<usize, u64>,
     /// Faults past the ring's room.
     lost: u64,
 }
 
 impl Written {
     /// One frame's writes: the blocks faulted on and those the write watch
-    /// reported; `class` names a block's.
+    /// reported; `place` names a block's class and reservation.
     pub(crate) fn frame(
         &mut self,
         faulted: impl Iterator<Item = usize>,
         watched: &[(usize, u16)],
-        class: impl Fn(usize) -> usize,
+        place: impl Fn(usize) -> (usize, usize),
     ) -> [u64; CLASSES] {
         let mut now: HashSet<usize> = faulted.collect();
         let mut pages = [0u64; CLASSES];
         for &(block, parts) in watched {
             now.insert(block);
-            pages[class(block)] += u64::from(parts.count_ones());
+            pages[place(block).0] += u64::from(parts.count_ones());
         }
         self.frames += 1;
         for block in now {
-            let c = class(block);
+            let (c, reservation) = place(block);
             self.in_frames[c] += 1;
             self.ever[c].insert(block);
+            *self.places.entry(reservation).or_default() += 1;
         }
         pages
+    }
+
+    /// The reservations written most, as `of` describes each.
+    fn most_written(&self, of: impl Fn(usize) -> String) -> String {
+        let mut places: Vec<(usize, u64)> = self.places.iter().map(|(&p, &n)| (p, n)).collect();
+        places.sort_by_key(|&(p, n)| (std::cmp::Reverse(n), p));
+        let frames = self.frames.max(1) as f64;
+        let parts: Vec<String> = places.iter().take(5).map(|&(p, n)| format!("{} {:.1}", of(p), n as f64 / frames)).collect();
+        if parts.is_empty() { "none".to_string() } else { parts.join(", ") }
     }
 }
 
@@ -223,8 +286,7 @@ pub(crate) fn frame_begun() {
     let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
     let line = line.get_or_insert_with(|| Line { since: Instant::now(), written: Written::default() });
     let faulted = FAULTED.iter().take(n.min(RING)).map(|b| b.load(Relaxed));
-    let class = |block: usize| class_of(crate::allocclass::class_at(block * BLOCK));
-    let pages = line.written.frame(faulted, &watched, class);
+    let pages = line.written.frame(faulted, &watched, |block| place_of(block * BLOCK));
     for (c, n) in pages.into_iter().enumerate() {
         add(What::WatchPages, c, n);
     }
@@ -234,9 +296,13 @@ pub(crate) fn frame_begun() {
         return;
     }
     let counts: [[u64; CLASSES]; WHATS] = std::array::from_fn(|w| std::array::from_fn(|c| COUNTS[w][c].swap(0, Relaxed)));
+    let most = line.written.most_written(|start| match views().holding(start) {
+        Some((start, end, attrs)) => format!("{start:#x}+{} MB ({})", (end - start) >> 20, NAMES[class_of(Some(attrs))]),
+        None => "outside any reservation".to_string(),
+    });
     tracing::info!(
         frame = crate::frame::current(),
-        "write tracking by memory class (VICTORY_WRITE_TRACK_AUDIT=1), per frame over {} frames in {seconds:.1} s: {}{}",
+        "write tracking by memory class (VICTORY_WRITE_TRACK_AUDIT=1), per frame over {} frames in {seconds:.1} s: {}; most written reservations (64 KiB blocks a frame): {most}{}",
         line.written.frames,
         text(&counts, &line.written),
         if line.written.lost > 0 { format!("; {} faults past the ring", line.written.lost) } else { String::new() },
@@ -307,8 +373,20 @@ mod tests {
     }
 
     #[test]
+    fn an_address_takes_the_reservation_around_it_however_many_ranges_lie_between() {
+        let mut views = Reservations::default();
+        let view = |protect: u32| Attrs::of_virtual(false, true, 0x23, protect);
+        views.0.insert(0x10_0000, (0x80_0000, view(0x2004)));
+        views.0.insert(0x90_0000, (0xa0_0000, view(0x2404)));
+        assert_eq!(views.holding(0x7f_ffff).map(|v| (v.0, class_of(Some(v.2)))), Some((0x10_0000, 0)));
+        assert_eq!(views.holding(0x80_0000), None);
+        assert_eq!(views.holding(0x90_0000).map(|v| class_of(Some(v.2))), Some(2));
+        assert_eq!(views.holding(0xff), None);
+    }
+
+    #[test]
     fn a_block_counts_once_a_frame_however_it_was_found_written() {
-        let class = |block: usize| usize::from(block >= 100);
+        let class = |block: usize| (usize::from(block >= 100), block / 100);
         let mut written = Written::default();
         // Block 1 faulted twice and was reported by the watch; 100 reported.
         let pages = written.frame([1, 1, 2].into_iter(), &[(1, 0b11), (100, 0b1)], class);
@@ -317,6 +395,7 @@ mod tests {
         assert_eq!(written.frames, 2);
         assert_eq!(written.in_frames, [3, 1, 0, 0, 0, 0]);
         assert_eq!(written.ever[0].len(), 2);
+        assert_eq!(written.most_written(|p| format!("r{p}")), "r0 1.5, r1 0.5");
         let mut counts = [[0u64; CLASSES]; WHATS];
         counts[What::CopyBytes as usize][0] = 4 << 20;
         counts[What::Faults as usize][1] = 6;
