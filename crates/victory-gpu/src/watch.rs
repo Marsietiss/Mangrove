@@ -7665,15 +7665,18 @@ mod tests {
         ALIAS_HERE.set(Some(true));
         let (section, one, two) = two_views(SIZE);
         let (b, o) = (one / BLOCK + 1, two / BLOCK + 1);
+        // (Asked as a refresh asks: what turns clean is known by its bits,
+        // which a light refresh reads with no lock.)
         let settle = || {
             for _ in 0..4 {
-                let _ = (guard(one, one + SIZE), guard(two, two + SIZE));
+                let _ = (writes(one, one + SIZE, true), writes(two, two + SIZE, true));
             }
             assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
             assert_eq!(guard(two, two + SIZE), Some(Vec::new()));
             assert!(!writable(one + BLOCK) && !writable(two + BLOCK));
         };
         settle();
+        assert!(published(two + BLOCK, two + SIZE), "the other view known by its bits before");
         let one_view = open_one_view();
         let opened = {
             let mut g = guards();
