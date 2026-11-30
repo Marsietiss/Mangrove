@@ -188,6 +188,9 @@ impl CopiedState {
     }
 }
 
+/// `Shadow::ucls`'s low byte for a copy over memory of more than one class.
+const MIXED: u64 = 0xff;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -273,6 +276,13 @@ pub(crate) struct Shadow {
     /// declared with the switch on, then whether that write stays on the
     /// card (`CARD_ONLY`) or why not.
     wcnb: AtomicU8,
+    /// `unified_back` (`crate::memclass`): the memory class of the whole
+    /// copy as last looked up, with the records' generation then (above
+    /// 8 bits; below: 0 not known, the class + 1, or [`MIXED`]).
+    ucls: AtomicU64,
+    /// `unified_back`: shader writes of this copy were left on the card
+    /// (not copied back) at least once.
+    ub_left: AtomicBool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4928,6 +4938,8 @@ impl Shadow {
             ahead: Default::default(),
             lazy: std::sync::atomic::AtomicUsize::new(0),
             wcnb: AtomicU8::new(crate::wcnoback::UNKNOWN),
+            ucls: AtomicU64::new(0),
+            ub_left: AtomicBool::new(false),
         }
     }
 
@@ -4959,6 +4971,15 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // `unified_back` (`crate::memclass`): the memory class of each piece
+        // decides; while it is on it owns the decision (`wc_no_back` is not
+        // looked at).
+        if let Some(pieces) = self.unified_pieces(address, len) {
+            for (a, b) in pieces {
+                list.defer_gpu_write(self, a as usize, (b - a) as usize);
+            }
+            return;
+        }
         // `wc_no_back`: big write-combined title buffers keep what shaders
         // write on the card (`crate::wcnoback`): nothing declared, so no
         // hashes, compare, fetch or landing in title memory.
@@ -5038,6 +5059,105 @@ impl Shadow {
     /// again from the next one declared.
     pub(crate) fn wc_spoil(&self) {
         self.wcnb.store(crate::wcnoback::SPOILED, Ordering::Relaxed);
+    }
+
+    /// `unified_back` (`crate::memclass`): of a shader write of
+    /// `[address, address + len)` (cut to the copy), the ranges still to be
+    /// declared, so copied back; `None` with the switch at 0 (nothing is
+    /// looked at: declared whole, as before). What it leaves out stays in
+    /// the copy: the title's CPU does not see it.
+    pub(crate) fn unified_pieces(self: &Arc<Self>, address: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+        use crate::memclass as m;
+        let mode = m::mode();
+        if mode == m::Mode::Off || len == 0 {
+            return None;
+        }
+        let (pieces, whole) = self.unified_classes(address, len);
+        let floor = mode == m::Mode::Set
+            && m::floor_takes(
+                m::wc_pieces(),
+                &m::Facts {
+                    card: self.card.is_some(),
+                    window: self.window,
+                    mapped: self.mapped,
+                    len: self.len,
+                    whole_wc: whole == Some(m::WC),
+                },
+                m::floor_bytes(),
+            );
+        let keep = if mode == m::Mode::Set { m::kept_now() } else { [true; m::COUNT] };
+        let keep = &keep;
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(pieces.len());
+        let mut left_any = false;
+        for (a, b, class) in pieces {
+            let mut back = !m::leaves(mode, class, keep, floor);
+            // The guards, for what the title's CPU could read (GPU read-only
+            // memory the GPU cannot write on the console: its title bytes
+            // are the console's).
+            if !back && class != m::GPU_RO {
+                if m::title_read(a, b) {
+                    m::guarded(false, b - a);
+                    back = true;
+                } else if self.unified_shared(a, b) {
+                    m::guarded(true, b - a);
+                    back = true;
+                }
+            }
+            m::declared(class, b - a, back);
+            if back {
+                match out.last_mut() {
+                    Some(last) if last.1 == a => last.1 = b,
+                    _ => out.push((a, b)),
+                }
+            } else if class != m::GPU_RO {
+                left_any = true;
+            }
+        }
+        m::range_looked(out.is_empty());
+        if left_any {
+            // From here on its refreshes are counted, and with
+            // `unified_keep_stores` 1 a card copy sends only the dwords the
+            // title changed (`Shadow::take_now`); at 0 a page the title
+            // wrote goes up whole, as upstream (a reset to a value the copy
+            // held before is sent).
+            self.ub_left.store(true, Ordering::Relaxed);
+        }
+        Some(out)
+    }
+
+    /// The memory classes of `[address, address + len)` (inside the copy),
+    /// and the class of the whole copy if it has one. Looked up once per
+    /// copy and change of the records (`crate::memclass::generation`).
+    fn unified_classes(&self, address: u64, len: u64) -> (Vec<(u64, u64, usize)>, Option<usize>) {
+        let generation = crate::memclass::generation();
+        let mut known = self.ucls.load(Ordering::Relaxed);
+        if known >> 8 != generation & (u64::MAX >> 8) || known & 0xff == 0 {
+            let all = crate::memclass::pieces(self.start, self.len);
+            let tag = match all[..] {
+                [(_, _, class)] => class as u64 + 1,
+                _ => MIXED,
+            };
+            known = (generation << 8) | tag;
+            self.ucls.store(known, Ordering::Relaxed);
+        }
+        match known & 0xff {
+            MIXED => (crate::memclass::pieces(address, len), None),
+            tag => (vec![(address, address + len, tag as usize - 1)], Some(tag as usize - 1)),
+        }
+    }
+
+    /// `unified_alias`: whether another host copy (and with `2` another
+    /// address, through views of physical pages) holds some of `[a, b)`. A
+    /// table that is busy counts as yes.
+    fn unified_shared(&self, a: u64, b: u64) -> bool {
+        match crate::memclass::alias_rule() {
+            0 => false,
+            1 => self.len < crate::memclass::alias_max() && others_hold(self.id, a as usize, b as usize) != Some(false),
+            _ => {
+                others_hold(self.id, a as usize, b as usize) != Some(false)
+                    || crate::inplace::shown_bytes(a as usize, (b - a) as usize).is_some()
+            }
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -6517,7 +6637,11 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let Some(card) = self.card.as_ref().filter(|_| {
+            self.changes_only.load(Ordering::Relaxed)
+                || send_changed()
+                || self.ub_left.load(Ordering::Relaxed) && crate::perf::UNIFIED_KEEP_STORES.on()
+        }) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -6542,6 +6666,9 @@ impl Shadow {
                 let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
                 if !runs.is_empty() && self.wcnb.load(Ordering::Relaxed) == crate::wcnoback::CARD_ONLY {
                     crate::wcnoback::title_changed(runs.len());
+                }
+                if !runs.is_empty() && self.ub_left.load(Ordering::Relaxed) {
+                    crate::memclass::title_changed(runs.len());
                 }
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
@@ -6595,6 +6722,15 @@ impl Shadow {
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
+        // `unified_back`: shader writes left in a copy in the PC's memory
+        // are under what title memory just put over them.
+        if from < to && self.ub_left.load(Ordering::Relaxed) {
+            if self.card.is_none() {
+                crate::memclass::refreshed_over_left((to - from) as u64);
+            } else {
+                crate::memclass::card_whole_over_left((to - from) as u64);
+            }
+        }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
@@ -6633,6 +6769,9 @@ impl Shadow {
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
+        if from < to && self.card.is_some() && self.ub_left.load(Ordering::Relaxed) {
+            crate::memclass::card_whole_over_left((to - from) as u64);
+        }
         self.card_changed(from, to);
     }
 
@@ -10498,5 +10637,317 @@ mod wc_no_back_tests {
             }
         }
         crate::wcnoback::forget_all_spans();
+    }
+}
+
+#[cfg(test)]
+mod unified_back_tests {
+    use super::*;
+    use crate::memclass as m;
+
+    const REGION: usize = 64 << 10;
+
+    /// The regions of the test's title memory, in order: the protection
+    /// recorded for each (0: none) and its class. The last region is a
+    /// write-combined one the title was seen reading.
+    const PROTECT: [(u32, usize); 8] = [
+        (0, m::UNKNOWN),
+        (0x2404, m::WC),
+        (0x22004, m::COHERENT),
+        (0x2004, m::NONCOHERENT),
+        (0x1004, m::GPU_RO),
+        (0x4, m::CPU_ONLY),
+        (0x42404, m::UNCACHED),
+        (0x2404, m::WC),
+    ];
+
+    /// Write-watched private memory of our own, never freed.
+    fn memory(len: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a fresh allocation of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        at as usize
+    }
+
+    /// Title memory of the regions, each recorded with its protection, the
+    /// last noted as read by the title (as `VICTORY_UNIFIED_READ_BLOCKS`
+    /// notes the reader probe's blocks).
+    fn title() -> usize {
+        let at = memory(PROTECT.len() * REGION);
+        for (i, &(p, _)) in PROTECT.iter().enumerate() {
+            if p != 0 {
+                m::title_memory_protection(at + i * REGION, REGION, p, 0x283, true, false);
+            }
+        }
+        m::note_read_blocks((at + 7 * REGION) as u64, (at + 8 * REGION) as u64);
+        at
+    }
+
+    /// One submission over a copy in the PC's memory of `[at, at + len)`:
+    /// title memory and the copy hold 0x11; a shader write of all of it is
+    /// declared (`Shadow::gpu_writes`' choice: whole with the switch at 0,
+    /// else `Shadow::unified_pieces`); the GPU writes 0x22 over all of the
+    /// copy; the copy-back runs for what was declared. Title memory after.
+    fn submit(at: usize, len: usize) -> Vec<u8> {
+        let data = memory(len) as *mut u8;
+        // SAFETY (both): the test's own memory.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0x11, len) };
+        unsafe { std::ptr::write_bytes(data, 0x11, len) };
+        let copy = Shadow::unbacked(at as u64, data, len as u64, false);
+        let declared: Vec<(usize, usize)> = match copy.unified_pieces(at as u64, len as u64) {
+            None => vec![(at, at + len)],
+            Some(pieces) => pieces.into_iter().map(|(a, b)| (a as usize, b as usize)).collect(),
+        };
+        for &(a, b) in &declared {
+            copy.writing(a, b - a);
+        }
+        take_snapshots();
+        // SAFETY: the copy's memory: the GPU writes all of it.
+        unsafe { std::ptr::write_bytes(data, 0x22, len) };
+        for &(a, b) in &declared {
+            copy.copy_back(a, b - a);
+        }
+        copy.copy_back_done(&declared);
+        // SAFETY: the test's own memory.
+        unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec()
+    }
+
+    fn defaults() {
+        crate::perf::WC_PIECES.set("2").unwrap();
+        crate::perf::UNIFIED_ALIAS.set("1").unwrap();
+    }
+
+    /// At 0 nothing is looked at (declared whole, as before). On, the class
+    /// rule answers for every declared write, so `Shadow::gpu_writes`
+    /// returns before `wc_no_back` is asked: its state stays untouched.
+    #[test]
+    fn off_looks_at_nothing_and_on_it_owns_the_decision() {
+        let at = title();
+        defaults();
+        let wc = at + REGION;
+        let copy = Shadow::unbacked(wc as u64, memory(REGION) as *mut u8, REGION as u64, true);
+        copy.watched.store(1, Ordering::Relaxed);
+        crate::perf::UNIFIED_BACK.set("0").unwrap();
+        assert_eq!(copy.unified_pieces(wc as u64, REGION as u64), None);
+        assert_eq!(copy.ucls.load(Ordering::Relaxed), 0, "not even looked up");
+        assert!(!copy.stores_kept() && !copy.ub_left.load(Ordering::Relaxed));
+        crate::perf::WC_NO_BACK.set("1").unwrap();
+        for on in ["1", "ro"] {
+            crate::perf::UNIFIED_BACK.set(on).unwrap();
+            assert!(copy.unified_pieces(wc as u64, REGION as u64).is_some(), "{on}: the class rule decides");
+            assert_eq!(copy.wcnb.load(Ordering::Relaxed), crate::wcnoback::UNKNOWN, "{on}: wc_no_back not asked");
+        }
+        crate::perf::WC_NO_BACK.set("0").unwrap();
+        crate::perf::UNIFIED_BACK.set("0").unwrap();
+        crate::wcnoback::forget_all_spans();
+    }
+
+    /// The question of MAX-UNIFIEDBACK-1, by the real copy-back: title memory
+    /// after a submission, region by region, with the switch at 0, `ro` and
+    /// `1`. `ro` leaves out only GPU read-only memory (the console's GPU
+    /// cannot write it; its title bytes are what the console has), so every
+    /// class the title can read lands byte for byte as at 0. `1` (#3838's
+    /// set) also leaves out write-combined memory above the floor and cached
+    /// non-coherent memory, which the title's CPU may read by the contract:
+    /// it is not the contract, and the test says so. Under `1`, unknown,
+    /// coherent, CPU-only and uncached memory, write-combined copies below
+    /// the floor and blocks the title was seen reading land as at 0.
+    #[test]
+    fn the_class_rule_never_skips_a_copy_back_the_title_can_read() {
+        let at = title();
+        defaults();
+        let len = PROTECT.len() * REGION;
+        let region = |bytes: &[u8], i: usize| bytes[i * REGION..(i + 1) * REGION].to_vec();
+        crate::perf::UNIFIED_BACK.set("0").unwrap();
+        let off = submit(at, len);
+        assert!(off.iter().all(|&b| b == 0x22), "0: all the shaders wrote comes back");
+
+        crate::perf::UNIFIED_BACK.set("ro").unwrap();
+        let ro = submit(at, len);
+        for (i, &(_, class)) in PROTECT.iter().enumerate() {
+            if class == m::GPU_RO {
+                assert!(region(&ro, i).iter().all(|&b| b == 0x11), "ro: GPU read-only memory keeps the title's bytes");
+            } else {
+                assert_eq!(region(&ro, i), region(&off, i), "ro: {} memory as at 0", m::NAMES[class]);
+            }
+        }
+
+        crate::perf::UNIFIED_BACK.set("1").unwrap();
+        let set = submit(at, len);
+        for (i, &(_, class)) in PROTECT.iter().enumerate() {
+            let same = region(&set, i) == region(&off, i);
+            match class {
+                _ if i == 7 => assert!(same, "1: a write-combined block the title was seen reading comes back"),
+                m::WC | m::NONCOHERENT | m::GPU_RO => {
+                    assert!(!same, "1 leaves {} memory out (title-readable but gpu-ro: not the contract)", m::NAMES[class])
+                }
+                _ => assert!(same, "1: {} memory as at 0", m::NAMES[class]),
+            }
+        }
+        // `unified_noncoherent` 1: cached non-coherent memory comes back too.
+        crate::perf::UNIFIED_NONCOHERENT.set("1").unwrap();
+        let nc = submit(at, len);
+        crate::perf::UNIFIED_NONCOHERENT.set("0").unwrap();
+        assert_eq!(region(&nc, 3), region(&off, 3), "unified_noncoherent 1: non-coherent memory as at 0");
+        assert_ne!(region(&nc, 1), region(&off, 1), "write-combined above the floor still left");
+        // Below the floor (1024 bytes) write-combined memory comes back
+        // under `1`: small results the title reads back (exposure).
+        assert!(submit(at + REGION, 512).iter().all(|&b| b == 0x22), "1: below the floor as at 0");
+        crate::perf::UNIFIED_BACK.set("0").unwrap();
+    }
+
+    /// `unified_alias`: a piece `1` would leave is copied back when another
+    /// host copy holds some of it (`1`: only for copies under 1 MiB, #3838's
+    /// rule; `0` never; `2` any copy).
+    #[test]
+    fn what_another_copy_holds_comes_back() {
+        let at = title();
+        defaults();
+        crate::perf::UNIFIED_BACK.set("1").unwrap();
+        let wc = at + REGION;
+        let window = Shadow::unbacked(wc as u64, memory(REGION) as *mut u8, REGION as u64, false);
+        let big_len = 1 << 20;
+        let big_title = memory(big_len);
+        m::title_memory_protection(big_title, big_len, 0x2404, 0x283, true, false);
+        let other = Shadow::unbacked(big_title as u64, memory(4096) as *mut u8, 4096, false);
+        let keys = [(wc as u64, REGION as u64), (big_title as u64, 4096u64)];
+        {
+            let mut loose = LOOSE.write().unwrap();
+            loose.insert(keys[0], window.clone());
+            loose.insert(keys[1], other.clone());
+        }
+        struct Out([(u64, u64); 2]);
+        impl Drop for Out {
+            fn drop(&mut self) {
+                let mut loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                for k in self.0 {
+                    loose.remove(&k);
+                }
+            }
+        }
+        let _out = Out(keys);
+        let small = Shadow::unbacked((wc + 4096) as u64, memory(8192) as *mut u8, 8192, false);
+        let big = Shadow::unbacked(big_title as u64, memory(big_len) as *mut u8, big_len as u64, false);
+        let alone_at = (big_title + (512 << 10)) as u64;
+        let alone = Shadow::unbacked(alone_at, memory(4096) as *mut u8, 4096, false);
+        for (rule, small_back, big_back) in [("1", true, false), ("0", false, false), ("2", true, true)] {
+            crate::perf::UNIFIED_ALIAS.set(rule).unwrap();
+            let s = small.unified_pieces((wc + 4096) as u64, 8192).unwrap();
+            assert_eq!(s.is_empty(), !small_back, "unified_alias={rule}, a small copy under a window: {s:?}");
+            let b = big.unified_pieces(big_title as u64, 4096).unwrap();
+            assert_eq!(b.is_empty(), !big_back, "unified_alias={rule}, a 1 MiB copy another holds: {b:?}");
+            let a = alone.unified_pieces(alone_at, 4096).unwrap();
+            assert!(a.is_empty(), "unified_alias={rule}: a copy no other holds stays on the card");
+        }
+        crate::perf::UNIFIED_ALIAS.set("1").unwrap();
+        crate::perf::UNIFIED_BACK.set("0").unwrap();
+    }
+
+    /// A refresh of a card copy whose writes `1` left on the card, after a
+    /// title write into one dword of a page: with `unified_keep_stores` 0
+    /// (the default, upstream #3838's way) the page goes up whole, exactly
+    /// as for a copy no switch touched; with 1 only the dword goes up (what
+    /// shaders left beside it stays). Nothing stays switched on the copy, and
+    /// `ro` changes nothing in how a copy is refreshed.
+    #[test]
+    fn a_card_copy_with_writes_left_sends_written_pages_whole_unless_keep_stores() {
+        let at = title();
+        defaults();
+        crate::perf::UNIFIED_BACK.set("1").unwrap();
+        let wc = at + REGION;
+        let copy = Shadow::unbacked(wc as u64, memory(REGION) as *mut u8, REGION as u64, true);
+        copy.watched.store(1, Ordering::Relaxed);
+        assert_eq!(copy.unified_pieces(wc as u64, REGION as u64), Some(vec![]), "left on the card whole");
+        assert!(copy.ub_left.load(Ordering::Relaxed));
+        assert!(!copy.stores_kept(), "nothing switched on the copy itself");
+        // A copy no switch touched, over other memory, for the old path.
+        let plain_at = at + 2 * REGION;
+        let plain = Shadow::unbacked(plain_at as u64, memory(REGION) as *mut u8, REGION as u64, true);
+        plain.watched.store(1, Ordering::Relaxed);
+        let mut value = 0xdead_beefu32;
+        for keep in ["0", "1"] {
+            crate::perf::UNIFIED_KEEP_STORES.set(keep).unwrap();
+            for (c, a) in [(&copy, wc), (&plain, plain_at)] {
+                // Both sides hold what title memory holds.
+                c.take(a, a + PAGE, true);
+                c.take_dirty();
+                value += 1;
+                // SAFETY: the test's own memory: the title writes one dword.
+                unsafe { (a as *mut u32).add(100).write(value) };
+                c.take(a, a + PAGE, true);
+                let dirty = c.take_dirty();
+                if keep == "1" && Arc::ptr_eq(c, &copy) {
+                    assert_eq!(dirty, vec![(400, 404)], "keep_stores 1: only the title's dword goes up");
+                } else {
+                    assert_eq!(dirty, vec![(0, PAGE)], "keep_stores {keep}: the page goes up whole, as upstream and as before");
+                }
+            }
+        }
+        crate::perf::UNIFIED_KEEP_STORES.set("0").unwrap();
+
+        crate::perf::UNIFIED_BACK.set("ro").unwrap();
+        let ro_at = at + 4 * REGION;
+        let ro = Shadow::unbacked(ro_at as u64, memory(REGION) as *mut u8, REGION as u64, true);
+        assert_eq!(ro.unified_pieces(ro_at as u64, REGION as u64), Some(vec![]), "GPU read-only: left");
+        assert!(!ro.ub_left.load(Ordering::Relaxed) && !ro.stores_kept(), "refreshed as before");
+        crate::perf::UNIFIED_BACK.set("0").unwrap();
+    }
+
+    /// Run 20261130-144357's reproducer. Each frame the title sets a counter
+    /// back to 0 (the value the copy's CPU side already holds) and a shader
+    /// counts up in the card's copy, its writes left there by `1`. With
+    /// `unified_keep_stores` 1 the reset compares equal and is never sent: the
+    /// card keeps last frame's count and the shader counts on from it (the
+    /// growing mesh dispatches). With 0 the written page goes up whole, so the
+    /// reset reaches the card. The frame line counts those whole sends.
+    #[test]
+    fn a_counter_reset_reaches_the_card_only_without_keep_stores() {
+        let at = title();
+        defaults();
+        crate::perf::UNIFIED_BACK.set("1").unwrap();
+        let wc = at + REGION;
+        let copy = Shadow::unbacked(wc as u64, memory(REGION) as *mut u8, REGION as u64, true);
+        copy.watched.store(1, Ordering::Relaxed);
+        assert_eq!(copy.unified_pieces(wc as u64, REGION as u64), Some(vec![]), "the count is left on the card");
+        let counter = 100 * 4;
+        // The card's side, as sends and the shader leave it.
+        let mut card = vec![0u8; REGION];
+        let send = |card: &mut Vec<u8>, dirty: Vec<(usize, usize)>| {
+            for (a, b) in dirty {
+                // SAFETY: inside the copy's CPU side, `REGION` bytes.
+                let side = unsafe { std::slice::from_raw_parts(copy.data.add(a), b - a) };
+                card[a..b].copy_from_slice(side);
+            }
+        };
+        for (keep, last) in [("1", 3u32), ("0", 1u32)] {
+            crate::perf::UNIFIED_KEEP_STORES.set(keep).unwrap();
+            card.fill(0);
+            // SAFETY: the test's own memory.
+            unsafe { std::ptr::write_bytes(wc as *mut u8, 0, REGION) };
+            copy.take(wc, wc + PAGE, true);
+            let first = copy.take_dirty();
+            send(&mut card, first);
+            let mut count = 0;
+            for _frame in 0..3 {
+                // The title resets the counter (to the 0 it held before).
+                // SAFETY: the test's own memory.
+                unsafe { ((wc + counter) as *mut u32).write_volatile(0) };
+                copy.take(wc, wc + PAGE, true);
+                let dirty = copy.take_dirty();
+                send(&mut card, dirty);
+                // The shader counts one up on the card; its write is left there.
+                count = u32::from_le_bytes(card[counter..counter + 4].try_into().unwrap()) + 1;
+                card[counter..counter + 4].copy_from_slice(&count.to_le_bytes());
+            }
+            assert_eq!(count, last, "unified_keep_stores={keep}: the count after three frames");
+        }
+        // The whole sends of the `0` frames are on the frame line.
+        let line = m::line(1.0).expect("unified_back is on");
+        assert!(line.contains("indirect mesh largest group count"), "{line}");
+        assert!(!line.contains(" 0.0 runs, 0 KB sent whole"), "{line}");
+        crate::perf::UNIFIED_KEEP_STORES.set("0").unwrap();
+        crate::perf::UNIFIED_BACK.set("0").unwrap();
     }
 }

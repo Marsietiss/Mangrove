@@ -142,6 +142,8 @@ mod watch;
 #[cfg(windows)]
 mod wcnoback;
 #[cfg(windows)]
+mod memclass;
+#[cfg(windows)]
 mod texback;
 #[cfg(windows)]
 mod title_raise;
@@ -198,6 +200,8 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 pub use lazy::title_memory_private;
 #[cfg(windows)]
 pub use wcnoback::{title_memory_write_combined, title_memory_write_combined_released};
+#[cfg(windows)]
+pub use memclass::{title_memory_protection, title_memory_protection_freed, title_memory_protection_unknown};
 #[cfg(windows)]
 pub use watch::{
     MappingRanges, kernel_writing, mapping_stripes, title_memory_remapping_in, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

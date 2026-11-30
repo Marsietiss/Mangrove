@@ -15471,6 +15471,7 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
+        crate::memclass::indirect_largest(mesh_largest as u64);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
@@ -15509,6 +15510,9 @@ impl Meter {
         crate::shadow::back_line(frames);
         cheap_prep_line(frames);
         if let Some(line) = crate::wcnoback::line(frames) {
+            tracing::info!("{line}");
+        }
+        if let Some(line) = crate::memclass::line(frames) {
             tracing::info!("{line}");
         }
         #[cfg(feature = "diagnostics")]

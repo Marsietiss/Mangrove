@@ -917,6 +917,74 @@ pub(crate) static PREP_SPLIT: Live = Live::new(
     "Time the preparing's stages (1), and list steps and draws too (2); measure only (VICTORY_PREP_SPLIT)",
 );
 
+/// MAX-UNIFIEDBACK-1 (x86's trustno1-coder PR #3838, by hand):
+/// which declared shader writes are copied back, by the memory class of
+/// their title memory (`crate::memclass`; `VICTORY_UNIFIED_BACK`, default 0:
+/// all of them, as before). `1`: #3838's measured set, whole
+/// (`VICTORY_UNIFIED_BACK_CLASSES`, `wc,coherent,cpu-only,unknown`; the
+/// write-combined floor `VICTORY_WC_NO_BACK_MIN_BYTES`, 1024; [`WC_PIECES`];
+/// [`UNIFIED_ALIAS`]); not the console's contract. `ro`: only GPU read-only
+/// memory left out, which shaders cannot write on the console. While not 0
+/// it decides for every declared write, and [`WC_NO_BACK`] is not looked at.
+pub(crate) static UNIFIED_BACK: Live = Live::new(
+    "unified_back",
+    "VICTORY_UNIFIED_BACK",
+    UNIFIED_BACK_CHOICES,
+    "Shader writes copied back by memory class: 1 #3838's set, ro GPU read-only only (VICTORY_UNIFIED_BACK)",
+);
+
+/// With [`UNIFIED_BACK`] on: how a card copy whose shader writes were left
+/// on the card is refreshed (`VICTORY_UNIFIED_KEEP_STORES`; `0` first,
+/// upstream #3838's way: a page the title wrote goes up whole, over what
+/// shaders left beside it; `1`: only the dwords the title changed, which
+/// keeps those bytes but loses a reset to a value the copy held before, a
+/// counter set to 0 again: MAX-UNIFIEDBACK-1 section 6). Live: read at each
+/// refresh, nothing stays switched on a copy.
+pub(crate) static UNIFIED_KEEP_STORES: Live = Live::new(
+    "unified_keep_stores",
+    "VICTORY_UNIFIED_KEEP_STORES",
+    ON_OFF_ALT,
+    "With unified_back: card copies with writes left send only changed dwords (1) or written pages whole (0, upstream) (VICTORY_UNIFIED_KEEP_STORES)",
+);
+
+/// With [`UNIFIED_BACK`] `1`: cached non-coherent memory is copied back too
+/// (`VICTORY_UNIFIED_NONCOHERENT`, `0` first: as `VICTORY_UNIFIED_BACK_CLASSES`
+/// says, #3838's set leaves it out).
+pub(crate) static UNIFIED_NONCOHERENT: Live = Live::new(
+    "unified_noncoherent",
+    "VICTORY_UNIFIED_NONCOHERENT",
+    ON_OFF_ALT,
+    "With unified_back=1: cached non-coherent memory copied back too (VICTORY_UNIFIED_NONCOHERENT)",
+);
+
+/// [`UNIFIED_BACK`]'s choices: `alt` takes `0` and `1` in turn.
+pub(crate) const UNIFIED_BACK_CHOICES: &[&str] = &["0", "1", "ro", "alt"];
+
+/// With [`UNIFIED_BACK`] `1`: which copies' write-combined pieces the floor
+/// takes (`VICTORY_WC_PIECES`; #3838's measured `2` first: any copy at least
+/// the floor long, in the card's memory or not; `1`: copies in the card's
+/// memory; `0`: those only when all of the copy is write-combined). Not
+/// looked at otherwise.
+pub(crate) static WC_PIECES: Live = Live::new(
+    "wc_pieces",
+    "VICTORY_WC_PIECES",
+    &["2", "1", "0"],
+    "With unified_back=1: write-combined pieces of any copy (2), card copies (1), all-write-combined card copies (0) (VICTORY_WC_PIECES)",
+);
+
+/// With [`UNIFIED_BACK`] on: a piece it would leave on the card is copied
+/// back when another host copy holds some of it (`VICTORY_UNIFIED_ALIAS`;
+/// `1` first, #3838's rule: for copies shorter than
+/// `VICTORY_UNIFIED_ALIAS_MAX`, 1 MiB; `0`: never; `2`: any copy, and memory
+/// views of physical pages show at another address too). Not looked at
+/// otherwise.
+pub(crate) static UNIFIED_ALIAS: Live = Live::new(
+    "unified_alias",
+    "VICTORY_UNIFIED_ALIAS",
+    &["1", "0", "2"],
+    "With unified_back: what another copy holds is copied back (1 #3838's, 0 off, 2 any copy and views) (VICTORY_UNIFIED_ALIAS)",
+);
+
 /// The threads, the landing thread counted, that `VICTORY_PARALLEL_COPY_BACK=1`
 /// merges on (`VICTORY_PARALLEL_COPY_BACK_THREADS`, 2-16, 8 if not given).
 pub(crate) fn parallel_copy_back_threads() -> usize {
@@ -1634,7 +1702,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 81] = [
+pub(crate) static ALL: [&Live; 86] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1716,6 +1784,11 @@ pub(crate) static ALL: [&Live; 81] = [
     &STRETCH_ROUTE,
     &BURY_ASIDE,
     &SWEEP_ASIDE,
+    &UNIFIED_BACK,
+    &WC_PIECES,
+    &UNIFIED_ALIAS,
+    &UNIFIED_KEEP_STORES,
+    &UNIFIED_NONCOHERENT,
 ];
 
 /// The switch named `name`.
@@ -1989,6 +2062,13 @@ mod tests {
         assert_eq!(STRETCH_ROUTE.choices[0], "0", "measure only, off unless asked for");
         assert_eq!(BURY_ASIDE.choices[0], "0", "taken out where flights land, dropped by victory-drops, as before");
         assert_eq!(SWEEP_ASIDE.choices[0], "0", "dropped in the sweep by the submitting thread, as before");
+        assert_eq!(UNIFIED_BACK.choices[0], "0", "every declared write copied back, as before");
+        assert_eq!(&UNIFIED_BACK.choices[..2], ["0", "1"], "alt takes 0 and #3838's set in turn");
+        // (Looked at only while unified_back is not 0: first, #3838's values.)
+        assert_eq!(WC_PIECES.choices[0], "2");
+        assert_eq!(UNIFIED_ALIAS.choices[0], "1");
+        assert_eq!(UNIFIED_KEEP_STORES.choices[0], "0", "upstream's whole-page sends");
+        assert_eq!(UNIFIED_NONCOHERENT.choices[0], "0", "the class list as given");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
