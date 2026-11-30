@@ -468,3 +468,48 @@ fn what_landing_costs() {
         busy.store(false, Ordering::Relaxed);
     });
 }
+
+/// MAX-PARBACK-1: a pool asked for another count of threads batch by batch
+/// (more than it was made with, then fewer, from several callers) calls every
+/// number once, on no more threads than asked, and helpers made for a big
+/// batch sit out the small ones.
+#[test]
+fn a_live_count_of_threads_calls_every_number_once() {
+    let pool = Pool::new("victory-land", 4);
+    std::thread::scope(|s| {
+        for caller in 0..3usize {
+            s.spawn(move || {
+                for round in 0..300usize {
+                    let threads = [4, 8, 1, 16, 2, 4, 6][(round + caller) % 7];
+                    let count = round * 7 % 50;
+                    let calls: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+                    let joined = pool.each_on(threads, count, &|i| {
+                        calls[i].fetch_add(1, Ordering::Relaxed);
+                    });
+                    assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1), "{threads} threads, {count} numbers");
+                    assert!(joined <= threads.min(count), "{joined} of {threads} threads for {count} numbers");
+                }
+            });
+        }
+    });
+    assert_eq!(pool.made.load(Ordering::Relaxed), 16);
+}
+
+/// MAX-PARBACK-1: `each` returns only after the slowest call has, with the
+/// launch count and with more threads.
+#[test]
+fn each_returns_after_the_slowest_call() {
+    let pool = Pool::new("victory-land", 4);
+    for threads in [4usize, 8, 16] {
+        for slow in [0usize, 5, 31] {
+            let done: Vec<AtomicBool> = (0..32).map(|_| AtomicBool::new(false)).collect();
+            pool.each_on(threads, 32, &|i| {
+                if i == slow {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                done[i].store(true, Ordering::Release);
+            });
+            assert!(done.iter().all(|d| d.load(Ordering::Acquire)), "{threads} threads, slow {slow}");
+        }
+    }
+}

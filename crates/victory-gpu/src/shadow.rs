@@ -7401,6 +7401,145 @@ mod land_tests {
         }
     }
 
+    /// MAX-PARBACK-1: one landing of fetched pieces, as `Host::relay_card_back`
+    /// lands them (`crate::land::ordered`, `crate::land::jobs`, a run per copy
+    /// within a job), on `threads` threads (1: on this one alone). Two copies
+    /// that hold the same title memory (`b` over the middle of `a`'s), pieces
+    /// of any size, overlapping and in the same blocks. Returns title memory
+    /// and the two CPU sides afterwards.
+    fn parback_landing(seed: u64, threads: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, bool) {
+        const LEN: usize = 12 * PIECE;
+        const B_AT: usize = 4 * PIECE + 4096;
+        const B_LEN: usize = 6 * PIECE;
+        let mut seed = seed;
+        let base: Vec<u8> = (0..LEN).map(|_| random(&mut seed) as u8).collect();
+        let (title, a_data, b_data) = (memory(LEN, false), memory(LEN, false), memory(B_LEN, false));
+        // SAFETY: the test's own memory.
+        let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) };
+        crate::watch::writing(title, LEN);
+        bytes(title, LEN).copy_from_slice(&base);
+        bytes(a_data, LEN).copy_from_slice(&base);
+        bytes(b_data, B_LEN).copy_from_slice(&base[B_AT..B_AT + B_LEN]);
+        let a = Shadow::unbacked(title as u64, a_data as *mut u8, LEN as u64, true);
+        let b = Shadow::unbacked((title + B_AT) as u64, b_data as *mut u8, B_LEN as u64, true);
+        // What each copy's card holds now: its bytes, some runs changed.
+        let mut a_now = base.clone();
+        let mut b_now = base[B_AT..B_AT + B_LEN].to_vec();
+        for k in 0..200 {
+            let now = if k % 3 == 0 { &mut b_now } else { &mut a_now };
+            let at = random(&mut seed) % now.len() / 4 * 4;
+            let n = (4 + random(&mut seed) % 3000 / 4 * 4).min(now.len() - at);
+            now[at..at + n].fill(random(&mut seed) as u8);
+        }
+        // The pieces flagged (copy, offsets), each within one block of title
+        // memory, any length, overlapping one another.
+        let mut flagged: Vec<(usize, usize, usize)> = Vec::new();
+        for _ in 0..random(&mut seed) % 120 + 1 {
+            let which = random(&mut seed) % 3 / 2;
+            let (start, len) = if which == 0 { (title, LEN) } else { (title + B_AT, B_LEN) };
+            let lo = random(&mut seed) % len / 4 * 4;
+            let block_end = ((start + lo) / PIECE + 1) * PIECE - start;
+            let hi = (lo + 4 + random(&mut seed) % PIECE / 4 * 4).min(block_end).min(len);
+            if lo < hi {
+                flagged.push((which, lo, hi));
+            }
+        }
+        let copies = [(&a, &a_now), (&b, &b_now)];
+        let keys: Vec<crate::land::Piece> =
+            flagged.iter().map(|&(w, lo, hi)| (copies[w].0.id(), copies[w].0.span().0 as usize + lo, hi - lo)).collect();
+        // Fetched bytes, one after the other, as the fetch lays them down.
+        let mut fetched: Vec<u8> = Vec::new();
+        let pieces: Vec<(usize, usize, usize, usize)> = crate::land::ordered(&keys)
+            .into_iter()
+            .map(|(i, at, len)| {
+                let w = flagged[i].0;
+                let lo = at - copies[w].0.span().0 as usize;
+                let off = fetched.len();
+                fetched.extend_from_slice(&copies[w].1[lo..lo + len]);
+                (w, lo, lo + len, off)
+            })
+            .collect();
+        let data = fetched.as_ptr() as usize;
+        let titles: Vec<(usize, usize)> = pieces.iter().map(|&(w, lo, hi, _)| (copies[w].0.span().0 as usize + lo, hi - lo)).collect();
+        let jobs = crate::land::jobs(&titles);
+        crate::land::each_on(threads, jobs.len(), &|j| {
+            let mut notes = crate::land::Notes::default();
+            for run in pieces[jobs[j].clone()].chunk_by(|x, y| x.0 == y.0) {
+                let addressed: Vec<(usize, usize, usize)> = run.iter().map(|&(_, lo, hi, off)| (lo, hi, data + off)).collect();
+                // SAFETY: the fetched bytes are `fetched`'s, which stay.
+                unsafe { copies[run[0].0].0.land_card(&addressed, 0, &mut notes) };
+            }
+            notes.flush();
+        });
+        let landed = bytes(title, LEN) != &base[..];
+        (bytes(title, LEN).to_vec(), bytes(a_data, LEN).to_vec(), bytes(b_data, B_LEN).to_vec(), landed)
+    }
+
+    /// MAX-PARBACK-1: a landing leaves the same title memory and the same
+    /// CPU sides on one thread, on the launch count (4) and on the counts
+    /// `parallel_copy_back` asks for (8, 16), whatever the pieces.
+    #[test]
+    fn a_landing_leaves_the_same_bytes_on_any_count_of_threads() {
+        assert!(crate::safecopy::on());
+        let mut landed = 0;
+        for round in 0..20u64 {
+            let seed = 0x5eed_0000 + round * 7919;
+            let one = parback_landing(seed, 1);
+            landed += usize::from(one.3);
+            for threads in [4, 8, 16] {
+                let many = parback_landing(seed, threads);
+                assert!(one.0 == many.0, "round {round}, {threads} threads: title memory");
+                assert!(one.1 == many.1 && one.2 == many.2, "round {round}, {threads} threads: the CPU's sides");
+            }
+        }
+        assert!(landed >= 15, "the landings changed title memory in {landed} of 20 rounds");
+    }
+
+    /// MAX-PARBACK-1: what tells the title a flight is done (here a value
+    /// stored after `crate::land::each_on` returns, as `Host::relay_land`
+    /// sets fences after its landing) is never seen before every job's
+    /// bytes: a thread that sees the value finds every piece in title
+    /// memory, however slow the last job is.
+    #[test]
+    fn the_title_is_told_only_after_every_piece_landed() {
+        use std::sync::atomic::AtomicU64;
+        const JOBS: usize = 24;
+        const SPAN: usize = 4096;
+        let title = memory(JOBS * SPAN, false);
+        let (told, looked) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                for round in 1..=200u64 {
+                    while told.load(Ordering::Acquire) < round {
+                        std::hint::spin_loop();
+                    }
+                    for j in 0..JOBS {
+                        // SAFETY: the test's memory; every job writes its span
+                        // before the value is stored.
+                        let at = unsafe { std::slice::from_raw_parts((title + j * SPAN) as *const u8, SPAN) };
+                        assert!(at.iter().all(|&b| b == round as u8), "told {round} before job {j} landed");
+                    }
+                    looked.store(round, Ordering::Release);
+                }
+            });
+            for round in 1..=200u64 {
+                crate::land::each_on(8, JOBS, &|j| {
+                    if j == JOBS - 1 || j as u64 == round % JOBS as u64 {
+                        std::thread::sleep(std::time::Duration::from_micros(300));
+                    }
+                    // SAFETY: the test's memory, a span per job.
+                    unsafe { std::ptr::write_bytes((title + j * SPAN) as *mut u8, round as u8, SPAN) };
+                });
+                told.store(round, Ordering::Release);
+                // The next landing once the watcher has looked at this one.
+                while looked.load(Ordering::Acquire) < round && !watcher.is_finished() {
+                    std::hint::spin_loop();
+                }
+            }
+            watcher.join().expect("never told early");
+        });
+    }
+
     /// [`Shadow::land_card`] leaves title memory and the CPU's side as
     /// [`Shadow::card_merge_relay`] does, with title bytes that went up
     /// behind the fetch, or have not gone up, left out.

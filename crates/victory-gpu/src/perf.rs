@@ -839,6 +839,39 @@ pub(crate) static FRAME_THROTTLE: Live = Live::new(
     "The title's flip (flip) or origin (gate; writer, writer_n: its title-memory writers) wait held until its frame landed (VICTORY_FRAME_THROTTLE)",
 );
 
+/// MAX-PARBACK-1 (Marvisak/VIctory #3878, luciano-repetti, by hand): how
+/// many threads merge a landing's pieces into title memory
+/// (`VICTORY_PARALLEL_COPY_BACK`, default 0: the landing pool's launch
+/// count, `VICTORY_LAND_THREADS`, as before). `1`: up to
+/// `VICTORY_PARALLEL_COPY_BACK_THREADS` (8 by default, 2-16), the landing
+/// thread counted. The compare #3878 spreads is spread here already
+/// (`crate::shadow::find_all`, the card's compare); what is left on the
+/// copy-back line is the merge. The flights' fence values, bottom-of-pipe
+/// writes and read-backs still wait for every piece (`crate::land`).
+pub(crate) static PARALLEL_COPY_BACK: Live = Live::new(
+    "parallel_copy_back",
+    "VICTORY_PARALLEL_COPY_BACK",
+    ON_OFF_ALT,
+    "A landing's merges into title memory on more threads (VICTORY_PARALLEL_COPY_BACK; _THREADS, 8)",
+);
+
+/// The threads, the landing thread counted, that `VICTORY_PARALLEL_COPY_BACK=1`
+/// merges on (`VICTORY_PARALLEL_COPY_BACK_THREADS`, 2-16, 8 if not given).
+pub(crate) fn parallel_copy_back_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| parse_parallel_copy_back_threads(std::env::var("VICTORY_PARALLEL_COPY_BACK_THREADS").ok().as_deref()))
+}
+
+fn parse_parallel_copy_back_threads(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8).clamp(2, 16)
+}
+
+/// [`PARALLEL_COPY_BACK`] in effect now: the threads a landing merges on,
+/// or `None` for the landing pool's own count (the old path).
+pub(crate) fn parallel_copy_back() -> Option<usize> {
+    PARALLEL_COPY_BACK.on().then(parallel_copy_back_threads)
+}
+
 /// [`PASS_FRAME`] in effect now.
 pub(crate) fn pass_frame() -> bool {
     PASS_FRAME.now_text() == "1"
@@ -1432,7 +1465,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 71] = [
+pub(crate) static ALL: [&Live; 72] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1504,6 +1537,7 @@ pub(crate) static ALL: [&Live; 71] = [
     &PASS_FRAME,
     &FRAME_THROTTLE,
     &RANGE_MEMO,
+    &PARALLEL_COPY_BACK,
 ];
 
 /// The switch named `name`.
@@ -1590,6 +1624,20 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MAX-PARBACK-1: `parallel_copy_back` is off at launch, and its
+    /// threads are 8 unless asked, never fewer than 2 nor more than 16.
+    #[test]
+    fn parallel_copy_back_threads_are_capped() {
+        assert_eq!(PARALLEL_COPY_BACK.choices, ON_OFF_ALT);
+        assert_eq!(parse_parallel_copy_back_threads(None), 8);
+        assert_eq!(parse_parallel_copy_back_threads(Some("4")), 4);
+        assert_eq!(parse_parallel_copy_back_threads(Some(" 12 ")), 12);
+        assert_eq!(parse_parallel_copy_back_threads(Some("1")), 2);
+        assert_eq!(parse_parallel_copy_back_threads(Some("64")), 16);
+        assert_eq!(parse_parallel_copy_back_threads(Some("x")), 8);
+        assert!(find("parallel_copy_back").is_some());
+    }
 
     #[test]
     fn prep_split_is_stored_by_name_for_get_stats() {
@@ -1722,6 +1770,7 @@ mod tests {
         assert_eq!(PASS_FRAME.choices[0], "0", "the title's origin count, as before");
         assert_eq!(FRAME_THROTTLE.choices[0], "0", "the clock, as before");
         assert_eq!(RANGE_MEMO.choices[0], "0", "off by default here, though upstream has it on");
+        assert_eq!(PARALLEL_COPY_BACK.choices[0], "0", "the landing pool's launch count, as before");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

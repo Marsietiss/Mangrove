@@ -203,6 +203,12 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// The name its threads are given.
+    name: &'static str,
+    /// Threads there are, this one counted: [`Pool::threads`] at first,
+    /// more once a batch asks for more ([`Pool::each_on`]). Changed only
+    /// under `turn`.
+    made: std::sync::atomic::AtomicUsize,
 }
 
 struct State {
@@ -213,6 +219,11 @@ struct State {
     /// Helpers inside a call.
     running: usize,
     panicked: bool,
+    /// Helpers numbered below this take part in the batch (the caller is
+    /// 0): [`Pool::threads`] unless the batch asked for another count.
+    allowed: usize,
+    /// Which helpers (bit `i`, below 64) took a number of the batch.
+    joined: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -229,33 +240,53 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State {
+                work: None,
+                next: 0,
+                count: 0,
+                running: 0,
+                panicked: false,
+                allowed: threads,
+                joined: 0,
+            }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            name,
+            made: std::sync::atomic::AtomicUsize::new(threads.max(1)),
         }));
         for i in 1..threads {
-            // (A helper that is not there is only missed.)
-            let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
-                if name == "victory-land" {
-                    crate::cores::keep_helper_on_fast_cores(name);
-                } else {
-                    crate::cores::keep_many_on_fast_cores(name);
-                }
-                pool.help()
-            });
+            pool.spawn(i);
         }
         pool
     }
 
-    fn help(&self) {
+    /// Helper `i` (1 and up).
+    fn spawn(&'static self, i: usize) {
+        let name = self.name;
+        // (A helper that is not there is only missed.)
+        let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
+            if name == "victory-land" {
+                crate::cores::keep_helper_on_fast_cores(name);
+            } else {
+                crate::cores::keep_many_on_fast_cores(name);
+            }
+            self.help(i)
+        });
+    }
+
+    fn help(&self, me: usize) {
         let mut state = self.state();
         loop {
-            let Some((work, i)) = take(&mut state) else {
+            let mine = if me < state.allowed { take(&mut state) } else { None };
+            let Some((work, i)) = mine else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
+            if me < 64 {
+                state.joined |= 1 << me;
+            }
             state.running += 1;
             drop(state);
             let working = crate::timeline::span("a landing's job");
@@ -273,27 +304,55 @@ impl Pool {
 
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
-    fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
-        if count < 2 || self.threads < 2 {
+    #[cfg(test)]
+    fn each(&'static self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.each_on(self.threads, count, f);
+    }
+
+    /// [`Pool::each`] as the pool was made.
+    fn each_on_launch(&'static self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.each_on(self.threads, count, f);
+    }
+
+    /// [`Pool::each`] on `threads` threads, this one counted: helpers are
+    /// made up to that count if there are fewer, and those numbered from it
+    /// on sit this batch out. With [`Pool::threads`] it is the pool as it
+    /// was made (no helper more, none left out). Returns the threads that
+    /// took a number, this one counted (0: done here without the pool).
+    fn each_on(&'static self, threads: usize, count: usize, f: &(dyn Fn(usize) + Sync)) -> usize {
+        let threads = threads.clamp(1, 64);
+        if count < 2 || threads < 2 {
             (0..count).for_each(f);
-            return;
+            return 0;
         }
         let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let made = self.made.load(Ordering::Relaxed);
+        if threads > made {
+            for i in made..threads {
+                self.spawn(i);
+            }
+            self.made.store(threads, Ordering::Relaxed);
+        }
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
         (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        (state.allowed, state.joined) = (threads, 0);
         drop(state);
-        if count > self.threads {
+        // A helper woken alone that sits the batch out would leave the
+        // wake-up unused: with helpers left out, all are woken.
+        if count > threads || self.made.load(Ordering::Relaxed) > threads {
             self.more.notify_all();
         } else {
             (1..count).for_each(|_| self.more.notify_one());
         }
+        let mut took = false;
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
                 let Some((_, i)) = take(&mut self.state()) else { break };
+                took = true;
                 f(i);
             }
         }));
@@ -313,11 +372,13 @@ impl Pool {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         let panicked = state.panicked;
+        let joined = state.joined.count_ones() as usize + usize::from(took);
         drop(state);
         if let Err(panic) = ran {
             std::panic::resume_unwind(panic);
         }
         assert!(!panicked, "a job of landing panicked");
+        joined
     }
 }
 
@@ -331,10 +392,46 @@ fn take(state: &mut State) -> Option<(Work, usize)> {
     Some((work, state.next - 1))
 }
 
-/// [`Pool::each`] on the threads kept for landing.
+/// [`Pool::each`] on the threads kept for landing: as many as made at
+/// launch ([`threads`]), or as many as `parallel_copy_back` asks for
+/// (`crate::perf::parallel_copy_back`, MAX-PARBACK-1). Returns when every
+/// call has: what a landing tells the title comes after.
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    let asked = crate::perf::parallel_copy_back();
+    each_on(asked.unwrap_or_else(threads), count, f);
+}
+
+/// [`each`] on `threads` threads, the caller counted; counted for the frame
+/// line ([`spread_line`]).
+pub(crate) fn each_on(threads: usize, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
+    let joined = POOL.get_or_init(|| Pool::new("victory-land", self::threads())).each_on(threads, count, f);
+    if joined > 0 {
+        SPREAD[0].fetch_add(1, Ordering::Relaxed);
+        SPREAD[1].fetch_add(count as u64, Ordering::Relaxed);
+        SPREAD[2].fetch_add(joined as u64, Ordering::Relaxed);
+        SPREAD[3].fetch_max(joined as u64, Ordering::Relaxed);
+        SPREAD[4].store(threads as u64, Ordering::Relaxed);
+    }
+}
+
+/// Since the last frame line, landing batches spread over threads: batches,
+/// their jobs, the threads that took one (summed), the most, the threads
+/// the last one was allowed.
+static SPREAD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// For the end of the frame line (`copying back`): how the landings' merges
+/// went over threads per frame (`VICTORY_PARALLEL_COPY_BACK`).
+pub(crate) fn spread_line(frames: f64) -> String {
+    let [spreads, jobs, joined, most, allowed] = SPREAD.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+    let frames = frames.max(1.0);
+    format!(
+        "; copy-back merges spread (parallel_copy_back={}): {:.1} batches {:.0} jobs a frame, on {:.1} threads (most {most}, allowed {allowed})",
+        crate::perf::PARALLEL_COPY_BACK.text(),
+        spreads as f64 / frames,
+        jobs as f64 / frames,
+        if spreads > 0 { joined as f64 / spreads as f64 } else { 0.0 },
+    )
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
@@ -345,7 +442,7 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
         let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
         Pool::new("victory-under", threads.clamp(1, 16))
     })
-    .each(count, f);
+    .each_on_launch(count, f);
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
@@ -360,7 +457,7 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
             let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
-        .each(count, f);
+        .each_on_launch(count, f);
 }
 
 /// A piece to land: the copy's number, the title address, its bytes.
