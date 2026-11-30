@@ -762,12 +762,27 @@ fn scheduler() -> Option<&'static Scheduler> {
                             // SAFETY: the pseudo-handle of the calling thread.
                             unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                         }
-                        work(scheduler, priority)
+                        work(scheduler, priority, false)
                     })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, below, boost_ms = boost_ms(), "dstorage: workers");
+        // `VICTORY_DSTORAGE_RT_WORKERS`: workers of the real-time queues'
+        // own, at normal priority from the start, beside the others.
+        let reserved = if below { rt_workers() } else { 0 };
+        let reserved = (0..reserved)
+            .filter(|i| {
+                std::thread::Builder::new()
+                    .name(format!("dstorage real-time {i}"))
+                    .spawn(move || work(scheduler, 0, true))
+                    .is_ok()
+            })
+            .count();
+        victory_gpu::stream_trace::fix::set(victory_gpu::stream_trace::fix::RT_WORKERS, reserved as u64);
+        if rt_workers() > 0 && !below {
+            tracing::info!("dstorage: VICTORY_DSTORAGE_RT_WORKERS has no effect without VICTORY_DSTORAGE_PRIORITY=below (every worker is at normal priority)");
+        }
+        tracing::info!(workers = started, below, boost_ms = boost_ms(), reserved, "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -932,6 +947,24 @@ fn boost_ms() -> u64 {
     *MS.get_or_init(|| std::env::var("VICTORY_DSTORAGE_BOOST_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// MAX-STREAMFIX 4: workers of their own for the real-time queues
+/// (`VICTORY_DSTORAGE_RT_WORKERS=<n>`, 1 to 8, 2 to 4 meant; unset or 0:
+/// none, as before). Only with `VICTORY_DSTORAGE_PRIORITY=below`: they run
+/// at normal priority from the start and take requests of real-time queues
+/// alone, beside the workers below normal (which take every queue's, and
+/// are lifted by [`boost_ms`] only after one has taken a request that
+/// waited). The console (GDKX 10.0.26100.9661,
+/// `features\console\storage\directstorage\directstorage-white-paper.md`,
+/// real-time queues): a submit on a real-time queue sends its requests to
+/// the hardware at once, with no heartbeat between the stages; the title's
+/// streaming queues are all real-time.
+fn rt_workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_RT_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(8)
+    })
+}
+
 /// Whether a worker at the `boosted` state runs at normal priority for a
 /// request that waited `waited` ms ([`boost_ms`] `boost`).
 fn boost_wanted(boost: u64, waited: u64, boosted: bool) -> bool {
@@ -943,16 +976,20 @@ fn boost_wanted(boost: u64, waited: u64, boosted: bool) -> bool {
 static BOOSTS: AtomicU64 = AtomicU64::new(0);
 static MOST_WAITED: AtomicU64 = AtomicU64::new(0);
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, base: i32) {
+/// A worker: runs the next read of the most deserving queue (`realtime`:
+/// of a real-time queue, [`rt_workers`]).
+fn work(scheduler: &'static Scheduler, base: i32, realtime: bool) {
     let mut lanes = scheduler.lock();
     let mut boosted = false;
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(job) = lanes.start_in(realtime) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        if realtime {
+            victory_gpu::stream_trace::fix::add(victory_gpu::stream_trace::fix::RT_JOBS, 1);
+        }
         let boost = boost_ms();
         if boost > 0 && base < 0 {
             let waited = job.note.submitted.map_or(0, |t| t.elapsed().as_millis() as u64);
@@ -1035,8 +1072,15 @@ impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
+    #[cfg(test)]
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
+        self.start_in(false)
+    }
+
+    /// [`Lanes::start`]; `realtime`: among the real-time queues alone
+    /// ([`rt_workers`]).
+    fn start_in(&mut self, realtime: bool) -> Option<Job> {
+        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty() && (!realtime || l.realtime()));
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
@@ -1131,6 +1175,12 @@ impl Lane {
             auto_submit_disabled: false,
             desc: QueueDesc { source_type: 0, capacity, priority, name: std::ptr::null(), options: 0 },
         }
+    }
+
+    /// Whether the queue is real-time (priority 2, which the scheduler
+    /// weighs as high).
+    fn realtime(&self) -> bool {
+        self.desc.priority >= 2
     }
 
     /// Requests and status entries held, submitted or not.
@@ -2816,6 +2866,34 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    /// MAX-STREAMFIX 4: a reserved real-time worker takes the real-time
+    /// queues' requests alone, oldest first within its queue, and none of
+    /// another queue's; the other workers still take every queue's.
+    #[test]
+    fn reserved_workers_take_real_time_requests_alone() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        l.lanes.insert(2, Lane::new(2, 64));
+        for id in 0..3 {
+            read(&mut l, id, 0, 4096);
+            read(&mut l, id, 0, 4096);
+        }
+        (0..3).for_each(|id| l.submit(id, false));
+        let first = l.start_in(true).unwrap();
+        let second = l.start_in(true).unwrap();
+        assert_eq!((first.lane, second.lane), (2, 2));
+        assert!(first.seq < second.seq, "in the queue's order");
+        assert!(l.start_in(true).is_none(), "no real-time request left: high and normal wait for the others");
+        let mut others: Vec<u64> = std::iter::from_fn(|| l.start_in(false)).map(|job| job.lane).collect();
+        others.sort_unstable();
+        assert_eq!(others, [0, 0, 1, 1]);
+        // A worker of either kind takes a real-time request.
+        read(&mut l, 2, 0, 4096);
+        l.submit(2, false);
+        assert_eq!(l.start_in(false).map(|job| job.lane), Some(2));
     }
 
     #[test]
