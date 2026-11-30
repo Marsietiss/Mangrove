@@ -26,9 +26,10 @@ mod hw;
 mod look;
 
 use look::{
-    ACCENT, AMBER, BG, CARD, CARD_LINE, Canvas, FIELD, FIELD_LINE, FOOTER, FOOTER_LINE, Kind, Look, MUTED, ON_ACCENT,
-    State, TEXT, TEXT_LINE, Text, cref, mix,
+    ACCENT, AMBER, BG, CARD, CARD_LINE, Canvas, FIELD, FIELD_LINE, FOOTER, FOOTER_LINE, Kind, Look, MUTED, OK, State,
+    TEXT, TEXT_LINE, Text, cref, mix,
 };
+use mangrove::art::{self, Icon};
 use mangrove::choices::{Choices, Console, Memory};
 use mangrove::presets::{
     self, APPLIED_FILE, ENV_FILE, Hw, MAX_SHOWN, MY_SETTINGS, MY_SETTINGS_TEMPLATE, Merged, PRESETS_DIR, Pick,
@@ -47,7 +48,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, ClientToScreen, CreateSolidBrush, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, EndPaint, HBRUSH, HDC,
+    BeginPaint, BitBlt, ClientToScreen, CreateSolidBrush, DT_NOPREFIX, DT_SINGLELINE, EndPaint, HBRUSH, HDC,
     InvalidateRect, PAINTSTRUCT, SRCCOPY, SetBkColor, SetTextColor,
 };
 use windows_sys::Win32::Storage::Xps::{PW_CLIENTONLY, PrintWindow};
@@ -65,10 +66,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, Is
 use windows_sys::Win32::UI::Shell::{BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListEx, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    TranslateMessage, WNDCLASSEXW,
+    GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IDC_ARROW, IMAGE_ICON, IsDialogMessageW, KillTimer, LR_DEFAULTCOLOR,
+    LoadCursorW, LoadImageW, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    WNDCLASSEXW,
 };
 
 // Window and control styles (winuser.h values).
@@ -216,24 +218,32 @@ const ID_ROW_LAST: i32 = ID_ROW0 + MAX_SHOWN as i32;
 const FG_FILES: [&str; 3] = ["sl.interposer.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll"];
 const SETTINGS_FILE: &str = "launcher-settings.txt";
 
-// Layout in 96-dpi units: (x, y, w, h).
+// Layout in 96-dpi units: (x, y, w, h). The banner (art.rs) is the top
+// BANNER_H; the cards start at TOP and sit over its faded lower edge. The
+// height stays 658 (with the title bar it fits a 1080p screen at 150 %).
 const CLIENT_W: i32 = 1056;
 const CLIENT_H: i32 = 658;
-const HEADER_H: i32 = 60;
-const CARD_GAME: (i32, i32, i32, i32) = (16, 60, 688, 96);
-const CARD_CONSOLE: (i32, i32, i32, i32) = (16, 168, 208, 108);
-const CARD_PC: (i32, i32, i32, i32) = (236, 168, 468, 108);
-const CARD_PICTURE: (i32, i32, i32, i32) = (16, 288, 688, 164);
-const CARD_PRESET: (i32, i32, i32, i32) = (720, 60, 320, 472);
-const FIELD_BOX: (i32, i32, i32, i32) = (32, 92, 544, 32);
-const DIVIDER: (i32, i32, i32, i32) = (392, 326, 1, 114);
-const FOOTER_Y: i32 = 540;
+const BANNER_H: i32 = 150;
+const TOP: i32 = 110;
+const CARD_GAME: (i32, i32, i32, i32) = (16, TOP, 688, 96);
+const CARD_CONSOLE: (i32, i32, i32, i32) = (16, 216, 208, 108);
+const CARD_PC: (i32, i32, i32, i32) = (236, 216, 468, 108);
+const CARD_PICTURE: (i32, i32, i32, i32) = (16, 334, 688, 156);
+const CARD_PRESET: (i32, i32, i32, i32) = (720, TOP, 320, 454);
+const FIELD_BOX: (i32, i32, i32, i32) = (32, 142, 544, 32);
+const DIVIDER: (i32, i32, i32, i32) = (392, 372, 1, 108);
+const FOOTER_Y: i32 = 572;
 /// The preset card's rows: first row's top, row pitch, row height.
-const ROW_Y: i32 = 92;
+const ROW_Y: i32 = TOP + 32;
 const ROW_STEP: i32 = 28;
 const ROW_H: i32 = 26;
 /// Bottom of the settings list's frame (the skipped note and buttons below it).
-const LIST_BOTTOM: i32 = 452;
+const LIST_BOTTOM: i32 = 484;
+/// PLAY's visible box and Stop's, in the footer.
+const PLAY_BOX: (i32, i32, i32, i32) = (CLIENT_W - 16 - 150, FOOTER_Y + 19, 150, 48);
+const STOP_BOX: (i32, i32, i32, i32) = (PLAY_BOX.0 - 22 - 92, PLAY_BOX.1, 92, 48);
+/// "Open run folder" (a link) left of Stop.
+const OPEN_BOX: (i32, i32, i32, i32) = (STOP_BOX.0 - 14 - 152, FOOTER_Y + 30, 152, 26);
 
 struct Running {
     job: HANDLE,
@@ -296,6 +306,11 @@ struct App {
     status: Cell<u8>,
     field_focus: Cell<bool>,
     field_on: Cell<bool>,
+    /// The banner with its mark, name and version, drawn once per size.
+    banner: RefCell<Option<(i32, i32, Vec<u32>)>>,
+    /// PLAY's hover / pressed state as it last drew itself (its light around
+    /// it is the window's to paint).
+    play_look: Cell<(bool, bool)>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -448,7 +463,12 @@ fn surface(id: i32) -> u32 {
 
 fn text_kind(id: i32) -> Text {
     match id {
-        ID_T_GAME | ID_T_CONSOLE | ID_T_PC | ID_T_PICTURE | ID_T_PRESET | ID_T_APPLIED => Text::Title,
+        ID_T_GAME => Text::Title(Some(Icon::Folder)),
+        ID_T_CONSOLE => Text::Title(Some(Icon::Console)),
+        ID_T_PC => Text::Title(Some(Icon::Pc)),
+        ID_T_PICTURE => Text::Title(Some(Icon::Picture)),
+        ID_T_PRESET => Text::Title(Some(Icon::Memory)),
+        ID_T_APPLIED => Text::Title(Some(Icon::Sliders)),
         ID_FOUND => Text::Found,
         ID_L_RATE | ID_L_UPSCALE => Text::Label,
         ID_PC => Text::Body,
@@ -708,7 +728,7 @@ impl App {
             0
         };
         if self.status.replace(status) != status {
-            self.invalidate((0, 0, CLIENT_W, HEADER_H));
+            self.invalidate((0, 0, CLIENT_W, TOP));
         }
         if self.field_on.replace(!running) == running {
             self.invalidate(FIELD_BOX);
@@ -1080,8 +1100,45 @@ impl App {
 
     // ---- drawing ----
 
-    /// Background, header, cards, the folder field's frame and the footer band,
-    /// drawn off-screen and copied in one blit.
+    /// The banner (art.rs) with the mark, the name and the version on it, for
+    /// a `w` x `h` pixel strip. Drawn once; the chip goes on at each paint.
+    fn render_banner(&self, w: i32, h: i32) -> Vec<u32> {
+        let l = &self.ui.look;
+        let k = l.dpi as f32 / 96.0;
+        let scene = art::banner(w as usize, h as usize, k, BG);
+        let Some(mut cv) = Canvas::new(w, h) else { return scene };
+        cv.put(0, 0, w as usize, &scene);
+        // Mark: the app icon's art at this size, with a soft dark halo.
+        let ms = l.s(46);
+        let (mx, my) = (l.s(22), l.s(47) - ms / 2);
+        cv.glow(mx as f32, my as f32, ms as f32, ms as f32, ms as f32 * 0.5, l.f(12.0), 0x05040A, 0.45);
+        cv.rgba(mx, my, ms as usize, ms as usize, &art::mark(ms as usize));
+        // Name and version, each over a blurred shadow.
+        let cy = l.s(47);
+        let name_x = mx + ms + l.s(14);
+        let top = cy - l.banner.height / 2 - l.s(1);
+        let nw = cv.width("Mangrove", &l.banner);
+        let name_rc = rect(name_x, top, name_x + nw + l.s(4), top + l.banner.height);
+        let flags = DT_SINGLELINE | DT_NOPREFIX;
+        cv.text_shadow("Mangrove", &l.banner, name_rc, flags, l.s(2), l.s(3), 0.85);
+        cv.text("Mangrove", &l.banner, TEXT, name_rc, flags);
+        // The version in a small dark-glass tag on the name's baseline (the
+        // sky behind it brightens downward; the tag keeps it 4.5:1).
+        let base = top + l.banner.ascent;
+        let vx = name_x + nw + l.s(20);
+        let vt = base - l.body.ascent;
+        let vw = cv.width(RELEASE, &l.body);
+        let (px, py) = (l.s(8), l.s(3));
+        let (tx, ty, tw, th) = (vx - px, vt - py, vw + 2 * px, l.body.height + 2 * py);
+        let r = th as f32 * 0.5;
+        cv.rrect_a(tx as f32, ty as f32, tw as f32, th as f32, r, 0x0B0912, 0.55);
+        cv.ring_a(tx as f32, ty as f32, tw as f32, th as f32, r, l.f(1.0), TEXT, 0.14);
+        cv.text(RELEASE, &l.body, mix(TEXT, MUTED, 0.2), rect(vx, vt, vx + vw + l.s(2), vt + l.body.height), flags);
+        cv.pixels().to_vec()
+    }
+
+    /// Background, banner, cards, the folder field's frame, the footer band
+    /// and PLAY's light, drawn off-screen and copied in one blit.
     fn paint(&self, hdc: HDC) {
         let l = &self.ui.look;
         let mut cr = rect(0, 0, 0, 0);
@@ -1089,39 +1146,27 @@ impl App {
         let Some(mut cv) = Canvas::new(cr.right, cr.bottom) else { return };
         cv.clear(BG);
 
-        // Header: mark, name, version, status chip.
-        cv.rrect(l.p(16), l.p(17), l.p(28), l.p(28), l.f(8.0), ACCENT);
-        cv.text("M", &l.play, ON_ACCENT, rect(l.s(16), l.s(17), l.s(44), l.s(45)), TEXT_LINE | DT_CENTER);
-        let cy = l.s(31);
-        let top = cy - l.header.height / 2;
-        let name_x = l.s(54);
-        cv.text(
-            "Mangrove",
-            &l.header,
-            TEXT,
-            rect(name_x, top, l.s(400), top + l.header.height),
-            DT_SINGLELINE | DT_NOPREFIX,
-        );
-        let base = top + l.header.ascent;
-        let vx = name_x + cv.width("Mangrove", &l.header) + l.s(10);
-        let vt = base - l.body.ascent;
-        cv.text(RELEASE, &l.body, MUTED, rect(vx, vt, l.s(500), vt + l.body.height), DT_SINGLELINE | DT_NOPREFIX);
+        // Banner (cached), then the status chip on it.
+        let (bw, bh) = (cr.right, l.s(BANNER_H).min(cr.bottom));
+        {
+            let mut cache = self.banner.borrow_mut();
+            if cache.as_ref().is_none_or(|b| b.0 != bw || b.1 != bh) {
+                *cache = Some((bw, bh, self.render_banner(bw, bh)));
+            }
+            if let Some((w, _, px)) = cache.as_ref() {
+                cv.put(0, 0, *w as usize, px);
+            }
+        }
         let (label, c) = match self.status.get() {
             2 => ("Running", ACCENT),
             1 => ("Not ready", AMBER),
-            _ => ("Ready", ACCENT),
+            _ => ("Ready", OK),
         };
-        let cw = cv.width(label, &l.small) + l.s(32);
-        let ch = l.s(24);
-        let cx = l.s(CLIENT_W - 16) - cw;
-        let ct = cy - ch / 2;
-        let (fx, fy, fw, fh) = (cx as f32, ct as f32, cw as f32, ch as f32);
-        cv.rrect(fx, fy, fw, fh, fh * 0.5, mix(BG, c, 0.12));
-        cv.ring(fx, fy, fw, fh, fh * 0.5, l.f(1.0), mix(BG, c, 0.35));
-        cv.circle(fx + l.f(13.0), cy as f32, l.f(3.5), c);
-        cv.text(label, &l.small, c, rect(cx + l.s(21), ct, cx + cw, ct + ch), TEXT_LINE);
+        look::status_chip(&mut cv, l, l.s(CLIENT_W - 22), l.s(47), label, c);
 
         for (x, y, w, h) in [CARD_GAME, CARD_CONSOLE, CARD_PC, CARD_PICTURE, CARD_PRESET] {
+            // A faint shadow under each card, then the card.
+            cv.glow(l.p(x), l.p(y), l.p(w), l.p(h), l.f(8.0), l.f(10.0), 0x050409, 0.35);
             cv.rrect(l.p(x), l.p(y), l.p(w), l.p(h), l.f(8.0), CARD);
             cv.ring(l.p(x), l.p(y), l.p(w), l.p(h), l.f(8.0), l.f(1.0), CARD_LINE);
         }
@@ -1148,6 +1193,12 @@ impl App {
         let fy = l.s(FOOTER_Y);
         cv.rect(0, fy, cv.w, cv.h - fy, FOOTER);
         cv.rect(0, fy, cv.w, l.s(1).max(1), FOOTER_LINE);
+        // PLAY's light around it (the button paints the same light in its margin).
+        let (hot, down) = self.play_look.get();
+        let disabled = unsafe { IsWindowEnabled(item(self.hwnd, ID_PLAY)) } == 0;
+        let st = State { hot, down, disabled, ..State::default() };
+        let (x, y, w, h) = PLAY_BOX;
+        look::play_glow(&mut cv, l, l.p(x), l.p(y), l.p(w), l.p(h), st);
         cv.blit(hdc, 0, 0);
     }
 
@@ -1202,6 +1253,12 @@ impl App {
         let Some(mut cv) = Canvas::new(r.right - r.left, r.bottom - r.top) else { return 0 };
         look::button(&mut cv, &self.ui.look, kind, &window_text(h), st, surface(id));
         cv.blit(cd.hdc, r.left, r.top);
+        if id == ID_PLAY && self.play_look.replace((st.hot, st.down)) != (st.hot, st.down) {
+            // Its light outside the button is the window's: repaint that ring.
+            let (x, y, w, h) = PLAY_BOX;
+            let g = look::PLAY_GLOW;
+            self.invalidate((x - g, y - g, w + 2 * g, h + 2 * g));
+        }
         CDRF_SKIPDEFAULT
     }
 
@@ -1290,27 +1347,34 @@ impl App {
 /// `--snapshot <file> --snapshot-state parts`: every button kind in its states.
 fn snapshot_parts(l: &Look, path: &Path) -> i32 {
     let cols = ["normal", "hover", "pressed", "focus", "disabled"];
-    let (cell_w, cell_h, head) = (l.s(330), l.s(64), l.s(30));
-    let rows: [(Kind, &str, bool, i32, i32); 11] = [
-        (Kind::Choice, "8 GB card\nuntested\nthis PC", true, 304, ROW_H),
-        (Kind::Choice, "16 GB card (default)\n\n", false, 304, ROW_H),
-        (Kind::Primary, "PLAY", false, 156, 54),
-        (Kind::Danger, "Stop", false, 98, 54),
-        (Kind::Secondary, "Browse...", false, 110, 38),
-        (Kind::Ghost, "Open run folder", false, 142, 32),
-        (Kind::Toggle, "Ray-traced lighting\nturns safe picture on", false, 300, 42),
-        (Kind::Toggle, "Safe picture\ncopy everything back (slower; for picture bugs)", true, 300, 42),
-        (Kind::Toggle, "Frame generation (2x)", true, 300, 42),
-        (Kind::Segment(rect(0, 0, 0, 0)), "16 GB RAM\nuntested", true, 145, 34),
-        (Kind::Segment(rect(0, 0, 0, 0)), "Normal", false, 145, 34),
+    let (cell_w, cell_h, head) = (l.s(330), l.s(66), l.s(30));
+    // (kind, text, checked, w, h, surface): the footer's controls on the footer colour.
+    let rows: [(Kind, &str, bool, i32, i32, u32); 11] = [
+        (Kind::Choice, "8 GB card\nuntested\nthis PC", true, 304, ROW_H, CARD),
+        (Kind::Choice, "16 GB card (default)\n\n", false, 304, ROW_H, CARD),
+        (Kind::Primary, "PLAY", false, 156, 54, FOOTER),
+        (Kind::Danger, "Stop", false, 98, 54, FOOTER),
+        (Kind::Secondary, "Browse...", false, 110, 38, CARD),
+        (Kind::Ghost, "Open run folder", false, 158, 32, FOOTER),
+        (Kind::Toggle, "Ray-traced lighting\nturns safe picture on", false, 300, 40, CARD),
+        (Kind::Toggle, "Safe picture\ncopy everything back (slower; for picture bugs)", true, 300, 40, CARD),
+        (Kind::Toggle, "Frame generation (2x)", true, 300, 40, CARD),
+        (Kind::Segment(rect(0, 0, 0, 0)), "16 GB RAM\nuntested", true, 145, 34, CARD),
+        (Kind::Segment(rect(0, 0, 0, 0)), "Normal", false, 145, 34, CARD),
     ];
-    let Some(mut out) = Canvas::new(cell_w * cols.len() as i32, head + cell_h * rows.len() as i32) else { return 3 };
+    let strip = l.s(64);
+    let Some(mut out) = Canvas::new(cell_w * cols.len() as i32, head + cell_h * rows.len() as i32 + strip) else {
+        return 3;
+    };
     out.clear(CARD);
     for (i, c) in cols.iter().enumerate() {
         let x = cell_w * i as i32 + l.s(12);
         out.text(c, &l.small, MUTED, rect(x, 0, x + cell_w, head), TEXT_LINE);
     }
-    for (ri, &(kind, text, checked, w, h)) in rows.iter().enumerate() {
+    for (ri, &(kind, text, checked, w, h, surf)) in rows.iter().enumerate() {
+        if surf != CARD {
+            out.rect(0, head + cell_h * ri as i32, out.w, cell_h, surf);
+        }
         for ci in 0..cols.len() {
             let st = State { hot: ci == 1, down: ci == 2, focus: ci == 3, disabled: ci == 4, checked };
             let (w, h) = (l.s(w), l.s(h));
@@ -1318,10 +1382,37 @@ fn snapshot_parts(l: &Look, path: &Path) -> i32 {
                 Kind::Segment(_) => Kind::Segment(rect(0, 0, w, h)),
                 k => k,
             };
+            let (ox, oy) = (cell_w * ci as i32 + l.s(12), head + cell_h * ri as i32 + (cell_h - h) / 2);
+            if matches!(kind, Kind::Primary) {
+                // The window's part of PLAY's light, as paint() draws it.
+                let m = l.p(3);
+                look::play_glow(&mut out, l, ox as f32 + m, oy as f32 + m, w as f32 - 2.0 * m, h as f32 - 2.0 * m, st);
+            }
             let Some(mut cv) = Canvas::new(w, h) else { return 3 };
-            look::button(&mut cv, l, kind, text, st, CARD);
-            cv.blit(out.dc, cell_w * ci as i32 + l.s(12), head + cell_h * ri as i32 + (cell_h - h) / 2);
+            look::button(&mut cv, l, kind, text, st, surf);
+            cv.blit(out.dc, ox, oy);
         }
+    }
+    // The card titles with their icons, and the mark at the icon's sizes.
+    let y0 = head + cell_h * rows.len() as i32;
+    let titles = [
+        (Icon::Folder, "Game folder"),
+        (Icon::Console, "Console mode"),
+        (Icon::Pc, "This PC"),
+        (Icon::Picture, "Picture"),
+        (Icon::Memory, "Hardware preset"),
+        (Icon::Sliders, "Settings"),
+    ];
+    for (i, (icon, t)) in titles.iter().enumerate() {
+        let (x, y) = (l.s(12) + (i as i32 % 3) * l.s(200), y0 + l.s(6) + (i as i32 / 3) * l.s(26));
+        let Some(mut cv) = Canvas::new(l.s(190), l.s(18)) else { return 3 };
+        look::text_item(&mut cv, l, Text::Title(Some(*icon)), t, CARD);
+        cv.blit(out.dc, x, y);
+    }
+    let mut x = l.s(640);
+    for s in [16, 24, 32, 48] {
+        out.rgba(x, y0 + l.s(8), s, s, &art::mark(s));
+        x += s as i32 + l.s(14);
     }
     let (w, h) = (out.w as u32, out.h as u32);
     let bmp = mangrove::bmp::bmp24(w, h, out.pixels());
@@ -1484,7 +1575,7 @@ impl Layout<'_> {
 fn build_preset_card(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
     let (cx, _, cw, _) = CARD_PRESET;
     let (x, w) = (cx + 16, cw - 32);
-    l.stat(ID_T_PRESET, "Hardware preset", x, 70, w, 18);
+    l.stat(ID_T_PRESET, "Hardware preset", x, TOP + 10, w, 18);
     let mut y = ROW_Y;
     for (i, text) in std::iter::once("Automatic\n\n").chain(rows.iter().map(String::as_str)).enumerate() {
         let style = if i == 0 { WS_TABSTOP | WS_GROUP } else { WS_TABSTOP };
@@ -1518,8 +1609,8 @@ fn build_preset_card(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
     }
     // Two lines of the small font need 34 units; ends 2 above the buttons' focus margin.
     l.stat(ID_SKIPPED, "", x, LIST_BOTTOM + 3, w, 34);
-    l.button(ID_EDIT_MY, "Edit settings", BS_PUSHBUTTON, x, 492, 140, 30);
-    l.button(ID_OPEN_PRESETS, "Open presets folder", BS_PUSHBUTTON, x + w - 140, 492, 140, 30);
+    l.button(ID_EDIT_MY, "Edit settings", BS_PUSHBUTTON, x, LIST_BOTTOM + 40, 140, 30);
+    l.button(ID_OPEN_PRESETS, "Open presets folder", BS_PUSHBUTTON, x + w - 140, LIST_BOTTOM + 40, 140, 30);
     frame
 }
 
@@ -1527,7 +1618,7 @@ fn build_preset_card(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
 /// (rows, settings list, its two buttons), the picture switches, frame rate,
 /// Open run folder, Stop, PLAY.
 fn build_controls(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
-    l.stat(ID_T_GAME, "Game folder", 32, 70, 300, 18);
+    l.stat(ID_T_GAME, "Game folder", 32, TOP + 10, 300, 18);
     let (fx, fy, fw, fh) = FIELD_BOX;
     let eh = l.look.body.height + 2;
     let ey = l.s(fy) + (l.s(fh) - eh) / 2;
@@ -1535,38 +1626,43 @@ fn build_controls(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
     // Grey text while empty (the edit copies it).
     let cue = wide(r"empty = game\ beside play-coolfox\");
     unsafe { SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM) };
-    l.button(ID_BROWSE, "Browse...", BS_PUSHBUTTON, 584, 92, 104, 32);
-    l.stat(ID_FOUND, "", 32, 130, 656, 18);
+    l.button(ID_BROWSE, "Browse...", BS_PUSHBUTTON, 584, fy, 104, 32);
+    l.stat(ID_FOUND, "", 32, fy + 38, 656, 18);
 
-    l.stat(ID_T_CONSOLE, "Console mode", 32, 178, 176, 18);
-    l.pills(&[(ID_S, "S"), (ID_X, "X")], 32, 200, 176, 34);
-    l.stat(ID_L_CONSOLE, "S is the default", 32, 240, 176, 18);
+    let cy = CARD_CONSOLE.1;
+    l.stat(ID_T_CONSOLE, "Console mode", 32, cy + 10, 176, 18);
+    l.pills(&[(ID_S, "S"), (ID_X, "X")], 32, cy + 32, 176, 34);
+    l.stat(ID_L_CONSOLE, "S is the default", 32, cy + 72, 176, 18);
 
-    l.stat(ID_T_PC, "This PC", 252, 178, 436, 18);
-    l.stat(ID_PC, "", 252, 198, 436, 40);
-    l.stat(ID_THREADS, "", 252, 240, 436, 32);
+    l.stat(ID_T_PC, "This PC", 252, cy + 10, 436, 18);
+    l.stat(ID_PC, "", 252, cy + 30, 436, 40);
+    l.stat(ID_THREADS, "", 252, cy + 72, 436, 32);
 
     let list_box = build_preset_card(l, rows);
 
-    l.stat(ID_T_PICTURE, "Picture", 32, 298, 300, 18);
-    l.toggle(ID_FG, "Frame generation (2x)", 24, 320, 352, 42);
-    l.toggle(ID_RT, "Ray-traced lighting\nturns safe picture on", 24, 362, 352, 42);
-    l.toggle(ID_COPYALL, "Safe picture\ncopy everything back (slower; for picture bugs)", 24, 404, 352, 42);
-    l.stat(ID_L_RATE, "Frame rate", 408, 322, 100, 38);
-    l.pills(&[(ID_UNCAP, "Uncapped"), (ID_30, "30")], 512, 324, 176, 34);
-    l.stat(ID_L_UPSCALE, "Upscaling", 408, 368, 280, 20);
-    l.stat(ID_DLSS, "", 408, 390, 280, 50);
+    let py = CARD_PICTURE.1;
+    l.stat(ID_T_PICTURE, "Picture", 32, py + 10, 300, 18);
+    l.toggle(ID_FG, "Frame generation (2x)", 24, py + 30, 352, 40);
+    l.toggle(ID_RT, "Ray-traced lighting\nturns safe picture on", 24, py + 70, 352, 40);
+    l.toggle(ID_COPYALL, "Safe picture\ncopy everything back (slower; for picture bugs)", 24, py + 110, 352, 40);
+    l.stat(ID_L_RATE, "Frame rate", 408, py + 32, 100, 38);
+    l.pills(&[(ID_UNCAP, "Uncapped"), (ID_30, "30")], 512, py + 34, 176, 34);
+    l.stat(ID_L_UPSCALE, "Upscaling", 408, py + 78, 280, 20);
+    l.stat(ID_DLSS, "", 408, py + 100, 280, 50);
 
-    l.stat(ID_RUNS, "", 16, 464, 688, 26);
-    l.stat(ID_PROBLEM, "", 16, 498, 688, 34);
+    let ry = CARD_PICTURE.1 + CARD_PICTURE.3 + 8;
+    l.stat(ID_RUNS, "", 16, ry, 688, 26);
+    l.stat(ID_PROBLEM, "", 16, ry + 32, 688, 34);
 
-    let play_x = CLIENT_W - 16 - 150;
-    let stop_x = play_x - 8 - 92;
-    l.stat(ID_LAST, "Last run: none yet", 16, 552, stop_x - 32, 38);
-    l.stat(ID_ERR, "", 16, 592, stop_x - 32, 30);
-    l.button(ID_OPEN, "Open run folder", BS_PUSHBUTTON, 8, 624, 136, 26);
-    l.button(ID_STOP, "Stop", BS_PUSHBUTTON, stop_x, 575, 92, 48);
-    l.button(ID_PLAY, "PLAY", BS_DEFPUSHBUTTON, play_x, 575, 150, 48);
+    let (ox, oy, ow, oh) = OPEN_BOX;
+    let text_w = ox - 16 - 16;
+    l.stat(ID_LAST, "Last run: none yet", 16, FOOTER_Y + 10, text_w, 38);
+    l.stat(ID_ERR, "", 16, FOOTER_Y + 48, text_w, 30);
+    l.button(ID_OPEN, "Open run folder", BS_PUSHBUTTON, ox, oy, ow, oh);
+    let (sx, sy, sw, sh) = STOP_BOX;
+    l.button(ID_STOP, "Stop", BS_PUSHBUTTON, sx, sy, sw, sh);
+    let (px, py, pw, ph) = PLAY_BOX;
+    l.button(ID_PLAY, "PLAY", BS_DEFPUSHBUTTON, px, py, pw, ph);
     list_box
 }
 
@@ -1660,6 +1756,13 @@ fn main() {
 
     let hinst = unsafe { GetModuleHandleW(null()) };
     let class = wide("MangroveLauncher");
+    // The exe's icon (group 1, made by build.rs) at the sizes Windows asks for
+    // title bar and taskbar; null where it is missing, as before. The name is
+    // the resource number (MAKEINTRESOURCE(1)), not a pointer to text.
+    let icon_id = std::ptr::without_provenance::<u16>(1);
+    let icon = |cx, cy| unsafe {
+        LoadImageW(hinst, icon_id, IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), LR_DEFAULTCOLOR)
+    };
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: 0,
@@ -1667,12 +1770,12 @@ fn main() {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinst,
-        hIcon: null_mut(),
+        hIcon: icon(SM_CXICON, SM_CYICON),
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         hbrBackground: brush_bg,
         lpszMenuName: null(),
         lpszClassName: class.as_ptr(),
-        hIconSm: null_mut(),
+        hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
     };
     unsafe { RegisterClassExW(&wc) };
 
@@ -1742,6 +1845,8 @@ fn main() {
         status: Cell::new(0),
         field_focus: Cell::new(false),
         field_on: Cell::new(true),
+        banner: RefCell::new(None),
+        play_look: Cell::new((false, false)),
     }));
     app.reload_texts();
     app.load_settings();
