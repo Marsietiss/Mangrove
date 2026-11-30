@@ -945,6 +945,28 @@ pub(crate) fn range_memo() -> bool {
     RANGE_MEMO.now_text() == "1"
 }
 
+/// MAX-CHEAPPREP-1, after trustno1-coder #3905 (dyshay's frame
+/// profile of the submitting thread) and dyshay's fork, commit fb8b0cc9f7
+/// (`VICTORY_FANOUT_TUNED`): two pieces of the submitting thread's preparing
+/// made cheaper (`VICTORY_CHEAP_PREP`, default 0: as before).
+///
+/// - The refresh fan-outs of a submission (`crate::shadow::wide_each_at`)
+///   learn what an item of each place costs, run a pass estimated under 150
+///   us on the submitting thread alone, and wake only as many helpers as the
+///   rest of the work pays for (not all of them).
+/// - A copy of ours into title memory (`Batch::title_written_at`) finds the
+///   pending fills, refreshes, textures and ranges it touches through an
+///   index by 1 MiB block of title memory, in place of a walk over all of
+///   them (the same ones are found: see `host::Where`).
+///
+/// Read per submission (the index) and per pass (the fan-outs).
+pub(crate) static CHEAP_PREP: Live = Live::new(
+    "cheap_prep",
+    "VICTORY_CHEAP_PREP",
+    ON_OFF_ALT,
+    "Fan-outs sized by measured work; title writes find what they touch by index (VICTORY_CHEAP_PREP)",
+);
+
 /// With [`TABLE_SAME`]: table entries not made afresh, and those of them
 /// left as they were, since the last frame line (`crate::draw`).
 pub(crate) static TABLE_SAME_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1500,7 +1522,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 74] = [
+pub(crate) static ALL: [&Live; 75] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1575,6 +1597,7 @@ pub(crate) static ALL: [&Live; 74] = [
     &FRAME_THROTTLE,
     &RANGE_MEMO,
     &PARALLEL_COPY_BACK,
+    &CHEAP_PREP,
 ];
 
 /// The switch named `name`.

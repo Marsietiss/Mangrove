@@ -10920,6 +10920,10 @@ impl Host {
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::default();
+        // (`VICTORY_CHEAP_PREP`: read once, for the whole submission.)
+        if crate::perf::CHEAP_PREP.on() {
+            batch.keyed = Some(Box::default());
+        }
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -13040,7 +13044,7 @@ impl HostList {
                         slot.on_cpu();
                     }
                     if wide_fills() {
-                        batch.fills.push((dst, src, len));
+                        batch.push_fill(dst, src, len);
                         bytes += len as u64;
                         continue;
                     }
@@ -13127,7 +13131,7 @@ impl HostList {
                 }
                 Step::Texture(staging) => {
                     if batch.texture_due_at(staging, staging.memory()) {
-                        batch.due.push(staging.clone());
+                        batch.push_due(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
                         }
@@ -13218,6 +13222,37 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// the refreshes flushed (one read the bytes), or else the textures due
 /// (one read them); none.
 static WRITTEN_AT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Since the last frame-rate line, with [`crate::perf::CHEAP_PREP`]: copies
+/// of ours into title memory that found what they touch by index
+/// ([`Batch::title_written_keyed`]), the items they looked at so, and the
+/// items pending when they did (what a walk over all would look at, at most).
+static KEYED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line, while [`crate::perf::CHEAP_PREP`] is or was on
+/// since the last: the fan-outs (`crate::shadow::wide_each_at`) spread and
+/// those done on the calling thread alone, the helpers woken and the wait
+/// for them; the title writes that found what they touch by index.
+fn cheap_prep_line(frames: f64) {
+    let f = crate::shadow::fanout_take();
+    let k = KEYED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if f.iter().chain(&k).all(|&v| v == 0) {
+        return;
+    }
+    tracing::info!(
+        "cheap prep per frame (VICTORY_CHEAP_PREP {}): fan-outs {:.1} spread, {:.1} skipped (done on the calling thread \
+         alone), {:.1} helpers woken, {:.2} ms waited for helpers; title writes found by index {:.0}, {:.0} items looked at \
+         of {:.0} pending",
+        crate::perf::CHEAP_PREP.now_text(),
+        f[0] as f64 / frames,
+        f[1] as f64 / frames,
+        f[2] as f64 / frames,
+        f[3] as f64 / 1e6 / frames,
+        k[0] as f64 / frames,
+        k[1] as f64 / frames,
+        k[2] as f64 / frames,
+    );
+}
 
 /// Since the last frame-rate line: refresh ranges examined and retained after narrow writes.
 #[cfg(feature = "diagnostics")]
@@ -13476,6 +13511,111 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// With [`crate::perf::CHEAP_PREP`] (read once a submission): where the
+    /// ranges of `fills`, `refreshes`, `due`, `ahead` and `textures` lie, for
+    /// [`Batch::title_written_at`]. `None`: as before.
+    keyed: Option<Box<Keyed>>,
+}
+
+/// [`crate::perf::CHEAP_PREP`]: where the ranges of one kind of a
+/// [`Batch`]'s pending work lie, by 1 MiB block of title memory, so that a
+/// copy of ours into title memory finds the ones it touches without a walk
+/// over all of them (after trustno1-coder #3905, dyshay's
+/// profile: a linear sweep on the submitting thread at each submission).
+///
+/// An item is noted with every block from the one its first byte is in to
+/// the one its last byte is in (an empty or reversed range: the block of its
+/// start); one over more than [`Where::WIDE`] blocks goes to `wide`, which
+/// every write looks at. A range that overlaps a write (`from < end && dst <
+/// to`) has a byte inside the write, so its block is one of the write's (an
+/// empty or reversed one overlaps only when its start is inside the write):
+/// the items found are all those that overlap, and maybe others, which the
+/// caller checks against the item's range as it is now. Items let go stay
+/// noted until [`Where::clear`]; the caller finds them gone or elsewhere.
+#[derive(Default)]
+struct Where {
+    /// Block -> one more than the newest node of it (0: none).
+    heads: ByCopy<u32>,
+    /// (item, one more than the next node of the same block).
+    nodes: Vec<(usize, u32)>,
+    /// Items over more than [`Where::WIDE`] blocks.
+    wide: Vec<usize>,
+}
+
+impl Where {
+    /// 1 MiB blocks.
+    const SHIFT: u32 = 20;
+    /// More blocks than this: [`Where::wide`].
+    const WIDE: usize = 64;
+
+    /// The blocks of `[from, to)` as [`Where`] counts them.
+    fn blocks(from: usize, to: usize) -> (usize, usize) {
+        (from >> Self::SHIFT, (to.max(from.saturating_add(1)) - 1) >> Self::SHIFT)
+    }
+
+    /// `item` covers `[from, to)` (from now on, or now more of it).
+    fn note(&mut self, item: usize, from: usize, to: usize) {
+        let (first, last) = Self::blocks(from, to);
+        if last - first >= Self::WIDE {
+            self.wide.push(item);
+            return;
+        }
+        for block in first..=last {
+            let head = self.heads.entry(block).or_insert(0);
+            self.nodes.push((item, *head));
+            *head = self.nodes.len() as u32;
+        }
+    }
+
+    /// Whether a write of `[dst, end)` (not empty) is narrow enough to look
+    /// up by block.
+    fn narrow(dst: usize, end: usize) -> bool {
+        let (first, last) = Self::blocks(dst, end);
+        last - first < Self::WIDE
+    }
+
+    /// Calls `found` with each item noted in a block of `[dst, end)` (not
+    /// empty; an item may come more than once) and each wide one, until it
+    /// says yes; whether it did.
+    fn find(&self, dst: usize, end: usize, mut found: impl FnMut(usize) -> bool) -> bool {
+        if self.wide.iter().any(|&item| found(item)) {
+            return true;
+        }
+        let (first, last) = Self::blocks(dst, end);
+        for block in first..=last {
+            let mut at = self.heads.get(&block).copied().unwrap_or(0);
+            while at != 0 {
+                let (item, next) = self.nodes[at as usize - 1];
+                if found(item) {
+                    return true;
+                }
+                at = next;
+            }
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        if !self.nodes.is_empty() || !self.wide.is_empty() {
+            self.heads.clear();
+            self.nodes.clear();
+            self.wide.clear();
+        }
+    }
+}
+
+/// [`Batch::keyed`]: a [`Where`] for each kind a copy of ours into title
+/// memory looks at. Items: a fill's and a texture due's place in its list,
+/// a refresh's, a range's and a texture's copy (by address).
+#[derive(Default)]
+struct Keyed {
+    fills: Where,
+    refreshes: Where,
+    due: Where,
+    ahead: Where,
+    textures: Where,
+    /// Kept for [`Batch::title_written_keyed`]'s keys to forget.
+    gone: Vec<usize>,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -13807,12 +13947,51 @@ impl Batch {
         match self.index.get(&key) {
             Some(&at) => {
                 let r = &mut self.refreshes[at];
+                let was = (r.1, r.2);
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                // What it covers now and did not.
+                if let Some(keyed) = self.keyed.as_deref_mut() {
+                    if r.1 < was.0 {
+                        keyed.refreshes.note(key, r.1, was.0);
+                    }
+                    if r.2 > was.1 {
+                        keyed.refreshes.note(key, was.1, r.2);
+                    }
+                }
             }
             None => {
                 self.index.insert(key, self.refreshes.len());
                 self.refreshes.push((shadow.clone(), address, end));
+                if let Some(keyed) = self.keyed.as_deref_mut() {
+                    keyed.refreshes.note(key, address, end);
+                }
             }
+        }
+    }
+
+    /// A fill not done yet ([`wide_fills`]).
+    fn push_fill(&mut self, dst: usize, src: usize, len: usize) {
+        if let Some(keyed) = self.keyed.as_deref_mut() {
+            keyed.fills.note(self.fills.len(), src, src.saturating_add(len));
+        }
+        self.fills.push((dst, src, len));
+    }
+
+    /// A texture due ([`Batch::refresh_textures`]).
+    fn push_due(&mut self, staging: std::sync::Arc<crate::texture::Staging>) {
+        if let Some(keyed) = self.keyed.as_deref_mut() {
+            let (at, len) = staging.memory();
+            keyed.due.note(self.due.len(), at, at.saturating_add(len));
+        }
+        self.due.push(staging);
+    }
+
+    /// `ahead[key] = range`.
+    fn ahead_insert(&mut self, key: usize, range: (usize, usize)) {
+        if self.ahead.insert(key, range) != Some(range)
+            && let Some(keyed) = self.keyed.as_deref_mut()
+        {
+            keyed.ahead.note(key, range.0, range.1);
         }
     }
 
@@ -13875,7 +14054,15 @@ impl Batch {
     /// [`Batch::texture_due`] of a texture reading `(at, len)` of title
     /// memory, which is noted with it.
     fn texture_due_at<T>(&mut self, staging: &std::sync::Arc<T>, (at, len): (usize, usize)) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize, (at, at.saturating_add(len))).is_none()
+        let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
+        let range = (at, at.saturating_add(len));
+        let was = self.textures.insert(key, range);
+        if was != Some(range)
+            && let Some(keyed) = self.keyed.as_deref_mut()
+        {
+            keyed.textures.note(key, range.0, range.1);
+        }
+        was.is_none()
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -13884,6 +14071,10 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+        if let Some(keyed) = self.keyed.as_deref_mut() {
+            keyed.ahead.clear();
+            keyed.textures.clear();
+        }
     }
 
     /// As in Vice-Tay #388, preserve earlier refreshes outside a known write.
@@ -13895,6 +14086,9 @@ impl Batch {
         }
         self.flush();
         self.textures.clear();
+        if let Some(keyed) = self.keyed.as_deref_mut() {
+            keyed.textures.clear();
+        }
         let end = dst.saturating_add(len);
         #[cfg(feature = "diagnostics")]
         let examined = self.ahead.len();
@@ -13929,6 +14123,10 @@ impl Batch {
             self.title_written();
             return;
         }
+        if self.keyed.is_some() && Where::narrow(dst, end) {
+            self.title_written_keyed(dst, end);
+            return;
+        }
         let over = |from: usize, to: usize| from < end && dst < to;
         if self.fills.iter().any(|&(_, src, n)| over(src, src.saturating_add(n))) {
             self.fill();
@@ -13949,21 +14147,104 @@ impl Batch {
         self.textures.retain(|_, &mut (from, to)| !over(from, to));
     }
 
+    /// [`Batch::title_written_at`] of `[dst, end)` (not empty, no alias)
+    /// with [`crate::perf::CHEAP_PREP`]: the pending fills, refreshes and
+    /// textures and the kept ranges and textures it touches are found through
+    /// [`Batch::keyed`] ([`Where`]: all those that overlap, and maybe others,
+    /// each checked as the walk checks it), not by a walk over all of them.
+    /// The same is done first and the same is forgotten, in the same order;
+    /// `ahead` and `textures` are never walked in order, so which way their
+    /// entries go makes no difference.
+    fn title_written_keyed(&mut self, dst: usize, end: usize) {
+        let over = |from: usize, to: usize| from < end && dst < to;
+        let pending = (self.fills.len() + self.refreshes.len() + self.due.len() + self.ahead.len() + self.textures.len()) as u64;
+        let mut looked = 0u64;
+        // (A fill done changes neither the refreshes nor the textures due.)
+        let (fills, refreshes, due) = {
+            let keyed = self.keyed.as_deref().expect("keyed");
+            let fills = keyed.fills.find(dst, end, |i| {
+                looked += 1;
+                self.fills.get(i).is_some_and(|&(_, src, n)| over(src, src.saturating_add(n)))
+            });
+            let refreshes = keyed.refreshes.find(dst, end, |key| {
+                looked += 1;
+                self.index.get(&key).and_then(|&at| self.refreshes.get(at)).is_some_and(|r| over(r.1, r.2))
+            });
+            let due = !refreshes
+                && keyed.due.find(dst, end, |i| {
+                    looked += 1;
+                    self.due.get(i).is_some_and(|staging| {
+                        let (at, len) = staging.memory();
+                        over(at, at.saturating_add(len))
+                    })
+                });
+            (fills, refreshes, due)
+        };
+        if fills {
+            self.fill();
+        }
+        if refreshes {
+            WRITTEN_AT[1].fetch_add(1, Ordering::Relaxed);
+            self.flush();
+        } else if due {
+            WRITTEN_AT[1].fetch_add(1, Ordering::Relaxed);
+            self.refresh_textures();
+        } else {
+            WRITTEN_AT[2].fetch_add(1, Ordering::Relaxed);
+        }
+        let mut gone = std::mem::take(&mut self.keyed.as_deref_mut().expect("keyed").gone);
+        gone.clear();
+        self.keyed.as_deref().expect("keyed").ahead.find(dst, end, |key| {
+            looked += 1;
+            if self.ahead.get(&key).is_some_and(|&(from, to)| over(from, to)) {
+                gone.push(key);
+            }
+            false
+        });
+        for key in gone.drain(..) {
+            self.ahead.remove(&key);
+        }
+        self.keyed.as_deref().expect("keyed").textures.find(dst, end, |key| {
+            looked += 1;
+            if self.textures.get(&key).is_some_and(|&(from, to)| over(from, to)) {
+                gone.push(key);
+            }
+            false
+        });
+        for key in gone.drain(..) {
+            self.textures.remove(&key);
+        }
+        self.keyed.as_deref_mut().expect("keyed").gone = gone;
+        KEYED[0].fetch_add(1, Ordering::Relaxed);
+        KEYED[1].fetch_add(looked, Ordering::Relaxed);
+        KEYED[2].fetch_add(pending, Ordering::Relaxed);
+    }
+
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
         let mut due = Vec::new();
         let textures = &mut self.textures;
+        let keyed = &mut self.keyed;
         let spans = collect_front_spans(runs, parts, |staging| {
             let (at, len) = staging.memory();
             let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
-            if wide_textures() && textures.insert(key, (at, at.saturating_add(len))).is_none() {
-                due.push(staging.clone());
+            if wide_textures() {
+                let range = (at, at.saturating_add(len));
+                let was = textures.insert(key, range);
+                if was != Some(range)
+                    && let Some(keyed) = keyed.as_deref_mut()
+                {
+                    keyed.textures.note(key, range.0, range.1);
+                }
+                if was.is_none() {
+                    due.push(staging.clone());
+                }
             }
         });
         self.front = true;
         for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            self.ahead_insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -14004,7 +14285,8 @@ impl Batch {
         let groups = due.len().div_ceil(group);
         let chunked = many && crate::watch::journal_batch();
         let span_jobs = if chunked { spans.len().div_ceil(NOTHING_NEW_CHUNK) } else { spans.len() };
-        crate::shadow::wide_each_from(span_jobs + groups, groups, crate::shadow::wide_chunk(), move |i| {
+        let place = if chunked { crate::shadow::Fanout::FrontChunked } else { crate::shadow::Fanout::Front };
+        crate::shadow::wide_each_from_at(place, span_jobs + groups, groups, crate::shadow::wide_chunk(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(groups) else {
                 #[cfg(feature = "diagnostics")]
@@ -14079,19 +14361,19 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
         for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            self.ahead_insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
         if crate::watch::journal_batch() {
-            crate::shadow::wide_each(due.len().div_ceil(NOTHING_NEW_CHUNK), move |i| {
+            crate::shadow::wide_each_at(crate::shadow::Fanout::Ahead, due.len().div_ceil(NOTHING_NEW_CHUNK), move |i| {
                 let start = i * NOTHING_NEW_CHUNK;
                 update_changed_chunk(&due[start..(start + NOTHING_NEW_CHUNK).min(due.len())]);
             });
         } else {
-            crate::shadow::wide_each(due.len(), move |i| {
+            crate::shadow::wide_each_at(crate::shadow::Fanout::Ahead, due.len(), move |i| {
                 let (shadow, from, to) = &due[i];
                 if !shadow.nothing_new(*from, *to - *from) {
                     Self::update(shadow, *from, *to);
@@ -14117,6 +14399,9 @@ impl Batch {
         if self.fills.is_empty() {
             return;
         }
+        if let Some(keyed) = self.keyed.as_deref_mut() {
+            keyed.fills.clear();
+        }
         let started = std::time::Instant::now();
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
@@ -14124,7 +14409,7 @@ impl Batch {
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
-            crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
+            crate::shadow::wide_each_at(crate::shadow::Fanout::Fills, fills.len().div_ceil(PART), move |i| {
                 for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
@@ -14138,6 +14423,9 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
+        if let Some(keyed) = self.keyed.as_deref_mut() {
+            keyed.due.clear();
+        }
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
@@ -14149,9 +14437,9 @@ impl Batch {
         let due = std::mem::take(&mut self.due);
         let group = crate::perf::refresh_group();
         if group == 1 {
-            crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
+            crate::shadow::wide_each_at(crate::shadow::Fanout::Textures, due.len(), move |i| due[i].refresh());
         } else {
-            crate::shadow::wide_each(due.len().div_ceil(group), move |i| {
+            crate::shadow::wide_each_at(crate::shadow::Fanout::Textures, due.len().div_ceil(group), move |i| {
                 crate::texture::refresh_group(&due[crate::texture::group_range(due.len(), group, i)]);
             });
         }
@@ -14162,6 +14450,10 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        // (`flush_all` leaves none.)
+        if let Some(keyed) = self.keyed.as_deref_mut() {
+            keyed.refreshes.clear();
+        }
         if self.refreshes.is_empty() {
             return;
         }
@@ -14226,7 +14518,8 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let chunked = refreshes.len() > FEW && crate::watch::journal_batch();
                 let jobs = if chunked { refreshes.len().div_ceil(NOTHING_NEW_CHUNK) } else { refreshes.len() };
-                crate::shadow::wide_each_from(jobs, 0, crate::shadow::wide_chunk(), move |i| {
+                let place = if chunked { crate::shadow::Fanout::FlushChunked } else { crate::shadow::Fanout::Flush };
+                crate::shadow::wide_each_from_at(place, jobs, 0, crate::shadow::wide_chunk(), move |i| {
                     if chunked {
                         let start = i * NOTHING_NEW_CHUNK;
                         update_changed_chunk(&refreshes[start..(start + NOTHING_NEW_CHUNK).min(refreshes.len())]);
@@ -14964,6 +15257,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        cheap_prep_line(frames);
         if let Some(line) = crate::wcnoback::line(frames) {
             tracing::info!("{line}");
         }
@@ -16795,13 +17089,16 @@ mod refresh_tests {
     /// writes its bytes was done before that copy (the bytes it holds are
     /// those of before), and at the end every refresh and fill holds the
     /// bytes of the time it was asked: no write lost, none seen early. The
-    /// old path (all done before each copy) is run the same way.
+    /// old path (all done before each copy) is run the same way, and
+    /// `VICTORY_CHEAP_PREP`'s (what a copy touches found by index).
     #[test]
     fn written_at_does_first_whatever_reads_the_written_bytes() {
         const SPAN: usize = 4096;
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
-        for round in 0..48 {
-            let scoped = round % 2 == 0;
+        for round in 0..60 {
+            // 0: written_at; 1: the old path; 2: written_at with the index.
+            let mode = round % 3;
+            let scoped = mode != 1;
             let region = title(PAGE, false);
             for i in 0..SPAN {
                 // SAFETY: the test's own private allocation.
@@ -16820,13 +17117,16 @@ mod refresh_tests {
                 .collect();
             crate::watch::ask_once(&[(region, region + PAGE)]);
             let mut batch = Batch::default();
+            if mode == 2 {
+                batch.keyed = Some(Box::default());
+            }
             for (shadow, _, start, len) in &copies {
                 batch.add(shadow, *start, *len);
             }
             batch.flush();
             if random.below(2) == 0 {
                 for (shadow, _, start, len) in &copies {
-                    batch.ahead.insert(Arc::as_ptr(shadow) as usize, (*start, *start + *len));
+                    batch.ahead_insert(Arc::as_ptr(shadow) as usize, (*start, *start + *len));
                 }
             }
             // What was asked and not yet seen done: refreshes (copy, from,
@@ -16854,7 +17154,7 @@ mod refresh_tests {
                         let from = region + random.below(SPAN - 64);
                         let len = 1 + random.below(64);
                         let dst = memory(len);
-                        batch.fills.push((dst as usize, from, len));
+                        batch.push_fill(dst as usize, from, len);
                         fills.push((dst, from, from + len, now(from, from + len)));
                     }
                     _ => {
@@ -16936,6 +17236,125 @@ mod refresh_tests {
         let held = unsafe { std::slice::from_raw_parts(data, 256) };
         assert_eq!(held, &[0x11u8; 256][..], "the refresh at the other address was done before the write");
         assert!(batch.refreshes.is_empty());
+    }
+
+    /// `VICTORY_CHEAP_PREP` (`super::Where`): over random items (empty,
+    /// reversed, short, long, over the top of the address space) and random
+    /// writes, every item whose range overlaps a write (`from < end && dst <
+    /// to`) is among those the write finds, whatever the blocks.
+    #[test]
+    fn cheap_prep_index_finds_every_item_a_write_overlaps() {
+        use super::Where;
+        let mut random = Random(0x2545_F491_4F6C_DD1D);
+        const MIB: usize = 1 << 20;
+        let base = 0x7_0000_0000usize;
+        for round in 0..200 {
+            let mut at = Where::default();
+            let mut items: Vec<(usize, usize)> = Vec::new();
+            for item in 0..(1 + random.below(300)) {
+                let from = match random.below(8) {
+                    0 => usize::MAX - random.below(4 * MIB),
+                    _ => base + random.below(256 * MIB),
+                };
+                let to = match random.below(6) {
+                    0 => from,
+                    1 => from.saturating_sub(random.below(3 * MIB)),
+                    2 => from.saturating_add(random.below(128 * MIB)),
+                    3 => usize::MAX,
+                    _ => from.saturating_add(random.below(3 * MIB)),
+                };
+                at.note(item, from, to);
+                items.push((from, to));
+            }
+            for _ in 0..200 {
+                let dst = match random.below(8) {
+                    0 => usize::MAX - random.below(4 * MIB),
+                    _ => base + random.below(260 * MIB),
+                };
+                let most = if random.below(4) == 0 { 2 * MIB } else { 4096 };
+                let end = dst.saturating_add(1 + random.below(most));
+                if end == dst || !Where::narrow(dst, end) {
+                    continue;
+                }
+                let mut seen = vec![false; items.len()];
+                at.find(dst, end, |item| {
+                    seen[item] = true;
+                    false
+                });
+                for (item, &(from, to)) in items.iter().enumerate() {
+                    if from < end && dst < to {
+                        assert!(seen[item], "round {round}: item {item} [{from:#x}, {to:#x}) not found by [{dst:#x}, {end:#x})");
+                    }
+                }
+            }
+            at.clear();
+            assert!(!at.find(base, base + 1, |_| true));
+        }
+    }
+
+    /// `VICTORY_CHEAP_PREP`: a copy of ours into title memory forgets the
+    /// same kept ranges and textures with the index as without, over random
+    /// ranges spread over 256 MiB (many blocks), writes narrow and wide, and
+    /// textures that read all of title memory; and the frame line's counters
+    /// count the writes found by index.
+    #[test]
+    fn cheap_prep_title_writes_forget_the_same_as_the_walk() {
+        use std::sync::atomic::Ordering;
+        const MIB: usize = 1 << 20;
+        let base = 0x6_0000_0000usize;
+        let mut random = Random(0x9E37_79B9_7F4A_7C15 ^ 0x51);
+        let sorted = |m: &super::ByCopy<(usize, usize)>| {
+            let mut v: Vec<(usize, (usize, usize))> = m.iter().map(|(&k, &r)| (k, r)).collect();
+            v.sort_unstable();
+            v
+        };
+        let keyed_before = super::KEYED[0].load(Ordering::Relaxed);
+        // Narrow writes that made the index forget something, so that the
+        // test is not one of writes that touch nothing.
+        let mut forgot = 0;
+        for round in 0..40 {
+            let mut plain = Batch::default();
+            let mut keyed = Batch::default();
+            keyed.keyed = Some(Box::default());
+            let textures: Vec<Arc<u64>> = (0..64).map(Arc::new).collect();
+            for step in 0..400 {
+                match random.below(10) {
+                    0..=3 => {
+                        let key = 1 + random.below(500);
+                        let from = base + random.below(256 * MIB);
+                        let most = if random.below(8) == 0 { 96 * MIB } else { 64 << 10 };
+                        let to = from + random.below(most);
+                        plain.ahead_insert(key, (from, to));
+                        keyed.ahead_insert(key, (from, to));
+                    }
+                    4..=5 => {
+                        let t = &textures[random.below(textures.len())];
+                        if random.below(16) == 0 {
+                            assert_eq!(plain.texture_due(t), keyed.texture_due(t));
+                        } else {
+                            let at = base + random.below(256 * MIB);
+                            let len = random.below(4 * MIB);
+                            assert_eq!(plain.texture_due_at(t, (at, len)), keyed.texture_due_at(t, (at, len)));
+                        }
+                    }
+                    _ => {
+                        let dst = base + random.below(256 * MIB);
+                        let most = if random.below(10) == 0 { 128 * MIB } else { 8192 };
+                        let len = 1 + random.below(most);
+                        let held = keyed.ahead.len() + keyed.textures.len();
+                        plain.title_written_at(dst, len);
+                        keyed.title_written_at(dst, len);
+                        if len <= 8192 && keyed.ahead.len() + keyed.textures.len() < held {
+                            forgot += 1;
+                        }
+                    }
+                }
+                assert_eq!(sorted(&plain.ahead), sorted(&keyed.ahead), "round {round} step {step}: kept ranges");
+                assert_eq!(sorted(&plain.textures), sorted(&keyed.textures), "round {round} step {step}: textures");
+            }
+        }
+        assert!(super::KEYED[0].load(Ordering::Relaxed) > keyed_before);
+        assert!(forgot >= 100, "only {forgot} narrow writes forgot anything");
     }
 
     struct Random(u64);
