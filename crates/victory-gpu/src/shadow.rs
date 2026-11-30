@@ -4818,7 +4818,8 @@ impl Shadow {
                 },
                 m::floor_bytes(),
             );
-        let keep = if mode == m::Mode::Set { m::kept() } else { &[true; m::COUNT] };
+        let keep = if mode == m::Mode::Set { m::kept_now() } else { [true; m::COUNT] };
+        let keep = &keep;
         let mut out: Vec<(u64, u64)> = Vec::with_capacity(pieces.len());
         let mut left_any = false;
         for (a, b, class) in pieces {
@@ -4847,13 +4848,12 @@ impl Shadow {
         }
         m::range_looked(out.is_empty());
         if left_any {
+            // From here on its refreshes are counted, and with
+            // `unified_keep_stores` 1 a card copy sends only the dwords the
+            // title changed (`Shadow::take_now`); at 0 a page the title
+            // wrote goes up whole, as upstream (a reset to a value the copy
+            // held before is sent).
             self.ub_left.store(true, Ordering::Relaxed);
-            // Only the dwords the title changes go up from here on: a title
-            // write into a page does not take back what shaders wrote
-            // beside it on the card (the 11-28 write hole).
-            if self.card.is_some() && !self.stores_kept() {
-                self.keep_stores();
-            }
         }
         Some(out)
     }
@@ -6291,7 +6291,11 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let Some(card) = self.card.as_ref().filter(|_| {
+            self.changes_only.load(Ordering::Relaxed)
+                || send_changed()
+                || self.ub_left.load(Ordering::Relaxed) && crate::perf::UNIFIED_KEEP_STORES.on()
+        }) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -6374,8 +6378,12 @@ impl Shadow {
         }
         // `unified_back`: shader writes left in a copy in the PC's memory
         // are under what title memory just put over them.
-        if self.card.is_none() && from < to && self.ub_left.load(Ordering::Relaxed) {
-            crate::memclass::refreshed_over_left((to - from) as u64);
+        if from < to && self.ub_left.load(Ordering::Relaxed) {
+            if self.card.is_none() {
+                crate::memclass::refreshed_over_left((to - from) as u64);
+            } else {
+                crate::memclass::card_whole_over_left((to - from) as u64);
+            }
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
@@ -6415,6 +6423,9 @@ impl Shadow {
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
+        if from < to && self.card.is_some() && self.ub_left.load(Ordering::Relaxed) {
+            crate::memclass::card_whole_over_left((to - from) as u64);
+        }
         self.card_changed(from, to);
     }
 
@@ -10427,6 +10438,12 @@ mod unified_back_tests {
                 _ => assert!(same, "1: {} memory as at 0", m::NAMES[class]),
             }
         }
+        // `unified_noncoherent` 1: cached non-coherent memory comes back too.
+        crate::perf::UNIFIED_NONCOHERENT.set("1").unwrap();
+        let nc = submit(at, len);
+        crate::perf::UNIFIED_NONCOHERENT.set("0").unwrap();
+        assert_eq!(region(&nc, 3), region(&off, 3), "unified_noncoherent 1: non-coherent memory as at 0");
+        assert_ne!(region(&nc, 1), region(&off, 1), "write-combined above the floor still left");
         // Below the floor (1024 bytes) write-combined memory comes back
         // under `1`: small results the title reads back (exposure).
         assert!(submit(at + REGION, 512).iter().all(|&b| b == 0x22), "1: below the floor as at 0");
@@ -10480,34 +10497,109 @@ mod unified_back_tests {
         crate::perf::UNIFIED_BACK.set("0").unwrap();
     }
 
-    /// A copy in the card's memory whose writes `1` leaves there sends only
-    /// the dwords the title changes from then on: a title write into a page
-    /// no longer takes back what shaders wrote beside it (11-28's write
-    /// hole). `ro` changes nothing in how a copy is refreshed.
+    /// A refresh of a card copy whose writes `1` left on the card, after a
+    /// title write into one dword of a page: with `unified_keep_stores` 0
+    /// (the default, upstream #3838's way) the page goes up whole, exactly
+    /// as for a copy no switch touched; with 1 only the dword goes up (what
+    /// shaders left beside it stays). Nothing stays switched on the copy, and
+    /// `ro` changes nothing in how a copy is refreshed.
     #[test]
-    fn a_card_copy_with_writes_left_sends_only_what_the_title_changed() {
+    fn a_card_copy_with_writes_left_sends_written_pages_whole_unless_keep_stores() {
         let at = title();
         defaults();
         crate::perf::UNIFIED_BACK.set("1").unwrap();
         let wc = at + REGION;
         let copy = Shadow::unbacked(wc as u64, memory(REGION) as *mut u8, REGION as u64, true);
         copy.watched.store(1, Ordering::Relaxed);
-        assert!(!copy.stores_kept());
         assert_eq!(copy.unified_pieces(wc as u64, REGION as u64), Some(vec![]), "left on the card whole");
-        assert!(copy.stores_kept() && copy.ub_left.load(Ordering::Relaxed));
-        // Both sides hold what title memory holds.
-        copy.take(wc, wc + PAGE, true);
-        copy.take_dirty();
-        // SAFETY: the test's own memory: the title writes one dword.
-        unsafe { (wc as *mut u32).add(100).write(0xdead_beef) };
-        copy.take(wc, wc + PAGE, true);
-        assert_eq!(copy.take_dirty(), vec![(400, 404)], "only the title's dword goes up");
+        assert!(copy.ub_left.load(Ordering::Relaxed));
+        assert!(!copy.stores_kept(), "nothing switched on the copy itself");
+        // A copy no switch touched, over other memory, for the old path.
+        let plain_at = at + 2 * REGION;
+        let plain = Shadow::unbacked(plain_at as u64, memory(REGION) as *mut u8, REGION as u64, true);
+        plain.watched.store(1, Ordering::Relaxed);
+        let mut value = 0xdead_beefu32;
+        for keep in ["0", "1"] {
+            crate::perf::UNIFIED_KEEP_STORES.set(keep).unwrap();
+            for (c, a) in [(&copy, wc), (&plain, plain_at)] {
+                // Both sides hold what title memory holds.
+                c.take(a, a + PAGE, true);
+                c.take_dirty();
+                value += 1;
+                // SAFETY: the test's own memory: the title writes one dword.
+                unsafe { (a as *mut u32).add(100).write(value) };
+                c.take(a, a + PAGE, true);
+                let dirty = c.take_dirty();
+                if keep == "1" && Arc::ptr_eq(c, &copy) {
+                    assert_eq!(dirty, vec![(400, 404)], "keep_stores 1: only the title's dword goes up");
+                } else {
+                    assert_eq!(dirty, vec![(0, PAGE)], "keep_stores {keep}: the page goes up whole, as upstream and as before");
+                }
+            }
+        }
+        crate::perf::UNIFIED_KEEP_STORES.set("0").unwrap();
 
         crate::perf::UNIFIED_BACK.set("ro").unwrap();
         let ro_at = at + 4 * REGION;
         let ro = Shadow::unbacked(ro_at as u64, memory(REGION) as *mut u8, REGION as u64, true);
         assert_eq!(ro.unified_pieces(ro_at as u64, REGION as u64), Some(vec![]), "GPU read-only: left");
-        assert!(!ro.stores_kept(), "refreshed as before");
+        assert!(!ro.ub_left.load(Ordering::Relaxed) && !ro.stores_kept(), "refreshed as before");
+        crate::perf::UNIFIED_BACK.set("0").unwrap();
+    }
+
+    /// Run 20261130-144357's reproducer. Each frame the title sets a counter
+    /// back to 0 (the value the copy's CPU side already holds) and a shader
+    /// counts up in the card's copy, its writes left there by `1`. With
+    /// `unified_keep_stores` 1 the reset compares equal and is never sent: the
+    /// card keeps last frame's count and the shader counts on from it (the
+    /// growing mesh dispatches). With 0 the written page goes up whole, so the
+    /// reset reaches the card. The frame line counts those whole sends.
+    #[test]
+    fn a_counter_reset_reaches_the_card_only_without_keep_stores() {
+        let at = title();
+        defaults();
+        crate::perf::UNIFIED_BACK.set("1").unwrap();
+        let wc = at + REGION;
+        let copy = Shadow::unbacked(wc as u64, memory(REGION) as *mut u8, REGION as u64, true);
+        copy.watched.store(1, Ordering::Relaxed);
+        assert_eq!(copy.unified_pieces(wc as u64, REGION as u64), Some(vec![]), "the count is left on the card");
+        let counter = 100 * 4;
+        // The card's side, as sends and the shader leave it.
+        let mut card = vec![0u8; REGION];
+        let send = |card: &mut Vec<u8>, dirty: Vec<(usize, usize)>| {
+            for (a, b) in dirty {
+                // SAFETY: inside the copy's CPU side, `REGION` bytes.
+                let side = unsafe { std::slice::from_raw_parts(copy.data.add(a), b - a) };
+                card[a..b].copy_from_slice(side);
+            }
+        };
+        for (keep, last) in [("1", 3u32), ("0", 1u32)] {
+            crate::perf::UNIFIED_KEEP_STORES.set(keep).unwrap();
+            card.fill(0);
+            // SAFETY: the test's own memory.
+            unsafe { std::ptr::write_bytes(wc as *mut u8, 0, REGION) };
+            copy.take(wc, wc + PAGE, true);
+            let first = copy.take_dirty();
+            send(&mut card, first);
+            let mut count = 0;
+            for _frame in 0..3 {
+                // The title resets the counter (to the 0 it held before).
+                // SAFETY: the test's own memory.
+                unsafe { ((wc + counter) as *mut u32).write_volatile(0) };
+                copy.take(wc, wc + PAGE, true);
+                let dirty = copy.take_dirty();
+                send(&mut card, dirty);
+                // The shader counts one up on the card; its write is left there.
+                count = u32::from_le_bytes(card[counter..counter + 4].try_into().unwrap()) + 1;
+                card[counter..counter + 4].copy_from_slice(&count.to_le_bytes());
+            }
+            assert_eq!(count, last, "unified_keep_stores={keep}: the count after three frames");
+        }
+        // The whole sends of the `0` frames are on the frame line.
+        let line = m::line(1.0).expect("unified_back is on");
+        assert!(line.contains("indirect mesh largest group count"), "{line}");
+        assert!(!line.contains(" 0.0 runs, 0 KB sent whole"), "{line}");
+        crate::perf::UNIFIED_KEEP_STORES.set("0").unwrap();
         crate::perf::UNIFIED_BACK.set("0").unwrap();
     }
 }

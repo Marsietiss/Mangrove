@@ -898,6 +898,30 @@ pub(crate) static UNIFIED_BACK: Live = Live::new(
     "Shader writes copied back by memory class: 1 #3838's set, ro GPU read-only only (VICTORY_UNIFIED_BACK)",
 );
 
+/// With [`UNIFIED_BACK`] on: how a card copy whose shader writes were left
+/// on the card is refreshed (`VICTORY_UNIFIED_KEEP_STORES`; `0` first,
+/// upstream #3838's way: a page the title wrote goes up whole, over what
+/// shaders left beside it; `1`: only the dwords the title changed, which
+/// keeps those bytes but loses a reset to a value the copy held before, a
+/// counter set to 0 again: MAX-UNIFIEDBACK-1 section 6). Live: read at each
+/// refresh, nothing stays switched on a copy.
+pub(crate) static UNIFIED_KEEP_STORES: Live = Live::new(
+    "unified_keep_stores",
+    "VICTORY_UNIFIED_KEEP_STORES",
+    ON_OFF_ALT,
+    "With unified_back: card copies with writes left send only changed dwords (1) or written pages whole (0, upstream) (VICTORY_UNIFIED_KEEP_STORES)",
+);
+
+/// With [`UNIFIED_BACK`] `1`: cached non-coherent memory is copied back too
+/// (`VICTORY_UNIFIED_NONCOHERENT`, `0` first: as `VICTORY_UNIFIED_BACK_CLASSES`
+/// says, #3838's set leaves it out).
+pub(crate) static UNIFIED_NONCOHERENT: Live = Live::new(
+    "unified_noncoherent",
+    "VICTORY_UNIFIED_NONCOHERENT",
+    ON_OFF_ALT,
+    "With unified_back=1: cached non-coherent memory copied back too (VICTORY_UNIFIED_NONCOHERENT)",
+);
+
 /// [`UNIFIED_BACK`]'s choices: `alt` takes `0` and `1` in turn.
 pub(crate) const UNIFIED_BACK_CHOICES: &[&str] = &["0", "1", "ro", "alt"];
 
@@ -1544,7 +1568,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 77] = [
+pub(crate) static ALL: [&Live; 79] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1622,6 +1646,8 @@ pub(crate) static ALL: [&Live; 77] = [
     &UNIFIED_BACK,
     &WC_PIECES,
     &UNIFIED_ALIAS,
+    &UNIFIED_KEEP_STORES,
+    &UNIFIED_NONCOHERENT,
 ];
 
 /// The switch named `name`.
@@ -1862,6 +1888,8 @@ mod tests {
         // (Looked at only while unified_back is not 0: first, #3838's values.)
         assert_eq!(WC_PIECES.choices[0], "2");
         assert_eq!(UNIFIED_ALIAS.choices[0], "1");
+        assert_eq!(UNIFIED_KEEP_STORES.choices[0], "0", "upstream's whole-page sends");
+        assert_eq!(UNIFIED_NONCOHERENT.choices[0], "0", "the class list as given");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

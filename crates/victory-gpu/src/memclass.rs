@@ -45,11 +45,13 @@
 //!   - `VICTORY_UNIFIED_READ_BLOCKS` (a learned-blocks file of the reader
 //!     probe, `attr-learned-6.txt`): a piece in a 64 KiB block the title was
 //!     seen reading is copied back;
-//!   - a copy in the card's memory with writes left there sends only the
-//!     dwords the title changes (`Shadow::keep_stores`): a title write into a
-//!     page no longer takes back what shaders wrote beside it (the 11-28
-//!     "write hole"). A copy in the PC's memory has no second side to tell
-//!     them apart: counted ([`refreshed_over_left`]).
+//!   - [`crate::perf::UNIFIED_KEEP_STORES`] (default 0, upstream's way): a
+//!     page the title wrote in a copy with writes left goes up whole, over
+//!     what shaders left beside it (the 11-28 "write hole"); 1 sends only the
+//!     dwords the title changed, which loses a reset to a value the copy held
+//!     before (a counter set to 0 again: run 20261130-144357's growing mesh
+//!     dispatches). Whole sends are counted ([`card_whole_over_left`],
+//!     [`refreshed_over_left`]).
 //!
 //! With `unified_back` on it owns every declared shader write; `wc_no_back`
 //! (`crate::wcnoback`) is looked at only while it is `0`.
@@ -309,6 +311,16 @@ pub(crate) fn kept() -> &'static [bool; COUNT] {
     })
 }
 
+/// [`kept`] as `1` uses it now: with [`crate::perf::UNIFIED_NONCOHERENT`] 1,
+/// cached non-coherent memory is copied back too.
+pub(crate) fn kept_now() -> [bool; COUNT] {
+    let mut keep = *kept();
+    if crate::perf::UNIFIED_NONCOHERENT.on() {
+        keep[NONCOHERENT] = true;
+    }
+    keep
+}
+
 /// [`kept`] of a comma list.
 pub(crate) fn parse_kept(v: &str) -> [bool; COUNT] {
     let mut keep = [false; COUNT];
@@ -513,9 +525,28 @@ static BYTES: [[AtomicU64; COUNT]; 3] = [const { [const { AtomicU64::new(0) }; C
 /// [0] declared ranges looked at, [1] of those left whole (no snapshot, no
 /// compare), [2] bytes copied back as another copy holds them, [3] as the
 /// title was seen reading there, [4] runs of dwords the title changed in
-/// card copies with writes left, [5] bytes of copies in the PC's memory with
-/// writes left taken whole from title memory.
-static LINE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// card copies with writes left (sent alone with `unified_keep_stores` 1),
+/// [5] bytes of copies in the PC's memory with writes left taken whole from
+/// title memory, [6] runs and [7] bytes taken or sent whole to the card side
+/// of card copies with writes left (over what shaders left there).
+static LINE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The largest mesh-dispatch group count the title asked for in the last
+/// second (`crate::host`'s "indirect mesh dispatches" line): a few hundred
+/// here while the title's culling counts are right; tens of thousands when
+/// a count was not reset (MAX-UNIFIEDBACK-1 section 6).
+static INDIRECT_LARGEST: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn indirect_largest(groups: u64) {
+    INDIRECT_LARGEST.store(groups, Relaxed);
+}
+
+/// `bytes` of a card copy with writes left went to its card side whole
+/// (a whole refresh, a landing's un-noted run, a resend).
+pub(crate) fn card_whole_over_left(bytes: u64) {
+    LINE[6].fetch_add(1, Relaxed);
+    LINE[7].fetch_add(bytes, Relaxed);
+}
 
 pub(crate) fn declared(class: usize, bytes: u64, back: bool) {
     BYTES[0][class].fetch_add(bytes, Relaxed);
@@ -550,22 +581,27 @@ pub(crate) fn line(frames: f64) -> Option<String> {
     let (declared, back, left) = (take(0), take(1), take(2));
     let l = LINE.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames.max(1.0));
     let m = mode();
+    let indirect = INDIRECT_LARGEST.load(Relaxed);
     if m == Mode::Off && declared.iter().all(|&v| v == 0.0) && l.iter().all(|&v| v == 0.0) {
         return None;
     }
     let row = |v: &[f64; COUNT]| NAMES.iter().zip(v).map(|(n, v)| format!("{n} {v:.2}")).collect::<Vec<_>>().join(", ");
     Some(format!(
-        "unified memory per frame (unified_back={}, wc_pieces={}, floor {} B, unified_alias={} below {} B, read blocks {}): \
+        "unified memory per frame (unified_back={}, unified_keep_stores={}, unified_noncoherent={}, wc_pieces={}, floor {} B, \
+         unified_alias={} below {} B, read blocks {}; indirect mesh largest group count {}): \
          shader writes by memory class, MB: declared [{}]; copied back [{}]; left on the card [{}]; {:.0} of {:.0} declared \
          ranges left whole (no snapshot, no compare); copied back as another copy holds them {:.2} MB, as the title was seen \
          reading there {:.2} MB; {:.1} runs the title changed in card copies with writes left; {:.2} MB of PC-memory copies \
-         with writes left taken whole from title memory",
+         with writes left taken whole from title memory; {:.1} runs, {:.0} KB sent whole to card copies with writes left",
         crate::perf::UNIFIED_BACK.now_text(),
+        crate::perf::UNIFIED_KEEP_STORES.now_text(),
+        crate::perf::UNIFIED_NONCOHERENT.now_text(),
         crate::perf::WC_PIECES.now_text(),
         floor_bytes(),
         crate::perf::UNIFIED_ALIAS.now_text(),
         alias_max(),
         if READ_ANY.load(Relaxed) { "on" } else { "none" },
+        indirect,
         row(&declared),
         row(&back),
         row(&left),
@@ -575,6 +611,8 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         l[3] / 1e6,
         l[4],
         l[5] / 1e6,
+        l[6],
+        l[7] / 1e3,
     ))
 }
 
