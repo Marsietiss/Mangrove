@@ -4114,7 +4114,8 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled
-/// (`VICTORY_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
+/// (`VICTORY_LATE_WAIT_LISTS`, 32 when unset, the safe pair's; 256 is the
+/// opt-in fast pair's, see [`parse_late_most`]; at `=128`, the value before 256, with the
 /// relay it stopped the submitting thread twice a frame for 92-103 ms in
 /// all while the card stood idle 64-113 ms a frame, runs 158, 159 and 162;
 /// 32 settled the flights three times a

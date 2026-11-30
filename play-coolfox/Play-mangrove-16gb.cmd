@@ -72,7 +72,7 @@ rem mod16cr: Chezzuss/VIctory#7 refresh_from_writers (live 0=off / 1=PR #7 / 2=P
 set "VICTORY_REFRESH_FROM_WRITERS=1"
 rem the title keeps seeing itself as the active window (f8f94cd1; part of the tested baseline)
 set "VICTORY_KEEP_ACTIVE=1"
-rem shipped mem10 (rtx5080/native c4e952d3): placed padding, guards tell the texture pass; 256 lists in the air (0.4.5-dev.1 default, was 32; with copy-back by memory class on, below, no stretch was seen at 256)
+rem shipped mem10 (rtx5080/native c4e952d3): placed padding, guards tell the texture pass; 32 lists in the air (below)
 set "VICTORY_PLACED_PADDING=1"
 set "VICTORY_GUARD_TELLS_TEXTURES=1"
 rem 16 GB launcher: 32 lists in the air (256 hold more memory), kept even with fastcopy; copy-back by memory class is off by default. Untested on a 16 GB PC with this build.
@@ -248,7 +248,7 @@ set "VICTORY_PRESENT_DRAIN=0"
 set "VICTORY_FLIGHT_CAPTURE=0"
 rem frame generation (DLSS FG): ready but off; the F8 menu (Graphics, Frame generation) switches it on, or start with the argument fg. The NVIDIA App's frame generation override, if set for victory.exe, wins over this.
 for %%a in (%*) do if /i "%%~a"=="fg" set "VICTORY_FRAMEGEN=1"
-rem --- 0.4.5-dev.2 defaults: the set judged in the batch runs on an RTX 5080 (frame generation off, 256 lists in the air above) ---
+rem --- 0.4.5-dev.2 defaults: the set judged in the batch runs on an RTX 5080 (frame generation off), with the safe pair: 32 lists in the air above, copy-back by memory class off below ---
 rem descriptor table entries a list already brought up to date are left as they are (table_same; after trustno1-coder 426f5764a, 101Leafy)
 set "VICTORY_TABLE_SAME=1"
 rem our helper threads on the processors whose last-level cache is not the title's (two-die processors; one die: nothing changes; after DoubleGhosty/cool_fox #183)
@@ -277,7 +277,7 @@ rem rt comes last: ray-traced lighting always gets the safe pair, even with fast
 if /i "%~2"=="rt" set "VICTORY_UNIFIED_BACK=0"
 if /i "%~2"=="rt" set "VICTORY_LATE_WAIT_LISTS=32"
 rem left unset (off, the old path): port_guard, cheap_prep, written_epochs, bury_aside, sweep_aside, prep_split, stretch_route, submit_split, pass_frame, frame_throttle, range_memo, parallel_copy_back, texback_whole, texback_dedupe, open_unlocked, wc_no_back, land_free; and the test-run variables VICTORY_START_*, VICTORY_CUTSCENE_WATCH, VICTORY_CAMERA_KEEP, VICTORY_WINDOW
-rem fast: accepted and changes nothing in this version (256 lists in the air, wrote_parts and fence_narrow are the default now). The F8 lists row offers only 16 and 32, never 512; stepping it moves off 256 until the next launch.
+rem fast: accepted and changes nothing in this version (wrote_parts and fence_narrow are the default now; this launcher keeps 32 lists in the air, even with fastcopy). The F8 lists row offers only 16 and 32, never 512.
 rem --- 16 GB RAM (as Mangrove 0.3.0-dev.1 Play-mangrove-16gb.cmd) ---
 rem low-RAM shedding: under 1536 MB free RAM, idle host copies (title memory windows, texture copies) go, least lately used first, up to 256 MB a second, until free RAM is 512 MB above that floor (VICTORY_LOW_RAM_FLOOR_MB / _TARGET_MB / _SHED_MB / _WINDOWS_MB / _TEXTURES_MB; _PIPELINES=1 also slows pipeline making, off)
 set "VICTORY_LOW_RAM=1"
@@ -298,7 +298,7 @@ set "VICTORY_PRESSURE_PHYSICAL=1"
 set "VICTORY_SWEEP_UNMAPPED=1"
 set "VICTORY_SWAP_BUFFERS=2"
 set "EXE=%~dp0victory.exe"
-rem --- settings file from the launcher window (Mangrove.exe). Its path comes in MANGROVE_SETTINGS_FILE, which is unset when this file is started by hand: then nothing here runs. Each line VICTORY_NAME=value is set after every default above, if NAME has only capitals, digits and _ and the value only letters, digits and _ . , : = + - (not starting with =); lines starting with # are comments; any other line is skipped and counted. ---
+rem --- settings file from the launcher window (Mangrove.exe). Its path comes in MANGROVE_SETTINGS_FILE, which is unset when this file is started by hand: then nothing here runs. Each line VICTORY_NAME=value is set after every default above, if NAME has only capitals, digits and _ and the value only letters, digits and _ . , : = + - (not starting with =); lines starting with # are comments; any other line is skipped and counted. A line that ends in LF alone is skipped and counted too, so a file saved with LF-only line endings is skipped whole (but for a last line with no line end); the window always writes CRLF. ---
 if defined MANGROVE_SETTINGS_FILE if not exist "%MANGROVE_SETTINGS_FILE%" echo The launcher's settings file was not found: "%MANGROVE_SETTINGS_FILE%"
 if defined MANGROVE_SETTINGS_FILE set "MANGROVE_SETTINGS_SKIPPED=0"
 if defined MANGROVE_SETTINGS_FILE if exist "%MANGROVE_SETTINGS_FILE%" for /f "usebackq tokens=1,* delims==" %%a in (`findstr /r /x /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=[-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+][-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+=]*" /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=" ^< "%%MANGROVE_SETTINGS_FILE%%"`) do set "%%a=%%b"
