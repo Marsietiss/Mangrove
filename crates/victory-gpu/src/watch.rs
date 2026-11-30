@@ -3058,13 +3058,25 @@ impl Held {
         IN_GUARDS.set(IN_GUARDS.get() - 1);
         // (Once `port_guard` `free` was on: timed, a holder that settles
         // what an arming left may tell before this waits.)
-        let g = if FREE_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+        let timed = FREE_EVER.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        let timed = timed && !FREE_FIRST_HERE.get();
+        let g = if timed {
             let (g, timeout) = cv.wait_timeout(g, std::time::Duration::from_micros(500)).unwrap_or_else(|e| e.into_inner());
             if timeout.timed_out() {
                 port_count(PS_TIMED_OUT, 1);
             }
             g
         } else {
+            // (Read as off with the lock held, which only the wait lets go:
+            // the first arming with `free` takes the lock, so it tells
+            // after this waits ([`free_before`]).)
+            #[cfg(test)]
+            BEFORE_UNTIMED_WAIT_HERE.with(|hook| {
+                if let Some(hook) = &*hook.borrow() {
+                    hook();
+                }
+            });
             cv.wait(g).unwrap_or_else(|e| e.into_inner())
         };
         let again = Held::new(g, since.map(|(site, ..)| (site, std::time::Instant::now(), 0, false)));
@@ -4031,8 +4043,9 @@ impl Arming {
         let done = ArmDone { runs, views, rests_on, failed, views_failed, counted };
         // `port_guard` `free` (MAX-PORTGUARD-1): the notes now if the lock is
         // free, else by its next holder ([`Held::new`]); not waited for.
-        if port_parts().1 {
-            FREE_EVER.store(true, std::sync::atomic::Ordering::SeqCst);
+        // (But for the first arming with it, which takes the lock as before:
+        // [`free_before`].)
+        if port_parts().1 && free_before() {
             if let Some(mut held) = guards_if_free() {
                 settle_arming(&mut held, done);
                 drop(held);
@@ -5358,6 +5371,31 @@ static ARM_DONE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// one may begin to wait just after), and a change of mapping or a free
 /// waits for every arming of its range ([`armed_and_opened`]).
 static FREE_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An arming with `free`: [`FREE_EVER`] on from here, and whether it was on
+/// before. The first one (it was not) settles its notes as before, after a
+/// take of the guards' lock that may wait: a waiter may have read
+/// [`FREE_EVER`] off under the lock and not be waiting yet ([`Held::wait`],
+/// untimed), and a telling before it waits would be lost on it until the
+/// next arming. The lock is let go only by its wait, so whoever takes the
+/// lock after tells it while it waits (MAX-PREPWINS-REVIEW P1).
+fn free_before() -> bool {
+    let before = FREE_EVER.swap(true, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    let before = before && !FREE_FIRST_HERE.get();
+    before
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread as before `free` was ever on, whatever
+    /// [`FREE_EVER`] says (its waits on [`ARMED`] untimed, its arming the
+    /// first with `free`).
+    static FREE_FIRST_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: called on this thread just before an untimed wait on
+    /// [`ARMED`], the guards' lock still held.
+    static BEFORE_UNTIMED_WAIT_HERE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
 
 /// The guards' lock if nobody holds it (nor waits for it as urgent:
 /// [`UrgentGuards`] go first), as [`guards`] gives it; else `None`.
@@ -8615,6 +8653,9 @@ mod tests {
         ALIAS_HERE.set(Some(true));
         GUARD_OUTSIDE_HERE.set(Some(true));
         PORT_HERE.set(Some((false, true)));
+        // (Not the first arming with `free`, which takes the lock as before:
+        // the test of it is below.)
+        FREE_EVER.store(true, SeqCst);
         // (One test at a time makes a view fail: the setting is shared.)
         let _fail = SLOW_OPEN_ONE.lock().unwrap_or_else(|e| e.into_inner());
         {
@@ -8696,6 +8737,9 @@ mod tests {
         GUARD_OUTSIDE_HERE.set(Some(true));
         ALIAS_HERE.set(Some(false));
         PORT_HERE.set(Some((false, true)));
+        // (Not the first arming with `free`, which takes the lock as before:
+        // the test of it is below.)
+        FREE_EVER.store(true, std::sync::atomic::Ordering::SeqCst);
         let (section, view) = one_view(SIZE);
         let b = view / BLOCK;
         let arm = |b: usize| {
@@ -8747,6 +8791,93 @@ mod tests {
         arming.finish();
         assert!(unmapping.join().unwrap(), "nothing armed there when it went on");
         assert!(waiting, "the change of mapping waited for the lone arming");
+        PORT_HERE.set(None);
+        ALIAS_HERE.set(None);
+        GUARD_OUTSIDE_HERE.set(None);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// `port_guard` `free`, the first time it is on (MAX-PREPWINS-REVIEW
+    /// P1): our write that waits for an arming read `free` as never on yet
+    /// and holds the guards' lock, about to wait untimed, when that arming
+    /// is done as the first with `free`. The arming takes the lock as before
+    /// (which our write lets go only by waiting), so its telling finds our
+    /// write waiting: it goes on. (Left to the next holder instead, the
+    /// telling came before the wait, and our write slept until some other
+    /// arming.) The next arming with `free` does not wait for the lock.
+    #[test]
+    fn the_first_arming_with_free_tells_a_waiter_that_was_about_to_wait_untimed() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const SIZE: usize = BLOCK;
+        GUARD_OUTSIDE_HERE.set(Some(true));
+        ALIAS_HERE.set(Some(false));
+        PORT_HERE.set(Some((false, true)));
+        // (As the first with `free`, whatever ran in this process before.)
+        FREE_FIRST_HERE.set(true);
+        let (section, view) = one_view(SIZE);
+        let b = view / BLOCK;
+        let arm = |b: usize| {
+            let mut arming = Arming::new(false);
+            let mut g = guards();
+            g.protected.remove(b);
+            g.clean.remove(b);
+            PROTECTED.clear(b);
+            guard_run(&mut g, b, b + 1, true, &mut arming);
+            assert!(g.arming.contains(b));
+            arming
+        };
+        let arming = arm(b);
+        let (about_tx, about_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let ours = std::thread::spawn(move || {
+            FREE_FIRST_HERE.set(true);
+            // Kept with the lock between its read of `free` and its wait,
+            // long enough for the arming to be done meanwhile.
+            BEFORE_UNTIMED_WAIT_HERE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let _ = about_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }));
+            });
+            writing(view, 8);
+            let _ = done_tx.send(writable(view));
+        });
+        about_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("our write waits for the arming");
+        let [queued, taken] = [PS_QUEUED, PS_TAKEN].map(|i| PORT_STATS[i].load(SeqCst));
+        let began = std::time::Instant::now();
+        arming.finish();
+        let took = began.elapsed();
+        let woken = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        // (A failing test does not hang: told once more.)
+        ARMED.notify_all();
+        ours.join().unwrap();
+        assert_eq!(woken, Ok(true), "our write was told, and found its block writable");
+        assert!(took >= std::time::Duration::from_millis(100), "the first arming with `free` waited for the lock: {took:?}");
+        assert!(PORT_STATS[PS_TAKEN].load(SeqCst) > taken, "settled after a take that may wait");
+        assert!(guards().arming.range(b..b + 1).next().is_none());
+        // The next arming with `free` is not the first: with the lock held
+        // by another it does not wait, its notes are left to the next
+        // holder.
+        FREE_FIRST_HERE.set(false);
+        assert!(FREE_EVER.load(SeqCst), "`free` was on");
+        let arming = arm(b);
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let g = guards();
+            held_tx.send(()).unwrap();
+            let _ = go_rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(g);
+        });
+        held_rx.recv().unwrap();
+        let began = std::time::Instant::now();
+        arming.finish();
+        let took = began.elapsed();
+        go_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(took < std::time::Duration::from_secs(1), "the next one did not wait for the lock: {took:?}");
+        assert!(PORT_STATS[PS_QUEUED].load(SeqCst) > queued, "left to the next holder");
+        assert!(guards().arming.range(b..b + 1).next().is_none(), "settled before the next holder looks");
         PORT_HERE.set(None);
         ALIAS_HERE.set(None);
         GUARD_OUTSIDE_HERE.set(None);
