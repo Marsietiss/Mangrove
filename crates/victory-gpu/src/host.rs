@@ -12106,8 +12106,12 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    batch.fill();
-                    batch.title_wrote(dst, len, crate::perf::KEEP_AHEAD.on());
+                    if crate::perf::WRITTEN_AT.on() {
+                        batch.title_written_at(dst, len);
+                    } else {
+                        batch.fill();
+                        batch.title_wrote(dst, len, crate::perf::KEEP_AHEAD.on());
+                    }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -12141,9 +12145,17 @@ impl HostList {
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
-                    if free {
-                        batch.title_wrote(p.dst, p.len, crate::perf::KEEP_AHEAD.on());
+                    // (Not free: title memory is not written, and what the
+                    // fills read stays; only the old path does them here.)
+                    if crate::perf::WRITTEN_AT.on() {
+                        if free {
+                            batch.title_written_at(p.dst, p.len);
+                        }
+                    } else {
+                        batch.fill();
+                        if free {
+                            batch.title_wrote(p.dst, p.len, crate::perf::KEEP_AHEAD.on());
+                        }
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -12294,6 +12306,12 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 /// those known to copy nothing, and those done on several threads.
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Since the last frame-rate line, title writes of ours with
+/// [`crate::perf::WRITTEN_AT`]: all flushed as before (an alias, or empty);
+/// the refreshes flushed (one read the bytes, or textures were due); none
+/// flushed.
+static WRITTEN_AT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Since the last frame-rate line: refresh ranges examined and retained after narrow writes.
 #[cfg(feature = "diagnostics")]
@@ -12971,6 +12989,40 @@ impl Batch {
             KEPT_AHEAD[0].fetch_add(examined as u64, Ordering::Relaxed);
             KEPT_AHEAD[1].fetch_add(self.ahead.len() as u64, Ordering::Relaxed);
         }
+    }
+
+    /// Before a copy of ours writes title memory `[dst, dst + len)`
+    /// ([`crate::perf::WRITTEN_AT`]; in place of [`Batch::fill`] and
+    /// [`Batch::title_wrote`]): the pending fills are done first only if one
+    /// reads those bytes, the pending refreshes only if one reads them or
+    /// textures are due, and only the `ahead` spans over them are forgotten.
+    /// Textures are checked again after it, as before. Pages the title shows
+    /// at another address too (or an empty write) do all of it, as before:
+    /// a write through one address is a write of the bytes the other shows.
+    ///
+    /// After trustno1-coder/VIctory-NVIDIA pull request #3524, commit
+    /// a8ef506 (Maverick0351a): 32-46 full flushes a frame on an RTX 5080
+    /// Laptop, frame preparing 151-172 ms there with the commit's sibling.
+    fn title_written_at(&mut self, dst: usize, len: usize) {
+        let end = dst.saturating_add(len);
+        if len == 0 || crate::inplace::has_alias(dst, end) {
+            WRITTEN_AT[0].fetch_add(1, Ordering::Relaxed);
+            self.fill();
+            self.title_written();
+            return;
+        }
+        let over = |from: usize, to: usize| from < end && dst < to;
+        if self.fills.iter().any(|&(_, src, n)| over(src, src.saturating_add(n))) {
+            self.fill();
+        }
+        if !self.due.is_empty() || self.refreshes.iter().any(|r| over(r.1, r.2)) {
+            WRITTEN_AT[1].fetch_add(1, Ordering::Relaxed);
+            self.flush();
+        } else {
+            WRITTEN_AT[2].fetch_add(1, Ordering::Relaxed);
+        }
+        self.ahead.retain(|_, &mut (from, to)| !over(from, to));
+        self.textures.clear();
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -14170,6 +14222,17 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
             crate::pipeline::gate_line();
+            {
+                let [aliased, flushed, kept] = WRITTEN_AT.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                if aliased + flushed + kept != 0 {
+                    tracing::info!(
+                        "title writes of ours per frame (VICTORY_WRITTEN_AT): {:.1} flushed all (alias or empty), {:.1} flushed the refreshes they read, {:.1} flushed none",
+                        aliased as f64 / frames,
+                        flushed as f64 / frames,
+                        kept as f64 / frames
+                    );
+                }
+            }
             log_memory_line();
             #[cfg(feature = "diagnostics")]
             {
@@ -15730,6 +15793,155 @@ mod refresh_tests {
                 }
             }
         }
+    }
+
+    /// `VICTORY_WRITTEN_AT` (`Batch::title_written_at`, #3524 a8ef506): over
+    /// random submissions of refreshes, fills and copies of ours into title
+    /// memory, everything a refresh or a fill asked for before a copy that
+    /// writes its bytes was done before that copy (the bytes it holds are
+    /// those of before), and at the end every refresh and fill holds the
+    /// bytes of the time it was asked: no write lost, none seen early. The
+    /// old path (all done before each copy) is run the same way.
+    #[test]
+    fn written_at_does_first_whatever_reads_the_written_bytes() {
+        const SPAN: usize = 4096;
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        for round in 0..48 {
+            let scoped = round % 2 == 0;
+            let region = title(PAGE, false);
+            for i in 0..SPAN {
+                // SAFETY: the test's own private allocation.
+                unsafe { (region as *mut u8).add(i).write((i * 7 + round) as u8) };
+            }
+            // Copies of four ranges, refreshed whole and given as ahead (as
+            // `refresh_front` does), then asked for in pieces.
+            let ranges = [(0usize, 1024usize), (768, 1024), (2048, 512), (2560, 1536)];
+            let copies: Vec<(Arc<Shadow>, *mut u8, usize, usize)> = ranges
+                .iter()
+                .map(|&(offset, len)| {
+                    let data = memory(len);
+                    assert!(!data.is_null());
+                    (Shadow::unbacked((region + offset) as u64, data, len as u64, false), data, region + offset, len)
+                })
+                .collect();
+            crate::watch::ask_once(&[(region, region + PAGE)]);
+            let mut batch = Batch::default();
+            for (shadow, _, start, len) in &copies {
+                batch.add(shadow, *start, *len);
+            }
+            batch.flush();
+            if random.below(2) == 0 {
+                for (shadow, _, start, len) in &copies {
+                    batch.ahead.insert(Arc::as_ptr(shadow) as usize, (*start, *start + *len));
+                }
+            }
+            // What was asked and not yet seen done: refreshes (copy, from,
+            // to, the bytes then), fills (destination, from, to, the bytes).
+            let mut refreshes: Vec<(usize, usize, usize, Vec<u8>)> = Vec::new();
+            let mut fills: Vec<(*mut u8, usize, usize, Vec<u8>)> = Vec::new();
+            let held = |c: usize, from: usize, to: usize| -> Vec<u8> {
+                let (_, data, start, _) = &copies[c];
+                // SAFETY: inside the copy's own allocation.
+                unsafe { std::slice::from_raw_parts(data.add(from - start), to - from).to_vec() }
+            };
+            // SAFETY: inside the test's title memory.
+            let now = |from: usize, to: usize| unsafe { std::slice::from_raw_parts(from as *const u8, to - from).to_vec() };
+            for _ in 0..40 {
+                match random.below(3) {
+                    0 => {
+                        let c = random.below(copies.len());
+                        let (shadow, _, start, len) = &copies[c];
+                        let from = start + random.below(*len);
+                        let to = (from + 1 + random.below(256)).min(start + len);
+                        batch.add(shadow, from, to - from);
+                        refreshes.push((c, from, to, now(from, to)));
+                    }
+                    1 => {
+                        let from = region + random.below(SPAN - 64);
+                        let len = 1 + random.below(64);
+                        let dst = memory(len);
+                        batch.fills.push((dst as usize, from, len));
+                        fills.push((dst, from, from + len, now(from, from + len)));
+                    }
+                    _ => {
+                        let dst = region + random.below(SPAN - 128);
+                        let len = 1 + random.below(128);
+                        if scoped {
+                            batch.title_written_at(dst, len);
+                        } else {
+                            batch.fill();
+                            batch.title_wrote(dst, len, false);
+                        }
+                        let over = |from: usize, to: usize| from < dst + len && dst < to;
+                        refreshes.retain(|(c, from, to, then)| {
+                            if !over(*from, *to) {
+                                return true;
+                            }
+                            assert_eq!(&held(*c, *from, *to), then, "round {round}: a refresh over the write was not done before it");
+                            false
+                        });
+                        fills.retain(|(dst, from, to, then)| {
+                            if !over(*from, *to) {
+                                return true;
+                            }
+                            // SAFETY: the fill's own allocation.
+                            let got = unsafe { std::slice::from_raw_parts(*dst, to - from) };
+                            assert_eq!(got, &then[..], "round {round}: a fill over the write was not done before it");
+                            false
+                        });
+                        let bytes: Vec<u8> = (0..len).map(|_| random.below(256) as u8).collect();
+                        super::copy_mapped(dst as *mut u8, bytes.as_ptr(), len, true);
+                        crate::watch::wrote(dst, len);
+                    }
+                }
+            }
+            batch.fill();
+            batch.flush();
+            crate::watch::ask_once_end();
+            for (c, from, to, then) in &refreshes {
+                assert_eq!(&held(*c, *from, *to), then, "round {round}: a refresh holds other bytes than when asked");
+            }
+            for (dst, from, to, then) in &fills {
+                // SAFETY: the fill's own allocation.
+                let got = unsafe { std::slice::from_raw_parts(*dst, to - from) };
+                assert_eq!(got, &then[..], "round {round}: a fill holds other bytes than when asked");
+            }
+        }
+    }
+
+    /// `VICTORY_WRITTEN_AT` and pages the title shows twice: a write through
+    /// one address is a write of the bytes at the other, so a refresh pending
+    /// there is done before it, though the addresses do not overlap.
+    #[test]
+    fn written_at_does_all_first_for_pages_shown_twice() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let len = PAGE;
+        // SAFETY: a section of the test's own, shown at two addresses.
+        let (a, b) = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            let a = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
+            let b = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
+            assert!(a != 0 && b != 0);
+            crate::title_memory_section(section as usize, len as u64, true);
+            for at in [a, b] {
+                crate::title_memory_remapped(at, len);
+                crate::title_memory_view(at, len, section as usize, 0);
+            }
+            (a, b)
+        };
+        assert!(crate::inplace::has_alias(a, a + 64));
+        // SAFETY: the views above.
+        unsafe { std::ptr::write_bytes(a as *mut u8, 0x11, 256) };
+        let data = memory(256);
+        let shadow = Shadow::unbacked(b as u64, data, 256, false);
+        let mut batch = Batch::default();
+        batch.add(&shadow, b, 256);
+        // At `a`, the same bytes as `b`.
+        batch.title_written_at(a + 64, 32);
+        // SAFETY: the copy's allocation.
+        let held = unsafe { std::slice::from_raw_parts(data, 256) };
+        assert_eq!(held, &[0x11u8; 256][..], "the refresh at the other address was done before the write");
+        assert!(batch.refreshes.is_empty());
     }
 
     struct Random(u64);

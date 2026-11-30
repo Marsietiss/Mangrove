@@ -598,6 +598,19 @@ pub(crate) static KEEP_AHEAD: Live = Live::new(
     "Keep unaffected refreshes after title writes (VICTORY_KEEP_AHEAD)",
 );
 
+/// A copy of ours into title memory at submission does first only the fills
+/// and refreshes that read the bytes it writes, and forgets only the ahead
+/// spans over them (`Batch::title_written_at`; after trustno1-coder/
+/// VIctory-NVIDIA pull request #3524, commit a8ef506, Maverick0351a). A write
+/// to pages the title shows at another address too does all of them, as
+/// before.
+pub(crate) static WRITTEN_AT: Live = Live::new(
+    "written_at",
+    "VICTORY_WRITTEN_AT",
+    ON_OFF_ALT,
+    "Title writes flush only the fills/refreshes they overlap (VICTORY_WRITTEN_AT)",
+);
+
 /// Limit short-timeout host-pressure reclaim to unmapped placed textures (trustno1 #394).
 pub(crate) static HOST_TEXTURE_SCOPE: Live = Live::new(
     "host_texture_scope",
@@ -1209,7 +1222,7 @@ pub(crate) fn hash_slices() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 58] = [
+pub(crate) static ALL: [&Live; 59] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1231,6 +1244,7 @@ pub(crate) static ALL: [&Live; 58] = [
     &UPLOAD_POOL,
     &REFRESH_FROM_WRITERS,
     &KEEP_AHEAD,
+    &WRITTEN_AT,
     &HOST_TEXTURE_SCOPE,
     &BAKE_PASS_SKIP,
     &WIDE_EACH_INLINE,
@@ -1440,6 +1454,7 @@ mod tests {
         assert_eq!(UPLOAD_POOL.choices[0], "0");
         assert_eq!(REFRESH_FROM_WRITERS.choices[0], "0");
         assert_eq!(KEEP_AHEAD.choices[0], "0");
+        assert_eq!(WRITTEN_AT.choices[0], "0");
         assert_eq!(HOST_TEXTURE_SCOPE.choices[0], "0");
         assert_eq!(BAKE_PASS_SKIP.choices[0], "0");
         assert_eq!(WIDE_EACH_INLINE.choices[0], "0");

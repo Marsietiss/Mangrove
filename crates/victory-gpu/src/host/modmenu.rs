@@ -419,7 +419,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 78] = [
+pub(crate) const SWITCHES: [Switch; 79] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -466,6 +466,7 @@ pub(crate) const SWITCHES: [Switch; 78] = [
         choices: crate::perf::FROM_WRITERS_CHOICES,
     },
     Switch { name: "keep_ahead", var: "VICTORY_KEEP_AHEAD", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "written_at", var: "VICTORY_WRITTEN_AT", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "host_texture_scope", var: "VICTORY_HOST_TEXTURE_SCOPE", choices: &["0", "1"] },
     Switch { name: "bake_pass_skip", var: "VICTORY_BAKE_PASS_SKIP", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "wide_each_inline", var: "VICTORY_WIDE_EACH_INLINE", choices: crate::perf::ON_OFF_ALT },
