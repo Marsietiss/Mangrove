@@ -180,10 +180,12 @@ pub use host::trim_spare_all;
 
 /// The mod menu and the control port (`VICTORY_MOD_MENU=1`, `VICTORY_CONTROL=1`),
 /// for the input side: keys the control port presses, and whether a window is
-/// the menu's (the title's input does not count the menu as the title's focus).
+/// the menu's (the title's input does not count the menu as the title's focus);
+/// with `VICTORY_MENU_INPUT=1`, the menu's mode and the keys it is sent.
 #[cfg(windows)]
 pub mod modmenu {
     pub use crate::host::modmenu::controls::{BindingRow, ControlsMenu, MouseSettings, register_controls};
+    pub use crate::host::modmenu::input::{Seen as MenuSeen, keys as menu_keys, seen as menu_seen};
     pub use crate::host::modmenu::memory::set_title_image;
     pub use crate::host::modmenu::{injected_keys, is_menu_window};
 }

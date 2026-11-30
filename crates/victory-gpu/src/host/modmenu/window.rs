@@ -1,9 +1,17 @@
 //! A keyboard- and mouse-driven popup owned by the title's window.
+//!
+//! With `VICTORY_MENU_INPUT=0` (the default) F8 shows it and makes it the
+//! foreground window. With `1` or `2` (`super::input`) it is never
+//! activated: F6 shows it passive (clicks go through it), F8 interactive,
+//! and its keys come from the title's input poll as `input::KEY_MESSAGE`s.
 
+use std::cell::Cell;
 use std::ptr::null_mut;
 
 mod controls;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::input::{self, Kind, Mode};
 
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -14,7 +22,8 @@ use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::SystemServices::{SS_CENTER, SS_CENTERIMAGE};
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SetFocus, VK_BACK, VK_ESCAPE, VK_F8, VK_LEFT, VK_RETURN, VK_RIGHT,
+    GetAsyncKeyState, SetFocus, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F6, VK_F8, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -49,6 +58,18 @@ const TIME_PRESETS: [(u32, &str); 4] = [
     (22, "Night  ·  22:00"),
 ];
 const SPEED_PRESETS: [(u8, &str); 2] = [(50, "Half speed  ·  0.50×"), (100, "Normal speed  ·  1.00×")];
+
+thread_local! {
+    /// How this thread's menu window takes input (`super::input`), and its
+    /// mode with the overlay.
+    static KIND: Cell<Kind> = const { Cell::new(Kind::Window) };
+    static MODE: Cell<Mode> = const { Cell::new(Mode::Hidden) };
+}
+
+/// The window never takes the foreground (`VICTORY_MENU_INPUT=1` or `2`).
+fn overlay() -> bool {
+    matches!(KIND.get(), Kind::Overlay { .. })
+}
 
 mod drive_timer;
 #[cfg(test)]
@@ -840,6 +861,130 @@ fn toggle(hwnd: HWND, game: HWND) {
     }
 }
 
+/// Esc, Backspace on the first page, the window's close: hidden; with the
+/// overlay, interactive ends (back to passive if it came from there).
+fn close(hwnd: HWND, game: HWND) {
+    if overlay() {
+        set_mode(hwnd, game, MODE.get().close());
+    } else {
+        hide(hwnd, game);
+    }
+}
+
+/// The overlay's mode: shown or hidden without ever being activated, clicks
+/// through it unless interactive, and said to the title's input
+/// (`input::publish`), which takes or hands back the title's input.
+fn set_mode(hwnd: HWND, game: HWND, mode: Mode) {
+    let was = MODE.get();
+    if was == mode {
+        return;
+    }
+    if mode.shown() && !was.shown() {
+        if !attach(hwnd, game) {
+            return;
+        }
+        anchor(hwnd, game);
+        refresh(hwnd, false);
+        set_text(hwnd, ID_STATS, &super::stats().text());
+    }
+    if was.interactive() && !mode.interactive() {
+        controls::cancel(hwnd);
+    }
+    MODE.set(mode);
+    // SAFETY: our own window's style and visibility; nothing here activates it.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let ex = if mode.interactive() { ex & !WS_EX_TRANSPARENT } else { ex | WS_EX_TRANSPARENT };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+        if mode.shown() {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd, null_mut(), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        } else {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    input::publish(KIND.get(), mode);
+    let said = match mode {
+        Mode::Hidden => "mod menu hidden",
+        Mode::Passive => "mod menu passive: shown, the title keeps every input",
+        Mode::Interactive { .. } => "mod menu interactive: it takes the pointer, keys and pad; the title's input at rest",
+    };
+    tracing::info!(from = was.name(), "{said}");
+}
+
+/// A key's press since the last look.
+fn pressed(vk: u16, was: &AtomicBool) -> bool {
+    // SAFETY: plain query.
+    let down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+    !was.swap(down, Ordering::Relaxed) && down
+}
+
+/// The overlay's own keys on the key timer: F8 interactive, F6 passive,
+/// while one of our windows is in front.
+fn overlay_hotkeys(hwnd: HWND, game: HWND) {
+    static F8_DOWN: AtomicBool = AtomicBool::new(false);
+    static F6_DOWN: AtomicBool = AtomicBool::new(false);
+    // SAFETY: plain query.
+    let front = unsafe { GetForegroundWindow() };
+    if front == hwnd && !game.is_null() {
+        // Never the foreground; if anything made it so, the title's window
+        // gets it back.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!("mod menu: its window was in front; the title's window gets the foreground back");
+        }
+        // SAFETY: the published game window.
+        unsafe { SetForegroundWindow(game) };
+    }
+    let (f8, f6) = (pressed(VK_F8, &F8_DOWN), pressed(VK_F6, &F6_DOWN));
+    if front != hwnd && (game.is_null() || front != game) {
+        return;
+    }
+    if f8 {
+        set_mode(hwnd, game, MODE.get().f8());
+    } else if f6 {
+        set_mode(hwnd, game, MODE.get().f6());
+    }
+}
+
+/// A key for the interactive overlay (`input::KEY_MESSAGE`), taken as the
+/// focused list took it before: a prompt first, then the rows.
+fn on_key(hwnd: HWND, vk: u16) {
+    if controls::key(hwnd, vk) {
+        return;
+    }
+    match vk {
+        VK_RETURN | VK_RIGHT => activate(hwnd),
+        VK_BACK | VK_LEFT => back(hwnd),
+        VK_ESCAPE => close(hwnd, super::game_window() as HWND),
+        VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END => {
+            // SAFETY: the list's own key handling, on its thread.
+            unsafe { SendMessageW(item(hwnd, ID_ROWS), WM_KEYDOWN, usize::from(vk), 0) };
+        }
+        _ => {}
+    }
+}
+
+/// A click on the overlay's list, taken here: the list's own handling of a
+/// click takes the keyboard focus, and with it the foreground.
+fn click_row(hwnd: HWND, at: LPARAM, double: bool) {
+    let list = item(hwnd, ID_ROWS);
+    // SAFETY: messages to our own list; `at` is the click's client point.
+    unsafe {
+        let hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, at) as usize;
+        if (hit >> 16) & 0xffff != 0 {
+            return;
+        }
+        SendMessageW(list, LB_SETCURSEL, hit & 0xffff, 0);
+    }
+    if double {
+        activate(hwnd);
+    }
+}
+
 fn paint_row(draw: &DRAWITEMSTRUCT) {
     // SAFETY: the list supplies a valid HDC and rectangle for this callback.
     unsafe {
@@ -868,11 +1013,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     let game = super::game_window() as HWND;
     match msg {
         WM_TIMER if wparam == TIMER_KEY => {
-            if f8_pressed(hwnd, game) {
+            if overlay() {
+                overlay_hotkeys(hwnd, game);
+            } else if f8_pressed(hwnd, game) {
                 toggle(hwnd, game);
             }
             0
         }
+        input::KEY_MESSAGE => {
+            if overlay() && MODE.get().interactive() {
+                on_key(hwnd, wparam as u16);
+            }
+            0
+        }
+        WM_MOUSEACTIVATE if overlay() => MA_NOACTIVATE as LRESULT,
         WM_TIMER if wparam == TIMER_STATS => {
             // SAFETY: a query of our window.
             if unsafe { IsWindowVisible(hwnd) } != 0 {
@@ -925,7 +1079,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             0
         }
         WM_CLOSE => {
-            hide(hwnd, game);
+            close(hwnd, game);
             0
         }
         WM_DESTROY => {
@@ -952,7 +1106,7 @@ fn back(hwnd: HWND) {
     }
     match previous {
         Page::DriveTimer => open_page(hwnd, Page::Game),
-        Page::Main => hide(hwnd, super::game_window() as HWND),
+        Page::Main => close(hwnd, super::game_window() as HWND),
         Page::AdvancedPerformance => open_page(hwnd, Page::Performance),
         Page::SavedSpots => open_page(hwnd, Page::Teleport),
         Page::World | Page::Garage => open_page(hwnd, Page::Game),
@@ -982,6 +1136,19 @@ fn back(hwnd: HWND) {
 }
 
 fn create_window() -> HWND {
+    create_window_as(input::kind())
+}
+
+/// The menu window, taking input as `kind` says (for this thread).
+fn create_window_as(kind: Kind) -> HWND {
+    KIND.set(kind);
+    MODE.set(Mode::Hidden);
+    // With the overlay: never activated, and see-through for clicks until
+    // interactive (`set_mode`); layered, fully opaque, for that.
+    let ex_style = match kind {
+        Kind::Window => WS_EX_TOOLWINDOW,
+        Kind::Overlay { .. } => WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+    };
     // SAFETY: our window class, terminated captions, and child controls on
     // this thread. The HWND remains hidden until the game opens it with F8.
     unsafe {
@@ -999,11 +1166,14 @@ fn create_window() -> HWND {
         }
         let title = wide("VIctory MOD8");
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW, class.as_ptr(), title.as_ptr(), WS_POPUP,
+            ex_style, class.as_ptr(), title.as_ptr(), WS_POPUP,
             0, 0, WIDTH, HEIGHT, null_mut(), null_mut(), instance, null_mut(),
         );
         if hwnd.is_null() {
             return hwnd;
+        }
+        if kind != Kind::Window {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         }
         let child = |class: &str, style, y, height, id| {
             let made = CreateWindowExW(
@@ -1022,7 +1192,11 @@ fn create_window() -> HWND {
             DestroyWindow(hwnd);
             return null_mut();
         }
-        set_text(hwnd, ID_HELP, "↑ ↓  Move     Enter  Select     Backspace  Back     F8  Close");
+        if kind == Kind::Window {
+            set_text(hwnd, ID_HELP, "↑ ↓  Move     Enter  Select     Backspace  Back     F8  Close");
+        } else {
+            set_text(hwnd, ID_HELP, "↑ ↓  Move   Enter  Select   Backspace  Back   F8  Close   F6  Keep shown");
+        }
         if !controls::make_editor(hwnd, instance) {
             DestroyWindow(hwnd);
             return null_mut();
@@ -1039,6 +1213,10 @@ pub(super) fn run() {
         return;
     }
     super::MENU_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+    if overlay() {
+        input::publish(KIND.get(), Mode::Hidden);
+        tracing::info!("mod menu: never takes the foreground (VICTORY_MENU_INPUT); F6 passive, F8 interactive");
+    }
     // SAFETY: the menu thread owns the window, timers and message queue.
     unsafe {
         SetTimer(hwnd, TIMER_KEY, 35, None);
@@ -1046,6 +1224,10 @@ pub(super) fn run() {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if controls::message(hwnd, &msg) {
+                continue;
+            }
+            if overlay() && msg.hwnd == item(hwnd, ID_ROWS) && matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+                click_row(hwnd, msg.lParam, msg.message == WM_LBUTTONDBLCLK);
                 continue;
             }
             if msg.message == WM_KEYDOWN && (msg.hwnd == item(hwnd, ID_ROWS) || msg.hwnd == hwnd) {
@@ -1059,7 +1241,7 @@ pub(super) fn run() {
                         continue;
                     }
                     VK_ESCAPE => {
-                        hide(hwnd, super::game_window() as HWND);
+                        close(hwnd, super::game_window() as HWND);
                         continue;
                     }
                     _ => {}
@@ -1074,6 +1256,7 @@ pub(super) fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
 
     #[test]
     fn graphics_presets_offer_quality_smooth_and_relaunch_help() {
@@ -1214,5 +1397,106 @@ mod tests {
             DestroyWindow(hwnd);
             DestroyWindow(game);
         }
+    }
+
+    /// `VICTORY_MENU_INPUT=1`: the window is never activated. Interactive
+    /// (F8) shows it without the foreground or the keyboard and takes clicks;
+    /// keys sent to it move and choose rows; passive (F6) lets clicks
+    /// through; each mode is what the title's input reads.
+    #[test]
+    fn the_overlay_never_takes_the_foreground_and_runs_on_sent_keys() {
+        // SAFETY: native windows and messages confined to this test thread.
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let game = CreateWindowExW(
+                0, wide("STATIC").as_ptr(), wide("overlay test owner").as_ptr(), WS_OVERLAPPEDWINDOW,
+                60, 60, 800, 640, null_mut(), null_mut(), instance, null_mut(),
+            );
+            assert!(!game.is_null());
+            let hwnd = create_window_as(Kind::Overlay { tell: false });
+            assert!(!hwnd.is_null());
+            let ex = || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            assert_ne!(ex() & WS_EX_NOACTIVATE, 0);
+            let list = item(hwnd, ID_ROWS);
+            let selected = || SendMessageW(list, LB_GETCURSEL, 0, 0);
+            let pump = || {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+            };
+
+            // F8: interactive, shown, not active, no keyboard focus.
+            set_mode(hwnd, game, MODE.get().f8());
+            assert_eq!(MODE.get(), Mode::Interactive { from_passive: false });
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_ne!(GetActiveWindow(), hwnd);
+            assert_ne!(GetFocus(), list);
+            assert_eq!(ex() & WS_EX_TRANSPARENT, 0, "interactive takes clicks");
+            assert_eq!(input::seen(), input::Seen::Interactive { tell: false });
+
+            // Keys as the title's input poll sends them.
+            assert_eq!(selected(), 0);
+            PostMessageW(hwnd, input::KEY_MESSAGE, usize::from(VK_DOWN), 0);
+            pump();
+            assert_eq!(selected(), 1);
+            on_key(hwnd, VK_UP);
+            assert_eq!(selected(), 0);
+            for _ in 0..3 {
+                on_key(hwnd, VK_DOWN);
+            }
+            on_key(hwnd, VK_RETURN);
+            assert_eq!(Page::current(hwnd), Page::Dev);
+            on_key(hwnd, VK_BACK);
+            assert_eq!(Page::current(hwnd), Page::Main);
+            assert_ne!(GetActiveWindow(), hwnd);
+
+            // F6: passive, still shown, clicks go through.
+            set_mode(hwnd, game, MODE.get().f6());
+            assert_eq!(MODE.get(), Mode::Passive);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_ne!(ex() & WS_EX_TRANSPARENT, 0, "passive lets clicks through");
+            assert_eq!(input::seen(), input::Seen::Passive);
+            // Keys are the menu's only while interactive.
+            let before = selected();
+            PostMessageW(hwnd, input::KEY_MESSAGE, usize::from(VK_DOWN), 0);
+            pump();
+            assert_eq!(selected(), before);
+
+            // F8 from passive, Backspace on the first page: passive again.
+            set_mode(hwnd, game, MODE.get().f8());
+            on_key(hwnd, VK_BACK);
+            assert_eq!(MODE.get(), Mode::Passive);
+            // F6 hides; F8 then Esc: hidden.
+            set_mode(hwnd, game, MODE.get().f6());
+            assert_eq!((MODE.get(), IsWindowVisible(hwnd)), (Mode::Hidden, 0));
+            set_mode(hwnd, game, MODE.get().f8());
+            on_key(hwnd, VK_ESCAPE);
+            assert_eq!((MODE.get(), IsWindowVisible(hwnd)), (Mode::Hidden, 0));
+            assert_eq!(input::seen(), input::Seen::Hidden);
+
+            // No game window yet: nothing is shown.
+            set_mode(hwnd, null_mut(), Mode::Hidden.f8());
+            assert_eq!(MODE.get(), Mode::Hidden);
+
+            DestroyWindow(hwnd);
+            DestroyWindow(game);
+        }
+    }
+
+    /// The old window is unchanged by the switch: made without it, it has
+    /// none of the overlay's styles and the title's input reads `Window`.
+    #[test]
+    fn without_the_switch_the_window_is_as_before() {
+        // SAFETY: a native window on this test thread.
+        unsafe {
+            let hwnd = create_window_as(Kind::Window);
+            assert!(!hwnd.is_null());
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            assert_eq!(ex & (WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT), 0);
+            assert!(!overlay());
+            DestroyWindow(hwnd);
+        }
+        assert_eq!(input::seen_as(Kind::Window, Mode::Interactive { from_passive: false }), input::Seen::Window);
     }
 }

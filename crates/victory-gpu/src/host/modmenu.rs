@@ -7,7 +7,10 @@
 //! window of our own (its own thread, always on top, not drawn into the
 //! title's frames) with the frame line's numbers twice a second and the
 //! switches below, which apply at once, and a button that writes them as
-//! `set "VICTORY_..."` lines for a launcher (`window`).
+//! `set "VICTORY_..."` lines for a launcher (`window`). With
+//! `VICTORY_MENU_INPUT=1` the window never takes the foreground: F6 shows it
+//! passive, F8 interactive, and the title's input stays whole or reads as
+//! without focus (`input`).
 //!
 //! The control port: JSON lines on 127.0.0.1 (`VICTORY_CONTROL_PORT`,
 //! 47800), one client at a time, for the same numbers and switches, the
@@ -49,6 +52,7 @@
 
 pub(crate) mod clock;
 pub(crate) mod control;
+pub(crate) mod input;
 pub(crate) mod json;
 pub(crate) mod memory;
 pub(crate) mod controls;
