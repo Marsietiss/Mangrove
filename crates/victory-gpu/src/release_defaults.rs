@@ -1,7 +1,7 @@
-//! The release launchers' defaults (0.4.5-dev.1: `play-coolfox\Play-mangrove.cmd`,
+//! The release launchers' defaults (0.4.5-dev.2: `play-coolfox\Play-mangrove.cmd`,
 //! its 16 GB and 8 GB variants and `Warm-mangrove.cmd`), read as cmd reads
 //! them and checked against the switch registry: what each launch starts
-//! with, what the `rt` and `copyall` arguments change, what stays unset, and
+//! with, what the `rt`, `fastcopy` and `copyall` arguments change, what stays unset, and
 //! that copy-back by memory class is off under ray-traced lighting, in the
 //! launchers and in the exe.
 
@@ -11,7 +11,9 @@ const LAUNCHERS: [&str; 4] = ["Play-mangrove.cmd", "Play-mangrove-16gb.cmd", "Pl
 
 /// The `rt` argument's condition (the launchers' 2nd argument).
 const RT: &str = r#"if /i "%~2"=="rt""#;
-/// The `copyall` argument's condition (any place).
+/// The `fastcopy` argument's condition (any place): the opt-in fast pair.
+const FASTCOPY: &str = r#"for %%a in (%*) do if /i "%%~a"=="fastcopy""#;
+/// The `copyall` argument's condition (any place): accepted, sets nothing.
 const COPYALL: &str = r#"for %%a in (%*) do if /i "%%~a"=="copyall""#;
 /// The `fg` argument's condition (any place).
 const FG: &str = r#"for %%a in (%*) do if /i "%%~a"=="fg""#;
@@ -64,13 +66,15 @@ impl Launch {
     }
 }
 
-/// What 0.4.5-dev.1 starts with: 256 lists in the air; copy-back by memory
-/// class with whole-page sends (the set judged in the batch 11 run); the
+/// What 0.4.5-dev.2 starts with: the safe pair, 32 lists in the air and
+/// copy-back by memory class off (everything is copied back: correct faces;
+/// the fast pair, 256 and 1, stretches faces and is opt-in with `fastcopy`);
+/// the memory-class sub-switches as judged in the batch 11 run; the
 /// baseline's launch set (own CPUs, table_same, written_at, wrote_parts,
 /// fence_narrow, alias_protect_unlocked); show_new_only off.
 const RELEASE: [(&str, &str); 13] = [
-    ("VICTORY_LATE_WAIT_LISTS", "256"),
-    ("VICTORY_UNIFIED_BACK", "1"),
+    ("VICTORY_LATE_WAIT_LISTS", "32"),
+    ("VICTORY_UNIFIED_BACK", "0"),
     ("VICTORY_UNIFIED_KEEP_STORES", "0"),
     ("VICTORY_UNIFIED_NONCOHERENT", "0"),
     ("VICTORY_WC_PIECES", "2"),
@@ -130,8 +134,8 @@ fn never_given(name: &str) -> bool {
 /// switch is one of its choices; the switches that stay on the old path are
 /// not given (or given their first choice), the lines that print when given
 /// are not given at all, and no test-run variable is set; frame generation
-/// only with `fg`; `fast` sets nothing; the lists in the air go to 32 only
-/// with `rt` or `copyall`.
+/// only with `fg`; `fast` and `copyall` set nothing; the lists in the air
+/// go to 256 only with `fastcopy` (never in the 16 GB launcher) and back to 32 with `rt`.
 #[test]
 fn the_release_launchers_start_with_the_release_defaults() {
     for name in LAUNCHERS {
@@ -139,7 +143,7 @@ fn the_release_launchers_start_with_the_release_defaults() {
         for (key, want) in RELEASE {
             assert_eq!(l.value(key), Some(want), "{name}: {key}");
         }
-        assert_eq!(crate::host::parse_late_most(l.value("VICTORY_LATE_WAIT_LISTS")), 256, "{name}: lists in the air as asked");
+        assert_eq!(crate::host::parse_late_most(l.value("VICTORY_LATE_WAIT_LISTS")), 32, "{name}: lists in the air as asked");
         // Beside the launcher (`%~dp0` ends in a backslash), as packed.
         assert_eq!(l.value("VICTORY_UNIFIED_READ_BLOCKS"), Some("%~dp0unified-read-blocks.txt"), "{name}: read blocks");
         // (The warm launcher logs everything at info.)
@@ -163,35 +167,75 @@ fn the_release_launchers_start_with_the_release_defaults() {
         for key in ["VICTORY_WROTE_PARTS", "VICTORY_FENCE_NARROW"] {
             assert!(l.when.iter().all(|(_, k, _, _)| k != key), "{name}: {key} the same with every argument (fast sets nothing)");
         }
-        // Lists in the air: 256, and 32 (0.4.0-dev.1's) only where copy-back
-        // by memory class is off; nothing raises them.
+        // Lists in the air: 32; only `fastcopy` raises them (not in the 16 GB
+        // launcher), only `rt` lowers them; `copyall` sets nothing.
+        let raise = name != "Play-mangrove-16gb.cmd";
         assert!(
-            l.when.iter().all(|(c, k, v, _)| k != "VICTORY_LATE_WAIT_LISTS" || (c == RT || c == COPYALL) && v == "32"),
-            "{name}: lists in the air change only with rt or copyall, to 32"
+            l.when.iter().all(|(c, k, v, _)| k != "VICTORY_LATE_WAIT_LISTS" || (c == RT && v == "32") || (raise && c == FASTCOPY && v == "256")),
+            "{name}: lists in the air change only with fastcopy (to 256) or rt (to 32)"
         );
+        assert_eq!(l.under(FASTCOPY, "VICTORY_LATE_WAIT_LISTS").len(), usize::from(raise), "{name}: fastcopy lists");
+        assert!(l.when.iter().all(|(c, _, _, _)| c != COPYALL), "{name}: copyall sets nothing");
     }
 }
 
-/// Copy-back by memory class is off under ray-traced lighting: each release
-/// launcher's `rt` sets it to 0 after it was set to 1 (and turns the
-/// structure builder on), `copyall` sets it to 0 the same way, both take the
-/// lists in the air back to 32 (at 256 without it people stretch), the `rt`
-/// launcher passes `rt` as the 2nd argument; and the exe holds it at 0
+/// Each release launcher takes its helper thread counts from the CPU (the
+/// 16-core figures were fixed before: 8 wide helpers and 8 extra pipeline
+/// workers on a 6-core CPU too), keeps 1,536 MB of the card for Series S's
+/// targets (not the Series X figure), and the 16 GB one names who holds the
+/// memory shared with the card (`VICTORY_OTHER_COUNT=1`).
+#[test]
+fn the_launchers_fit_the_cpu_and_the_console() {
+    let values = |l: &Launch, cond: &str, key: &str| l.under(cond, key).into_iter().map(|(v, _)| v.to_owned()).collect::<Vec<_>>();
+    for name in LAUNCHERS {
+        let l = Launch::read(name);
+        assert_eq!(l.value("VICTORY_WIDE_THREADS"), None, "{name}: wide helpers not fixed");
+        assert_eq!(values(&l, "if not defined VICTORY_WIDE_THREADS", "VICTORY_WIDE_THREADS"), ["%WT%"], "{name}");
+        assert_eq!(l.value("VICTORY_THIN_THREADS"), Some("%TT%"), "{name}");
+        // 8 from 24 logical processors on, 4 from 12, else 0: each a menu choice.
+        assert_eq!(l.value("VICTORY_PSO_EXTRA_WORKERS"), Some("8"), "{name}");
+        assert_eq!(values(&l, "if %NUMBER_OF_PROCESSORS% lss 24", "VICTORY_PSO_EXTRA_WORKERS"), ["4"], "{name}");
+        assert_eq!(values(&l, "if %NUMBER_OF_PROCESSORS% lss 12", "VICTORY_PSO_EXTRA_WORKERS"), ["0"], "{name}");
+        for v in ["8", "4", "0"] {
+            assert!(crate::perf::PSO_EXTRA_WORKERS.choices.contains(&v), "{v}");
+        }
+        assert_eq!(l.value("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), None, "{name}: the exe's figure on Series X");
+        assert_eq!(values(&l, r#"if "%CONSOLE%"=="series-s""#, "VICTORY_CARD_ROOM_FOR_TARGETS_MB"), ["1536"], "{name}");
+        let other = (name == "Play-mangrove-16gb.cmd").then_some("1");
+        assert_eq!(l.value("VICTORY_OTHER_COUNT"), other, "{name}: VICTORY_OTHER_COUNT");
+    }
+}
+
+/// Copy-back by memory class is off by default and opt-in with `fastcopy`
+/// (which also raises the lists in the air to 256, except in the 16 GB
+/// launcher, which keeps 32); under ray-traced lighting each release
+/// launcher's `rt` sets it to 0 and the lists to 32 after everything else, so
+/// `rt` wins even with `fastcopy` (and turns the structure builder on); the
+/// `rt` launcher passes `rt` as the 2nd argument; and the exe holds it at 0
 /// whenever the builder is on, whatever the switch says.
 #[test]
-fn unified_back_is_off_under_ray_traced_lighting() {
+fn unified_back_is_off_by_default_and_under_ray_traced_lighting() {
     use crate::memclass as m;
     for name in LAUNCHERS {
         let l = Launch::read(name);
-        let (_, set_at) = l.always["VICTORY_UNIFIED_BACK"];
-        let (_, lists_at) = l.always["VICTORY_LATE_WAIT_LISTS"];
-        for cond in [RT, COPYALL] {
-            let off = l.under(cond, "VICTORY_UNIFIED_BACK");
-            assert!(!off.is_empty() && off.iter().all(|&(v, n)| v == "0" && n > set_at), "{name}: {cond} -> unified_back 0 after the 1 ({off:?})");
-            // Without it, 256 lists in the air stretch people and cars: 32.
-            let lists = l.under(cond, "VICTORY_LATE_WAIT_LISTS");
-            assert!(!lists.is_empty() && lists.iter().all(|&(v, n)| v == "32" && n > lists_at), "{name}: {cond} -> 32 lists ({lists:?})");
+        let (back, set_at) = &l.always["VICTORY_UNIFIED_BACK"];
+        let (lists, lists_at) = &l.always["VICTORY_LATE_WAIT_LISTS"];
+        assert_eq!((back.as_str(), lists.as_str()), ("0", "32"), "{name}: the safe pair by default");
+        // fastcopy: copy-back on, after the defaults.
+        let on = l.under(FASTCOPY, "VICTORY_UNIFIED_BACK");
+        assert!(on.len() == 1 && on[0].0 == "1" && on[0].1 > *set_at, "{name}: fastcopy -> unified_back 1 ({on:?})");
+        let more = l.under(FASTCOPY, "VICTORY_LATE_WAIT_LISTS");
+        if name == "Play-mangrove-16gb.cmd" {
+            assert!(more.is_empty(), "{name}: fastcopy keeps 32 lists ({more:?})");
+        } else {
+            assert!(more.len() == 1 && more[0].0 == "256" && more[0].1 > *lists_at, "{name}: fastcopy -> 256 lists ({more:?})");
         }
+        // rt: the safe pair, after fastcopy (the last line of a name wins).
+        let off = l.under(RT, "VICTORY_UNIFIED_BACK");
+        assert!(!off.is_empty() && off.iter().all(|&(v, n)| v == "0" && n > on[0].1), "{name}: rt -> unified_back 0 after fastcopy ({off:?})");
+        let safe = l.under(RT, "VICTORY_LATE_WAIT_LISTS");
+        let last_fast = more.iter().map(|&(_, n)| n).chain([on[0].1]).max().unwrap();
+        assert!(!safe.is_empty() && safe.iter().all(|&(v, n)| v == "32" && n > last_fast), "{name}: rt -> 32 lists after fastcopy ({safe:?})");
         assert_eq!(l.under(RT, "VICTORY_BVH_BUILDER").first().map(|&(v, _)| v), Some("1"), "{name}: rt is the structure builder");
         assert_eq!(l.value("VICTORY_BVH_BUILDER"), None, "{name}: no builder without rt");
     }

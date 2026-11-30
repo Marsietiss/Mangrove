@@ -234,7 +234,7 @@ pub(crate) fn key_code(name: &str) -> Option<u8> {
 // --- Switches -----------------------------------------------------------
 
 /// The lists-in-the-air choices the menu steps through (32: the stretch fix
-/// of mem10, the shipped launcher's; 256 is the default unset).
+/// of mem10, the shipped launcher's; 32 is the default unset).
 pub(crate) const LISTS: [usize; 4] = [16, 32, 64, 512];
 
 /// The most lists in the air the menu and the control port offer without
@@ -425,7 +425,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 106] = [
+pub(crate) const SWITCHES: [Switch; 107] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -524,6 +524,7 @@ pub(crate) const SWITCHES: [Switch; 106] = [
     Switch { name: "staging_trim", var: "VICTORY_STAGING_TRIM", choices: &["0", "1"] },
     Switch { name: "submit_split", var: "VICTORY_SUBMIT_SPLIT", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "table_same", var: "VICTORY_TABLE_SAME", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "tabled_keep", var: "VICTORY_TABLED_KEEP", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "pass_frame", var: "VICTORY_PASS_FRAME", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "frame_throttle", var: "VICTORY_FRAME_THROTTLE", choices: crate::perf::FRAME_THROTTLE_CHOICES },
     Switch { name: "range_memo", var: "VICTORY_RANGE_MEMO", choices: crate::perf::ON_OFF_ALT },
@@ -1069,20 +1070,20 @@ mod tests {
         assert!(!shipped.waits_writers, "off unless asked");
         assert!(Settings::from_vars(vars(&[("VICTORY_REFRESH_WAITS_WRITERS", "1")])).waits_writers);
         let unset = Settings::from_vars(vars(&[]));
-        assert_eq!(unset.lists, 256);
+        assert_eq!(unset.lists, 32);
         assert!(!unset.tells);
         assert_eq!(unset.uncap, None);
         // The switches' own parsing, odd values too.
         assert_eq!(crate::host::parse_late_most(Some(" 64 ")), 64);
         assert_eq!(crate::host::parse_late_most(Some("0")), 1);
-        assert_eq!(crate::host::parse_late_most(Some("lots")), 256);
-        assert_eq!(crate::host::parse_late_most(None), 256);
+        assert_eq!(crate::host::parse_late_most(Some("lots")), 32);
+        assert_eq!(crate::host::parse_late_most(None), 32);
         let tells = |v: &str| crate::watch::parse_tells_textures(Some(std::ffi::OsStr::new(v)));
         assert!(tells("1"));
         assert!(!tells("0") && !tells("yes") && !tells(""));
         assert!(!crate::watch::parse_tells_textures(None));
         // And what the code read before (OnceLock): the same answers.
-        let before = |v: Option<&str>| v.and_then(|v| v.trim().parse().ok()).unwrap_or(256usize).max(1);
+        let before = |v: Option<&str>| v.and_then(|v| v.trim().parse().ok()).unwrap_or(32usize).max(1);
         for v in [None, Some("16"), Some("0"), Some(" 512"), Some("x")] {
             assert_eq!(crate::host::parse_late_most(v), before(v));
         }

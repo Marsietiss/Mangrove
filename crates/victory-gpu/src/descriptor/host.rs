@@ -1276,6 +1276,31 @@ const TABLED_READ: u32 = 1 << 31;
 pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// `tabled_keep`, since the start: slots kept back from a remap or stream
+/// because a draw read them through a table lately, and those of them whose
+/// grace has passed (they are then in the queue as any other slot, or out of
+/// it if a draw read them).
+pub(crate) static TABLED_KEEP_COUNTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The frames from which each slot counted in `TABLED_KEEP_COUNTS[0]` is
+/// not yet counted in `[1]`.
+static TABLED_KEEP_PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Counts the deferred slots whose grace has passed by `frame`.
+fn tabled_keep_sweep(frame: u64) {
+    let mut pending = TABLED_KEEP_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_empty() {
+        return;
+    }
+    let before = pending.len();
+    pending.retain(|&at| at > frame);
+    let handled = (before - pending.len()) as u64;
+    if handled > 0 {
+        TABLED_KEEP_COUNTS[1].fetch_add(handled, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Whether slots draws read through tables leave the queue of textures
 /// picked by index; `VICTORY_TABLED_TEXTURES=1` keeps them in it as
 /// before.
@@ -2476,6 +2501,7 @@ impl HostHeap {
     /// shortcut: the ranges are kept in one place for all heaps; the heap
     /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
+        tabled_keep_sweep(frame);
         let n = self.texture_slots_remapped_ranges(frame);
         // After them: a slot both name is served first.
         n + self.texture_slots_streamed(frame)
@@ -2497,11 +2523,12 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let deferred = self.tabled_split(&mut slots, frame);
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.streamed(slot, frame);
         }
+        Self::tabled_defer(&mut textures, &deferred, frame, frame);
         crate::stream_trace::fix::add(crate::stream_trace::fix::STREAMED, slots.len() as u64);
         slots.len()
     }
@@ -2521,11 +2548,12 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let deferred = self.tabled_split(&mut slots, frame);
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
+        Self::tabled_defer(&mut textures, &deferred, frame, frame + 1);
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
     }
@@ -2547,11 +2575,12 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let deferred = self.tabled_split(&mut slots, frame);
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame + GUARD_TELL_AFTER);
         }
+        Self::tabled_defer(&mut textures, &deferred, frame, frame + GUARD_TELL_AFTER);
         GUARD_TELLS[2].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
     }
@@ -2572,11 +2601,12 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let deferred = self.tabled_split(&mut slots, frame);
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
+        Self::tabled_defer(&mut textures, &deferred, frame, frame + 1);
         slots.len()
     }
 
@@ -2632,12 +2662,17 @@ impl HostHeap {
         }
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let deferred = self.tabled_split(&mut slots, frame);
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         slots.retain(|slot| textures.get(*slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
         for &slot in &slots {
             textures.changed(slot, frame, frame);
         }
+        let deferred: Vec<u32> = deferred
+            .into_iter()
+            .filter(|slot| textures.get(*slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0))
+            .collect();
+        Self::tabled_defer(&mut textures, &deferred, frame, frame);
         slots.len()
     }
 
@@ -2652,12 +2687,20 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let deferred = self.tabled_split(&mut slots, frame);
         let held = slots.len();
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         // Uploaded before: out of the queue, or in it after an upload (in
         // part, or whole and being looked at again).
         slots.retain(|slot| textures.get(*slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
+        let deferred: Vec<u32> = if due {
+            deferred
+                .into_iter()
+                .filter(|slot| textures.get(*slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0))
+                .collect()
+        } else {
+            Vec::new()
+        };
         PAGE_WRITES[2].fetch_add(held as u64, Relaxed);
         PAGE_WRITES[3].fetch_add(slots.len() as u64, Relaxed);
         if !due {
@@ -2666,6 +2709,7 @@ impl HostHeap {
         for &slot in &slots {
             textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
         }
+        Self::tabled_defer(&mut textures, &deferred, frame, frame + PAGE_WRITE_AFTER);
         [held, slots.len(), slots.len()]
     }
 
@@ -2743,11 +2787,12 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let deferred = self.tabled_split(&mut slots, frame);
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
+        Self::tabled_defer(&mut textures, &deferred, frame, frame + 1);
         crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
         slots.len()
     }
@@ -3283,6 +3328,38 @@ impl HostHeap {
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
+    }
+
+    /// Takes out of `slots` those that were a table's lately
+    /// ([`HostHeap::tabled_lately`]). With `tabled_keep` off they are gone
+    /// for good (nothing returned); on, they are returned, to be queued by
+    /// [`HostHeap::tabled_defer`] for when their grace has passed.
+    fn tabled_split(&self, slots: &mut Vec<u32>, frame: u64) -> Vec<u32> {
+        if !crate::perf::TABLED_KEEP.on() {
+            slots.retain(|&slot| !self.tabled_lately(slot, frame));
+            return Vec::new();
+        }
+        let (lately, rest): (Vec<u32>, Vec<u32>) = slots.iter().partition(|&&slot| self.tabled_lately(slot, frame));
+        *slots = rest;
+        lately
+    }
+
+    /// Queues the slots [`HostHeap::tabled_split`] kept back as written in
+    /// `frame`, due [`TABLED_GRACE`] frames after `due` (the frame they
+    /// would have been due in): the draw that reads one through a table
+    /// takes it out by then, as for a write of a table's slot
+    /// ([`HostHeap::queue_texture`]); else it is handled as any other.
+    fn tabled_defer(textures: &mut TextureQueue, deferred: &[u32], frame: u64, due: u64) {
+        if deferred.is_empty() {
+            return;
+        }
+        let at = due + TABLED_GRACE;
+        for &slot in deferred {
+            textures.changed(slot, frame, at);
+        }
+        TABLED_KEEP_COUNTS[0].fetch_add(deferred.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut pending = TABLED_KEEP_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend(std::iter::repeat_n(at, deferred.len()));
     }
 
     /// What `tabled` holds for title slot `index`; 0: never a table's.
@@ -7092,6 +7169,49 @@ mod tests {
         // Long after the last table, a write is due at once.
         heap.queue_texture(2, true, false, frame + 3 + TABLED_FRAMES);
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
+    }
+
+    /// A slot whose memory is remapped that a draw read through a table
+    /// lately: left out for good with `tabled_keep` 0; with 1 it is queued,
+    /// due after the grace, and handed out once.
+    #[test]
+    fn tabled_keep_defers_remapped_slots_by_the_grace() {
+        let at = 0x7fed_0000_0000u64;
+        let view = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        for keep in ["0", "1"] {
+            let Some(heap) = HostHeap::new(false, 8) else {
+                return; // no host GPU
+            };
+            crate::perf::TABLED_KEEP.set(keep).unwrap();
+            let slots = |frame: u64| -> Vec<u32> { heap.texture_slots_due(frame, 8).0.into_iter().map(|d| d.0).collect() };
+            assert!(heap.note_buffer(1, Some(&view(at)), false).is_empty());
+            let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+            assert_eq!(queued, 1);
+            heap.texture_slot_done(1, write, None);
+            assert_eq!(slots(u64::MAX), []);
+            // A draw read the slot through a table in frame 100.
+            heap.tabled_in(1, true, 100);
+            remapped(at as usize, 0x1000);
+            assert_eq!(heap.texture_slots_remapped(110), 0);
+            if keep == "0" {
+                assert_eq!(slots(u64::MAX), [], "dropped for good");
+                continue;
+            }
+            // Queued, not yet due; due once the grace has passed after the
+            // frame the remap would have made it due in; once.
+            assert_eq!(slots(110 + TABLED_GRACE), []);
+            assert_eq!(slots(111 + TABLED_GRACE), [1]);
+            let (_, write) = heap.texture_slots_due(111 + TABLED_GRACE, 8).0[0];
+            heap.texture_slot_done(1, write, None);
+            assert_eq!(slots(u64::MAX), []);
+            heap.texture_slots_remapped(111 + TABLED_GRACE);
+            assert_eq!(slots(u64::MAX), []);
+        }
+        crate::perf::TABLED_KEEP.set("0").unwrap();
     }
 
     #[test]

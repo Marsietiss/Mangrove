@@ -1,0 +1,28 @@
+# 8 GB card
+# status: untested
+# launcher: Play-mangrove-sweep.cmd
+#
+# Play-mangrove-sweep.cmd is Play-mangrove.cmd plus freeing placed copies that are no longer
+# mapped. The two lines below come from reading the logs of an 8 GB card with a 6-core CPU at
+# 1080p: there the card bounds the frame (about 84 % busy), not the CPU. Not run on an 8 GB
+# card. If the picture or the speed gets worse, pick "16 GB card (default)" in the window.
+#
+# Title buffers that get a copy in the card's own memory: up to 1024 MB. On cards with 12 GB
+# or less the exe allows 512 MB, which the 8 GB card had filled (592 MB of copies; a 16 GB
+# card holds about 1000 MB). Buffers without a copy are read across the bus every time.
+# Risk: less room for texture copies (more textures wait). Copies still stop at 97 % of the
+# card's budget, so the card does not page.
+VICTORY_CARD_BUFFERS_MB=1024
+#
+# Room the texture queue keeps for render targets: 1536 MB instead of the exe's 3072, which
+# is a Series X figure (Series S targets take about 1300 MB). At 3072 the 8 GB card held about
+# 1.9 GB idle at world entry and textures waited. Series S only, so the next line applies only
+# in console mode S:
+# console: s
+VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536
+#
+# Not set here:
+# - the card buffer limit log lines (victory_gpu::shadow=info in VICTORY_LOG): a settings
+#   line replaces a value and cannot add to one;
+# - wide, extra pipeline and thin thread counts: the launcher window computes them from this
+#   PC's CPU.

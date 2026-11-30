@@ -164,7 +164,8 @@ pub(crate) fn log_memory_line() {
         memory_line(
             [c.PagefileUsage as u64, c.WorkingSetSize as u64, m.ullTotalPageFile, m.ullAvailPageFile, m.ullAvailPhys],
             u64::from(c.PageFaultCount),
-            card
+            card,
+            upload_heaps(),
         )
     );
     // `VICTORY_OTHER_COUNT=1`: our live buffers in the shared memory, by who
@@ -176,16 +177,55 @@ pub(crate) fn log_memory_line() {
 
 /// The memory line: the process's private bytes and working set, the PC's
 /// commit limit, commit left and free physical memory (`bytes`, in that
-/// order), the process's page faults so far, and the card's own and the
-/// PC's shared memory as [`Host::video_memory`] gives them. In MiB, one
-/// line shape for log tools to read.
-fn memory_line(bytes: [u64; 5], faults: u64, card: [u64; 4]) -> String {
+/// order), the process's page faults so far, the card's own and the PC's
+/// shared memory as [`Host::video_memory`] gives them, and whether the card
+/// offers GPU upload heaps ([`upload_heaps`]). In MiB, one line shape for
+/// log tools to read.
+fn memory_line(bytes: [u64; 5], faults: u64, card: [u64; 4], upload: Option<bool>) -> String {
     let [private, working, limit, left, free] = bytes.map(|b| b >> 20);
     let [own_budget, own_use, shared_budget, shared_use] = card.map(|b| b >> 20);
     format!(
-        "memory limits: process {private} MB private, {working} MB working set, {faults} page faults; commit {} of {limit} MB, {free} MB physical free; card's own {own_use} of {own_budget} MB; shared with the card {shared_use} of {shared_budget} MB",
-        limit.saturating_sub(left)
+        "memory limits: process {private} MB private, {working} MB working set, {faults} page faults; commit {} of {limit} MB, {free} MB physical free; card's own {own_use} of {own_budget} MB; shared with the card {shared_use} of {shared_budget} MB; GPU upload heaps {}",
+        limit.saturating_sub(left),
+        upload_heaps_text(upload)
     )
+}
+
+/// Whether buffers can lie in the card's memory and be mapped by the CPU
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
+/// that offer it), asked once of the device and logged ("card memory the
+/// CPU maps supported=..."): at device creation, and by
+/// [`Host::mapped_card_memory`].
+static MAPPED_CARD: OnceLock<bool> = OnceLock::new();
+
+fn mapped_card_memory_of(device: &ID3D12Device) -> bool {
+    *MAPPED_CARD.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: writes `options` of the given size.
+        let ok = unsafe {
+            device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut options).cast(), size_of_val(&options) as u32)
+                .is_ok()
+        };
+        let supported = ok && options.GPUUploadHeapSupported.as_bool();
+        tracing::info!(supported, "card memory the CPU maps");
+        supported
+    })
+}
+
+/// [`MAPPED_CARD`] as asked so far; `None` before the device was asked. Never
+/// waits (the memory reports read it while memory runs out).
+pub(crate) fn upload_heaps() -> Option<bool> {
+    MAPPED_CARD.get().copied()
+}
+
+/// "yes", "no" or "unknown".
+pub(crate) fn upload_heaps_text(upload: Option<bool>) -> &'static str {
+    match upload {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -1467,7 +1507,11 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            let made = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device);
+            // The runtime this runs on (`D3D12\` beside the exe or Windows'
+            // own), also when the device was refused.
+            crate::d3d12core::log();
+            made?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1530,6 +1574,10 @@ fn create() -> windows::core::Result<Host> {
                 "host capabilities"
             );
         }
+        // Whether windows can lie in the card's memory (`VICTORY_WINDOWS_BAR_MB`,
+        // `VICTORY_SEND_BAR`), said at the start of every run and in every
+        // memory line, not only when a switch first asks.
+        mapped_card_memory_of(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -4066,7 +4114,8 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled
-/// (`VICTORY_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
+/// (`VICTORY_LATE_WAIT_LISTS`, 32 when unset, the safe pair's; 256 is the
+/// opt-in fast pair's, see [`parse_late_most`]; at `=128`, the value before 256, with the
 /// relay it stopped the submitting thread twice a frame for 92-103 ms in
 /// all while the card stood idle 64-113 ms a frame, runs 158, 159 and 162;
 /// 32 settled the flights three times a
@@ -4087,9 +4136,10 @@ fn late_most() -> usize {
 static LATE_MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `VICTORY_LATE_WAIT_LISTS`'s value as [`late_most`] takes it: a number, at
-/// least 1; unset or not a number, 256.
+/// least 1; unset or not a number, 32 (the safe pair's; 256 is the opt-in fast pair's, which
+/// stretches faces without copy-back by class).
 pub(crate) fn parse_late_most(value: Option<&str>) -> usize {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(32).max(1)
 }
 
 /// [`LATE_MOST`], read from the variable at the first call.
@@ -11988,9 +12038,7 @@ impl HostList {
             if let Some(h) = host() {
                 crate::oomrec::state(h, crate::oomrec::StateKind::CloseFailed, Some(e.code().0));
             }
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            fail(format_args!("{}", crate::oomrec::close_failed_text(e.code().0)));
         }
     }
 
@@ -15470,6 +15518,8 @@ impl Meter {
         crate::perf::set_prep(crate::perf::prep::COPY_BACK_WAIT_MS, &[wait_ms, fetch_mb]);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
+        // Their reasons, taken with them (`VICTORY_DROP_REASONS=1`; else None).
+        let drop_reasons = crate::dropwhy::take(frames);
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         crate::memclass::indirect_largest(mesh_largest as u64);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -15606,7 +15656,7 @@ impl Meter {
                      as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                      {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
                      {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
-                     {} made slots found unmapped and made null",
+                     {} made slots found unmapped and made null; tabled_keep {}: {} slots kept back for their grace, {} of them past it",
                     crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
@@ -15614,7 +15664,10 @@ impl Meter {
                     crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                    crate::descriptor::host::STALE[4].load(Ordering::Relaxed),
+                    crate::perf::TABLED_KEEP.now_text(),
+                    crate::descriptor::host::TABLED_KEEP_COUNTS[0].load(Ordering::Relaxed),
+                    crate::descriptor::host::TABLED_KEEP_COUNTS[1].load(Ordering::Relaxed)
                 );
             }
             if crate::watch::tells_textures() {
@@ -15674,7 +15727,7 @@ impl Meter {
                 tracing::info!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms){}",
                     card[7],
                     card[8] >> 20,
                     card[9] >> 20,
@@ -15684,7 +15737,8 @@ impl Meter {
                     per_frame(3),
                     per_frame(4) / 1e6,
                     per_frame(5),
-                    per_frame(6) / 1e3
+                    per_frame(6) / 1e3,
+                    crate::shadow::card_cap_text()
                 );
             }
             tracing::info!(
@@ -15736,6 +15790,10 @@ impl Meter {
             // right after it (the frame line's parsers read its "copying
             // back ... MB)" as it is).
             tracing::info!("copying back, per frame: {texback}");
+            // The frame line's drops by reason, over the same frames.
+            if let Some(line) = drop_reasons {
+                tracing::info!("{line}");
+            }
             crate::pipeline::gate_line();
             {
                 let [aliased, flushed, kept] = WRITTEN_AT.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
@@ -16625,7 +16683,7 @@ impl Host {
         let count = crate::shared::FULL.fetch_add(1, Ordering::Relaxed) + 1;
         let first = record.as_ref().map(|r| r.first);
         let (mut steps, mut tries, mut last) = ([0u64; 4], 1u32, first);
-        let mut freed = self.trim_shared_steps(u64::MAX, None, &mut steps);
+        let mut freed = self.trim_shared_steps(u64::MAX, None, crate::residency::last_ditch_frames(), &mut steps);
         let mut ok = match retry() {
             Ok(()) => true,
             Err(st) => {
@@ -16637,7 +16695,7 @@ impl Host {
         if !ok && patient {
             for _ in 0..8 {
                 std::thread::sleep(std::time::Duration::from_millis(16));
-                freed += self.trim_shared_steps(u64::MAX, None, &mut steps);
+                freed += self.trim_shared_steps(u64::MAX, None, crate::residency::last_ditch_frames(), &mut steps);
                 tries += 1;
                 match retry() {
                     Ok(()) => {
@@ -16722,11 +16780,19 @@ impl Host {
     /// are let go; what was let go is freed once what finished has landed
     /// ([`bury_now`]). Returns the bytes.
     pub(crate) fn trim_shared(&self, need: u64, windows: Option<&mut dyn FnMut() -> u64>) -> u64 {
-        self.trim_shared_steps(need, windows, &mut [0; 4])
+        self.trim_shared_steps(need, windows, crate::residency::room_frames(), &mut [0; 4])
     }
 
-    /// [`Self::trim_shared`], adding what each step gave back to `steps` (in [`crate::shared::ORDER`]).
-    fn trim_shared_steps(&self, need: u64, windows: Option<&mut dyn FnMut() -> u64>, steps: &mut [u64; 4]) -> u64 {
+    /// [`Self::trim_shared`], adding what each step gave back to `steps` (in [`crate::shared::ORDER`]);
+    /// without `windows`, windows idle for `frames` frames go
+    /// ([`crate::residency::room_frames`], or [`crate::residency::last_ditch_frames`] after a failure).
+    fn trim_shared_steps(
+        &self,
+        need: u64,
+        windows: Option<&mut dyn FnMut() -> u64>,
+        frames: u64,
+        steps: &mut [u64; 4],
+    ) -> u64 {
         use crate::shared::Step;
         let mut windows = windows;
         // Empty heaps of title buffers' copies first (nothing without
@@ -16743,7 +16809,7 @@ impl Host {
                         3,
                         match windows.as_mut() {
                             Some(f) => f(),
-                            None => crate::shadow::let_go_for_room(None),
+                            None => crate::shadow::let_go_for_room_after(None, frames),
                         },
                     ),
                 };
@@ -16795,23 +16861,7 @@ impl Host {
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
     /// that offer it); logged once.
     pub(crate) fn mapped_card_memory(&self) -> bool {
-        static THERE: OnceLock<bool> = OnceLock::new();
-        *THERE.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS16,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-            };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, "card memory the CPU maps");
-            supported
-        })
+        mapped_card_memory_of(&self.device)
     }
 
     /// A buffer in the card's own memory that the CPU maps, shaders read and
@@ -18476,13 +18526,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             [18_000 * mib, 9_000 * mib, 51_100 * mib, 20_100 * mib, 3_000 * mib],
             123_456,
             [10_300 * mib, 10_400 * mib, 15_900 * mib, 6_200 * mib],
+            Some(false),
         );
         assert_eq!(
             line,
-            "memory limits: process 18000 MB private, 9000 MB working set, 123456 page faults; commit 31000 of 51100 MB, 3000 MB physical free; card's own 10400 of 10300 MB; shared with the card 6200 of 15900 MB"
+            "memory limits: process 18000 MB private, 9000 MB working set, 123456 page faults; commit 31000 of 51100 MB, 3000 MB physical free; card's own 10400 of 10300 MB; shared with the card 6200 of 15900 MB; GPU upload heaps no"
         );
         // No adapter: the card's part reads zero, and commit never goes below zero.
-        assert!(super::memory_line([0, 0, 1, 2 * mib, 0], 0, [0; 4]).contains("commit 0 of 0 MB"));
+        assert!(super::memory_line([0, 0, 1, 2 * mib, 0], 0, [0; 4], None).contains("commit 0 of 0 MB"));
+        assert!(super::memory_line([0; 5], 0, [0; 4], None).ends_with("; GPU upload heaps unknown"));
+        assert!(super::memory_line([0; 5], 0, [0; 4], Some(true)).ends_with("; GPU upload heaps yes"));
     }
 }
 

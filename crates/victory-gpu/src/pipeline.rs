@@ -765,6 +765,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Why [`host_pipeline`] gave `this` none (`crate::dropwhy`): no pipeline
+/// set, left out on purpose, refused, or still being made. A look that
+/// starts and waits for nothing.
+#[cfg(windows)]
+pub(crate) fn why_none(this: This) -> crate::dropwhy::Why {
+    if this.is_null() {
+        return crate::dropwhy::Why::NoPipeline;
+    }
+    make::why_none(&pipeline(this).host)
+}
+
 /// `VICTORY_COVERAGE_FIX` (default on; `0`: `OMSetSampleMaskX` is ignored as
 /// before): draws under a mask that leaves pixels out take the pipeline whose
 /// pixel shader discards them. Read once at launch; the masked translations
@@ -1420,6 +1431,13 @@ pub(crate) unsafe fn create_sampler(
 #[cfg(windows)]
 pub(crate) fn device_made(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     samplers::device_made(device);
+}
+
+/// Streamline is about to get the host's device: a static sampler new from
+/// now on is not stored in the library (`samplers::plugin_handed_device`).
+#[cfg(windows)]
+pub(crate) fn plugin_handed_device() {
+    samplers::plugin_handed_device();
 }
 #[cfg(windows)]
 mod library;

@@ -82,6 +82,7 @@ pub(crate) fn low_ram_on() -> bool {
             real_total_mb = real.map_or(0, |s| s.ullTotalPhys >> 20),
             real_free_mb = real.map_or(0, |s| s.ullAvailPhys >> 20),
             simulated_mb = simulated_total().unwrap_or(0) >> 20,
+            last_ditch_frames = last_ditch_frames_from(on, std::env::var("VICTORY_LOW_RAM_ROOM_FRAMES").ok().as_deref()),
             "low RAM shedding (VICTORY_LOW_RAM)"
         );
         on
@@ -313,6 +314,29 @@ pub(crate) fn room_idle_frames(low_ram: bool) -> u64 {
 /// [`room_idle_frames`] now.
 pub(crate) fn room_frames() -> u64 {
     room_idle_frames(low_ram_on())
+}
+
+/// Frames a window must be idle to go in the last-ditch trim after the
+/// shared memory ran out (`Host::recover_shared`): 1, the frame before, with
+/// `VICTORY_LOW_RAM` too, where [`room_frames`] waits 4. At world entry the
+/// scene asks for every window every frame, so in a 16 GB PC's log every
+/// "shared memory full" trim at 4 frames gave back 0 MB, and the allocation
+/// failed. Now a window used one to three frames ago goes and is copied again
+/// when asked for. `VICTORY_LOW_RAM_ROOM_FRAMES` (1 to 64) sets it under
+/// `VICTORY_LOW_RAM`; 4 is the old rule. Without `VICTORY_LOW_RAM` it is 1,
+/// as it always was.
+pub(crate) fn last_ditch_frames() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| last_ditch_frames_from(low_ram_on(), std::env::var("VICTORY_LOW_RAM_ROOM_FRAMES").ok().as_deref()))
+}
+
+/// [`last_ditch_frames`] for `VICTORY_LOW_RAM` on or off and
+/// `VICTORY_LOW_RAM_ROOM_FRAMES`' text.
+pub(crate) fn last_ditch_frames_from(low_ram: bool, raw: Option<&str>) -> u64 {
+    if !low_ram {
+        return 1;
+    }
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n >= 1).map_or(1, |n| n.min(64))
 }
 
 /// Which of `candidates` (key, last use moment, bytes, idle by the normal
@@ -962,6 +986,16 @@ mod tests {
         // For room: the frame before as always without VICTORY_LOW_RAM.
         assert_eq!(room_idle_frames(false), 1);
         assert_eq!(room_idle_frames(true), SHED_IDLE_FRAMES);
+        // The last-ditch trim after shared memory ran out: the frame before,
+        // also with VICTORY_LOW_RAM; VICTORY_LOW_RAM_ROOM_FRAMES=4 is the old rule.
+        assert_eq!(last_ditch_frames_from(true, None), 1);
+        assert_eq!(last_ditch_frames_from(true, Some("4")), SHED_IDLE_FRAMES);
+        assert_eq!(last_ditch_frames_from(true, Some(" 2 ")), 2);
+        assert_eq!(last_ditch_frames_from(true, Some("0")), 1);
+        assert_eq!(last_ditch_frames_from(true, Some("x")), 1);
+        assert_eq!(last_ditch_frames_from(true, Some("1000")), 64);
+        assert_eq!(last_ditch_frames_from(false, Some("4")), 1);
+        assert_eq!(last_ditch_frames_from(false, None), room_idle_frames(false));
         // Used lately: in the last SHED_IDLE_FRAMES frames.
         let at = |frame: u64| (frame << 32) | 7;
         assert!(used_lately_at(at(100), 100));

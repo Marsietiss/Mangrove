@@ -53,6 +53,7 @@ pub mod device;
 mod deser;
 #[cfg(windows)]
 mod draw;
+mod dropwhy;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
@@ -132,6 +133,8 @@ mod switch;
 mod ab;
 #[cfg(windows)]
 mod tdr;
+#[cfg(windows)]
+mod d3d12core;
 #[cfg(windows)]
 mod texture;
 pub mod timeline;

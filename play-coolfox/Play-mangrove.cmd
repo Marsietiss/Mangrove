@@ -1,5 +1,5 @@
 @echo off
-rem Mangrove 0.4.5-dev.1 launcher. Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); copyall in any place = copy-back by memory class off and 32 lists in the air (as 0.4.0-dev.1; rt does the same); fast = accepted, changes nothing (its settings are the default now).
+rem Mangrove 0.4.5-dev.2 launcher. Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); by default everything shaders write is copied back (correct faces); copyall in any place = accepted, changes nothing (that is the default); fastcopy in any place = 256 lists in the air and copy-back by memory class on (faster, but known to stretch faces and people; rt turns it off again); fast = accepted, changes nothing (its settings are the default now).
 rem Layout: this file sits in play-coolfox\ next to victory.exe; the title goes in game\ beside play-coolfox\; saves, caches and logs go to bvh-runs\ beside it.
 setlocal
 set "W=%~dp0.."
@@ -13,7 +13,7 @@ if not defined DISCORD_APP_ID set "DISCORD_APP_ID=1576370539780645025"
 set "VICTORY_DISCORD_APP_ID=%DISCORD_APP_ID%"
 rem the icon of the default app, and the text shown when hovering over it
 if "%DISCORD_APP_ID%"=="1576370539780645025" set "VICTORY_DISCORD_IMAGE=https://cdn.discordapp.com/app-icons/1576370539780645025/908b497fa32762ba216d76d60fe194e9.png"
-set "VICTORY_DISCORD_HOVER=Playing on Mangrove 0.4.5-dev.1"
+set "VICTORY_DISCORD_HOVER=Playing on Mangrove 0.4.5-dev.2"
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%t"
 set "CONSOLE=series-s"
 if /i "%~1"=="x" set "CONSOLE=series-x"
@@ -72,10 +72,10 @@ rem mod16cr: Chezzuss/VIctory#7 refresh_from_writers (live 0=off / 1=PR #7 / 2=P
 set "VICTORY_REFRESH_FROM_WRITERS=1"
 rem the title keeps seeing itself as the active window (f8f94cd1; part of the tested baseline)
 set "VICTORY_KEEP_ACTIVE=1"
-rem shipped mem10 (rtx5080/native c4e952d3): placed padding, guards tell the texture pass; 256 lists in the air (0.4.5-dev.1 default, was 32; with copy-back by memory class on, below, no stretch was seen at 256)
+rem shipped mem10 (rtx5080/native c4e952d3): placed padding, guards tell the texture pass; 32 lists in the air (the safe default; the argument fastcopy raises it to 256, below)
 set "VICTORY_PLACED_PADDING=1"
 set "VICTORY_GUARD_TELLS_TEXTURES=1"
-set "VICTORY_LATE_WAIT_LISTS=256"
+set "VICTORY_LATE_WAIT_LISTS=32"
 set "VICTORY_HOST_TEXTURE_SCOPE=1"
 rem mem11b: AVZ #376 differ off (relay landing 13.5 -> 29.9 ms with it on in 045534)
 set "VICTORY_CPU2_DIFFER=0"
@@ -96,7 +96,10 @@ set "VICTORY_STREAMLINE_PRESENT=1"
 set "VICTORY_STREAMLINE_DIR=%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64"
 if not exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" echo DLSS files not found in "%VICTORY_STREAMLINE_DIR%": the title's own upscaling is used. For DLSS run Get-DLSS.cmd once ^(it downloads from NVIDIA; nothing from NVIDIA is shipped here^).
 set "VICTORY_PSO_DEMAND_FIRST=1"
+rem extra workers for pipelines draws asked for: about a third of this CPU's logical processors, as one of the F8 menu's choices (24 or more: 8; 12 to 23: 4; fewer: 0)
 set "VICTORY_PSO_EXTRA_WORKERS=8"
+if %NUMBER_OF_PROCESSORS% lss 24 set "VICTORY_PSO_EXTRA_WORKERS=4"
+if %NUMBER_OF_PROCESSORS% lss 12 set "VICTORY_PSO_EXTRA_WORKERS=0"
 set "VICTORY_PSO_BOOST=1"
 set "VICTORY_PSO_DEMAND_MOST=1"
 set "VICTORY_PSO_DEDUPE=1"
@@ -113,6 +116,8 @@ set "VICTORY_AMBIENT_HUE=1"
 set "VICTORY_LIBRARY_STORE_LATER=1"
 set "VICTORY_LIBRARY_SAVE_S=300"
 set "VICTORY_TARGETS_ROOM_SETTLED=1"
+rem Series S renders smaller targets (1,299 MB of them measured, about 3,000 MB on Series X): the texture queue keeps 1,536 MB of the card for them, not the exe's 3,072
+if "%CONSOLE%"=="series-s" set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536"
 set "VICTORY_TARGET_PRIORITY=1"
 rem cool_fox's Play-VIctory.cmd pareto-residency settings
 set "VICTORY_AMBIENT_AIR=1.5"
@@ -125,7 +130,15 @@ set "VICTORY_RELAY_COPY=1"
 set "VICTORY_CARD_STEPS=2"
 set "VICTORY_INDIRECT_BATCH=2"
 set "VICTORY_MAP_THREADS=1"
-if not defined VICTORY_WIDE_THREADS set "VICTORY_WIDE_THREADS=8"
+rem helper threads from this CPU's logical processors: wide work a quarter of them (2 to 8, the exe's own rule; 8 on 32), list translation half of them (2 to 8; the exe's own default is 8 whatever the CPU)
+set /a "WT=%NUMBER_OF_PROCESSORS%/4"
+if %WT% gtr 8 set "WT=8"
+if %WT% lss 2 set "WT=2"
+if not defined VICTORY_WIDE_THREADS set "VICTORY_WIDE_THREADS=%WT%"
+set /a "TT=%NUMBER_OF_PROCESSORS%/2"
+if %TT% gtr 8 set "TT=8"
+if %TT% lss 2 set "TT=2"
+set "VICTORY_THIN_THREADS=%TT%"
 set "VICTORY_SHOW_AFTER=1"
 set "VICTORY_AMBIENT=0.8"
 set "VICTORY_THIN=1"
@@ -165,7 +178,7 @@ set "VICTORY_LAZY_LAND=1"
 rem mod40 swap buffers: triple buffering explicitly ON (exe default=2)
 set "VICTORY_SWAP_BUFFERS=3"
 rem PIPE-SPEED-1: cold-start pipeline speed, all four items ON (each its own switch; all unset = the old code)
-rem 1 workers: the count adapts to this CPU (logical processors - 4, or two thirds of them if more; 4 to 20), known-slow compiles at once half of that (up to 10); the 8 extra workers prewarm too (live: pso_extra_prewarm)
+rem 1 workers: the count adapts to this CPU (logical processors - 4, or two thirds of them if more; 4 to 20), known-slow compiles at once half of that (up to 10); the extra workers prewarm too (live: pso_extra_prewarm)
 set /a "PW=%NUMBER_OF_PROCESSORS%-4"
 set /a "PW2=%NUMBER_OF_PROCESSORS%*2/3"
 if %PW2% gtr %PW% set "PW=%PW2%"
@@ -179,8 +192,8 @@ set "VICTORY_PIPELINE_SLOW=%PS%"
 set "VICTORY_PSO_EXTRA_PREWARM=1"
 rem 2 order: compute first, then one pipeline per shader set, variants after; the slow lane runs from the start (live: pso_base_first)
 set "VICTORY_PSO_BASE_FIRST=1"
-rem 3 seeded early list: a hash-only seed (keys, slow ms, shader hashes; no shader code), bundled as early-seed-0.2.0.bin
-set "VICTORY_EARLY_SEED=%~dp0early-seed-0.2.0.bin"
+rem 3 seeded early list: a hash-only seed (keys, slow ms, shader hashes; no shader code), bundled as early-seed-0.4.5.bin; one seed and one order serve both console modes: a run in x asks for the same pipeline keys as runs in s (made from runs in s and one in x with rt, 30 Nov)
+set "VICTORY_EARLY_SEED=%~dp0early-seed-0.4.5.bin"
 rem 4 world-entry gate: once a frame drops 64 draws for pending pipelines, for 60 s draws wait up to 250 ms a frame instead of being dropped
 set "VICTORY_FIRST_FRAMES_WAIT=60,250,64"
 rem PIPE-SPEED-2: first-use order, gentler gate, and prefetch
@@ -188,8 +201,8 @@ rem 1 prefetch at the title's first pipeline (trustno1 #1268 idea): needs this P
 set "VICTORY_PIPELINE_PREFETCH=1"
 rem    slow compiles at once until world entry (0 = no limit; VICTORY_PIPELINE_SLOW after)
 set "VICTORY_PREFETCH_SLOW=0"
-rem 2 first-use order (hash-only keys, bundled as first-use-0.2.0.txt): the first-scene set (menus + new-game opening + first minute) first, later tiers after
-set "VICTORY_PREFETCH_ORDER=%~dp0first-use-0.2.0.txt"
+rem 2 first-use order (hash-only keys, bundled as first-use-0.4.5.txt): the first-scene set (menus + new-game opening + first minute) first, later tiers after
+set "VICTORY_PREFETCH_ORDER=%~dp0first-use-0.4.5.txt"
 rem 3 gentler gate: only draws whose drop leaves a hole wait (compute, depth, opaque); blending ones drop at once; closes when the first-scene set is made
 set "VICTORY_GATE_HOLES=1"
 set "VICTORY_GATE_UNTIL_SCENE=1"
@@ -232,7 +245,7 @@ set "VICTORY_PRESENT_DRAIN=0"
 set "VICTORY_FLIGHT_CAPTURE=0"
 rem frame generation (DLSS FG): ready but off; the F8 menu (Graphics, Frame generation) switches it on, or start with the argument fg. The NVIDIA App's frame generation override, if set for victory.exe, wins over this.
 for %%a in (%*) do if /i "%%~a"=="fg" set "VICTORY_FRAMEGEN=1"
-rem --- 0.4.5-dev.1 defaults: the set judged in the batch runs on an RTX 5080 (frame generation off, 256 lists in the air above) ---
+rem --- 0.4.5-dev.2 defaults: the set judged in the batch runs on an RTX 5080 (frame generation off), with the safe pair: 32 lists in the air above, copy-back by memory class off below ---
 rem descriptor table entries a list already brought up to date are left as they are (table_same; after trustno1-coder 426f5764a, 101Leafy)
 set "VICTORY_TABLE_SAME=1"
 rem our helper threads on the processors whose last-level cache is not the title's (two-die processors; one die: nothing changes; after DoubleGhosty/cool_fox #183)
@@ -245,23 +258,32 @@ rem pages other views show too change protection outside the guards' lock (alias
 set "VICTORY_ALIAS_PROTECT_UNLOCKED=1"
 rem copy-back by memory class (after x86, trustno1-coder #3838): shader writes into memory the game reads back rarely stay on the graphics card instead of being copied back to the game's memory every frame.
 rem    NOT how the console works: the game may read some of that memory and then sees older bytes. Off with ray-traced lighting (rt), where upstream testers saw the lighting blink; held off in the exe too.
-rem    With it off (rt or copyall) the lists in the air go back to 32, as in 0.4.0-dev.1: at 256 without it people and cars stretch.
-rem    To switch it off: the argument copyall, or in the F8 menu Performance, Advanced, "Shader writes copied back by memory class" to 0 (live switch unified_back).
+rem    DEFAULT: off (0) with 32 lists in the air = everything shaders write is copied back to the game's memory, as the console does: correct faces.
+rem    FASTCOPY (opt-in): copy-back by memory class on (live switch unified_back) with 256 lists in the air. Faster, but measured to stretch faces and people on every launch, and switching it off in the F8 menu afterwards does not heal it. rt always forces the safe pair; copyall is accepted and changes nothing.
 rem    unified_keep_stores 0 = a page the game wrote goes up whole; wc_pieces 2 and unified_alias 1 = the measured set; the read blocks: memory the game was seen reading is always copied back
-set "VICTORY_UNIFIED_BACK=1"
+set "VICTORY_UNIFIED_BACK=0"
 set "VICTORY_UNIFIED_KEEP_STORES=0"
 set "VICTORY_UNIFIED_NONCOHERENT=0"
 set "VICTORY_WC_PIECES=2"
 set "VICTORY_UNIFIED_ALIAS=1"
 set "VICTORY_UNIFIED_READ_BLOCKS=%~dp0unified-read-blocks.txt"
 set "VICTORY_LOG=%VICTORY_LOG%,victory_gpu::memclass=info"
+rem copyall: accepted, changes nothing (the default already copies everything back)
+for %%a in (%*) do if /i "%%~a"=="fastcopy" set "VICTORY_UNIFIED_BACK=1"
+for %%a in (%*) do if /i "%%~a"=="fastcopy" set "VICTORY_LATE_WAIT_LISTS=256"
+rem rt comes last: ray-traced lighting always gets the safe pair, even with fastcopy
 if /i "%~2"=="rt" set "VICTORY_UNIFIED_BACK=0"
 if /i "%~2"=="rt" set "VICTORY_LATE_WAIT_LISTS=32"
-for %%a in (%*) do if /i "%%~a"=="copyall" set "VICTORY_UNIFIED_BACK=0"
-for %%a in (%*) do if /i "%%~a"=="copyall" set "VICTORY_LATE_WAIT_LISTS=32"
 rem left unset (off, the old path): port_guard, cheap_prep, written_epochs, bury_aside, sweep_aside, prep_split, stretch_route, submit_split, pass_frame, frame_throttle, range_memo, parallel_copy_back, texback_whole, texback_dedupe, open_unlocked, wc_no_back, land_free; and the test-run variables VICTORY_START_*, VICTORY_CUTSCENE_WATCH, VICTORY_CAMERA_KEEP, VICTORY_WINDOW
-rem fast: accepted and changes nothing in this version (256 lists in the air, wrote_parts and fence_narrow are the default now). The F8 lists row offers only 16 and 32, never 512; stepping it moves off 256 until the next launch.
+rem fast: accepted and changes nothing in this version (wrote_parts and fence_narrow are the default now; 32 lists in the air is the default, fastcopy raises it to 256). The F8 lists row offers only 16 and 32, never 512; with fastcopy, stepping it moves off 256 until the next launch.
 set "EXE=%~dp0victory.exe"
+rem --- settings file from the launcher window (Mangrove.exe). Its path comes in MANGROVE_SETTINGS_FILE, which is unset when this file is started by hand: then nothing here runs. Each line VICTORY_NAME=value is set after every default above, if NAME has only capitals, digits and _ and the value only letters, digits and _ . , : = + - (not starting with =); lines starting with # are comments; any other line is skipped and counted. A line that ends in LF alone is skipped and counted too, so a file saved with LF-only line endings is skipped whole (but for a last line with no line end); the window always writes CRLF. ---
+if defined MANGROVE_SETTINGS_FILE if not exist "%MANGROVE_SETTINGS_FILE%" echo The launcher's settings file was not found: "%MANGROVE_SETTINGS_FILE%"
+if defined MANGROVE_SETTINGS_FILE set "MANGROVE_SETTINGS_SKIPPED=0"
+if defined MANGROVE_SETTINGS_FILE if exist "%MANGROVE_SETTINGS_FILE%" for /f "usebackq tokens=1,* delims==" %%a in (`findstr /r /x /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=[-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+][-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+=]*" /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=" ^< "%%MANGROVE_SETTINGS_FILE%%"`) do set "%%a=%%b"
+if defined MANGROVE_SETTINGS_FILE if exist "%MANGROVE_SETTINGS_FILE%" for /f "usebackq eol=# delims=" %%a in (`findstr /r /v /x /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=[-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+][-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+=]*" /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=" /c:"#.*" ^< "%%MANGROVE_SETTINGS_FILE%%"`) do set /a "MANGROVE_SETTINGS_SKIPPED+=1"
+if defined MANGROVE_SETTINGS_FILE if not "%MANGROVE_SETTINGS_SKIPPED%"=="0" echo %MANGROVE_SETTINGS_SKIPPED% lines of the launcher's settings file were skipped (not VICTORY_NAME=value with a plain value).
+rem --- end of the settings file from the launcher window ---
 set > "%RUN%\env.txt"
 cd /d "%W%"
 "%EXE%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --execute --console %CONSOLE% >> "%RUN%\victory.log" 2>&1

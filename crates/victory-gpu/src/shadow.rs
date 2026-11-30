@@ -429,7 +429,11 @@ fn card_limits() -> (u64, u64) {
         if card_all() {
             min_bytes = 0;
         }
+        // Under the host's target, which every launcher's VICTORY_LOG has on:
+        // on an 8 GB card the cap (512 MB) bounds the copies, and the line was
+        // in no tester's log.
         tracing::info!(
+            target: "victory_gpu::host",
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
             card_buffers_max_mb = max_bytes >> 20,
@@ -441,6 +445,35 @@ fn card_limits() -> (u64, u64) {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The bytes of the CPU's sides of title buffers' copies that have a card
+/// side: in the PC's memory shared with the card, and until now only in the
+/// memory lines' "other". Each such copy's CPU side is the buffer of `size`
+/// bytes its card side was made for ([`copied_buffer`]: `card_for(size)`
+/// counts `size` in `CARD_BYTES[0]`, and the copy's drop takes the same off),
+/// so they are `CARD_BYTES[0]`. (With `VICTORY_CARD_ALL` a small copy's card
+/// side is in the PC's memory too; that half stays in "other".)
+pub(crate) fn card_cpu_side_bytes() -> u64 {
+    CARD_BYTES[0].load(Ordering::Relaxed)
+}
+
+/// Title buffers whose copy the card's memory had room for but the byte cap
+/// ([`card_limits`]' second number) turned down, since the start, and their
+/// bytes: said nowhere before (`card_cap_text`).
+static CARD_CAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// "; the cap N MB: M turned down by it (B MB), R for want of room on the
+/// card (S MB)", for the per-second line of the copies in the card's memory.
+pub(crate) fn card_cap_text() -> String {
+    format!(
+        "; the cap {} MB: {} turned down by it ({} MB), {} for want of room on the card ({} MB)",
+        card_limits().1 >> 20,
+        CARD_CAPPED[0].load(Ordering::Relaxed),
+        CARD_CAPPED[1].load(Ordering::Relaxed) >> 20,
+        CARD_REFUSED[0].load(Ordering::Relaxed),
+        CARD_REFUSED[1].load(Ordering::Relaxed) >> 20
+    )
+}
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -829,6 +862,8 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        CARD_CAPPED[0].fetch_add(1, Ordering::Relaxed);
+        CARD_CAPPED[1].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     let buffer = host.title_card_buffer(size);
@@ -9123,7 +9158,13 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// (With `VICTORY_LOW_RAM`: not asked for in the last `SHED_IDLE_FRAMES`
 /// frames, `residency::room_frames`.)
 pub(crate) fn let_go_for_room(held: Option<&mut BTreeMap<(u64, u64), Arc<Shadow>>>) -> u64 {
-    let_go_idle_windows(held, crate::residency::room_frames(), None, false)
+    let_go_for_room_after(held, crate::residency::room_frames())
+}
+
+/// [`let_go_for_room`] with windows idle for `frames` frames (the
+/// last-ditch trim: `crate::residency::last_ditch_frames`).
+pub(crate) fn let_go_for_room_after(held: Option<&mut BTreeMap<(u64, u64), Arc<Shadow>>>, frames: u64) -> u64 {
+    let_go_idle_windows(held, frames, None, false)
 }
 
 /// What the shedding keeps whatever its idle time: windows shaders write
