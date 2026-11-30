@@ -290,6 +290,9 @@ static FG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_OFF: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
 static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
+/// Of the upscalings done by DLSS, those the title gave no jitter for (both
+/// offsets zero): since the last frame-rate line.
+static NO_JITTER: AtomicU64 = AtomicU64::new(0);
 /// Of the upscalings done by DLSS, those Streamline recorded with the card's
 /// memory past its budget ([`evaluated`]): since the last frame-rate line,
 /// and in all.
@@ -973,6 +976,20 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
                 "DLSS: Streamline recorded an upscaling with the card's memory past its budget (warning: out of VRAM, 39): DLSS goes on, and the frame-rate lines count them. Frame generation with fewer frames, or a smaller DLSS mode, leaves the card room"
             );
         }
+    }
+    let still = recorded.jitter == [0.0, 0.0];
+    if still {
+        NO_JITTER.fetch_add(1, Relaxed);
+    }
+    // The jitter the title gave each of the first dispatches (the first read
+    // zero), so the frames that follow can be told from a title that never jitters.
+    if all <= 16 {
+        tracing::info!(
+            dispatch = all,
+            jitter = ?recorded.jitter,
+            mvec_scale = ?recorded.mvec_scale,
+            "DLSS: jitter of an early dispatch"
+        );
     }
     if all == 1 || recorded.changed {
         tracing::info!(
@@ -2256,6 +2273,10 @@ fn texture(
 
 /// The end of the DLSS line for the upscalings recorded with the card's
 /// memory past its budget, per frame: nothing while there were none.
+fn no_jitter(count: u64, frames: f64) -> String {
+    format!("; {:.2} of them with zero jitter", count as f64 / frames)
+}
+
 fn past_budget(count: u64, frames: f64) -> String {
     if count == 0 {
         return String::new();
@@ -2266,16 +2287,17 @@ fn past_budget(count: u64, frames: f64) -> String {
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     let Some(plan) = PLAN.get() else { return };
-    let [done, failed, forwarded, on, off, shown, over_budget] =
-        [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN, &OVER_BUDGET].map(|c| c.swap(0, Relaxed));
+    let [done, failed, forwarded, on, off, shown, over_budget, still] =
+        [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN, &OVER_BUDGET, &NO_JITTER].map(|c| c.swap(0, Relaxed));
     if plan.dlss || forwarded > 0 {
         tracing::info!(
-            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}",
+            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}{}",
             done as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
             EVALUATED_ALL.load(Relaxed),
-            past_budget(over_budget, frames)
+            past_budget(over_budget, frames),
+            no_jitter(still, frames)
         );
     }
     if plan.framegen {
