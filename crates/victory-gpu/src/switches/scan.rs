@@ -179,9 +179,8 @@ pub fn lex(text: &str) -> (Vec<u8>, Vec<Lit>) {
                     blank(&mut code, i + 1, end);
                     i = end + 1;
                 }
-                Some((_, c)) => match chars.next() {
+                Some(_) => match chars.next() {
                     Some((p, '\'')) => {
-                        let _ = c;
                         blank(&mut code, i + 1, i + 1 + p);
                         i = i + 1 + p + 1;
                     }
@@ -463,7 +462,7 @@ pub fn scan_crate(src: &std::path::Path) -> Vec<(String, Scanned)> {
     for (rel, s) in &scanned {
         let stem = rel.trim_end_matches(".rs");
         let dir = match stem.rsplit_once('/') {
-            Some((d, last)) if matches!(last, "mod" | "lib" | "main") => d.to_string(),
+            Some((d, "mod" | "lib" | "main")) => d.to_string(),
             None if matches!(stem, "lib" | "main") => String::new(),
             _ => stem.to_string(),
         };

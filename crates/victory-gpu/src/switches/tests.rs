@@ -121,6 +121,29 @@ fn defaults_are_the_values_at_launch() {
     assert_eq!(by("water_scatter"), if unset.scatter_null { "null" } else { "title" });
 }
 
+/// `list_registry`: every switch of the index with its default and what it
+/// does, and this crate's launch variables.
+#[test]
+fn the_port_lists_the_registry() {
+    use crate::host::modmenu::json::Value;
+    let reply = crate::host::modmenu::control::handle(r#"{"id":1,"cmd":"list_registry"}"#);
+    let parsed = crate::host::modmenu::json::parse(&reply).unwrap();
+    let result = parsed.get("result").unwrap_or_else(|| panic!("{reply}"));
+    let Some(Value::Arr(switches)) = result.get("switches") else { panic!("{reply}") };
+    assert_eq!(switches.len(), PORT.len());
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("?").to_string();
+    for (item, e) in switches.iter().zip(PORT.iter()) {
+        assert_eq!([text(item, "name"), text(item, "default"), text(item, "what")], [e.name(), e.default(), e.what()].map(str::to_string));
+    }
+    let frame_cap = switches.iter().find(|s| text(s, "name") == "frame_cap").unwrap();
+    assert!(!text(frame_cap, "when").is_empty());
+    let Some(Value::Arr(launch)) = result.get("launch") else { panic!("{reply}") };
+    assert_eq!(launch.len(), LAUNCH.len());
+    let menu = launch.iter().find(|l| text(l, "var") == "VICTORY_MOD_MENU").expect("VICTORY_MOD_MENU declared");
+    assert_eq!(text(menu, "file"), "host/modmenu.rs");
+    assert_eq!(menu.get("value"), Some(&Value::Null), "not set in tests");
+}
+
 /// What a name that is not a switch is told names every switch.
 #[test]
 fn an_unknown_switch_is_told_every_name() {
