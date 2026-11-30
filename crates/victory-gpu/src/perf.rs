@@ -885,6 +885,18 @@ pub(crate) fn range_memo() -> bool {
     RANGE_MEMO.now_text() == "1"
 }
 
+/// MAX-STRETCHROUTE-1: the counters L (bytes copies were given before the
+/// flight that changes them landed, by route) and A' (the title's bytes put
+/// in under a copy's declared writes over another copy's), measure only
+/// (`VICTORY_STRETCH_ROUTE`, default 0: nothing is looked at, kept or
+/// counted). `crate::stretchroute`.
+pub(crate) static STRETCH_ROUTE: Live = Live::new(
+    "stretch_route",
+    "VICTORY_STRETCH_ROUTE",
+    ON_OFF_ALT,
+    "Count bytes copies are given before the flight that changes them landed (VICTORY_STRETCH_ROUTE)",
+);
+
 /// With [`TABLE_SAME`]: table entries not made afresh, and those of them
 /// left as they were, since the last frame line (`crate::draw`).
 pub(crate) static TABLE_SAME_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1432,7 +1444,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 71] = [
+pub(crate) static ALL: [&Live; 72] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1504,6 +1516,7 @@ pub(crate) static ALL: [&Live; 71] = [
     &PASS_FRAME,
     &FRAME_THROTTLE,
     &RANGE_MEMO,
+    &STRETCH_ROUTE,
 ];
 
 /// The switch named `name`.
@@ -1722,6 +1735,7 @@ mod tests {
         assert_eq!(PASS_FRAME.choices[0], "0", "the title's origin count, as before");
         assert_eq!(FRAME_THROTTLE.choices[0], "0", "the clock, as before");
         assert_eq!(RANGE_MEMO.choices[0], "0", "off by default here, though upstream has it on");
+        assert_eq!(STRETCH_ROUTE.choices[0], "0", "measure only, off unless asked for");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

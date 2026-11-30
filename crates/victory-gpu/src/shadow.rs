@@ -5048,6 +5048,8 @@ impl Shadow {
             if !merge_piece(now, held, title) {
                 return 0;
             }
+            // MAX-STRETCHROUTE-1 L: what lands, before it is put.
+            crate::stretchroute::landing_put(self.id, start + at, &was, title);
             put_changed(start + at, &was, title)
         })
     }
@@ -5406,6 +5408,12 @@ impl Shadow {
             taken
         };
         AHEAD_STATS[3].fetch_add(taken.len() as u64, Ordering::Relaxed);
+        // MAX-STRETCHROUTE-1 L: title bytes over what the card copied in.
+        if crate::stretchroute::on() {
+            for &(a, e) in &taken {
+                crate::stretchroute::gave(crate::stretchroute::RESEND, self.id, a, e, 0, crate::stretchroute::Src::Title);
+            }
+        }
         taken.into_iter().map(|(a, e)| self.copy(a, e)).sum()
     }
 
@@ -5493,6 +5501,9 @@ impl Shadow {
             note_stale(0);
             return true;
         }
+        // MAX-STRETCHROUTE-1 A' and L (switch off: none, nothing looked at).
+        let route = crate::stretchroute::MergeCtx::new(self.id, from, to);
+        let route = route.as_ref();
         // The declared ranges overlap (views of the title's whole heap from
         // dozens of offsets): as one range each page is asked about and
         // compared once. Every byte of it is in a declared range, and of a
@@ -5572,7 +5583,7 @@ impl Shadow {
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
-                    let outcome = match unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) } {
+                    let outcome = match unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left, route) } {
                         Ok(Some((runs, bytes))) => PageMerge::Merged(runs, bytes),
                         Ok(None) => PageMerge::Unread,
                         Err(()) => {
@@ -5703,6 +5714,7 @@ impl Shadow {
         n: usize,
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
+        route: Option<&crate::stretchroute::MergeCtx>,
     ) -> Result<Option<(Vec<(usize, usize)>, u64)>, ()> {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -5729,6 +5741,11 @@ impl Shadow {
                 if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
                     return Err(());
                 }
+                // MAX-STRETCHROUTE-1: before they go in (the CPU's side is
+                // what the copy held).
+                if let Some(route) = route {
+                    route.page(lo, &runs, held, title);
+                }
                 let was = (!runs.is_empty() && crate::host::upcheck::on()).then(|| held.to_vec());
                 let mut bytes = 0u64;
                 for &(r, m) in &runs {
@@ -5741,6 +5758,16 @@ impl Shadow {
                 return Ok(Some((runs, bytes)));
             }
             let runs = changed_runs(title, held);
+            // MAX-STRETCHROUTE-1: before they go in, against the copy's
+            // mapping as it is now.
+            if let Some(route) = route
+                && !runs.is_empty()
+            {
+                // SAFETY: inside the copy's mapping; read once (the card may
+                // be writing beside these bytes).
+                let old = unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), n) };
+                route.page(lo, &runs, old, title);
+            }
             let mut bytes = 0u64;
             for &(r, m) in &runs {
                 // SAFETY: inside the copy's mapping. The card may be
@@ -5752,6 +5779,49 @@ impl Shadow {
             }
             Ok(Some((runs, bytes)))
         })
+    }
+
+    /// MAX-STRETCHROUTE-1 L: a refresh step of `[address, address + len)` in
+    /// the submission `snap` stands for: what it gives the copy is title
+    /// memory there, less the ranges its own flights declared (left alone by
+    /// the refresh: the card's bytes). In place: nothing (the card reads
+    /// title memory itself).
+    pub(crate) fn stretch_refresh(&self, snap: &crate::stretchroute::Snap, address: usize, len: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to
+            || self.place.is_some()
+            || !snap.touches(from, to)
+            || crate::stretchroute::seen_lately(crate::stretchroute::STEP, self.id, 0, snap.stamp(), from, to)
+        {
+            return;
+        }
+        let give = |a: usize, b: usize| {
+            crate::stretchroute::gave_in(snap, crate::stretchroute::REFRESH, self.id, a, b, 0, crate::stretchroute::Src::Title);
+        };
+        if !self.has_pending.load(Ordering::Acquire) {
+            give(from, to);
+            return;
+        }
+        let mut busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .filter(|&(a, e)| a < to && e > from)
+            .collect();
+        busy.sort_unstable();
+        let mut at = from;
+        for (a, e) in busy {
+            if a > at {
+                give(at, a.min(to));
+            }
+            at = at.max(e);
+        }
+        if at < to {
+            give(at, to);
+        }
     }
 
     /// At submission: copies what changed of `[address, address + len)`
@@ -6658,6 +6728,8 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
+        // MAX-STRETCHROUTE-1 L: what lands, before it is put.
+        crate::stretchroute::landing_put(self.id, start + at, &was, title);
         put_changed(start + at, &was, title)
     }
 }

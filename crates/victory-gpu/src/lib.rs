@@ -151,6 +151,8 @@ mod winaudit;
 mod wtaudit;
 #[cfg(windows)]
 mod throttle;
+#[cfg(windows)]
+mod stretchroute;
 
 #[cfg(windows)]
 pub use host::on_failure;

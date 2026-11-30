@@ -5437,6 +5437,47 @@ pub(crate) fn from_writers_held(done: u64, number: u64, from: usize, to: usize, 
     })
 }
 
+/// MAX-STRETCHROUTE-1 A': what flights in the line (with their numbers) and
+/// those being landed ([`crate::stretchroute::BEING_LANDED`]) declare they
+/// write through a host copy other than `me` (0: texels copied back) in
+/// `[from, to)`. Copies whose span lies outside are passed over unread.
+pub(crate) fn stretch_writers(me: u64, from: usize, to: usize) -> Vec<crate::stretchroute::Writer> {
+    use crate::stretchroute::{BEING_LANDED, Writer};
+    let cut = |ranges: &mut dyn Iterator<Item = (usize, usize)>| -> Vec<(usize, usize)> {
+        ranges.filter(|r| r.0 < to && from < r.1).map(|r| (r.0.max(from), r.1.min(to))).collect()
+    };
+    let line = line();
+    let mut out = Vec::new();
+    for f in line.line.iter().filter_map(|l| if let Late::Run(f) = l { Some(f) } else { None }) {
+        for (shadow, ranges) in &f.back {
+            let (start, len) = shadow.span();
+            if shadow.id() == me || start as usize >= to || ((start + len) as usize) <= from {
+                continue;
+            }
+            let ranges = cut(&mut ranges.iter().copied());
+            if !ranges.is_empty() {
+                out.push(Writer::new(shadow.id(), f.number, ranges));
+            }
+        }
+        if me != 0 {
+            let ranges = cut(&mut f.texture_back_ranges.iter().copied());
+            if !ranges.is_empty() {
+                out.push(Writer::new(0, f.number, ranges));
+            }
+        }
+    }
+    for w in &line.landing {
+        if w.copy_id() == me {
+            continue;
+        }
+        let ranges = cut(&mut std::iter::once(w.span()));
+        if !ranges.is_empty() {
+            out.push(Writer::new(w.copy_id(), BEING_LANDED, ranges));
+        }
+    }
+    out
+}
+
 /// The line, then the floor ([`LANDING_FLOOR`]), never the other way: a
 /// flight taken out of the line between a floor read first and the line's
 /// look would be in neither. On a miss of `cache` (another submission than
@@ -9590,6 +9631,11 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
+                // MAX-STRETCHROUTE-1 L: per copy, the oldest flight of this
+                // landing that declared it (switch off: not looked at).
+                let _route = crate::stretchroute::Landing::begin(|| {
+                    flights.iter().flat_map(|f| f.back.iter().map(move |(shadow, _)| (shadow.id(), f.number))).collect::<Vec<_>>()
+                });
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
@@ -10692,6 +10738,12 @@ impl Host {
         for (to, _, at, len) in &planned {
             to.card_ahead(*at, *len, done, number);
         }
+        // MAX-STRETCHROUTE-1 L: what serves the refreshed copies.
+        if crate::stretchroute::on() {
+            for (to, from, at, len) in &planned {
+                crate::stretchroute::served(to.id(), from.id(), *at, *at + *len);
+            }
+        }
         let held = planned.into_iter().flat_map(|(to, from, ..)| [to, from]).collect();
         FROM_WRITERS_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((done, list, held));
         kept
@@ -10727,6 +10779,10 @@ impl Host {
         if !publish {
             wait_sent();
         }
+        // MAX-STRETCHROUTE-1: this submission's number and what the line's
+        // flights declare, for what its preparing gives copies (switch off:
+        // not looked at). Flights join the line only under this lock.
+        let _route = crate::stretchroute::Submission::begin(|| (STARTED.load(Ordering::Acquire) + 1, line().written.clone()));
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -12972,12 +13028,20 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        // MAX-STRETCHROUTE-1 L: the submission's, while the switch is on.
+        let route = if crate::stretchroute::on() { crate::stretchroute::snapshot() } else { None };
+        let gave = |kind: u8, reader: u64, from: usize, len: usize| {
+            if let Some(snap) = &route {
+                crate::stretchroute::gave_in(snap, kind, reader, from, from.saturating_add(len), 0, crate::stretchroute::Src::Title);
+            }
+        };
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
+                    gave(crate::stretchroute::COPY, 0, src, len);
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
@@ -13001,6 +13065,7 @@ impl HostList {
                 }
                 Step::Fill(dst, src, len, to) => {
                     let (dst, src, len) = (*dst, *src, *len);
+                    gave(crate::stretchroute::CPU_FILL, 0, src, len);
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
@@ -13022,6 +13087,10 @@ impl HostList {
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    // (Its source is read out of title memory below.)
+                    if free || p.reads_upload() {
+                        gave(crate::stretchroute::PLACED, p.shadow.id(), p.src, p.len);
+                    }
                     // (Not free: title memory is not written, and what the
                     // fills read stays; only the old path does them here.)
                     if crate::perf::WRITTEN_AT.on() {
@@ -13044,6 +13113,9 @@ impl HostList {
                     {
                         refreshes += 1;
                         refreshed += *len as u64;
+                    }
+                    if let Some(snap) = &route {
+                        shadow.stretch_refresh(snap, *address, *len);
                     }
                     batch.add(shadow, *address, *len);
                     continue;
@@ -14926,6 +14998,7 @@ impl Meter {
         }
         late_line(frames);
         send_line(frames);
+        crate::stretchroute::line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
