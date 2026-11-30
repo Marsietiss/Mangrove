@@ -1,10 +1,27 @@
-//! The launcher window (stage 1). Plain Win32: one fixed window that picks a
+//! The launcher window. Plain Win32: one fixed window that picks a
 //! play-coolfox Play launcher and its words, starts it hidden in a job object,
 //! and shows the run's result. It never sets launch variables itself apart
 //! from the game folder, which the .cmd already takes from the environment.
+//!
+//! The controls are the stock ones (edit, auto check boxes, auto radio
+//! buttons, push buttons, statics), so focus, Tab, arrows and Space behave as
+//! before; only their drawing is the window's own (look.rs): buttons through
+//! NM_CUSTOMDRAW, statics owner-drawn, the edit through WM_CTLCOLOREDIT.
+//!
+//! `mangrove.exe --snapshot <file.bmp> [--snapshot-state ready|running|parts]`
+//! renders the window (never shown) with PrintWindow, writes a 24-bit BMP and
+//! exits. `running` shows the state right after PLAY (an empty job object
+//! stands in for the game; nothing is started); `parts` draws every button
+//! kind in its normal, hover, pressed, focus and disabled states.
 
 #![windows_subsystem = "windows"]
 
+mod look;
+
+use look::{
+    ACCENT, AMBER, BG, CARD, CARD_LINE, Canvas, FIELD, FIELD_LINE, FOOTER, FOOTER_LINE, Kind, Look, MUTED, ON_ACCENT,
+    State, TEXT, TEXT_LINE, Text, cref, mix,
+};
 use mangrove::choices::{Choices, Console, Memory};
 use mangrove::{RELEASE, cmdfile, runinfo, store};
 use std::cell::{Cell, RefCell};
@@ -16,22 +33,31 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{CreateFontIndirectW, HBRUSH};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, ClientToScreen, CreateSolidBrush, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, EndPaint, HBRUSH, HDC,
+    InvalidateRect, PAINTSTRUCT, SRCCOPY, SetBkColor, SetTextColor,
+};
+use windows_sys::Win32::Storage::Xps::{PW_CLIENTONLY, PrintWindow};
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::UI::Controls::{ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx};
-use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, SetProcessDpiAwarenessContext};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMCUSTOMDRAW, NMHDR,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled};
 use windows_sys::Win32::UI::Shell::{BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListEx, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDC_ARROW, IsDialogMessageW,
-    KillTimer, LoadCursorW, MSG, MessageBoxW, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    WNDCLASSEXW,
+    GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IDC_ARROW, IsDialogMessageW, KillTimer, LoadCursorW, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    TranslateMessage, WNDCLASSEXW,
 };
 
 // Window and control styles (winuser.h values).
@@ -39,37 +65,59 @@ const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
 const WS_GROUP: u32 = 0x0002_0000;
-const WS_VSCROLL: u32 = 0x0020_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
-const WS_EX_CLIENTEDGE: u32 = 0x0200;
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_EX_CONTROLPARENT: u32 = 0x0001_0000;
 const BS_PUSHBUTTON: u32 = 0;
 const BS_DEFPUSHBUTTON: u32 = 1;
 const BS_AUTOCHECKBOX: u32 = 3;
 const BS_AUTORADIOBUTTON: u32 = 9;
 const ES_AUTOHSCROLL: u32 = 0x80;
-const CBS_DROPDOWNLIST: u32 = 3;
-const SS_NOPREFIX: u32 = 0x80;
-const SS_ETCHEDHORZ: u32 = 0x10;
-const SS_ENDELLIPSIS: u32 = 0x4000;
-const SS_PATHELLIPSIS: u32 = 0x8000;
+const SS_OWNERDRAW: u32 = 0x0D;
 // Messages and notifications.
 const WM_DESTROY: u32 = 0x0002;
+const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_DRAWITEM: u32 = 0x002B;
 const WM_SETFONT: u32 = 0x0030;
+const WM_NOTIFY: u32 = 0x004E;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
+const WM_CHANGEUISTATE: u32 = 0x0127;
+const WM_QUERYUISTATE: u32 = 0x0129;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORBTN: u32 = 0x0135;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_PRINT: u32 = 0x0317;
+const WM_PRINTCLIENT: u32 = 0x0318;
+const PRF_NONCLIENT: isize = 0x02;
+const PRF_CLIENT: isize = 0x04;
+const PRF_ERASEBKGND: isize = 0x08;
+const PRF_CHILDREN: isize = 0x10;
+const DM_GETDEFID: u32 = 0x0400;
+const DC_HASDEFID: usize = 0x534B;
 const WM_APP_DONE: u32 = 0x8000 + 1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
-const CB_ADDSTRING: u32 = 0x0143;
-const CB_GETCURSEL: u32 = 0x0147;
-const CB_SETCURSEL: u32 = 0x014E;
+const BM_GETSTATE: u32 = 0x00F2;
+const BST_PUSHED: usize = 0x0004;
+const BST_HOT: usize = 0x0200;
 const BN_CLICKED: u32 = 0;
+const EN_SETFOCUS: u32 = 0x0100;
+const EN_KILLFOCUS: u32 = 0x0200;
 const EN_CHANGE: u32 = 0x0300;
-const CBN_SELCHANGE: u32 = 1;
+const EM_SETCUEBANNER: u32 = 0x1501;
+const NM_CUSTOMDRAW: u32 = (-12i32) as u32;
+const CDDS_PREPAINT: u32 = 1;
+const CDRF_SKIPDEFAULT: LRESULT = 4;
+const CDIS_HOT: u32 = 0x40;
+const ODT_STATIC: u32 = 5;
+const UIS_INITIALIZE: usize = 3;
+const UISF_HIDEFOCUS: usize = 1;
+const UISF_HIDEACCEL: usize = 2;
 const MB_OK: u32 = 0;
 const MB_YESNO: u32 = 4;
 const MB_ICONERROR: u32 = 0x10;
@@ -79,8 +127,6 @@ const SW_SHOWNORMAL: i32 = 1;
 const SW_MINIMIZE: i32 = 6;
 const SW_RESTORE: i32 = 9;
 const GWLP_USERDATA: i32 = -21;
-const COLOR_BTNFACE: isize = 15;
-const SPI_GETNONCLIENTMETRICS: u32 = 0x29;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const COINIT_APARTMENTTHREADED: u32 = 2;
 const BIF_RETURNONLYFSDIRS: u32 = 0x1;
@@ -88,6 +134,13 @@ const BIF_EDITBOX: u32 = 0x10;
 const BIF_NEWDIALOGSTYLE: u32 = 0x40;
 const ASFW_ANY: u32 = u32::MAX;
 const TIMER_RUN: usize = 1;
+// DWM window attributes (dwmapi.h); each one is skipped where Windows lacks it.
+const DWMWA_DARK_OLD: u32 = 19;
+const DWMWA_DARK: u32 = 20;
+const DWMWA_CORNERS: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_CAPTION_COLOR: u32 = 35;
+const DWMWCP_ROUND: i32 = 2;
 /// Exit code TerminateJobObject gives the processes when Stop is pressed.
 const STOPPED_CODE: u32 = 0x4D47;
 
@@ -97,6 +150,7 @@ const ID_BROWSE: i32 = 102;
 const ID_FOUND: i32 = 103;
 const ID_S: i32 = 104;
 const ID_X: i32 = 105;
+/// Memory: Normal (the three memory pills are one radio group).
 const ID_MEM: i32 = 106;
 const ID_RAM: i32 = 107;
 const ID_DLSS: i32 = 108;
@@ -112,10 +166,32 @@ const ID_PLAY: i32 = 117;
 const ID_LAST: i32 = 118;
 const ID_ERR: i32 = 119;
 const ID_OPEN: i32 = 120;
+const ID_MEM16: i32 = 121;
+const ID_MEM8: i32 = 122;
+// Card titles and row labels (statics, so a screen reader reads them).
+const ID_T_GAME: i32 = 130;
+const ID_T_CONSOLE: i32 = 131;
+const ID_T_MEMORY: i32 = 132;
+const ID_T_PICTURE: i32 = 133;
+const ID_L_RATE: i32 = 134;
+const ID_L_UPSCALE: i32 = 135;
+const ID_L_CONSOLE: i32 = 136;
 
 /// Frame generation needs these besides the interposer (Get-DLSS fetches them).
 const FG_FILES: [&str; 3] = ["sl.interposer.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll"];
 const SETTINGS_FILE: &str = "launcher-settings.txt";
+
+// Layout in 96-dpi units: (x, y, w, h).
+const CLIENT_W: i32 = 720;
+const CLIENT_H: i32 = 658;
+const HEADER_H: i32 = 60;
+const CARD_GAME: (i32, i32, i32, i32) = (16, 60, 688, 96);
+const CARD_CONSOLE: (i32, i32, i32, i32) = (16, 168, 208, 108);
+const CARD_MEMORY: (i32, i32, i32, i32) = (236, 168, 468, 108);
+const CARD_PICTURE: (i32, i32, i32, i32) = (16, 288, 688, 164);
+const FIELD_BOX: (i32, i32, i32, i32) = (32, 92, 544, 32);
+const DIVIDER: (i32, i32, i32, i32) = (392, 326, 1, 114);
+const FOOTER_Y: i32 = 540;
 
 struct Running {
     job: HANDLE,
@@ -126,14 +202,31 @@ struct Running {
     stopped: bool,
 }
 
+/// Fonts, brushes and the pill tracks, made once for the system DPI.
+struct Ui {
+    look: Look,
+    /// Radio button id -> its whole pill track, in the button's own coordinates.
+    segs: Vec<(i32, RECT)>,
+    brush_bg: HBRUSH,
+    brush_card: HBRUSH,
+    brush_footer: HBRUSH,
+    brush_field: HBRUSH,
+}
+
 struct App {
     hwnd: HWND,
     play: Option<PathBuf>,
     release: PathBuf,
+    ui: Ui,
+    ram: u64,
     texts: RefCell<[Option<String>; 3]>,
     copyall_user: Cell<bool>,
     run: RefCell<Option<Running>>,
     last_run: RefCell<Option<PathBuf>>,
+    /// Header chip: 0 ready, 1 not ready, 2 running.
+    status: Cell<u8>,
+    field_focus: Cell<bool>,
+    field_on: Cell<bool>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -148,17 +241,24 @@ fn item(hwnd: HWND, id: i32) -> HWND {
     unsafe { GetDlgItem(hwnd, id) }
 }
 
+fn window_text(h: HWND) -> String {
+    let n = unsafe { GetWindowTextLengthW(h) }.max(0) as usize;
+    let mut buf = vec![0u16; n + 1];
+    let got = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..got.min(n)])
+}
+
+/// Unchanged text is left alone (no repaint, no EN_CHANGE).
 fn set_text(hwnd: HWND, id: i32, s: &str) {
+    if get_text(hwnd, id) == s {
+        return;
+    }
     let w = wide(s);
     unsafe { SetWindowTextW(item(hwnd, id), w.as_ptr()) };
 }
 
 fn get_text(hwnd: HWND, id: i32) -> String {
-    let h = item(hwnd, id);
-    let n = unsafe { GetWindowTextLengthW(h) }.max(0) as usize;
-    let mut buf = vec![0u16; n + 1];
-    let got = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
-    String::from_utf16_lossy(&buf[..got.min(n)])
+    window_text(item(hwnd, id))
 }
 
 fn checked(hwnd: HWND, id: i32) -> bool {
@@ -233,6 +333,42 @@ fn ram_gb() -> u64 {
     (m.ullTotalPhys + (1 << 29)) >> 30
 }
 
+fn ram_hint(ram: u64) -> String {
+    if ram == 0 {
+        "this PC: RAM size unknown".to_string()
+    } else if ram <= 20 {
+        format!("this PC: {ram} GB RAM - the 16 GB RAM launcher is meant for this size")
+    } else {
+        format!("this PC: {ram} GB RAM")
+    }
+}
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT { left, top, right, bottom }
+}
+
+/// What each control sits on.
+fn surface(id: i32) -> u32 {
+    match id {
+        ID_LAST | ID_ERR | ID_OPEN | ID_STOP | ID_PLAY => FOOTER,
+        ID_RUNS | ID_PROBLEM => BG,
+        _ => CARD,
+    }
+}
+
+fn text_kind(id: i32) -> Text {
+    match id {
+        ID_T_GAME | ID_T_CONSOLE | ID_T_MEMORY | ID_T_PICTURE => Text::Title,
+        ID_FOUND => Text::Found,
+        ID_L_RATE | ID_L_UPSCALE => Text::Label,
+        ID_RUNS => Text::Runs,
+        ID_PROBLEM => Text::Problem,
+        ID_LAST => Text::Last,
+        ID_ERR => Text::Err,
+        _ => Text::Note,
+    }
+}
+
 impl App {
     fn bvh_runs(&self) -> PathBuf {
         self.release.join("bvh-runs")
@@ -256,10 +392,16 @@ impl App {
 
     fn choices(&self) -> Choices {
         let h = self.hwnd;
-        let sel = unsafe { SendMessageW(item(h, ID_MEM), CB_GETCURSEL, 0, 0) };
+        let memory = if checked(h, ID_MEM16) {
+            Memory::Ram16
+        } else if checked(h, ID_MEM8) {
+            Memory::Card8
+        } else {
+            Memory::Normal
+        };
         Choices {
             console: if checked(h, ID_X) { Console::X } else { Console::S },
-            memory: Memory::from_index(sel.max(0) as usize),
+            memory,
             rt: checked(h, ID_RT),
             fps30: checked(h, ID_30),
             copyall: checked(h, ID_COPYALL),
@@ -287,10 +429,15 @@ impl App {
     /// Why PLAY cannot run now (first reason), or None.
     fn problem(&self, c: &Choices) -> Option<String> {
         let Some(play) = &self.play else {
-            return Some(r"play-coolfox\ was not found beside the launcher: keep Mangrove.exe in the unpacked release folder.".into());
+            return Some(
+                r"play-coolfox\ was not found beside the launcher: keep Mangrove.exe in the unpacked release folder."
+                    .into(),
+            );
         };
         if self.release.to_string_lossy().starts_with(r"\\") {
-            return Some(r"A network (\\) folder cannot run the .cmd launchers: unpack the release to a local drive.".into());
+            return Some(
+                r"A network (\\) folder cannot run the .cmd launchers: unpack the release to a local drive.".into(),
+            );
         }
         let Some(text) = self.text(c.memory) else {
             return Some(format!(r"play-coolfox\{} is missing.", c.memory.cmd_file()));
@@ -339,11 +486,7 @@ impl App {
                 r"The title's own upscaling. DLSS files not found: run play-coolfox\Get-DLSS.cmd once for DLSS."
             },
         );
-        set_text(
-            h,
-            ID_FG,
-            if fg_ok { "Frame generation (2x)" } else { "Frame generation (2x) - needs the DLSS files" },
-        );
+        set_text(h, ID_FG, if fg_ok { "Frame generation (2x)" } else { "Frame generation (2x)\nneeds the DLSS files" });
         if !fg_ok {
             set_check(h, ID_FG, false);
         }
@@ -353,13 +496,19 @@ impl App {
         } else {
             set_check(h, ID_COPYALL, self.copyall_user.get());
         }
-        for id in [ID_GAME, ID_BROWSE, ID_S, ID_X, ID_MEM, ID_RT, ID_UNCAP, ID_30] {
+        for id in [ID_GAME, ID_BROWSE, ID_S, ID_X, ID_MEM, ID_MEM16, ID_MEM8, ID_RT, ID_UNCAP, ID_30] {
             enable(h, id, !running);
         }
         enable(h, ID_FG, fg_ok && !running);
         enable(h, ID_COPYALL, !c.rt && !running);
 
         let c = self.choices();
+        // The pills say "untested"; the note gives the whole label of a non-default choice.
+        let note = match c.memory {
+            Memory::Normal => ram_hint(self.ram),
+            m => format!("{}  \u{b7}  {}", m.label(), ram_hint(self.ram)),
+        };
+        set_text(h, ID_RAM, &note);
         set_text(h, ID_RUNS, &format!("Runs: {}", c.command_line()));
         let title = text.as_deref().and_then(cmdfile::title_exe).unwrap_or("the title");
         let found = self.game_dir().join(title).is_file();
@@ -378,12 +527,34 @@ impl App {
         let have_dir = self.last_run.try_borrow().map(|d| d.is_some()).unwrap_or(false)
             || self.run.try_borrow().map(|r| r.as_ref().is_some_and(|r| r.dir.is_some())).unwrap_or(false);
         enable(h, ID_OPEN, have_dir);
+
+        // Parts the window paints itself: the header chip and the folder field's frame.
+        let status = if running {
+            2
+        } else if problem.is_some() {
+            1
+        } else {
+            0
+        };
+        if self.status.replace(status) != status {
+            self.invalidate((0, 0, CLIENT_W, HEADER_H));
+        }
+        if self.field_on.replace(!running) == running {
+            self.invalidate(FIELD_BOX);
+        }
+    }
+
+    fn invalidate(&self, (x, y, w, h): (i32, i32, i32, i32)) {
+        let l = &self.ui.look;
+        let r = rect(l.s(x), l.s(y), l.s(x + w), l.s(y + h));
+        unsafe { InvalidateRect(self.hwnd, &r, 0) };
     }
 
     fn show_result(&self, dir: &Path, stopped: bool) {
         let leaf = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let exit = read_text(&dir.join("exit.txt")).and_then(|t| runinfo::parse_exit(&t));
-        let what = if stopped && exit.is_none() { "stopped from the launcher".into() } else { runinfo::describe_exit(exit) };
+        let what =
+            if stopped && exit.is_none() { "stopped from the launcher".into() } else { runinfo::describe_exit(exit) };
         set_text(self.hwnd, ID_LAST, &format!("Last run {leaf}   {what}"));
         let err = read_tail(&dir.join("victory.log"), 4 << 20).and_then(|t| runinfo::last_error_line(&t));
         set_text(self.hwnd, ID_ERR, &format!("Last error: {}", err.as_deref().unwrap_or("none")));
@@ -423,7 +594,9 @@ impl App {
         set_text(h, ID_GAME, &s.game_dir);
         set_check(h, ID_S, c.console == Console::S);
         set_check(h, ID_X, c.console == Console::X);
-        unsafe { SendMessageW(item(h, ID_MEM), CB_SETCURSEL, c.memory.index(), 0) };
+        set_check(h, ID_MEM, c.memory == Memory::Normal);
+        set_check(h, ID_MEM16, c.memory == Memory::Ram16);
+        set_check(h, ID_MEM8, c.memory == Memory::Card8);
         set_check(h, ID_RT, c.rt);
         set_check(h, ID_UNCAP, !c.fps30);
         set_check(h, ID_30, c.fps30);
@@ -611,13 +784,19 @@ impl App {
 
     fn command(&self, id: i32, code: u32) {
         match (id, code) {
-            (ID_GAME, EN_CHANGE) | (ID_MEM, CBN_SELCHANGE) => self.refresh(),
+            (ID_GAME, EN_CHANGE) => self.refresh(),
+            (ID_GAME, EN_SETFOCUS | EN_KILLFOCUS) => {
+                self.field_focus.set(code == EN_SETFOCUS);
+                self.invalidate(FIELD_BOX);
+            }
             (ID_BROWSE, BN_CLICKED) => self.browse(),
             (ID_COPYALL, BN_CLICKED) => {
                 self.copyall_user.set(checked(self.hwnd, ID_COPYALL));
                 self.refresh();
             }
-            (ID_S | ID_X | ID_FG | ID_RT | ID_UNCAP | ID_30, BN_CLICKED) => self.refresh(),
+            (ID_S | ID_X | ID_MEM | ID_MEM16 | ID_MEM8 | ID_FG | ID_RT | ID_UNCAP | ID_30, BN_CLICKED) => {
+                self.refresh()
+            }
             (ID_PLAY, BN_CLICKED) => self.play(),
             (ID_STOP, BN_CLICKED) => self.stop(),
             (ID_OPEN, BN_CLICKED) => self.open_run(),
@@ -637,6 +816,223 @@ impl App {
         }
         unsafe { DestroyWindow(self.hwnd) };
     }
+
+    // ---- drawing ----
+
+    /// Background, header, cards, the folder field's frame and the footer band,
+    /// drawn off-screen and copied in one blit.
+    fn paint(&self, hdc: HDC) {
+        let l = &self.ui.look;
+        let mut cr = rect(0, 0, 0, 0);
+        unsafe { GetClientRect(self.hwnd, &mut cr) };
+        let Some(mut cv) = Canvas::new(cr.right, cr.bottom) else { return };
+        cv.clear(BG);
+
+        // Header: mark, name, version, status chip.
+        cv.rrect(l.p(16), l.p(17), l.p(28), l.p(28), l.f(8.0), ACCENT);
+        cv.text("M", &l.play, ON_ACCENT, rect(l.s(16), l.s(17), l.s(44), l.s(45)), TEXT_LINE | DT_CENTER);
+        let cy = l.s(31);
+        let top = cy - l.header.height / 2;
+        let name_x = l.s(54);
+        cv.text(
+            "Mangrove",
+            &l.header,
+            TEXT,
+            rect(name_x, top, l.s(400), top + l.header.height),
+            DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let base = top + l.header.ascent;
+        let vx = name_x + cv.width("Mangrove", &l.header) + l.s(10);
+        let vt = base - l.body.ascent;
+        cv.text(RELEASE, &l.body, MUTED, rect(vx, vt, l.s(500), vt + l.body.height), DT_SINGLELINE | DT_NOPREFIX);
+        let (label, c) = match self.status.get() {
+            2 => ("Running", ACCENT),
+            1 => ("Not ready", AMBER),
+            _ => ("Ready", ACCENT),
+        };
+        let cw = cv.width(label, &l.small) + l.s(32);
+        let ch = l.s(24);
+        let cx = l.s(CLIENT_W - 16) - cw;
+        let ct = cy - ch / 2;
+        let (fx, fy, fw, fh) = (cx as f32, ct as f32, cw as f32, ch as f32);
+        cv.rrect(fx, fy, fw, fh, fh * 0.5, mix(BG, c, 0.12));
+        cv.ring(fx, fy, fw, fh, fh * 0.5, l.f(1.0), mix(BG, c, 0.35));
+        cv.circle(fx + l.f(13.0), cy as f32, l.f(3.5), c);
+        cv.text(label, &l.small, c, rect(cx + l.s(21), ct, cx + cw, ct + ch), TEXT_LINE);
+
+        for (x, y, w, h) in [CARD_GAME, CARD_CONSOLE, CARD_MEMORY, CARD_PICTURE] {
+            cv.rrect(l.p(x), l.p(y), l.p(w), l.p(h), l.f(8.0), CARD);
+            cv.ring(l.p(x), l.p(y), l.p(w), l.p(h), l.f(8.0), l.f(1.0), CARD_LINE);
+        }
+        // The folder field: the edit sits inside; 1 px border, accent while it has focus.
+        let (x, y, w, h) = FIELD_BOX;
+        let on = self.field_on.get();
+        let line = if self.field_focus.get() {
+            ACCENT
+        } else if on {
+            FIELD_LINE
+        } else {
+            mix(CARD, FIELD_LINE, 0.45)
+        };
+        cv.rrect(l.p(x), l.p(y), l.p(w), l.p(h), l.f(6.0), FIELD);
+        cv.ring(l.p(x), l.p(y), l.p(w), l.p(h), l.f(6.0), l.f(1.0), line);
+        let (x, y, _, h) = DIVIDER;
+        cv.rect(l.s(x), l.s(y), l.s(1).max(1), l.s(h), CARD_LINE);
+
+        let fy = l.s(FOOTER_Y);
+        cv.rect(0, fy, cv.w, cv.h - fy, FOOTER);
+        cv.rect(0, fy, cv.w, l.s(1).max(1), FOOTER_LINE);
+        cv.blit(hdc, 0, 0);
+    }
+
+    fn draw_static(&self, d: &DRAWITEMSTRUCT) {
+        let r = d.rcItem;
+        let Some(mut cv) = Canvas::new(r.right - r.left, r.bottom - r.top) else { return };
+        let id = d.CtlID as i32;
+        look::text_item(&mut cv, &self.ui.look, text_kind(id), &window_text(d.hwndItem), surface(id));
+        cv.blit(d.hDC, r.left, r.top);
+    }
+
+    fn kind(&self, id: i32) -> Option<Kind> {
+        Some(match id {
+            ID_PLAY => Kind::Primary,
+            ID_STOP => Kind::Danger,
+            ID_OPEN => Kind::Ghost,
+            ID_BROWSE => Kind::Secondary,
+            ID_FG | ID_RT | ID_COPYALL => Kind::Toggle,
+            _ => return self.ui.segs.iter().find(|s| s.0 == id).map(|s| Kind::Segment(s.1)),
+        })
+    }
+
+    /// NM_CUSTOMDRAW from a button: draw it whole, skip the stock drawing.
+    fn custom_draw(&self, cd: &NMCUSTOMDRAW) -> LRESULT {
+        let id = cd.hdr.idFrom as i32;
+        let Some(kind) = self.kind(id) else { return 0 };
+        if cd.dwDrawStage != CDDS_PREPAINT {
+            return 0;
+        }
+        let h = cd.hdr.hwndFrom;
+        let bs = unsafe { SendMessageW(h, BM_GETSTATE, 0, 0) } as usize;
+        let cues = unsafe { SendMessageW(h, WM_QUERYUISTATE, 0, 0) } as usize & UISF_HIDEFOCUS == 0;
+        let st = State {
+            hot: cd.uItemState & CDIS_HOT != 0 || bs & BST_HOT != 0,
+            down: bs & BST_PUSHED != 0,
+            focus: cues && unsafe { GetFocus() } == h,
+            disabled: unsafe { IsWindowEnabled(h) } == 0,
+            checked: unsafe { SendMessageW(h, BM_GETCHECK, 0, 0) } == 1,
+        };
+        let r = cd.rc;
+        let Some(mut cv) = Canvas::new(r.right - r.left, r.bottom - r.top) else { return 0 };
+        look::button(&mut cv, &self.ui.look, kind, &window_text(h), st, surface(id));
+        cv.blit(cd.hdc, r.left, r.top);
+        CDRF_SKIPDEFAULT
+    }
+
+    fn brush(&self, surface: u32) -> HBRUSH {
+        match surface {
+            FOOTER => self.ui.brush_footer,
+            BG => self.ui.brush_bg,
+            _ => self.ui.brush_card,
+        }
+    }
+
+    fn ctl_color(&self, msg: u32, hdc: HDC, ctl: HWND) -> LRESULT {
+        let id = unsafe { GetDlgCtrlID(ctl) };
+        if id == ID_GAME {
+            // Enabled: WM_CTLCOLOREDIT; disabled (during a run): WM_CTLCOLORSTATIC.
+            let fg = if msg == WM_CTLCOLOREDIT { TEXT } else { look::DIM };
+            unsafe {
+                SetTextColor(hdc, cref(fg));
+                SetBkColor(hdc, cref(FIELD));
+            }
+            return self.ui.brush_field as LRESULT;
+        }
+        let s = surface(id);
+        unsafe {
+            SetTextColor(hdc, cref(TEXT));
+            SetBkColor(hdc, cref(s));
+        }
+        self.brush(s) as LRESULT
+    }
+
+    /// `--snapshot`: the client area through PrintWindow, as a 24-bit BMP.
+    fn snapshot(&self, path: &Path, state: &str) -> i32 {
+        if state == "running" {
+            // The state right after PLAY. The empty job only lets Stop show as it does then.
+            let job = unsafe { CreateJobObjectW(null(), null()) };
+            let line = self.choices().command_line();
+            *self.run.borrow_mut() =
+                Some(Running { job, before: Vec::new(), suffix: String::new(), line, dir: None, stopped: false });
+            set_text(self.hwnd, ID_LAST, "Starting...");
+            set_text(self.hwnd, ID_ERR, "");
+            self.refresh();
+        }
+        let mut cr = rect(0, 0, 0, 0);
+        unsafe { GetClientRect(self.hwnd, &mut cr) };
+        let Some(mut cv) = Canvas::new(cr.right, cr.bottom) else { return 3 };
+        let printed = unsafe { PrintWindow(self.hwnd, cv.dc, PW_CLIENTONLY) } != 0;
+        // PrintWindow repaints into a redirection surface, which a window that was
+        // never shown does not get: the copy comes back black. Then ask the window
+        // itself (WM_PRINT: frame, client area, then each child). Children are
+        // placed from the window's corner, so print the whole window and cut out
+        // the client area.
+        if !printed || cv.pixels().iter().all(|&p| p & 0xFF_FFFF == 0) {
+            let mut wr = rect(0, 0, 0, 0);
+            let mut org = POINT { x: 0, y: 0 };
+            unsafe {
+                GetWindowRect(self.hwnd, &mut wr);
+                ClientToScreen(self.hwnd, &mut org);
+            }
+            let Some(full) = Canvas::new(wr.right - wr.left, wr.bottom - wr.top) else { return 3 };
+            let flags = PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN;
+            unsafe {
+                SendMessageW(self.hwnd, WM_PRINT, full.dc as usize, flags);
+                BitBlt(cv.dc, 0, 0, cv.w, cv.h, full.dc, org.x - wr.left, org.y - wr.top, SRCCOPY);
+            }
+        }
+        let (w, h) = (cv.w as u32, cv.h as u32);
+        let bmp = mangrove::bmp::bmp24(w, h, cv.pixels());
+        if std::fs::write(path, bmp).is_ok() { 0 } else { 5 }
+    }
+}
+
+/// `--snapshot <file> --snapshot-state parts`: every button kind in its states.
+fn snapshot_parts(l: &Look, path: &Path) -> i32 {
+    let cols = ["normal", "hover", "pressed", "focus", "disabled"];
+    let (cell_w, cell_h, head) = (l.s(330), l.s(64), l.s(30));
+    let rows: [(Kind, &str, bool, i32, i32); 9] = [
+        (Kind::Primary, "PLAY", false, 156, 54),
+        (Kind::Danger, "Stop", false, 98, 54),
+        (Kind::Secondary, "Browse...", false, 110, 38),
+        (Kind::Ghost, "Open run folder", false, 142, 32),
+        (Kind::Toggle, "Ray-traced lighting\nturns safe picture on", false, 300, 42),
+        (Kind::Toggle, "Safe picture\ncopy everything back (slower; for picture bugs)", true, 300, 42),
+        (Kind::Toggle, "Frame generation (2x)", true, 300, 42),
+        (Kind::Segment(rect(0, 0, 0, 0)), "16 GB RAM\nuntested", true, 145, 34),
+        (Kind::Segment(rect(0, 0, 0, 0)), "Normal", false, 145, 34),
+    ];
+    let Some(mut out) = Canvas::new(cell_w * cols.len() as i32, head + cell_h * rows.len() as i32) else { return 3 };
+    out.clear(CARD);
+    for (i, c) in cols.iter().enumerate() {
+        let x = cell_w * i as i32 + l.s(12);
+        out.text(c, &l.small, MUTED, rect(x, 0, x + cell_w, head), TEXT_LINE);
+    }
+    for (ri, &(kind, text, checked, w, h)) in rows.iter().enumerate() {
+        for ci in 0..cols.len() {
+            let st = State { hot: ci == 1, down: ci == 2, focus: ci == 3, disabled: ci == 4, checked };
+            let (w, h) = (l.s(w), l.s(h));
+            let kind = match kind {
+                Kind::Segment(_) => Kind::Segment(rect(0, 0, w, h)),
+                k => k,
+            };
+            let Some(mut cv) = Canvas::new(w, h) else { return 3 };
+            look::button(&mut cv, l, kind, text, st, CARD);
+            cv.blit(out.dc, cell_w * ci as i32 + l.s(12), head + cell_h * ri as i32 + (cell_h - h) / 2);
+        }
+    }
+    let (w, h) = (out.w as u32, out.h as u32);
+    let bmp = mangrove::bmp::bmp24(w, h, out.pixels());
+    if std::fs::write(path, bmp).is_ok() { 0 } else { 5 }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -651,6 +1047,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.command((wp & 0xFFFF) as i32, ((wp >> 16) & 0xFFFF) as u32);
             0
         }
+        // Enter anywhere but on another push button = PLAY (IsDialogMessage asks for it).
+        DM_GETDEFID => ((DC_HASDEFID << 16) | ID_PLAY as usize) as LRESULT,
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            app.paint(hdc);
+            unsafe { EndPaint(hwnd, &ps) };
+            0
+        }
+        WM_PRINTCLIENT => {
+            app.paint(wp as HDC);
+            0
+        }
+        WM_DRAWITEM => {
+            // SAFETY: lParam of WM_DRAWITEM is a DRAWITEMSTRUCT for the length of the call.
+            let d = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
+            if d.CtlType == ODT_STATIC {
+                app.draw_static(d);
+                return 1;
+            }
+            0
+        }
+        WM_NOTIFY => {
+            // SAFETY: lParam of WM_NOTIFY points at an NMHDR; NM_CUSTOMDRAW's is an NMCUSTOMDRAW.
+            let hdr = unsafe { &*(lp as *const NMHDR) };
+            if hdr.code == NM_CUSTOMDRAW {
+                return app.custom_draw(unsafe { &*(lp as *const NMCUSTOMDRAW) });
+            }
+            0
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => app.ctl_color(msg, wp as HDC, lp as HWND),
         WM_TIMER => {
             if app.find_run_dir() {
                 app.refresh();
@@ -673,122 +1101,177 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-struct Layout {
+struct Layout<'a> {
     hwnd: HWND,
-    font: *mut c_void,
-    dpi: i32,
+    look: &'a Look,
+    segs: RefCell<Vec<(i32, RECT)>>,
 }
 
-impl Layout {
+impl Layout<'_> {
     fn s(&self, v: i32) -> i32 {
-        v * self.dpi / 96
+        self.look.s(v)
     }
 
+    /// A control at pixel coordinates.
     #[allow(clippy::too_many_arguments)]
-    fn add(&self, class: &str, text: &str, style: u32, ex: u32, id: i32, x: i32, y: i32, w: i32, hgt: i32) -> HWND {
+    fn px(&self, class: &str, text: &str, style: u32, id: i32, x: i32, y: i32, w: i32, h: i32) -> HWND {
         let c = wide(class);
         let t = wide(text);
-        let h = unsafe {
+        let hwnd = unsafe {
             CreateWindowExW(
-                ex,
+                0,
                 c.as_ptr(),
                 t.as_ptr(),
                 WS_CHILD | WS_VISIBLE | style,
-                self.s(x),
-                self.s(y),
-                self.s(w),
-                self.s(hgt),
+                x,
+                y,
+                w,
+                h,
                 self.hwnd,
                 id as usize as *mut c_void,
                 GetModuleHandleW(null()),
                 null(),
             )
         };
-        unsafe { SendMessageW(h, WM_SETFONT, self.font as usize, 1) };
-        h
+        unsafe { SendMessageW(hwnd, WM_SETFONT, self.look.body.h as usize, 1) };
+        hwnd
     }
 
-    fn label(&self, text: &str, y: i32) {
-        self.add("STATIC", text, SS_NOPREFIX, 0, -1, 12, y + 3, 104, 20);
+    /// Owner-drawn static (96-dpi units); WS_GROUP so it ends a radio group before it.
+    fn stat(&self, id: i32, text: &str, x: i32, y: i32, w: i32, h: i32) {
+        let s = |v| self.s(v);
+        self.px("STATIC", text, SS_OWNERDRAW | WS_GROUP, id, s(x), s(y), s(w), s(h));
+    }
+
+    /// Push button by its visible box; the control is 3 units larger all round
+    /// for the focus ring.
+    #[allow(clippy::too_many_arguments)]
+    fn button(&self, id: i32, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32) {
+        let s = |v| self.s(v);
+        let m = s(3);
+        let tab = WS_TABSTOP | WS_GROUP;
+        self.px("BUTTON", text, tab | style, id, s(x) - m, s(y) - m, s(w) + 2 * m, s(h) + 2 * m);
+    }
+
+    fn toggle(&self, id: i32, text: &str, x: i32, y: i32, w: i32, h: i32) {
+        let s = |v| self.s(v);
+        self.px("BUTTON", text, WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, id, s(x), s(y), s(w), s(h));
+    }
+
+    /// One radio group drawn as a pill track split evenly between its buttons.
+    fn pills(&self, items: &[(i32, &str)], x: i32, y: i32, w: i32, h: i32) {
+        let (x0, y0, tw, th) = (self.s(x), self.s(y), self.s(w), self.s(h));
+        let n = items.len() as i32;
+        for (i, &(id, text)) in items.iter().enumerate() {
+            let i = i as i32;
+            let (a, b) = (x0 + tw * i / n, x0 + tw * (i + 1) / n);
+            let style = if i == 0 { WS_TABSTOP | WS_GROUP } else { WS_TABSTOP };
+            self.px("BUTTON", text, style | BS_AUTORADIOBUTTON, id, a, y0, b - a, th);
+            self.segs.borrow_mut().push((id, rect(x0 - a, 0, x0 - a + tw, th)));
+        }
     }
 }
 
-fn build_controls(l: &Layout, ram: u64) {
-    let tab = WS_TABSTOP | WS_GROUP;
-    let mut y = 12;
-    l.label("Game folder", y);
-    l.add("EDIT", "", tab | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, ID_GAME, 120, y, 318, 24);
-    l.add("BUTTON", "Browse...", tab | BS_PUSHBUTTON, 0, ID_BROWSE, 446, y - 1, 82, 26);
-    y += 28;
-    l.add("STATIC", "", SS_NOPREFIX | SS_PATHELLIPSIS, 0, ID_FOUND, 120, y, 408, 20);
-    y += 28;
-    l.label("Console mode", y);
-    l.add("BUTTON", "S", tab | BS_AUTORADIOBUTTON, 0, ID_S, 120, y, 60, 22);
-    l.add("BUTTON", "X", WS_TABSTOP | BS_AUTORADIOBUTTON, 0, ID_X, 186, y, 60, 22);
-    y += 30;
-    l.label("Memory", y);
-    let combo = l.add("COMBOBOX", "", tab | CBS_DROPDOWNLIST | WS_VSCROLL, 0, ID_MEM, 120, y, 408, 200);
-    for m in Memory::ALL {
-        let t = wide(m.label());
-        unsafe { SendMessageW(combo, CB_ADDSTRING, 0, t.as_ptr() as isize) };
-    }
-    y += 30;
-    let hint = if ram == 0 {
-        "this PC: RAM size unknown".to_string()
-    } else if ram <= 20 {
-        format!("this PC: {ram} GB RAM - the 16 GB RAM launcher is meant for this size")
-    } else {
-        format!("this PC: {ram} GB RAM")
-    };
-    l.add("STATIC", &hint, SS_NOPREFIX, 0, ID_RAM, 120, y, 408, 20);
-    y += 28;
-    l.label("Upscaling", y);
-    l.add("STATIC", "", SS_NOPREFIX, 0, ID_DLSS, 120, y + 3, 408, 36);
-    y += 42;
-    l.label("Frame gen.", y);
-    l.add("BUTTON", "Frame generation (2x)", tab | BS_AUTOCHECKBOX, 0, ID_FG, 120, y, 408, 22);
-    y += 28;
-    l.label("Ray tracing", y);
-    l.add("BUTTON", "Ray-traced lighting (turns safe picture on)", tab | BS_AUTOCHECKBOX, 0, ID_RT, 120, y, 408, 22);
-    y += 28;
-    l.label("Frame rate", y);
-    l.add("BUTTON", "Uncapped", tab | BS_AUTORADIOBUTTON, 0, ID_UNCAP, 120, y, 100, 22);
-    l.add("BUTTON", "30", WS_TABSTOP | BS_AUTORADIOBUTTON, 0, ID_30, 226, y, 80, 22);
-    y += 28;
-    l.label("Safe picture", y);
-    l.add(
-        "BUTTON",
-        "Copy everything back (slower; for picture bugs)",
-        tab | BS_AUTOCHECKBOX,
-        0,
-        ID_COPYALL,
-        120,
-        y,
-        408,
-        22,
+/// Creation order is the Tab order: folder, Browse, console, memory, the
+/// picture switches, frame rate, Open run folder, Stop, PLAY.
+fn build_controls(l: &Layout) {
+    l.stat(ID_T_GAME, "Game folder", 32, 70, 300, 18);
+    let (fx, fy, fw, fh) = FIELD_BOX;
+    let eh = l.look.body.height + 2;
+    let ey = l.s(fy) + (l.s(fh) - eh) / 2;
+    let edit = l.px("EDIT", "", WS_TABSTOP | WS_GROUP | ES_AUTOHSCROLL, ID_GAME, l.s(fx + 10), ey, l.s(fw - 20), eh);
+    // Grey text while empty (the edit copies it).
+    let cue = wide(r"empty = game\ beside play-coolfox\");
+    unsafe { SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM) };
+    l.button(ID_BROWSE, "Browse...", BS_PUSHBUTTON, 584, 92, 104, 32);
+    l.stat(ID_FOUND, "", 32, 130, 656, 18);
+
+    l.stat(ID_T_CONSOLE, "Console mode", 32, 178, 176, 18);
+    l.pills(&[(ID_S, "S"), (ID_X, "X")], 32, 200, 176, 34);
+    l.stat(ID_L_CONSOLE, "S is the default", 32, 240, 176, 18);
+
+    l.stat(ID_T_MEMORY, "Memory", 252, 178, 436, 18);
+    l.pills(
+        &[(ID_MEM, "Normal"), (ID_MEM16, "16 GB RAM\nuntested"), (ID_MEM8, "8 GB card\nuntested")],
+        252,
+        200,
+        436,
+        34,
     );
-    y += 34;
-    l.add("STATIC", "", SS_NOPREFIX | SS_ENDELLIPSIS | WS_GROUP, 0, ID_RUNS, 12, y, 516, 20);
-    y += 24;
-    l.add("STATIC", "", SS_NOPREFIX, 0, ID_PROBLEM, 12, y, 516, 36);
-    y += 40;
-    l.add("BUTTON", "Stop", tab | BS_PUSHBUTTON, 0, ID_STOP, 318, y, 96, 32);
-    l.add("BUTTON", "PLAY", tab | BS_DEFPUSHBUTTON, 0, ID_PLAY, 422, y, 106, 32);
-    y += 44;
-    l.add("STATIC", "", SS_ETCHEDHORZ, 0, -1, 12, y, 516, 2);
-    y += 10;
-    l.add("STATIC", "Last run: none yet", SS_NOPREFIX | SS_ENDELLIPSIS, 0, ID_LAST, 12, y, 516, 20);
-    y += 24;
-    l.add("STATIC", "", SS_NOPREFIX, 0, ID_ERR, 12, y, 516, 36);
-    y += 40;
-    l.add("BUTTON", "Open run folder", tab | BS_PUSHBUTTON, 0, ID_OPEN, 12, y, 140, 28);
+    l.stat(ID_RAM, "", 252, 240, 436, 32);
+
+    l.stat(ID_T_PICTURE, "Picture", 32, 298, 300, 18);
+    l.toggle(ID_FG, "Frame generation (2x)", 24, 320, 352, 42);
+    l.toggle(ID_RT, "Ray-traced lighting\nturns safe picture on", 24, 362, 352, 42);
+    l.toggle(ID_COPYALL, "Safe picture\ncopy everything back (slower; for picture bugs)", 24, 404, 352, 42);
+    l.stat(ID_L_RATE, "Frame rate", 408, 322, 100, 38);
+    l.pills(&[(ID_UNCAP, "Uncapped"), (ID_30, "30")], 512, 324, 176, 34);
+    l.stat(ID_L_UPSCALE, "Upscaling", 408, 368, 280, 20);
+    l.stat(ID_DLSS, "", 408, 390, 280, 50);
+
+    l.stat(ID_RUNS, "", 16, 464, 688, 26);
+    l.stat(ID_PROBLEM, "", 16, 498, 688, 34);
+
+    l.stat(ID_LAST, "Last run: none yet", 16, 552, 424, 38);
+    l.stat(ID_ERR, "", 16, 592, 424, 30);
+    l.button(ID_OPEN, "Open run folder", BS_PUSHBUTTON, 8, 624, 136, 26);
+    l.button(ID_STOP, "Stop", BS_PUSHBUTTON, 454, 575, 92, 48);
+    l.button(ID_PLAY, "PLAY", BS_DEFPUSHBUTTON, 554, 575, 150, 48);
 }
 
-/// Client height in 96-dpi units (bottom of the last control plus margin).
-const CLIENT_W: i32 = 540;
-const CLIENT_H: i32 = 548;
+/// Dark title bar, rounded corners and a caption in the window's own colour.
+/// Each call fails quietly where Windows lacks the attribute.
+fn dark_frame(hwnd: HWND) {
+    let set = |attr: u32, v: u32| unsafe { DwmSetWindowAttribute(hwnd, attr, &v as *const u32 as *const c_void, 4) };
+    if set(DWMWA_DARK, 1) != 0 {
+        set(DWMWA_DARK_OLD, 1);
+    }
+    set(DWMWA_CORNERS, DWMWCP_ROUND as u32);
+    set(DWMWA_CAPTION_COLOR, cref(BG));
+    set(DWMWA_BORDER_COLOR, cref(CARD_LINE));
+}
+
+struct Snap {
+    file: PathBuf,
+    state: String,
+    /// Lay out for this DPI instead of the system's (to check scaling).
+    dpi: Option<i32>,
+}
+
+/// `--snapshot <file>`, `--snapshot-state <state>`, `--snapshot-dpi <n>`;
+/// other words are ignored.
+fn snapshot_args() -> Option<Snap> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut file = None;
+    let mut state = "ready".to_string();
+    let mut dpi = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--snapshot") => {
+                file = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            Some("--snapshot-state") => {
+                state = args.get(i + 1).and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                i += 2;
+            }
+            Some("--snapshot-dpi") => {
+                dpi = args
+                    .get(i + 1)
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&d| (96..=480).contains(&d));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    file.map(|file| Snap { file, state, dpi })
+}
 
 fn main() {
+    let snap = snapshot_args();
     unsafe {
         // The manifest asks for system DPI awareness; this covers a build without it.
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
@@ -799,6 +1282,17 @@ fn main() {
         };
         InitCommonControlsEx(&icc);
     }
+    let system_dpi = unsafe { GetDpiForSystem() }.max(96) as i32;
+    let dpi = snap.as_ref().and_then(|s| s.dpi).unwrap_or(system_dpi);
+    let look = Look::new(dpi);
+    if let Some(s) = &snap
+        && s.state == "parts"
+    {
+        std::process::exit(snapshot_parts(&look, &s.file));
+    }
+    let brush = |c: u32| unsafe { CreateSolidBrush(cref(c)) };
+    let (brush_bg, brush_card, brush_footer, brush_field) = (brush(BG), brush(CARD), brush(FOOTER), brush(FIELD));
+
     let hinst = unsafe { GetModuleHandleW(null()) };
     let class = wide("MangroveLauncher");
     let wc = WNDCLASSEXW {
@@ -810,22 +1304,16 @@ fn main() {
         hInstance: hinst,
         hIcon: null_mut(),
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
-        hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+        hbrBackground: brush_bg,
         lpszMenuName: null(),
         lpszClassName: class.as_ptr(),
         hIconSm: null_mut(),
     };
     unsafe { RegisterClassExW(&wc) };
 
-    let dpi = unsafe { GetDpiForSystem() }.max(96) as i32;
-    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    let mut rect = windows_sys::Win32::Foundation::RECT {
-        left: 0,
-        top: 0,
-        right: CLIENT_W * dpi / 96,
-        bottom: CLIENT_H * dpi / 96,
-    };
-    unsafe { AdjustWindowRectEx(&mut rect, style, 0, WS_EX_CONTROLPARENT) };
+    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let mut wr = rect(0, 0, CLIENT_W * dpi / 96, CLIENT_H * dpi / 96);
+    unsafe { AdjustWindowRectEx(&mut wr, style, 0, WS_EX_CONTROLPARENT) };
     let title = wide(&format!("Mangrove {RELEASE}"));
     let hwnd = unsafe {
         CreateWindowExW(
@@ -835,8 +1323,8 @@ fn main() {
             style,
             i32::MIN, // CW_USEDEFAULT
             i32::MIN,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            wr.right - wr.left,
+            wr.bottom - wr.top,
             null_mut(),
             null_mut(),
             hinst,
@@ -846,18 +1334,13 @@ fn main() {
     if hwnd.is_null() {
         return;
     }
+    dark_frame(hwnd);
 
-    let mut ncm: NONCLIENTMETRICSW = unsafe { std::mem::zeroed() };
-    ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
-    let font = if unsafe { SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, ncm.cbSize, &mut ncm as *mut _ as *mut c_void, 0) }
-        != 0
-    {
-        unsafe { CreateFontIndirectW(&ncm.lfMessageFont) }
-    } else {
-        null_mut()
+    let segs = {
+        let l = Layout { hwnd, look: &look, segs: RefCell::new(Vec::new()) };
+        build_controls(&l);
+        l.segs.into_inner()
     };
-    let ram = ram_gb();
-    build_controls(&Layout { hwnd, font, dpi }, ram);
 
     let play = find_play_dir();
     let release = play.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
@@ -865,17 +1348,29 @@ fn main() {
         hwnd,
         play,
         release,
+        ui: Ui { look, segs, brush_bg, brush_card, brush_footer, brush_field },
+        ram: ram_gb(),
         texts: RefCell::new([None, None, None]),
         copyall_user: Cell::new(false),
         run: RefCell::new(None),
         last_run: RefCell::new(None),
+        status: Cell::new(0),
+        field_focus: Cell::new(false),
+        field_on: Cell::new(true),
     }));
     app.reload_texts();
     app.load_settings();
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *const App as isize) };
     app.show_newest();
     app.refresh();
-    unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
+    if let Some(s) = &snap {
+        std::process::exit(app.snapshot(&s.file, &s.state));
+    }
+    // Focus rings follow the last input (hidden after a mouse start, shown on Tab).
+    unsafe {
+        SendMessageW(hwnd, WM_CHANGEUISTATE, UIS_INITIALIZE | ((UISF_HIDEFOCUS | UISF_HIDEACCEL) << 16), 0);
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+    }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
