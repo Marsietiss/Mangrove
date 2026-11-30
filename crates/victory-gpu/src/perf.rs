@@ -784,6 +784,46 @@ pub(crate) static ALIAS_PROTECT_UNLOCKED: Live = Live::new(
     "Aliased blocks change protection outside the guards' lock (VICTORY_ALIAS_PROTECT_UNLOCKED)",
 );
 
+/// MAX-SUBMITSPLIT-1: a submission sent ahead is prepared by the line's
+/// thread and sent by a thread of its own (`victory-send`), the next one
+/// prepared meanwhile (`VICTORY_SUBMIT_SPLIT`, default 0: one thread does
+/// both, as before). Only with the relay's second stage, its fetches on the
+/// copy queue and the sends taken at preparing (`crate::host::split_send`).
+/// After trustno1-coder/VIctory-NVIDIA #1418 (Biskwit, yeedgrthfgv) and
+/// #3103 (qlfu); `alt` switches it in one session.
+pub(crate) static SUBMIT_SPLIT: Live = Live::new(
+    "submit_split",
+    "VICTORY_SUBMIT_SPLIT",
+    ON_OFF_ALT,
+    "Submissions prepared on one thread and sent by another (VICTORY_SUBMIT_SPLIT)",
+);
+
+/// MAX-SUBMITSPLIT-1: an entry of a table not made afresh, read again in a
+/// list for the same reader with nothing changed in the list since, is left
+/// as it is (`VICTORY_TABLE_SAME`, default 0: every entry is gone through
+/// again at every draw). Not entries read as unordered access. After
+/// trustno1-coder/VIctory-NVIDIA 426f5764a (101Leafy).
+pub(crate) static TABLE_SAME: Live = Live::new(
+    "table_same",
+    "VICTORY_TABLE_SAME",
+    ON_OFF_ALT,
+    "Table entries a list already brought up to date are left as they are (VICTORY_TABLE_SAME)",
+);
+
+/// [`SUBMIT_SPLIT`] in effect now.
+pub(crate) fn submit_split() -> bool {
+    SUBMIT_SPLIT.now_text() == "1"
+}
+
+/// [`TABLE_SAME`] in effect now.
+pub(crate) fn table_same() -> bool {
+    TABLE_SAME.now_text() == "1"
+}
+
+/// With [`TABLE_SAME`]: table entries not made afresh, and those of them
+/// left as they were, since the last frame line (`crate::draw`).
+pub(crate) static TABLE_SAME_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// [`ATTR_SKIP`] in effect now.
 pub(crate) fn attr_skip() -> u8 {
     ATTR_SKIP.now_text().parse().unwrap_or(0)
@@ -1327,7 +1367,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 66] = [
+pub(crate) static ALL: [&Live; 68] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1394,6 +1434,8 @@ pub(crate) static ALL: [&Live; 66] = [
     &WINDOW_IDLE,
     &WINDOW_BUDGET,
     &STAGING_TRIM,
+    &SUBMIT_SPLIT,
+    &TABLE_SAME,
 ];
 
 /// The switch named `name`.
@@ -1435,8 +1477,9 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         }
     }
     let changed: Vec<&Live> = ALL.iter().copied().filter(|l| l.chosen() != 0).collect();
+    let table_same_counts = [0, 1].map(|i| TABLE_SAME_COUNTS[i].swap(0, Relaxed));
     let copied = copies.filter(|c| c[0][1] + c[1][1] > 0.0);
-    if changed.is_empty() && scheduled + again + mirrored == 0 && copied.is_none() {
+    if changed.is_empty() && scheduled + again + mirrored == 0 && copied.is_none() && table_same_counts[0] == 0 {
         return None;
     }
     let mut out = String::from("live perf switches (PERFBIG/PERF7):");
@@ -1455,6 +1498,14 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         out.push_str(&format!(
             "; descriptor copies per frame: table fills {:.2} ms in {:.0} calls of {:.0}, others {:.2} ms in {:.0} calls",
             listed[0], listed[1], listed[2], made[0], made[1]
+        ));
+    }
+    let [entries, same] = table_same_counts;
+    if entries > 0 {
+        out.push_str(&format!(
+            "; table entries not made afresh per frame: {:.0}, {:.0} of them left as they were (table_same)",
+            entries as f64 / frames,
+            same as f64 / frames
         ));
     }
     if scheduled + again + mirrored > 0 {
@@ -1598,6 +1649,8 @@ mod tests {
         assert_eq!(WC_NO_BACK.choices[0], "0");
         assert_eq!(LAND_FREE.choices[0], "0");
         assert_eq!(ALIAS_PROTECT_UNLOCKED.choices[0], "0");
+        assert_eq!(SUBMIT_SPLIT.choices[0], "0");
+        assert_eq!(TABLE_SAME.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
