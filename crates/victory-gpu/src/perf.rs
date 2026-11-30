@@ -1168,6 +1168,7 @@ pub(crate) fn stream_first_cap() -> usize {
 pub(crate) fn show_new_only() -> bool {
     SHOW_NEW_ONLY.now_text() == "1"
 }
+
 /// DirectStorage requests keep a spare source buffer and a spare zlib
 /// intermediate per worker thread and do not zero them before the read or
 /// the inflate writes over them (`VICTORY_DSTORAGE_OVERWRITE`, default 0: a
