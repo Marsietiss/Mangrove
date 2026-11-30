@@ -3,7 +3,7 @@
 //! meaning, the run folder name, or the version the window expects.
 
 use mangrove::RELEASE;
-use mangrove::choices::{Choices, Memory, RIG_ONLY};
+use mangrove::choices::{Choices, Memory, NO_OP, RIG_ONLY};
 use mangrove::cmdfile;
 use std::path::PathBuf;
 
@@ -23,8 +23,9 @@ fn launchers() -> Vec<(Memory, String)> {
 /// The words the window offers and the rig-only words, by position
 /// (index 0 = words read anywhere). Every word a Play launcher reads must be
 /// listed here: a new word fails this test until the window decides on it.
+/// (`copyall` and `fast` are accepted by the launchers but read by no line.)
 const KNOWN: [(usize, &[&str]); 7] = [
-    (0, &["fg", "copyall"]),
+    (0, &["fg", "fastcopy"]),
     (1, &["x"]),
     (2, &["rt", "cap"]),
     (3, &["30"]),
@@ -42,11 +43,19 @@ const MEANINGS: [(&str, &[&str]); 5] = [
     ),
     ("if \"%~3\"==\"30\"", &["set \"VICTORY_FRAME_UNCAP=\""]),
     ("for %%a in (%*) do if /i \"%%~a\"==\"fg\"", &["set \"VICTORY_FRAMEGEN=1\""]),
-    (
-        "for %%a in (%*) do if /i \"%%~a\"==\"copyall\"",
-        &["set \"VICTORY_UNIFIED_BACK=0\"", "set \"VICTORY_LATE_WAIT_LISTS=32\""],
-    ),
+    ("for %%a in (%*) do if /i \"%%~a\"==\"fastcopy\"", &["set \"VICTORY_UNIFIED_BACK=1\""]),
 ];
+
+/// `set "NAME=value"` -> (NAME, value).
+fn name_value(set: &str) -> Option<(&str, &str)> {
+    let rest = set.strip_prefix("set \"")?;
+    rest[..rest.rfind('"')?].split_once('=')
+}
+
+/// Line index of the last line that is `cond` followed by `set`.
+fn last_line(text: &str, cond: &str, set: &str) -> Option<usize> {
+    text.lines().map(str::trim).enumerate().filter(|(_, l)| l.strip_prefix(cond).map(str::trim) == Some(set)).map(|(i, _)| i).last()
+}
 
 #[test]
 fn banner_matches_this_launcher() {
@@ -81,6 +90,7 @@ fn every_emitted_word_is_read_and_means_what_the_window_says() {
             for (i, word) in c.words().into_iter().enumerate() {
                 let pos = i + 1;
                 assert!(!RIG_ONLY.contains(&word), "{word}");
+                assert_ne!(word, NO_OP, "the window never sends {NO_OP}");
                 let positional = w.positional.get(pos).map(|v| v.iter().any(|x| x == word)).unwrap_or(false);
                 match (pos, word) {
                     (1, "s") => assert!(!positional, "s must stay the default"),
@@ -101,10 +111,21 @@ fn every_emitted_word_is_read_and_means_what_the_window_says() {
                 assert!(got.contains(s), "{}: {cond} no longer does {s} (has {got:?})", m.cmd_file());
             }
         }
-        // Ray tracing locks Safe picture on: rt must do all that copyall does.
-        let rt = cmdfile::conditional_sets(&text, MEANINGS[1].0);
-        for s in cmdfile::conditional_sets(&text, MEANINGS[4].0) {
-            assert!(rt.contains(&s), "{}: copyall does {s} but rt does not", m.cmd_file());
+        // Without words: the safe pair (everything copied back, 32 lists in the
+        // air), so Fast copy is off by default.
+        assert_eq!(cmdfile::set_value(&text, "VICTORY_UNIFIED_BACK"), Some("0"), "{}", m.cmd_file());
+        assert_eq!(cmdfile::set_value(&text, "VICTORY_LATE_WAIT_LISTS"), Some("32"), "{}", m.cmd_file());
+        // Ray tracing turns Fast copy off: for each name fastcopy sets, rt sets
+        // it back to the launcher's default, on a later line (the last wins).
+        let (rt_cond, fast_cond) = (MEANINGS[1].0, MEANINGS[4].0);
+        let rt = cmdfile::conditional_sets(&text, rt_cond);
+        for s in cmdfile::conditional_sets(&text, fast_cond) {
+            let (name, _) = name_value(s).unwrap_or_else(|| panic!("{}: fastcopy line {s}", m.cmd_file()));
+            let default = cmdfile::set_value(&text, name).unwrap_or_else(|| panic!("{}: no default for {name}", m.cmd_file()));
+            let undo = format!("set \"{name}={default}\"");
+            assert!(rt.contains(&undo.as_str()), "{}: fastcopy does {s} but rt does not do {undo}", m.cmd_file());
+            let (fast_at, rt_at) = (last_line(&text, fast_cond, s), last_line(&text, rt_cond, &undo));
+            assert!(fast_at < rt_at, "{}: rt's {undo} must come after fastcopy's {s}", m.cmd_file());
         }
     }
 }

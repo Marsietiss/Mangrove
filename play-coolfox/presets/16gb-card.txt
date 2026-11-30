@@ -4,7 +4,8 @@
 #
 # The launchers' own defaults, as judged on a 16 GB card with 32 GB of RAM and 32 threads:
 # this preset sets nothing. The launcher window still adds the thread counts from this PC's
-# CPU (the same as the launchers' own on 32 threads) and then my-settings.txt.
+# CPU (by the launchers' own rule; tested on 32 threads only, untested below 32) and then
+# my-settings.txt.
 #
 # Preset format: one NAME=VALUE a line; lines starting with # are comments. The first comment
 # line is the title in the launcher window. "# status: tested" or "untested" sets its tag,

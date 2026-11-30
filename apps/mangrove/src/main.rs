@@ -183,7 +183,7 @@ const ID_FG: i32 = 109;
 const ID_RT: i32 = 110;
 const ID_UNCAP: i32 = 111;
 const ID_30: i32 = 112;
-const ID_COPYALL: i32 = 113;
+const ID_FASTCOPY: i32 = 113;
 const ID_RUNS: i32 = 114;
 const ID_PROBLEM: i32 = 115;
 const ID_STOP: i32 = 116;
@@ -217,6 +217,12 @@ const ID_ROW_LAST: i32 = ID_ROW0 + MAX_SHOWN as i32;
 /// Frame generation needs these besides the interposer (Get-DLSS fetches them).
 const FG_FILES: [&str; 3] = ["sl.interposer.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll"];
 const SETTINGS_FILE: &str = "launcher-settings.txt";
+
+/// The picture switches' texts. The launchers copy everything back by
+/// default; Fast copy (off by default) sends `fastcopy`; `rt` turns it off.
+const RT_TEXT: &str = "Ray-traced lighting\nturns fast copy off";
+const FASTCOPY_TEXT: &str = "Fast copy\nexperimental, faster, known to stretch faces";
+const FASTCOPY_RT_TEXT: &str = "Fast copy\noff: ray-traced lighting keeps the safe copy";
 
 // Layout in 96-dpi units: (x, y, w, h). The banner (art.rs) is the top
 // BANNER_H; the cards start at TOP and sit over its faded lower edge. The
@@ -299,7 +305,9 @@ struct App {
     /// The settings list's frame, 96-dpi units.
     list_box: (i32, i32, i32, i32),
     texts: RefCell<[Option<String>; 3]>,
-    copyall_user: Cell<bool>,
+    /// Fast copy as the user chose it (ray-traced lighting unticks the switch
+    /// without changing this).
+    fastcopy_user: Cell<bool>,
     run: RefCell<Option<Running>>,
     last_run: RefCell<Option<PathBuf>>,
     /// Header chip: 0 ready, 1 not ready, 2 running.
@@ -519,7 +527,7 @@ impl App {
             memory: self.effective(console).memory,
             rt: checked(h, ID_RT),
             fps30: checked(h, ID_30),
-            copyall: checked(h, ID_COPYALL),
+            fastcopy: checked(h, ID_FASTCOPY),
             fg: checked(h, ID_FG),
         }
     }
@@ -561,7 +569,7 @@ impl App {
                 .into_iter()
                 .map(|(n, v)| Setting { name: n.to_string(), value: v.to_string(), console: None })
                 .collect();
-            sources.push(Source { label: format!("this CPU: {} threads", self.hw.threads), settings });
+            sources.push(Source { label: presets::threads_label(self.hw.threads), settings });
         }
         if let Some(my) = self.my.borrow().as_ref() {
             sources.push(Source { label: MY_SETTINGS.to_string(), settings: my.settings.clone() });
@@ -682,12 +690,13 @@ impl App {
         if !fg_ok {
             set_check(h, ID_FG, false);
         }
-        // Ray tracing turns safe picture on in the .cmd: tick and lock it.
+        // Ray tracing turns fast copy off in the .cmd: untick and lock it, and say so.
         if c.rt {
-            set_check(h, ID_COPYALL, true);
+            set_check(h, ID_FASTCOPY, false);
         } else {
-            set_check(h, ID_COPYALL, self.copyall_user.get());
+            set_check(h, ID_FASTCOPY, self.fastcopy_user.get());
         }
+        set_text(h, ID_FASTCOPY, if c.rt { FASTCOPY_RT_TEXT } else { FASTCOPY_TEXT });
         for id in [ID_GAME, ID_BROWSE, ID_S, ID_X, ID_RT, ID_UNCAP, ID_30] {
             enable(h, id, !running);
         }
@@ -695,7 +704,7 @@ impl App {
             enable(h, id, !running);
         }
         enable(h, ID_FG, fg_ok && !running);
-        enable(h, ID_COPYALL, !c.rt && !running);
+        enable(h, ID_FASTCOPY, !c.rt && !running);
 
         let c = self.choices();
         let eff = self.effective(c.console);
@@ -846,7 +855,7 @@ impl App {
 
     fn save_settings(&self, c: &Choices) {
         let mut c = *c;
-        c.copyall = self.copyall_user.get();
+        c.fastcopy = self.fastcopy_user.get();
         c.memory = Memory::Normal;
         let preset = self.selected().unwrap_or_else(|| store::AUTO.to_string());
         let s = store::Saved { game_dir: self.game_dir_field(), choices: c, preset };
@@ -865,8 +874,8 @@ impl App {
         set_check(h, ID_UNCAP, !c.fps30);
         set_check(h, ID_30, c.fps30);
         set_check(h, ID_FG, c.fg);
-        self.copyall_user.set(c.copyall);
-        set_check(h, ID_COPYALL, c.copyall);
+        self.fastcopy_user.set(c.fastcopy);
+        set_check(h, ID_FASTCOPY, c.fastcopy);
     }
 
     fn browse(&self) {
@@ -1067,8 +1076,8 @@ impl App {
                 self.invalidate(FIELD_BOX);
             }
             (ID_BROWSE, BN_CLICKED) => self.browse(),
-            (ID_COPYALL, BN_CLICKED) => {
-                self.copyall_user.set(checked(self.hwnd, ID_COPYALL));
+            (ID_FASTCOPY, BN_CLICKED) => {
+                self.fastcopy_user.set(checked(self.hwnd, ID_FASTCOPY));
                 self.refresh();
             }
             (ID_S | ID_X | ID_FG | ID_RT | ID_UNCAP | ID_30 | ID_ROW0..=ID_ROW_LAST, BN_CLICKED) => self.refresh(),
@@ -1226,7 +1235,7 @@ impl App {
             ID_STOP => Kind::Danger,
             ID_OPEN => Kind::Ghost,
             ID_BROWSE | ID_EDIT_MY | ID_OPEN_PRESETS => Kind::Secondary,
-            ID_FG | ID_RT | ID_COPYALL => Kind::Toggle,
+            ID_FG | ID_RT | ID_FASTCOPY => Kind::Toggle,
             ID_ROW0..=ID_ROW_LAST => Kind::Choice,
             _ => return self.ui.segs.iter().find(|s| s.0 == id).map(|s| Kind::Segment(s.1)),
         })
@@ -1356,8 +1365,8 @@ fn snapshot_parts(l: &Look, path: &Path) -> i32 {
         (Kind::Danger, "Stop", false, 98, 54, FOOTER),
         (Kind::Secondary, "Browse...", false, 110, 38, CARD),
         (Kind::Ghost, "Open run folder", false, 158, 32, FOOTER),
-        (Kind::Toggle, "Ray-traced lighting\nturns safe picture on", false, 300, 40, CARD),
-        (Kind::Toggle, "Safe picture\ncopy everything back (slower; for picture bugs)", true, 300, 40, CARD),
+        (Kind::Toggle, RT_TEXT, false, 300, 40, CARD),
+        (Kind::Toggle, FASTCOPY_TEXT, true, 300, 40, CARD),
         (Kind::Toggle, "Frame generation (2x)", true, 300, 40, CARD),
         (Kind::Segment(rect(0, 0, 0, 0)), "16 GB RAM\nuntested", true, 145, 34, CARD),
         (Kind::Segment(rect(0, 0, 0, 0)), "Normal", false, 145, 34, CARD),
@@ -1643,8 +1652,8 @@ fn build_controls(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
     let py = CARD_PICTURE.1;
     l.stat(ID_T_PICTURE, "Picture", 32, py + 10, 300, 18);
     l.toggle(ID_FG, "Frame generation (2x)", 24, py + 30, 352, 40);
-    l.toggle(ID_RT, "Ray-traced lighting\nturns safe picture on", 24, py + 70, 352, 40);
-    l.toggle(ID_COPYALL, "Safe picture\ncopy everything back (slower; for picture bugs)", 24, py + 110, 352, 40);
+    l.toggle(ID_RT, RT_TEXT, 24, py + 70, 352, 40);
+    l.toggle(ID_FASTCOPY, FASTCOPY_TEXT, 24, py + 110, 352, 40);
     l.stat(ID_L_RATE, "Frame rate", 408, py + 32, 100, 38);
     l.pills(&[(ID_UNCAP, "Uncapped"), (ID_30, "30")], 512, py + 34, 176, 34);
     l.stat(ID_L_UPSCALE, "Upscaling", 408, py + 78, 280, 20);
@@ -1839,7 +1848,7 @@ fn main() {
         list_focus: Cell::new(false),
         list_box,
         texts: RefCell::new([None, None, None]),
-        copyall_user: Cell::new(false),
+        fastcopy_user: Cell::new(false),
         run: RefCell::new(None),
         last_run: RefCell::new(None),
         status: Cell::new(0),

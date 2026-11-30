@@ -22,4 +22,4 @@ pub mod store;
 
 /// The release this launcher belongs to. Line 2 of every Play launcher must
 /// carry the same version (checked by `tests/cmd_words.rs` and at run time).
-pub const RELEASE: &str = "0.4.5-dev.1";
+pub const RELEASE: &str = "0.4.5-dev.2";

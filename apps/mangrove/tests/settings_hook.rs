@@ -4,8 +4,8 @@
 
 use mangrove::choices::{Console, Memory};
 use mangrove::presets::{
-    self, CARD8_ID, CMD_OWN_THREADS, DEFAULT_ID, ENV_FILE, MY_SETTINGS_TEMPLATE, PRESETS_DIR, RAM16_ID, Setting,
-    Source, check, findstr_patterns,
+    self, CARD8_ID, DEFAULT_ID, ENV_FILE, MY_SETTINGS_TEMPLATE, PRESETS_DIR, PSO_EXTRA_WORKERS, RAM16_ID, Setting,
+    Source, THIN_THREADS, WIDE_THREADS, check, findstr_patterns,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -77,22 +77,61 @@ fn hook_block_is_the_same_everywhere_and_comes_after_the_defaults() {
     assert!(count.contains("\"usebackq eol=# delims=\""), "a line starting with ; is counted too");
 }
 
+/// The lines of a launcher that compute its three thread counts from
+/// `NUMBER_OF_PROCESSORS` (the helper variables `WT` and `TT` included).
+fn thread_lines(text: &str) -> Vec<&str> {
+    const MARKS: [&str; 7] = [WIDE_THREADS, PSO_EXTRA_WORKERS, THIN_THREADS, "\"WT=", "%WT%", "\"TT=", "%TT%"];
+    text.lines().map(str::trim).filter(|l| !l.starts_with("rem ") && MARKS.iter().any(|m| l.contains(m))).collect()
+}
+
+/// Each launcher's own thread lines, run by cmd.exe for many logical
+/// processor counts, give exactly the counts the window lists and writes.
+/// cmd.exe expands `%NUMBER_OF_PROCESSORS%` to the real count even after a
+/// `set` of it (measured on Windows build 26200), so the lines run with it
+/// renamed to `%NP%`.
 #[test]
-fn launchers_thread_defaults_are_what_the_window_compares_with() {
-    let (w, p, n) = CMD_OWN_THREADS;
+fn launchers_compute_the_thread_counts_the_window_shows() {
+    let counts: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 15, 16, 20, 23, 24, 25, 28, 31, 32, 33, 48, 64, 128];
+    let mut first: Option<Vec<String>> = None;
     for f in LAUNCHERS {
         let text = read(&play_dir().join(f));
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        assert!(lines.contains(&format!("set \"VICTORY_PSO_EXTRA_WORKERS={p}\"").as_str()), "{f}");
-        assert!(
-            lines.contains(&format!("if not defined VICTORY_WIDE_THREADS set \"VICTORY_WIDE_THREADS={w}\"").as_str()),
-            "{f}"
-        );
-        assert!(!text.contains("VICTORY_THIN_THREADS"), "{f}: thin threads stay the exe's default");
+        let lines = thread_lines(&text);
+        assert_eq!(lines.len(), 11, "{f}: the thread lines changed: {lines:?}");
+        let mut bat = String::from("@echo off\r\nsetlocal\r\n");
+        bat.push_str(&format!(
+            "for %%n in ({}) do call :one %%n\r\nexit /b 0\r\n:one\r\nsetlocal\r\nset \"NP=%1\"\r\n",
+            counts.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
+        ));
+        for n in [WIDE_THREADS, PSO_EXTRA_WORKERS, THIN_THREADS, "WT", "TT"] {
+            bat.push_str(&format!("set \"{n}=\"\r\n"));
+        }
+        let np = lines.iter().filter(|l| l.contains("%NUMBER_OF_PROCESSORS%")).count();
+        assert_eq!(np, 4, "{f}: the lines that read the processor count");
+        for l in &lines {
+            bat.push_str(&l.replace("%NUMBER_OF_PROCESSORS%", "%NP%"));
+            bat.push_str("\r\n");
+        }
+        bat.push_str(&format!("echo %1 %{WIDE_THREADS}% %{PSO_EXTRA_WORKERS}% %{THIN_THREADS}%\r\nendlocal\r\nexit /b 0\r\n"));
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("settings-hook").join("threads").join(f);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.cmd");
+        std::fs::write(&path, bat).unwrap();
+        let out = Command::new("cmd").arg("/d").arg("/c").arg(&path).current_dir(&dir).output().expect("cmd");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let got: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.len(), counts.len(), "{f}: {stdout}");
+        for (line, &n) in got.iter().zip(&counts) {
+            let want: Vec<String> =
+                std::iter::once(n.to_string()).chain(presets::thread_settings(n).into_iter().map(|(_, v)| v.to_string())).collect();
+            assert_eq!(line.split(' ').collect::<Vec<_>>(), want, "{f}: {n} logical processors");
+        }
+        let owned: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        match &first {
+            None => first = Some(owned),
+            Some(want) => assert_eq!(&owned, want, "{f}: the thread lines differ from {}", LAUNCHERS[0]),
+        }
     }
-    // The exe's own rules the window copies (thin default 8; wide threads/4 within 2..8).
-    let thin = read(&root().join("crates/victory-gpu/src/list/thin.rs"));
-    assert!(thin.contains(&format!("\"VICTORY_THIN_THREADS\").ok().and_then(|v| v.trim().parse().ok()).unwrap_or({n}usize)")));
+    // The wide rule is also the exe's own when the variable is unset.
     let shadow = read(&root().join("crates/victory-gpu/src/shadow.rs"));
     assert!(shadow.contains("(available / 4).clamp(2, 8)"));
 }
@@ -306,6 +345,38 @@ fn cmd_without_the_variable_changes_nothing() {
     assert_eq!(out.vars, BTreeMap::from([("VICTORY_BEFORE".to_string(), "before".to_string())]));
     assert_eq!(out.skipped, None, "not even the counter is set");
     assert!(out.said.trim().is_empty(), "{}", out.said);
+}
+
+/// What the block's comment says: a line that ends in LF alone is skipped
+/// and counted (findstr's /x needs CR LF), so an LF-only file is skipped
+/// whole, but for a last line with no line end, which still applies.
+#[test]
+fn cmd_skips_lines_that_end_in_lf_alone() {
+    let lines = ["# a comment", "VICTORY_A=1", "VICTORY_BEFORE=", "VICTORY_B=2"];
+    let dir = hostile_dir("lf-only");
+    let before = BTreeMap::from([("VICTORY_BEFORE".to_string(), "before".to_string())]);
+
+    let file = dir.join("lf.txt");
+    std::fs::write(&file, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    let out = run_block("lf-only", Some(&file));
+    assert_eq!(out.vars, before, "said: {}", out.said);
+    assert_eq!(out.skipped, Some(3), "every setting line counted, the comment not");
+    assert!(out.said.contains("3 lines of the launcher's settings file were skipped"), "{}", out.said);
+
+    let file = dir.join("lf-open-end.txt");
+    std::fs::write(&file, lines.join("\n")).unwrap();
+    let out = run_block("lf-only", Some(&file));
+    let mut want = before.clone();
+    want.insert("VICTORY_B".into(), "2".into());
+    assert_eq!(out.vars, want, "only the last line, which has no line end, applies");
+    assert_eq!(out.skipped, Some(2));
+
+    // The same lines with CR LF, as the window writes them: all applied.
+    let file = dir.join("crlf.txt");
+    std::fs::write(&file, lines.iter().map(|l| format!("{l}\r\n")).collect::<String>()).unwrap();
+    let out = run_block("lf-only", Some(&file));
+    assert_eq!(out.vars, BTreeMap::from([("VICTORY_A".into(), "1".into()), ("VICTORY_B".into(), "2".into())]));
+    assert_eq!(out.skipped, Some(0));
 }
 
 #[test]

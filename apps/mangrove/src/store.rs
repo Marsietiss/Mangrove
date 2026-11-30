@@ -27,7 +27,7 @@ pub fn to_text(s: &Saved) -> String {
     let b = |v: bool| if v { "1" } else { "0" };
     format!(
         "# Mangrove launcher settings (written by the launcher window)\r\n\
-game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\ncopyall={}\r\nfg={}\r\n",
+game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\nfastcopy={}\r\nfg={}\r\n",
         s.game_dir,
         match c.console {
             Console::S => "s",
@@ -36,13 +36,15 @@ game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\ncopyall={}\r\nfg=
         s.preset,
         b(c.rt),
         b(c.fps30),
-        b(c.copyall),
+        b(c.fastcopy),
         b(c.fg),
     )
 }
 
 /// Unknown keys and bad values fall back to the defaults (an older file's
-/// `memory=` line is ignored: the preset picks the launcher now).
+/// `memory=` line is ignored: the preset picks the launcher now; so is its
+/// `copyall=` line: copying everything back is the launchers' default now,
+/// and fast copy is on only when chosen).
 pub fn from_text(text: &str) -> Saved {
     let mut s = Saved::default();
     for line in text.lines() {
@@ -63,7 +65,7 @@ pub fn from_text(text: &str) -> Saved {
             }
             "rt" => s.choices.rt = on,
             "fps30" => s.choices.fps30 = on,
-            "copyall" => s.choices.copyall = on,
+            "fastcopy" => s.choices.fastcopy = on,
             "fg" => s.choices.fg = on,
             _ => {}
         }
@@ -108,7 +110,7 @@ mod tests {
                         memory: Memory::Normal,
                         rt: true,
                         fps30: false,
-                        copyall: true,
+                        fastcopy: true,
                         fg: true,
                     },
                     preset: preset.to_string(),
@@ -117,6 +119,8 @@ mod tests {
             }
         }
         assert_eq!(from_text("junk\nmemory=16gb\npreset=a b\n"), Saved::default());
+        assert_eq!(from_text("copyall=1\n"), Saved::default(), "an old Safe picture line does not turn fast copy on");
+        assert!(from_text("fastcopy=1\n").choices.fastcopy);
         assert_eq!(from_text("preset=..\\x\n").preset, AUTO, "a preset id is a plain name");
     }
 

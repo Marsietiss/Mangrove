@@ -45,9 +45,10 @@ pub const VALUE_CHARS: &str = "-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 pub const WIDE_THREADS: &str = "VICTORY_WIDE_THREADS";
 pub const PSO_EXTRA_WORKERS: &str = "VICTORY_PSO_EXTRA_WORKERS";
 pub const THIN_THREADS: &str = "VICTORY_THIN_THREADS";
-/// The thread counts every launcher starts with today (wide, extra pipeline
-/// workers, thin), judged on 32 threads; checked against the .cmd in tests.
-pub const CMD_OWN_THREADS: (u32, u32, u32) = (8, 8, 8);
+/// The logical processor count the launchers' thread counts were judged on
+/// (what the default preset's "tested" covers); from it on, each count is at
+/// its top, 8. Below it the counts are untested.
+pub const TESTED_THREADS: u32 = 32;
 
 /// Why a line was skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,34 +301,49 @@ pub fn pick(hw: &Hw) -> Pick {
 }
 
 /// Thread counts from the logical processor count (0 = unknown: none, the
-/// .cmd's own stay). Wide: the exe's own rule when unset, threads/4 within
-/// 2..8 (shadow.rs `parse_wide_threads`); extra pipeline workers: threads/3;
-/// thin: threads/2. Each at most the .cmd's own 8, so a 32-thread CPU gets
-/// exactly today's set.
+/// .cmd's own stay), by the launchers' own rule, so the window lists what a
+/// launcher started by hand computes too (tests run the launchers' lines in
+/// cmd.exe and compare): wide threads/4 within 2..8 (also the exe's own rule
+/// when unset, shadow.rs `parse_wide_threads`); extra pipeline workers 8 from
+/// 24 threads on, 4 from 12, else 0 (each one of the F8 menu's choices);
+/// thin threads/2 within 2..8. [`TESTED_THREADS`] or more give (8, 8, 8).
 pub fn thread_settings(threads: u32) -> Vec<(&'static str, u32)> {
     if threads == 0 {
         return Vec::new();
     }
+    let extra = match threads {
+        24.. => 8,
+        12..=23 => 4,
+        _ => 0,
+    };
     vec![
         (WIDE_THREADS, (threads / 4).clamp(2, 8)),
-        (PSO_EXTRA_WORKERS, (threads / 3).clamp(1, 8)),
-        (THIN_THREADS, (threads / 2).clamp(1, 8)),
+        (PSO_EXTRA_WORKERS, extra),
+        (THIN_THREADS, (threads / 2).clamp(2, 8)),
     ]
 }
 
-/// The window's thread line.
+/// The window's thread line: the counts, and whether they were tested.
 pub fn threads_line(threads: u32) -> String {
     let t = thread_settings(threads);
     let &[(_, w), (_, p), (_, n)] = &t[..] else {
         return "Threads: logical processor count not found; the launchers' own counts stay.".into();
     };
-    let (ow, op, on) = CMD_OWN_THREADS;
-    let tail = if (w, p, n) == CMD_OWN_THREADS {
-        "the launchers' own".to_string()
+    let tail = if threads >= TESTED_THREADS {
+        format!("the launchers' own rule, tested on {TESTED_THREADS} threads")
     } else {
-        format!("the launchers' own {ow}, {op}, {on} were judged on 32 threads")
+        format!("the launchers' own rule; untested below {TESTED_THREADS} threads")
     };
     format!("Threads from this CPU ({threads}): wide {w}, extra pipeline workers {p}, thin {n} ({tail})")
+}
+
+/// The settings list's comment line over the thread counts.
+pub fn threads_label(threads: u32) -> String {
+    if threads >= TESTED_THREADS {
+        format!("this CPU: {threads} threads")
+    } else {
+        format!("this CPU: {threads} threads (untested below {TESTED_THREADS})")
+    }
 }
 
 /// One source of lines, in merge order.
@@ -467,7 +483,7 @@ pub const MY_SETTINGS_TEMPLATE: &str = "\
 # shows how many lines it skipped and where.
 #
 # Examples: remove the # at the start of a line to use it.
-# Fewer threads translating the title's command lists (the launcher picks half this CPU's threads, at most 8):
+# Fewer threads translating the title's command lists (the launchers pick half this CPU's threads, 2 to 8):
 # VICTORY_THIN_THREADS=4
 # Save the pipeline library every 120 s instead of every 300 s (keeps more of a short run's pipelines):
 # VICTORY_LIBRARY_SAVE_S=120
@@ -509,20 +525,33 @@ mod tests {
     #[test]
     fn thread_counts() {
         let t = |n| thread_settings(n).into_iter().map(|(_, v)| v).collect::<Vec<_>>();
-        assert_eq!(t(32), [8, 8, 8], "32 threads = the launchers' own");
+        assert_eq!(t(32), [8, 8, 8], "32 threads = the tested set");
         assert_eq!(t(12), [3, 4, 6], "6 cores / 12 threads");
-        assert_eq!(t(16), [4, 5, 8]);
-        assert_eq!(t(64), [8, 8, 8], "never above the launchers' own");
-        assert_eq!(t(4), [2, 1, 2]);
-        assert_eq!(t(1), [2, 1, 1]);
+        assert_eq!(t(16), [4, 4, 8]);
+        assert_eq!(t(24), [6, 8, 8]);
+        assert_eq!(t(64), [8, 8, 8], "never above 8");
+        assert_eq!(t(8), [2, 0, 4]);
+        assert_eq!(t(4), [2, 0, 2]);
+        assert_eq!(t(1), [2, 0, 2]);
         assert!(thread_settings(0).is_empty());
+        for n in 1..=256 {
+            let v = t(n);
+            let &[w, p, th] = &v[..] else { panic!("{n}") };
+            assert!([0, 4, 8].contains(&p), "{n}: extra workers {p} is one of the F8 menu's choices");
+            assert!((2..=8).contains(&w) && (2..=8).contains(&th), "{n}");
+            assert_eq!(n >= TESTED_THREADS, [w, p, th] == [8, 8, 8], "{n}: the tested set from 32 threads on");
+        }
         let names: Vec<_> = thread_settings(8).into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, [WIDE_THREADS, PSO_EXTRA_WORKERS, THIN_THREADS]);
         for (n, _) in thread_settings(8) {
             assert!(check(&format!("{n}=1")).is_ok());
         }
-        assert!(threads_line(32).contains("(the launchers' own)"));
+        assert!(threads_line(32).contains("(the launchers' own rule, tested on 32 threads)"));
+        assert!(!threads_line(64).contains("untested") && !threads_label(32).contains("untested"));
         assert!(threads_line(12).contains("wide 3, extra pipeline workers 4, thin 6"));
+        assert!(threads_line(12).contains("untested below 32 threads"), "{}", threads_line(12));
+        assert!(threads_line(31).contains("untested below 32 threads"));
+        assert_eq!(threads_label(12), "this CPU: 12 threads (untested below 32)");
         assert!(threads_line(0).contains("not found"));
     }
 

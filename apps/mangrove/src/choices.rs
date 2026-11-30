@@ -1,7 +1,9 @@
 //! Window choices -> (.cmd file, argument words). Pure.
 //!
-//! Word order: `<s|x> <rt|-> <30|-> - [fg] [copyall]`. The 4th position is
+//! Word order: `<s|x> <rt|-> <30|-> - [fg] [fastcopy]`. The 4th position is
 //! always `-`, so the rig-only `auto` (and `cap`, `prof`, `alt`) is never sent.
+//! `copyall` is never sent either: the launchers accept it and it changes
+//! nothing (copying everything back is their default).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Console {
@@ -65,12 +67,14 @@ impl Memory {
 pub struct Choices {
     pub console: Console,
     pub memory: Memory,
-    /// Ray-traced lighting (2nd word `rt`); the .cmd then also turns safe picture on.
+    /// Ray-traced lighting (2nd word `rt`); the .cmd then keeps the safe copy
+    /// (fast copy off), even with `fastcopy`.
     pub rt: bool,
     /// Frame rate capped at 30 (3rd word `30`); otherwise uncapped.
     pub fps30: bool,
-    /// Safe picture: copy everything back (word `copyall`).
-    pub copyall: bool,
+    /// Fast copy (word `fastcopy`): copy-back by memory class and more lists
+    /// in the air. Experimental: faster, known to stretch faces. Off by default.
+    pub fastcopy: bool,
     /// Frame generation from the start (word `fg`).
     pub fg: bool,
 }
@@ -82,7 +86,7 @@ impl Default for Choices {
             memory: Memory::Normal,
             rt: false,
             fps30: false,
-            copyall: false,
+            fastcopy: false,
             fg: false,
         }
     }
@@ -91,10 +95,14 @@ impl Default for Choices {
 /// Words the rig uses that the window never sends.
 pub const RIG_ONLY: [&str; 5] = ["cap", "auto", "prof", "alt", "fast"];
 
+/// A word the launchers accept that does nothing (the default copies
+/// everything back); the window never sends it.
+pub const NO_OP: &str = "copyall";
+
 impl Choices {
-    /// Safe picture as the game gets it: `rt` turns it on in the .cmd.
-    pub fn copyall_effective(&self) -> bool {
-        self.copyall || self.rt
+    /// Fast copy as the game gets it: `rt` turns it off in the .cmd.
+    pub fn fastcopy_effective(&self) -> bool {
+        self.fastcopy && !self.rt
     }
 
     pub fn words(&self) -> Vec<&'static str> {
@@ -110,9 +118,10 @@ impl Choices {
         if self.fg {
             w.push("fg");
         }
-        // rt already does what copyall does (checked against the .cmd in tests).
-        if self.copyall && !self.rt {
-            w.push("copyall");
+        // rt undoes all that fastcopy does (checked against the .cmd in tests),
+        // so it is not sent with rt.
+        if self.fastcopy_effective() {
+            w.push("fastcopy");
         }
         w
     }
@@ -133,7 +142,7 @@ impl Choices {
                         memory,
                         rt: bits & 1 != 0,
                         fps30: bits & 2 != 0,
-                        copyall: bits & 4 != 0,
+                        fastcopy: bits & 4 != 0,
                         fg: bits & 8 != 0,
                     });
                 }
@@ -162,7 +171,8 @@ mod tests {
                 assert!(!RIG_ONLY.contains(word), "rig-only word {word} sent");
             }
             assert_eq!(w.contains(&"fg"), c.fg);
-            assert_eq!(w.contains(&"copyall"), c.copyall && !c.rt);
+            assert_eq!(w.contains(&"fastcopy"), c.fastcopy && !c.rt);
+            assert!(!w.contains(&NO_OP), "{NO_OP} is never sent");
             assert_eq!(w[1] == "rt", c.rt);
             assert_eq!(w[2] == "30", c.fps30);
             assert_eq!(w[0] == "x", c.console == Console::X);
@@ -173,15 +183,20 @@ mod tests {
     fn memory_picks_the_file() {
         let mut c = Choices::default();
         assert_eq!(c.command_line(), "Play-mangrove.cmd s - - -");
+        assert!(!c.fastcopy, "fast copy is off by default");
+        c.fastcopy = true;
+        assert_eq!(c.command_line(), "Play-mangrove.cmd s - - - fastcopy");
+        assert!(c.fastcopy_effective());
+        c.fastcopy = false;
         c.memory = Memory::Ram16;
         assert!(c.command_line().starts_with("Play-mangrove-16gb.cmd "));
         c.memory = Memory::Card8;
         c.console = Console::X;
         c.rt = true;
-        c.copyall = true;
+        c.fastcopy = true;
         c.fg = true;
-        assert_eq!(c.command_line(), "Play-mangrove-sweep.cmd x rt - - fg");
-        assert!(c.copyall_effective());
+        assert_eq!(c.command_line(), "Play-mangrove-sweep.cmd x rt - - fg", "rt: fastcopy not sent");
+        assert!(!c.fastcopy_effective(), "ray-traced lighting turns fast copy off");
     }
 
     #[test]
