@@ -52,6 +52,7 @@ pub(crate) mod control;
 pub(crate) mod json;
 pub(crate) mod memory;
 pub(crate) mod controls;
+mod start_state;
 mod window;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -113,6 +114,11 @@ pub(crate) fn publish(frame: Frame, game_window: usize) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     if menu_on() || control_on() {
         STARTED.call_once(start);
+    }
+    // The launch-time start state (`VICTORY_START_*`): its thread, once.
+    static START_STATE: std::sync::Once = std::sync::Once::new();
+    if victory_core::start::config().is_some() || victory_core::start::config_error().is_some() {
+        START_STATE.call_once(start_state::spawn);
     }
 }
 
@@ -947,6 +953,8 @@ impl Stats {
                 ("player_z", n(round(f64::from(z), 100.0))),
             ]);
         }
+        // The start state, the cutscene watch and the seat (`start_state`), when on.
+        start_state::members(&mut members);
         // The live switches of `crate::perf` as they are now (the `alt`
         // half too), for samples binned by them.
         let perf: Vec<String> = crate::perf::ALL.iter().map(|l| format!("{}={}", l.name, l.now_text())).collect();

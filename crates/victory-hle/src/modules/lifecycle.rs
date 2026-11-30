@@ -111,6 +111,7 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, x, y) = background::place(parent, ex_style, x, y);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -118,6 +119,7 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd);
+    background::made(hwnd, parent);
     hwnd
 }
 
@@ -137,6 +139,7 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, x, y) = background::place(parent, ex_style, x, y);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -144,6 +147,7 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     hook(hwnd);
+    background::made(hwnd, parent);
     hwnd
 }
 
@@ -268,6 +272,11 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // `VICTORY_WINDOW=background`: never activated, never topmost, kept out
+    // of sight (`background`).
+    if let Some(result) = background::message(hwnd, message, wparam, lparam) {
+        return result;
+    }
     // The mouse cursor for keyboard and mouse play (`gameinput::cursor`):
     // hidden over the window while captured, captured by a click, freed when
     // the window loses focus. The title still sees every message.
@@ -310,6 +319,90 @@ extern "system" fn window_proc(
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+/// `VICTORY_WINDOW=background` (`victory_core::window`): the title's
+/// top-level windows are made with no activation and no taskbar button,
+/// never topmost, and kept out of sight: cloaked by the compositor where
+/// they would be, or shown beyond the right edge of the virtual screen.
+/// Either way the window stays "shown", so the swap chain is not occluded
+/// (the probe in MAX-ABHARNESS-1.md); `victory-gpu` counts occluded presents.
+pub(crate) mod background {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use victory_core::window::Background;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    /// Times a background window was activated anyway.
+    pub(crate) static ACTIVATED: AtomicU32 = AtomicU32::new(0);
+
+    fn mode() -> Option<Background> {
+        victory_core::window::background()
+    }
+
+    /// Beyond the right edge of the virtual screen (all monitors).
+    fn off_x() -> i32 {
+        // SAFETY: plain queries.
+        unsafe { wm::GetSystemMetrics(wm::SM_XVIRTUALSCREEN) + wm::GetSystemMetrics(wm::SM_CXVIRTUALSCREEN) + 4000 }
+    }
+
+    /// The extended style and place of a top-level window about to be made.
+    pub(crate) fn place(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i32, i32) {
+        let Some(mode) = mode().filter(|_| parent.is_null()) else { return (ex_style, x, y) };
+        let ex = (ex_style | wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW) & !(wm::WS_EX_TOPMOST | wm::WS_EX_APPWINDOW);
+        match mode {
+            Background::OffScreen => (ex, off_x(), 0),
+            Background::Cloak => (ex, x, y),
+        }
+    }
+
+    /// After a top-level window is made: cloaked (cloak mode), and said.
+    pub(crate) fn made(hwnd: HWND, parent: HWND) {
+        let Some(mode) = mode().filter(|_| parent.is_null() && !hwnd.is_null()) else { return };
+        let cloaked = mode == Background::Cloak && {
+            let on: i32 = 1;
+            // SAFETY: our window; a BOOL-sized attribute.
+            unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as u32, (&raw const on).cast(), 4) == 0 }
+        };
+        tracing::info!(
+            mode = mode.name(),
+            cloaked,
+            hwnd = format_args!("{:#x}", hwnd as usize),
+            "window mode background: no activation, not topmost, no taskbar button, out of sight; no raw mouse, no cursor clip; audio muted"
+        );
+    }
+
+    /// The window procedure's part: `Some` answers the message.
+    pub(crate) fn message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        let mode = mode()?;
+        match message {
+            wm::WM_MOUSEACTIVATE => Some(wm::MA_NOACTIVATE as LRESULT),
+            wm::WM_WINDOWPOSCHANGING if lparam != 0 => {
+                // SAFETY: the system's WINDOWPOS for this message.
+                let pos = unsafe { &mut *(lparam as *mut wm::WINDOWPOS) };
+                pos.flags |= wm::SWP_NOACTIVATE;
+                if pos.hwndInsertAfter == wm::HWND_TOPMOST {
+                    pos.flags |= wm::SWP_NOZORDER;
+                }
+                // SAFETY: plain query on our window.
+                let top_level = unsafe { wm::GetParent(hwnd) }.is_null();
+                if mode == Background::OffScreen && top_level && pos.flags & wm::SWP_NOMOVE == 0 {
+                    pos.x = off_x();
+                    pos.y = 0;
+                }
+                None
+            }
+            wm::WM_ACTIVATEAPP if wparam != 0 => {
+                if ACTIVATED.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!("window mode background: the window was activated anyway");
+                }
+                None
+            }
+            _ => None,
+        }
     }
 }
 

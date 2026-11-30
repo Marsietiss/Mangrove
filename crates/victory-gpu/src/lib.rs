@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 pub mod allocclass;
+#[cfg(windows)]
+mod background;
 mod bufpool;
 #[cfg(windows)]
 mod probe;

@@ -8,6 +8,7 @@ mod world;
 mod player;
 mod weapons;
 mod vehicles;
+pub(super) mod cutscene;
 
 #[derive(Default)]
 struct Bindings {
