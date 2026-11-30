@@ -1808,7 +1808,10 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch();
     #[cfg(windows)]
-    with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
+    with_state(this, |list, s| {
+        s.check_contract(Some(flags));
+        s.dispatch(list, x, y, z, flags)
+    });
     #[cfg(not(windows))]
     let _ = (this, x, y, z, flags);
 }
@@ -1969,6 +1972,35 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
     at
+}
+
+/// `SetComputeShaderLaunchParametersX(parameters)`, 0x488 in newer lists (the
+/// kit's slot, between `OMSetSampleMaskX` and the enhanced barrier): with
+/// `VICTORY_PIPELINE_PACKET` the override (LDS size, group size, bulky and
+/// WGP modes) is kept for the dispatches after it until the next compute
+/// pipeline (the kit's rule) and checked at each one
+/// (`crate::pipeline::check_dispatch`): the host runs the program at its
+/// compiled sizes, so what it cannot follow is logged. A null pointer ends
+/// the override (the kit says nothing of null). Off: logged once as before.
+/// No run up to 2026-11-30 calls it.
+extern "system" fn launch_parameters(this: This, parameters: *const u32) {
+    use crate::pipeline::contract;
+    if contract::level() == 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(object = "command list", slot = "0x488", "method not implemented"));
+        return;
+    }
+    let launch = (!parameters.is_null()).then(|| {
+        // SAFETY: the title passes the two dwords of the parameters.
+        let (d0, d1) = unsafe { (parameters.read_unaligned(), parameters.add(1).read_unaligned()) };
+        contract::Launch::from_dwords(d0, d1)
+    });
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!(?launch, "SetComputeShaderLaunchParametersX (first call)"));
+    #[cfg(windows)]
+    with_state(this, |_, state| state.set_launch(launch));
+    #[cfg(not(windows))]
+    let _ = this;
 }
 
 /// `OMSetSampleMaskX(mask)`: which samples of a 2x2 quad's pixels draws
@@ -2161,7 +2193,10 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
+        with_state(this, |list, s| {
+            s.check_contract(None);
+            s.dispatch(list, x, y, z, 0)
+        });
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2277,6 +2312,12 @@ extern "system" fn execute_indirect(
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
+        if let ([[kind, ..]], 1..) = (args, crate::pipeline::contract::level())
+            && *kind == crate::pipeline::contract::INDIRECT_LAUNCH_PARAMETERS
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(stride, "an indirect signature of launch parameters alone: nothing to run"));
+        }
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
@@ -2297,6 +2338,11 @@ extern "system" fn execute_indirect(
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
         seen.push(signature as usize);
+        if crate::pipeline::contract::level() > 0
+            && args.iter().any(|a| a[0] == crate::pipeline::contract::INDIRECT_LAUNCH_PARAMETERS)
+        {
+            tracing::warn!(?args, "an indirect signature with launch parameters (type 109) dropped: not translated yet");
+        }
         tracing::info!(
             stride,
             ?args,
@@ -2736,8 +2782,9 @@ const fn newer_slot(slot: usize) -> usize {
 /// barriers)` and 40-byte buffer barriers (title+0x95e0 builds them).
 /// 0x470: `OMSetSampleMaskX(quad sample mask)`, from the title's state
 /// flush. 0x4a0: `AllocateFromCommandAllocatorX`.
-const NEWER_METHODS: [(usize, *const ()); 3] = [
+const NEWER_METHODS: [(usize, *const ()); 4] = [
     (142, sample_mask_x as *const ()),
+    (145, launch_parameters as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2776,6 +2823,20 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// `SetComputeShaderLaunchParametersX` sits at the kit's 0x488 in newer
+    /// lists only, between `OMSetSampleMaskX` (0x470) and the enhanced
+    /// barrier (0x490).
+    #[test]
+    fn launch_parameters_take_the_kits_slot_in_newer_lists() {
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[145], launch_parameters as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[142], sample_mask_x as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[146], barrier_groups as *const ());
+        assert_ne!(LIST_FUNCTIONS.0[145], launch_parameters as *const ());
+        // With the switch off it only logs; a null pointer is taken.
+        crate::pipeline::contract::with_test_level(0, || launch_parameters(std::ptr::null(), std::ptr::null()));
+        crate::pipeline::contract::with_test_level(1, || launch_parameters(std::ptr::null(), std::ptr::null()));
+    }
 
     #[test]
     fn console_copy_flags_are_remembered() {

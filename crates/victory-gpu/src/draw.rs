@@ -697,6 +697,9 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// `SetComputeShaderLaunchParametersX`'s override, until the next compute
+    /// pipeline (`VICTORY_PIPELINE_PACKET`).
+    launch: Option<crate::pipeline::contract::Launch>,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
     /// View heap, sampler heap.
@@ -1601,6 +1604,23 @@ impl State {
         self.pipeline = pipeline;
         if graphics {
             self.sample_mask = None;
+        } else {
+            self.launch = None;
+        }
+    }
+
+    /// `SetComputeShaderLaunchParametersX`: the override for the dispatches
+    /// until the next compute pipeline; `None` ends it.
+    pub(crate) fn set_launch(&mut self, launch: Option<crate::pipeline::contract::Launch>) {
+        self.launch = launch;
+    }
+
+    /// With `VICTORY_PIPELINE_PACKET`: what of the console's launch settings a
+    /// dispatch of the bound pipeline would not follow (`flags` of a
+    /// `DispatchX`), logged ([`crate::pipeline::check_dispatch`]).
+    pub(crate) fn check_contract(&self, flags: Option<u32>) {
+        if crate::pipeline::contract::level() > 0 {
+            crate::pipeline::check_dispatch(self.pipeline as This, self.launch.as_ref(), flags);
         }
     }
 
@@ -6395,6 +6415,26 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// Launch parameters last until the next compute pipeline (the kit's
+    /// rule); a graphics pipeline leaves them.
+    #[test]
+    fn launch_parameters_end_at_the_next_compute_pipeline() {
+        use crate::pipeline::contract::Launch;
+        let mut s = super::State::default();
+        let l = Launch::from_dwords(0x4 | 16 << 7, 0);
+        s.set_launch(Some(l));
+        s.bind_pipeline(0x1000, true);
+        assert_eq!(s.launch, Some(l));
+        s.bind_pipeline(0x2000, false);
+        assert_eq!(s.launch, None);
+        s.set_launch(Some(l));
+        s.set_launch(None);
+        assert_eq!(s.launch, None);
+        // With no pipeline bound the check has nothing to read.
+        let empty = super::State::default();
+        crate::pipeline::contract::with_test_level(1, || empty.check_contract(Some(0)));
+    }
+
     #[test]
     fn rectangle_vertex_bounds_widens_first_plus_count() {
         use super::{VertexView, rectangle_vertex_bounds};
