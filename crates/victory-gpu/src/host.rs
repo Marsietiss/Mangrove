@@ -7923,9 +7923,9 @@ impl Host {
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
-            if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
-                name(&before, || "title buffer on the card, hashes of its pieces".into());
+            if shadow.card_make_before(|bytes| {
+                let before = self.uav_buffer(bytes)?;
+                name(&before, || "title buffers on the card, hashes of their pieces".into());
                 Some(before)
             }) {
                 whole.push(shadow.clone());
@@ -8113,7 +8113,7 @@ impl Host {
                         continue;
                     };
                     list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                    list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, shadow.card_before_gpu().unwrap_or_else(|| before.GetGPUVirtualAddress()));
                     let joins = rehash_runs() || own.is_some();
                     let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                         vec![shadow.card_run(0, usize::MAX)]
@@ -8170,7 +8170,7 @@ impl Host {
                         continue;
                     };
                     list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                    list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, shadow.card_before_gpu().unwrap_or_else(|| before.GetGPUVirtualAddress()));
                     // Looked-at ranges keep their hashes for the next declared write.
                     let mode = if first.lazy || flown && !first.picked { 2 } else { 1 };
                     let passes = record_card_passes(

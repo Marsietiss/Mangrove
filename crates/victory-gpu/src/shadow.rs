@@ -129,7 +129,7 @@ struct Card {
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: std::sync::OnceLock<ID3D12Resource>,
+    before: std::sync::OnceLock<Before>,
     /// Serializes the one-time making of `before` ([`Shadow::card_make_before`]).
     before_lock: Mutex<()>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
@@ -456,6 +456,118 @@ pub(crate) fn card_stats() -> [u64; 10] {
 /// has one piece more).
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
+}
+
+/// Where a copy's hashes on the card are, with their GPU virtual address.
+/// With `VICTORY_HASH_SLICES` (live `hash_slices`) a slice of a buffer
+/// shared with other copies' hashes (`class` is its size class; it goes back
+/// to [`HASH_POOL`] when the copy is dropped), else, and for hashes larger
+/// than a shared buffer, a buffer of their own (`class` is `None`), as
+/// before. After trustno1 #3592 (fl4rion): a copy's hashes are a few hundred
+/// bytes, and a committed buffer each (a driver allocation, a residency wait
+/// and 64 KiB of the card's memory at the least) took up to 871 ms of a frame
+/// on the submitting thread as 3,686 copies were made at world entry, and
+/// some 240 MB of the card's memory.
+struct Before {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    class: Option<usize>,
+}
+
+/// The shared buffers' size: one wait for residency per 4 MiB of hashes.
+pub(crate) const HASH_BLOCK: u64 = 4 << 20;
+/// The smallest slice; slices are powers of two from it up to a block, and
+/// start on a multiple of it (root views take any 4-byte aligned
+/// address).
+const HASH_SMALLEST: u64 = 256;
+
+/// Slices of the shared buffers: those given back, by size class, and what
+/// is left of the newest buffer (the buffer, the address of what is left,
+/// and how many bytes). `B` is the buffer (a resource; a number in tests).
+struct HashPool<B> {
+    free: Vec<Vec<(B, u64)>>,
+    rest: Option<(B, u64, u64)>,
+    /// Shared buffers made since the start.
+    blocks: u64,
+}
+
+static HASH_POOL: Mutex<HashPool<ID3D12Resource>> = Mutex::new(HashPool::new());
+
+/// The size class of a slice for `bytes` of hashes, if a block holds it.
+fn hash_class(bytes: u64) -> Option<usize> {
+    let size = bytes.max(HASH_SMALLEST).next_power_of_two();
+    (size <= HASH_BLOCK).then(|| (size / HASH_SMALLEST).trailing_zeros() as usize)
+}
+
+impl<B: Clone> HashPool<B> {
+    const fn new() -> Self {
+        HashPool { free: Vec::new(), rest: None, blocks: 0 }
+    }
+
+    fn list(&mut self, class: usize) -> &mut Vec<(B, u64)> {
+        if self.free.len() <= class {
+            self.free.resize_with(class + 1, Vec::new);
+        }
+        &mut self.free[class]
+    }
+
+    /// A slice for `bytes` of hashes (its buffer, address and class): one
+    /// given back, or cut from the newest shared buffer, or from a new one
+    /// made with `make` (bytes to buffer and its address).
+    fn take(&mut self, bytes: u64, make: impl FnOnce(u64) -> Option<(B, u64)>) -> Option<(B, u64, usize)> {
+        let class = hash_class(bytes)?;
+        let size = HASH_SMALLEST << class;
+        if let Some((buffer, gpu)) = self.list(class).pop() {
+            return Some((buffer, gpu, class));
+        }
+        if self.rest.as_ref().is_none_or(|r| r.2 < size) {
+            let (buffer, gpu) = make(HASH_BLOCK)?;
+            // What is left of the buffer before goes to the free lists, in
+            // the largest slices it holds (each as aligned as its place
+            // allows, and every cut is on a multiple of the smallest).
+            if let Some((old, mut at, mut left)) = self.rest.replace((buffer, gpu, HASH_BLOCK)) {
+                let smallest = HASH_SMALLEST.trailing_zeros() as usize;
+                while left >= HASH_SMALLEST {
+                    let by_left = (63 - left.leading_zeros()) as usize - smallest;
+                    let by_place = (at.trailing_zeros() as usize).saturating_sub(smallest);
+                    let c = by_left.min(by_place);
+                    self.list(c).push((old.clone(), at));
+                    at += HASH_SMALLEST << c;
+                    left -= HASH_SMALLEST << c;
+                }
+            }
+            self.blocks += 1;
+        }
+        let rest = self.rest.as_mut()?;
+        let taken = (rest.0.clone(), rest.1, class);
+        rest.1 += size;
+        rest.2 -= size;
+        Some(taken)
+    }
+
+    fn give(&mut self, class: usize, buffer: B, gpu: u64) {
+        self.list(class).push((buffer, gpu));
+    }
+}
+
+/// A slice for `bytes` of hashes from the shared buffers, or from a new one
+/// made with `make` (bytes to buffer).
+fn hash_take(bytes: u64, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> Option<Before> {
+    let mut pool = HASH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let (buffer, gpu, class) = pool.take(bytes, |block| {
+        let buffer = make(block)?;
+        // SAFETY: a live buffer just made.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    })?;
+    Some(Before { buffer, gpu, class: Some(class) })
+}
+
+/// A slice of class `class` is free again: its copy was dropped, which is
+/// after the card ran the last submission that used it (the submission's
+/// `CardPlan` holds the copies it used until it has run).
+fn hash_give(class: usize, buffer: ID3D12Resource, gpu: u64) {
+    HASH_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, buffer, gpu);
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -3189,8 +3301,11 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().is_some() {
+            if let Some(before) = card.before.take() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                if let Some(class) = before.class {
+                    hash_give(class, before.buffer, before.gpu);
+                }
             }
         }
     }
@@ -5546,12 +5661,20 @@ impl Shadow {
     /// card side's bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<&ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.get();
+        let before = card.before.get().map(|b| &b.buffer);
         Some((&card.staging, before, card.size))
     }
 
+    /// The GPU virtual address of a copy's hashes, if made: the start of its
+    /// slice, which is not the start of its buffer ([`Before`]).
+    pub(crate) fn card_before_gpu(&self) -> Option<u64> {
+        self.card.as_ref()?.before.get().map(|b| b.gpu)
+    }
+
     /// Shader writes are declared for a copy in the card's memory: makes
-    /// its "before" twin with `make` (bytes to buffer) if it has none.
+    /// its hashes' place with `make` (bytes to buffer, the hashes' bytes) if
+    /// it has none: a slice of a shared buffer with `hash_slices`, else a
+    /// buffer of its own.
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
@@ -5568,7 +5691,17 @@ impl Shadow {
         if card.before.get().is_some() {
             return false;
         }
-        let Some(made) = make(card.size) else {
+        let bytes = card_hash_bytes(card.size);
+        let made = if crate::perf::hash_slices() && hash_class(bytes).is_some() {
+            hash_take(bytes, make)
+        } else {
+            make(bytes).map(|buffer| {
+                // SAFETY: `buffer` is a live D3D12 buffer created by `make`.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Before { buffer, gpu, class: None }
+            })
+        };
+        let Some(made) = made else {
             return false;
         };
         let _ = card.before.set(made);
@@ -8440,5 +8573,83 @@ mod entry_window_tests {
         let w = loose_ticketed(map, key, &|_| {}, || new_window(key.0, key.1), || None).expect("a window");
         assert!(LOOSE.read().unwrap().get(&key).is_some_and(|s| Arc::ptr_eq(s, &w)));
         forget(key);
+    }
+}
+
+#[cfg(test)]
+mod hash_pool_tests {
+    use super::*;
+
+    /// Slices are powers of two from 256 bytes, up to a shared buffer.
+    #[test]
+    fn hash_classes() {
+        assert_eq!(hash_class(1), Some(0));
+        assert_eq!(hash_class(256), Some(0));
+        assert_eq!(hash_class(257), Some(1));
+        // 288 bytes for a copy of 1 MiB.
+        assert_eq!(hash_class(card_hash_bytes(1 << 20)), Some(1));
+        // The largest copy in the card's memory is under 1 GiB.
+        assert!(hash_class(card_hash_bytes((1 << 30) - 1)).is_some());
+        assert_eq!(hash_class(HASH_BLOCK), Some(14));
+        assert_eq!(hash_class(HASH_BLOCK + 1), None);
+    }
+
+    /// A fake buffer for the pool: block `n` is at address `n << 24`, so an
+    /// address names its block.
+    fn block(n: &mut u64) -> impl FnMut(u64) -> Option<(u64, u64)> + '_ {
+        move |size| {
+            assert_eq!(size, HASH_BLOCK);
+            *n += 1;
+            Some((*n, *n << 24))
+        }
+    }
+
+    /// Slices taken together lie apart (none overlaps another, each on a
+    /// 256-byte boundary inside its block), a few shared buffers hold
+    /// thousands of them, and one given back is the next of its size taken.
+    #[test]
+    fn hash_slices_lie_apart_and_come_back() {
+        let mut pool = HashPool::<u64>::new();
+        let mut made = 0;
+        let mut taken = Vec::new();
+        // 3,000 copies of mixed sizes of hashes.
+        for i in 0..3000u64 {
+            let bytes = [288, 600, 1100, 300][(i % 4) as usize];
+            let (buffer, gpu, class) = pool.take(bytes, block(&mut made)).unwrap();
+            let size = HASH_SMALLEST << class;
+            assert!(size >= bytes && size < 2 * bytes.max(HASH_SMALLEST));
+            assert_eq!(buffer, gpu >> 24);
+            assert_eq!(gpu % HASH_SMALLEST, 0, "on a 256-byte boundary");
+            assert!((gpu & 0xff_ffff) + size <= HASH_BLOCK, "inside its block");
+            taken.push((gpu, gpu + size));
+        }
+        taken.sort_unstable();
+        assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0), "no two overlap");
+        assert_eq!(made, 1, "one shared buffer where a buffer each was 3,000");
+        assert_eq!(pool.blocks, made);
+        let (buffer, gpu, class) = pool.take(288, block(&mut made)).unwrap();
+        pool.give(class, buffer, gpu);
+        let again = pool.take(300, block(&mut made)).unwrap();
+        assert_eq!(again, (buffer, gpu, class));
+    }
+
+    /// What a new block leaves of the one before goes to the free lists,
+    /// whole, in slices that are then taken.
+    #[test]
+    fn the_end_of_a_block_is_not_lost() {
+        let mut pool = HashPool::<u64>::new();
+        let mut made = 0;
+        // 1 MiB twice from block 1, then 4 MiB: no room, a second block, and
+        // the 2 MiB left of the first goes to the free lists.
+        let a = pool.take(1 << 20, block(&mut made)).unwrap();
+        let b = pool.take(1 << 20, block(&mut made)).unwrap();
+        assert_eq!((a.0, b.0, made), (1, 1, 1));
+        let c = pool.take(4 << 20, block(&mut made)).unwrap();
+        assert_eq!((c.0, made), (2, 2));
+        let left: u64 = pool.free.iter().enumerate().map(|(c, l)| l.len() as u64 * (HASH_SMALLEST << c)).sum();
+        assert_eq!(left, 2 << 20, "the 2 MiB left of block 1");
+        let d = pool.take(2 << 20, block(&mut made)).unwrap();
+        assert_eq!((d.0, d.1 & 0xff_ffff), (1, 2 << 20), "taken from the end of block 1");
+        assert_eq!(made, 2);
     }
 }
