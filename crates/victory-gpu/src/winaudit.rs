@@ -613,12 +613,20 @@ fn report(
     let [blocks, empty] = crate::pool::audit_staging();
     let [sends, sends_bytes] = crate::host::audit_send_spare();
     let [scratch_spare, scratch_alive] = crate::host::audit_scratch();
+    let heaps: String = [(crate::bufferheaps::Kind::Card, "card"), (crate::bufferheaps::Kind::Title, "title")]
+        .into_iter()
+        .filter(|&(kind, _)| crate::bufferheaps::on(kind))
+        .map(|(kind, name)| {
+            let [alive, buffers, bytes, heap_bytes] = crate::bufferheaps::totals(kind);
+            format!("; {name} buffer heaps {alive} ({} MB) with {buffers} buffers of {} MB", heap_bytes / MB, bytes / MB)
+        })
+        .collect();
     let p = probes();
     tracing::info!(
         "window audit (5 s), other host memory: view-byte copies {exact} ({} MB), resting in their pool {pooled} ({} MB); \
          copies by address {} MB; snapshots kept {} MB; staging blocks {blocks} of 64 MB, {empty} empty; submission sends at rest {sends} ({} MB); \
          list scratch at rest {} MB of {} MB alive; list uploads at rest {} MB; texture staging {} MB; \
-         shared memory in use {} MB, card {} MB, private {} MB, free RAM {} MB",
+         shared memory in use {} MB, card {} MB, private {} MB, free RAM {} MB{heaps}",
         exact_bytes / MB,
         pooled_bytes / MB,
         crate::shadow::audit_by_address() / MB,

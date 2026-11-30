@@ -644,7 +644,7 @@ fn sweep() {
         entry_burst::tick();
     }
     crate::pool::room(memory);
-    crate::cardheaps::trim();
+    crate::bufferheaps::trim();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -8003,7 +8003,7 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|bytes| {
-                let before = self.uav_buffer(bytes)?;
+                let before = self.title_card_buffer(bytes)?;
                 name(&before, || "title buffers on the card, hashes of their pieces".into());
                 Some(before)
             }) {
@@ -15303,20 +15303,7 @@ impl Host {
             MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
             ..Default::default()
         };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
+        let desc = uav_desc(size);
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation with a live device and valid descriptor.
         unsafe {
@@ -15415,6 +15402,26 @@ impl Host {
         }
     }
 
+    /// The card side of a title buffer's copy, or the hashes of its pieces:
+    /// buffers that live as long as the title keeps the buffer. In a heap of
+    /// ours with `VICTORY_CARD_BUFFER_HEAPS` (`crate::bufferheaps`), else
+    /// [`Self::uav_buffer`].
+    pub(crate) fn title_card_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        use crate::bufferheaps::{Kind, on};
+        if on(Kind::Card) {
+            let _timed = crate::winaudit::creating();
+            // SAFETY: a buffer's description.
+            if let Some(placed) = unsafe { crate::bufferheaps::buffer(&self.device, Kind::Card, &uav_desc(size)) } {
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::book::made(&placed, || "an unordered access buffer in a heap".into());
+                return Some(placed);
+            }
+        }
+        self.uav_buffer(size)
+    }
+
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     #[track_caller]
@@ -15427,28 +15434,7 @@ impl Host {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        // `VICTORY_CARD_BUFFER_HEAPS`: a small one lies in a heap of ours,
-        // resident and mapped already.
-        // SAFETY: a buffer's description.
-        if let Some(placed) = unsafe { crate::cardheaps::buffer(&self.device, &desc, D3D12_RESOURCE_STATE_COMMON) } {
-            #[cfg(feature = "diagnostics")]
-            crate::book::made(&placed, || "an unordered access buffer in a heap".into());
-            return Some(placed);
-        }
+        let desc = uav_desc(size);
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
@@ -15473,6 +15459,21 @@ impl Host {
                 None
             }
         }
+    }
+}
+
+/// The description of a buffer of `size` bytes shaders may write.
+fn uav_desc(size: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
     }
 }
 

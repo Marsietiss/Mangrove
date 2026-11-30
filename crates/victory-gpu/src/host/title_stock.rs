@@ -291,7 +291,26 @@ impl Host {
         }
         self.ensure_shared_room(size, None);
         crate::shared::note(crate::shared::Site::Stock, size);
-        self.shared_buffer(size)
+        self.placed_title_buffer(size).or_else(|| self.shared_buffer(size))
+    }
+
+    /// With `VICTORY_TITLE_BUFFER_HEAPS` (`crate::bufferheaps`): a title
+    /// buffer's copy in a heap of ours, mapped. `None`: off, too big, or it
+    /// did not work.
+    fn placed_title_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        use crate::bufferheaps::{Kind, on};
+        if !on(Kind::Title) {
+            return None;
+        }
+        let _timed = crate::winaudit::creating();
+        // SAFETY: a buffer's description.
+        let buffer = unsafe { crate::bufferheaps::buffer(&self.device, Kind::Title, &super::uav_desc(size)) }?;
+        let (buffer, data) = self.map_shared_buffer(buffer).ok()?;
+        super::MADE[2].fetch_add(1, Relaxed);
+        super::MADE[3].fetch_add(size, Relaxed);
+        crate::shared::made(size);
+        crate::othercount::made_as(&self.device, &buffer, crate::othercount::Class::TitleBuffers, size);
+        Some((buffer, data))
     }
 
     pub(super) fn trim_title_stock(&self, memory: Option<[u64; 4]>) {

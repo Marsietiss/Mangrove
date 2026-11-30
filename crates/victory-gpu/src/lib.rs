@@ -136,7 +136,7 @@ mod texback;
 #[cfg(windows)]
 mod title_raise;
 #[cfg(windows)]
-mod cardheaps;
+mod bufferheaps;
 #[cfg(windows)]
 mod neutral;
 #[cfg(windows)]
