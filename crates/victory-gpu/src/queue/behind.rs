@@ -114,6 +114,8 @@ struct Entry<W> {
     what: W,
     /// When the title put it in the line (`crate::descriptor::heap_ticket`).
     stamp: u64,
+    /// The title's frame then: one plus its presents (`crate::passframe`).
+    frame: u64,
 }
 
 struct State<W> {
@@ -187,7 +189,8 @@ impl<W: Work> Lane<W> {
         let number = state.next;
         state.next += 1;
         let stamp = crate::descriptor::sync_clock();
-        state.items.push_back(Entry { number, queue, what, stamp });
+        let frame = crate::passframe::issued_frame();
+        state.items.push_back(Entry { number, queue, what, stamp, frame });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -302,12 +305,13 @@ impl<W: Work> Lane<W> {
 
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, runs, stamp) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.stamp);
+        let (number, queue, runs, stamp, frame) =
+            (entry.number, entry.queue, usize::from(entry.what.runs()), entry.stamp, entry.frame);
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what, stamp });
+            state.items.insert(at + i, Entry { number, queue, what, stamp, frame });
         }
     }
 
@@ -473,14 +477,14 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what, stamp: next_stamp } = next;
+            let Entry { number, queue, what, stamp: next_stamp, frame } = next;
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
                     stamp = stamp.max(next_stamp);
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, stamp: next_stamp });
+                    self.lock().items.insert(at, Entry { number, queue, what, stamp: next_stamp, frame });
                     break;
                 }
             }
@@ -489,7 +493,9 @@ impl<W: Work> Lane<W> {
             STATS[SENT].fetch_add(1, Relaxed);
         }
         crate::descriptor::preparing_put_at(stamp);
-        entry.what.go(forced);
+        // Flights it makes are of the frame the title gave it in (the
+        // oldest entry's: `crate::throttle` waits for them with that frame).
+        crate::passframe::with_entry_frame(entry.frame, || entry.what.go(forced));
         crate::descriptor::preparing_put_at(0);
         {
             let mut state = self.lock();
@@ -585,7 +591,7 @@ impl<W: Work> Lane<W> {
                     break;
                 };
                 let ours = next.queue == entry.queue;
-                let Entry { number, queue, what, stamp: next_stamp } = next;
+                let Entry { number, queue, what, stamp: next_stamp, frame } = next;
                 let asks = what.ask().is_some();
                 let kind = if what.shows() {
                     MERGE_PRESENT
@@ -614,7 +620,7 @@ impl<W: Work> Lane<W> {
                         // (The next entry is at `at` now.)
                     }
                     Err(what) => {
-                        self.lock().items.insert(at, Entry { number, queue, what, stamp: next_stamp });
+                        self.lock().items.insert(at, Entry { number, queue, what, stamp: next_stamp, frame });
                         if asks {
                             soft.push(queue);
                         } else {
@@ -884,6 +890,10 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
+                // Its mark, if the host's present made none (no host copy):
+                // everything in the line now.
+                crate::throttle::sent(shown.frame, crate::host::line_mark());
+                crate::passframe::present_prepared();
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }

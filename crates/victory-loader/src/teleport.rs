@@ -167,6 +167,13 @@ unsafe extern "C" fn on_game_tick() {
     if base == 0 || size == 0 {
         return;
     }
+    // The cutscene watch and the start state's skips and camera hand-backs
+    // (`VICTORY_START_*`, `VICTORY_CUTSCENE_WATCH`): before the player checks,
+    // a cutscene can run while there is none.
+    if victory_core::start::watch_cutscenes() {
+        // SAFETY: this is the title's main tick.
+        unsafe { gameplay::cutscene::tick() };
+    }
 
     // SAFETY: offsets validated in `apply`.
     let handle = unsafe { ((base + PLAYER_HANDLE_RVA) as *const u32).read_volatile() };
@@ -322,6 +329,7 @@ pub unsafe fn apply(base: usize, size: usize) -> bool {
     victory_core::teleport::cash::set_supported(cash_supported);
     tracing::info!(supported = cash_supported, "mod menu: wallet inventory bindings");
     gameplay::configure(base, size, cash_supported);
+    gameplay::cutscene::configure();
     victory_core::teleport::set_hooked(true);
     tracing::info!(site = %format_args!("{TICK_CALL_RVA:#x}"), "teleport: hooked main tick");
     true

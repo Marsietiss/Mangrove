@@ -50,13 +50,24 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   default (F8 menu, or the launcher argument `fg`); an opt-in launcher
   argument `fast` (more GPU work in flight); streaming fixes; a lean
   release build. See [CHANGES.md](CHANGES.md).
+- **0.4.5-dev.1** (development pre-release, shipped as is for testing):
+  copy-back by memory class on by default (after trustno1-coder #3838; about
+  5 ms a frame faster at our test spot, and no stretched people at 256 lists
+  in the air there), 256 lists in the air, and the batch switches judged on
+  our PC (`written_at`, `wrote_parts`, `fence_narrow`,
+  `alias_protect_unlocked`, own CPUs, `table_same`). `copyall` (and `rt`)
+  turn copy-back by memory class off with 32 lists in the air. See the known
+  risks in [CHANGES.md](CHANGES.md).
 
 ## Known issues
 
-- Characters stretch with more than 32 lists in the air, so the launchers keep
-  the cap at 32 (being worked on).
-- With the launcher argument `fast`: people and cars can briefly stretch into
-  long spikes, rarely.
+- Copy-back by memory class (on by default since 0.4.5-dev.1) is not how the
+  console works: the game can see older bytes where it reads memory the mode
+  leaves out. It is off with `rt`. Broken pictures at 1440p and ultrawide were
+  reported upstream on a build with it on (cause not known). Start with
+  `copyall` to turn it off.
+- People and cars stretch with more than 32 lists in the air when copy-back
+  by memory class is off; `copyall` and `rt` go back to 32.
 - One car model's rear hatch is not drawn.
 - Some textures can still take seconds to refresh after loading.
 - Hair colour can be wrong; haze in some interiors.
@@ -65,7 +76,7 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   start. More known issues are listed in CHANGES.md.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
 - PCs with 16 GB of RAM can run out of memory. Use `Play-mangrove-16gb.cmd`
-  (not tried on a 16 GB PC yet).
+  (never tried on a 16 GB PC, and not run at all on 0.4.5-dev.1).
 - Behaviour is judged on one machine; expect rough edges elsewhere.
 
 ## Requirements and tested hardware
@@ -97,13 +108,13 @@ generation on from the start) and `-rt` (ray tracing) are variants. Run
 `Get-DLSS.cmd` once for DLSS (it downloads NVIDIA's files; none ship here).
 Frame generation is off by default: switch it on in the F8 menu (Graphics,
 Frame generation) or pass `fg`.
-`fast` anywhere in the arguments puts more GPU work in flight (256 lists in
-the air, `wrote_parts`, `fence_narrow`): about 20% faster per draw at our heavy
-test spot on an RTX 5080 (37-38 ms against 46-48 ms at matched draws, one
-session), but people and cars can briefly stretch into long spikes, rarely. It
-is off by default while we fix that.
-The early list and first-use order (`early-seed-0.2.0.bin`,
-`first-use-0.2.0.txt`) are in the release ZIP, not in this repository.
+Since 0.4.5-dev.1 the launchers start with 256 lists in the air and copy-back
+by memory class on; `copyall` anywhere in the arguments turns that mode off
+and goes back to 32 lists in the air (`rt` does the same). `fast` is still
+accepted and changes nothing.
+The early list, the first-use order and the blocks the title was seen reading
+(`early-seed-0.2.0.bin`, `first-use-0.2.0.txt`, `unified-read-blocks.txt`)
+are in the release ZIP, not in this repository.
 `Warm-mangrove.cmd all` builds the shader cache once (with the switches of
 `Play-mangrove.cmd`). scripts/coolfox-play
 holds the base launcher and test rig ([README](scripts/coolfox-play/README.md)). Nothing from the game is

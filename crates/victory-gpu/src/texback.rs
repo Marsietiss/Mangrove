@@ -412,6 +412,7 @@ pub(crate) fn land(back: &Back) {
 
 fn land_with(back: &Back, scratch: &mut Scratch) {
     static STALE: AtomicU64 = AtomicU64::new(0);
+    let began = std::time::Instant::now();
     let (at, end) = back.range();
     let _mapping = crate::watch::reading_range(at, end - at);
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -423,8 +424,14 @@ fn land_with(back: &Back, scratch: &mut Scratch) {
         return;
     }
     let size = end - at;
+    // (Read once: the switches are live.)
+    let only_differing = same();
+    // With `texback_whole`: the subresources put every byte of the
+    // allocation, so what it held cannot show through and is not read
+    // (unless `same` compares with it).
+    let whole = !only_differing && crate::perf::texback_whole() && fills_whole(&back.layout, &back.subresources, size);
     // Every byte is overwritten by the read below (it reads all or fails),
-    // so a kept buffer needs no zeroing.
+    // or by the tiling (whole), so a kept buffer needs no zeroing.
     let mut fresh = Vec::new();
     let tiled: &mut [u8] = if size <= KEPT_MOST {
         if scratch.pixels.len() < size {
@@ -436,11 +443,9 @@ fn land_with(back: &Back, scratch: &mut Scratch) {
         &mut fresh
     };
     // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, tiled) {
+    if !whole && !crate::host::read_into(at as *const u8, tiled) {
         return;
     }
-    // (Read once: the switch is live.)
-    let only_differing = same();
     let mut before = Vec::new();
     if only_differing {
         before = std::mem::take(&mut scratch.before);
@@ -454,23 +459,18 @@ fn land_with(back: &Back, scratch: &mut Scratch) {
             return;
         }
     }
-    for &Subresource { mip, slice, footprint, rows } in &back.subresources {
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let depth_pitch = pitch * rows as usize;
-        let len = depth_pitch * f.Depth as usize;
-        // SAFETY: the subresource's part of the mapped buffer.
-        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = scratch.tiling.tile(&back.layout, tiled, (mip, slice), linear, (pitch, depth_pitch)) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
-            return;
-        }
-    }
+    let tiling = std::time::Instant::now();
+    let len = back.subresources.iter().map(|s| s.footprint.Offset as usize + pitched(s)).max().unwrap_or(0);
+    // SAFETY: the mapped buffer holds every subresource's pitched rows (it
+    // was sized so in [`record`]).
+    let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), len) };
+    let tiled_ok = tile_all(&back.layout, &back.subresources, linear, tiled, &mut scratch.tiling);
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
+    STATS[stat::TILE_US].fetch_add(tiling.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if !tiled_ok {
+        return;
+    }
     // With `same`: only from the first to the last byte that differs from
     // title memory as it was read, and nothing when none does.
     let (from, to) = if only_differing { differing(&before, tiled).unwrap_or((0, 0)) } else { (0, size) };
@@ -480,6 +480,10 @@ fn land_with(back: &Back, scratch: &mut Scratch) {
     if to > from {
         crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
     }
+    STATS[stat::LANDED].fetch_add(1, Ordering::Relaxed);
+    STATS[stat::BYTES].fetch_add((to - from) as u64, Ordering::Relaxed);
+    STATS[stat::WHOLE].fetch_add(u64::from(whole), Ordering::Relaxed);
+    STATS[stat::LAND_US].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     if only_differing {
         PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
         if to == from {
@@ -509,6 +513,133 @@ fn land_with(back: &Back, scratch: &mut Scratch) {
             tracing::info!(unchanged, put_mb = put as f64 / 1e6, "texture readbacks put only the differing bytes (VICTORY_TEXBACK_SAME=1)");
         }
     }
+}
+
+/// Bytes of a subresource's pitched rows in the read-back buffer.
+fn pitched(sub: &Subresource) -> usize {
+    let f = sub.footprint.Footprint;
+    f.RowPitch as usize * sub.rows as usize * f.Depth as usize
+}
+
+/// Tiles each subresource's rows from the read-back buffer `linear` into
+/// `tiled` (the allocation's bytes); false if one could not be.
+fn tile_all(
+    layout: &victory_formats::texture::Layout,
+    subresources: &[Subresource],
+    linear: &[u8],
+    tiled: &mut [u8],
+    cache: &mut victory_formats::texture::TilingCache,
+) -> bool {
+    for sub in subresources {
+        let &Subresource { mip, slice, footprint, rows } = sub;
+        let pitch = footprint.Footprint.RowPitch as usize;
+        let depth_pitch = pitch * rows as usize;
+        let rows = &linear[footprint.Offset as usize..][..pitched(sub)];
+        if let Err(e) = cache.tile(layout, tiled, (mip, slice), rows, (pitch, depth_pitch)) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `subresources` are mip 0 of every subresource of `layout`, in
+/// order, and tiling them writes every one of the allocation's `size` bytes
+/// (so the title's bytes need not be read first).
+fn fills_whole(layout: &victory_formats::texture::Layout, subresources: &[Subresource], size: usize) -> bool {
+    let count = slices(layout);
+    layout.size == size as u64
+        && layout.mip0_fills_whole()
+        && subresources.len() == count as usize
+        && subresources.iter().enumerate().all(|(i, s)| s.mip == 0 && s.slice == i as u32)
+}
+
+/// What [`dropped`] compares of a read-back: its allocation, layout, the
+/// (slice, mip) pairs it copies, and whether its allocation is unchanged
+/// (owned: read-backs of several lists are compared, each list's under its
+/// own lock).
+pub(crate) struct Shape {
+    range: (usize, usize),
+    layout: victory_formats::texture::Layout,
+    subresources: Vec<(u32, u32)>,
+    valid: bool,
+}
+
+impl Back {
+    pub(crate) fn shape(&self) -> Shape {
+        Shape {
+            range: self.range(),
+            layout: self.layout.clone(),
+            subresources: self.subresources.iter().map(|s| (s.slice, s.mip)).collect(),
+            valid: self.ticket.valid.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// For read-backs landing in this order (`None`: a point between them where
+/// the title may look, a bottom-of-pipe write or a fence's value), which can
+/// be left out ([`crate::perf::texback_dedupe`]): one that a later one
+/// overwrites before such a point. The later one copies the same
+/// allocation with the same layout and every subresource the earlier one
+/// did (taken from the same host texture after it, on the same queue, so it
+/// holds the earlier one's texels and any written since), and its
+/// allocation is unchanged (it lands). It reads title memory before it
+/// puts its own bytes, so outside its subresources it puts the title's own
+/// bytes either way, and inside them its own. So at every point the title
+/// may look the bytes are the same as with both landed.
+pub(crate) fn dropped(shapes: &[Option<Shape>]) -> Vec<bool> {
+    let mut out = vec![false; shapes.len()];
+    for (i, earlier) in shapes.iter().enumerate() {
+        let Some(earlier) = earlier else { continue };
+        for later in &shapes[i + 1..] {
+            let Some(later) = later else { break };
+            if later.valid
+                && later.range == earlier.range
+                && later.layout == earlier.layout
+                && earlier.subresources.iter().all(|s| later.subresources.contains(s))
+            {
+                out[i] = true;
+                break;
+            }
+        }
+    }
+    STATS[stat::DEDUPED].fetch_add(out.iter().filter(|&&d| d).count() as u64, Ordering::Relaxed);
+    out
+}
+
+/// What landing texture read-backs took, since the last frame line.
+mod stat {
+    pub(super) const LANDED: usize = 0;
+    pub(super) const LAND_US: usize = 1;
+    pub(super) const TILE_US: usize = 2;
+    pub(super) const WHOLE: usize = 3;
+    pub(super) const DEDUPED: usize = 4;
+    pub(super) const BYTES: usize = 5;
+    pub(super) const COUNT: usize = 6;
+}
+
+static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
+
+/// For the frame line's "copying back" part: texture read-backs landed per
+/// frame, their time (the tiling's part of it), the MB put, how many did not
+/// read the title first (`texback_whole`) and how many were dropped as
+/// overwritten in their flight (`texback_dedupe`). Not in "copying back"'s
+/// own ms and MB: those are the shader-written ranges'.
+pub(crate) fn frame_note(frames: f64) -> String {
+    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    format!(
+        "texture read-backs {:.1} in {:.2} ms (tiling {:.2} ms) {:.2} MB, {:.1} not reading the title (texback_whole={}), \
+         {:.1} dropped as overwritten (texback_dedupe={})",
+        s[stat::LANDED],
+        s[stat::LAND_US] / 1e3,
+        s[stat::TILE_US] / 1e3,
+        s[stat::BYTES] / 1e6,
+        s[stat::WHOLE],
+        crate::perf::TEXBACK_WHOLE.now_text(),
+        s[stat::DEDUPED],
+        crate::perf::TEXBACK_DEDUPE.now_text(),
+    )
 }
 
 /// Bytes put into title memory, and landings that put none ([`same`]).
@@ -631,5 +762,327 @@ mod tests {
         // A view of another kind: all of it.
         let v = D3D12_UNORDERED_ACCESS_VIEW_DESC { ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D, ..Default::default() };
         assert_eq!(exposed(Some(&v), 3, 4), All);
+    }
+
+    use victory_formats::texture::{Desc, Dimension, Layout, RenderPipeConfig, Swizzle, TilingCache};
+
+    /// A small xorshift (no extra crate).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn fill(&mut self, bytes: &mut [u8]) {
+            bytes.iter_mut().for_each(|b| *b = self.next() as u8);
+        }
+    }
+
+    /// The layouts the tests land into: the water's kinds and others of
+    /// every swizzle family, one and several mips and slices, block
+    /// compressed, odd sizes, 3D.
+    fn layouts() -> Vec<Layout> {
+        let mut out = Vec::new();
+        let d = |dimension, w, h, depth, mips, bpe, block, mode| Desc {
+            dimension,
+            width: w,
+            height: h,
+            depth,
+            mips,
+            element_bytes: bpe,
+            block,
+            samples: 1,
+            swizzle: Swizzle(mode),
+        };
+        for cfg in [RenderPipeConfig::Pipes8Packers4, RenderPipeConfig::Pipes32Packers8] {
+            let mut water = Layout::new(&d(Dimension::Tex2d, 256, 256, 1, 1, 4, 1, 27)).unwrap();
+            water.configure_render_xor(cfg);
+            out.push(water);
+        }
+        let descs = [
+            d(Dimension::Tex2d, 256, 256, 1, 1, 8, 1, 9),
+            d(Dimension::Tex2d, 64, 64, 1, 1, 8, 1, 0),
+            d(Dimension::Tex2d, 128, 128, 1, 1, 4, 1, 10),
+            d(Dimension::Tex2d, 64, 64, 3, 1, 4, 1, 5),
+            d(Dimension::Tex2d, 64, 64, 2, 4, 4, 1, 9),
+            d(Dimension::Tex2d, 100, 60, 1, 1, 2, 1, 1),
+            d(Dimension::Tex2d, 257, 64, 1, 2, 4, 1, 0),
+            d(Dimension::Tex2d, 128, 128, 1, 3, 16, 4, 9),
+            d(Dimension::Tex2d, 16, 16, 4, 1, 1, 1, 2),
+            d(Dimension::Tex3d, 32, 32, 8, 1, 4, 1, 9),
+            d(Dimension::Tex3d, 64, 32, 4, 1, 4, 1, 0),
+        ];
+        for desc in descs {
+            let layout = Layout::new(&desc).unwrap();
+            if layout.addressable() {
+                out.push(layout);
+            }
+        }
+        out
+    }
+
+    /// Every (slice, mip) a read-back of `layout` can copy, in subresource
+    /// order.
+    fn all_subresources(layout: &Layout) -> Vec<(u32, u32)> {
+        (0..slices(layout)).flat_map(|s| (0..layout.desc.mips.max(1)).map(move |m| (s, m))).collect()
+    }
+
+    /// The tight rows of each (slice, mip) of a host texture.
+    type Host = std::collections::BTreeMap<(u32, u32), Vec<u8>>;
+
+    fn host_texture(layout: &Layout, rng: &mut Rng) -> Host {
+        all_subresources(layout)
+            .into_iter()
+            .map(|(s, m)| {
+                let mip = layout.mips[m as usize];
+                let mut rows = vec![0u8; (mip.width * mip.height * mip.depth * layout.desc.element_bytes) as usize];
+                rng.fill(&mut rows);
+                ((s, m), rows)
+            })
+            .collect()
+    }
+
+    /// A read-back buffer of `subs` of `host` as [`record`] lays it out
+    /// (placement-aligned, rows 256-byte pitched, with junk in the padding).
+    fn read_back(layout: &Layout, host: &Host, subs: &[(u32, u32)], rng: &mut Rng) -> (Vec<Subresource>, Vec<u8>) {
+        let n = layout.desc.element_bytes as usize;
+        let mut placed = Vec::new();
+        let mut total = 0usize;
+        for &(slice, mip) in subs {
+            let m = layout.mips[mip as usize];
+            let offset = total.next_multiple_of(512);
+            let pitch = (m.width as usize * n).next_multiple_of(256);
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            footprint.Offset = offset as u64;
+            footprint.Footprint.RowPitch = pitch as u32;
+            footprint.Footprint.Depth = m.depth;
+            total = offset + pitch * m.height as usize * m.depth as usize;
+            placed.push(Subresource { mip, slice, footprint, rows: m.height });
+        }
+        let mut data = vec![0u8; total];
+        rng.fill(&mut data);
+        for sub in &placed {
+            let m = layout.mips[sub.mip as usize];
+            let row = m.width as usize * n;
+            let pitch = sub.footprint.Footprint.RowPitch as usize;
+            let tight = &host[&(sub.slice, sub.mip)];
+            for r in 0..(m.height * m.depth) as usize {
+                let at = sub.footprint.Offset as usize + r * pitch;
+                data[at..at + row].copy_from_slice(&tight[r * row..][..row]);
+            }
+        }
+        (placed, data)
+    }
+
+    /// [`land_with`]'s bytes for an allocation `title` (its read of title
+    /// memory, the tiling, the write), with or without `texback_whole`; the
+    /// scratch starts as junk, as a kept buffer does.
+    fn land_model(layout: &Layout, title: &mut [u8], subs: &[Subresource], data: &[u8], whole_on: bool, rng: &mut Rng) {
+        let whole = whole_on && fills_whole(layout, subs, title.len());
+        let mut tiled = vec![0u8; title.len()];
+        if whole {
+            rng.fill(&mut tiled);
+        } else {
+            tiled.copy_from_slice(title);
+        }
+        if tile_all(layout, subs, data, &mut tiled, &mut TilingCache::default()) {
+            title.copy_from_slice(&tiled);
+        }
+    }
+
+    /// `texback_whole`: the same bytes land with the title's read skipped,
+    /// over random read-backs of every layout, full and partial coverage
+    /// (some mips, some slices), random bytes in title memory and in the
+    /// scratch. Full coverage is skipped for the water's kinds.
+    #[test]
+    fn a_whole_read_back_lands_the_same_bytes_without_reading_the_title() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut skipped = 0;
+        for layout in layouts() {
+            let size = layout.size as usize;
+            let every = all_subresources(&layout);
+            for round in 0..12 {
+                let host = host_texture(&layout, &mut rng);
+                let subs: Vec<(u32, u32)> = match round % 3 {
+                    0 => every.clone(),
+                    1 => every.iter().copied().filter(|&(_, m)| m == 0).collect(),
+                    _ => {
+                        let some: Vec<_> = every.iter().copied().filter(|_| rng.below(2) == 0).collect();
+                        if some.is_empty() { vec![every[rng.below(every.len())]] } else { some }
+                    }
+                };
+                let (placed, data) = read_back(&layout, &host, &subs, &mut rng);
+                let mut title = vec![0u8; size];
+                rng.fill(&mut title);
+                let mut old = title.clone();
+                let mut new = title.clone();
+                land_model(&layout, &mut old, &placed, &data, false, &mut rng);
+                land_model(&layout, &mut new, &placed, &data, true, &mut rng);
+                assert!(old == new, "{:?} {subs:?}", layout.desc);
+                skipped += usize::from(fills_whole(&layout, &placed, size));
+            }
+        }
+        // The water's kinds (both consoles) and the other one-mip,
+        // unpadded ones did skip.
+        assert!(skipped >= 8, "{skipped}");
+        // A partial one, or one with a bigger allocation, never does.
+        let water = &layouts()[0];
+        assert!(!fills_whole(water, &[], water.size as usize));
+    }
+
+    /// The registry's two texture read-back switches are off by default
+    /// (every read-back reads the title and lands, as before).
+    #[test]
+    fn texback_switches_start_off() {
+        assert!(!crate::perf::texback_whole());
+        assert!(!crate::perf::texback_dedupe());
+    }
+
+    fn shape(layout: &Layout, range: (usize, usize), subs: &[(u32, u32)], valid: bool) -> Option<Shape> {
+        Some(Shape { range, layout: layout.clone(), subresources: subs.to_vec(), valid })
+    }
+
+    #[test]
+    fn only_a_read_back_a_later_one_covers_before_the_title_looks_is_dropped() {
+        let ls = layouts();
+        let (a, b) = (&ls[2], &ls[3]);
+        let r = (0x10000, 0x10000 + a.size as usize);
+        let both = [(0, 0), (1, 0)];
+        // Overwritten by the next: dropped; the last never is.
+        assert_eq!(dropped(&[shape(a, r, &[(0, 0)], true), shape(a, r, &[(0, 0)], true)]), [true, false]);
+        // Not across a point where the title may look.
+        assert_eq!(dropped(&[shape(a, r, &[(0, 0)], true), None, shape(a, r, &[(0, 0)], true)]), [false, false, false]);
+        // A later one copying less, or another allocation or layout, or
+        // one that will not land: kept.
+        assert_eq!(dropped(&[shape(a, r, &both, true), shape(a, r, &[(0, 0)], true)]), [false, false]);
+        assert_eq!(dropped(&[shape(a, r, &[(0, 0)], true), shape(a, (r.0, r.1 + 1), &[(0, 0)], true)]), [false, false]);
+        assert_eq!(dropped(&[shape(a, r, &[(0, 0)], true), shape(b, r, &[(0, 0)], true)]), [false, false]);
+        assert_eq!(dropped(&[shape(a, r, &[(0, 0)], true), shape(a, r, &[(0, 0)], false)]), [false, false]);
+        // One copying more: dropped, past others in between.
+        let other = (0x80000, 0x80000 + b.size as usize);
+        assert_eq!(
+            dropped(&[shape(a, r, &[(1, 0)], true), shape(b, other, &[(0, 0)], true), shape(a, r, &both, true)]),
+            [true, false, false]
+        );
+    }
+
+    enum Step {
+        /// A shader writes into subresource (slice, mip) of allocation `n`'s
+        /// host texture.
+        Write(usize, (u32, u32)),
+        /// A read-back of these subresources of allocation `n`, landing if
+        /// `valid`.
+        Back(usize, Vec<(u32, u32)>, bool),
+        /// A bottom-of-pipe write or fence value the title may look at.
+        Told,
+    }
+
+    /// `texback_dedupe` (and `texback_whole` with it): random flights of
+    /// shader writes, read-backs of the same and other allocations (whole
+    /// and partial, overlapping, some whose allocation changed) and points
+    /// where the title may look. Title memory at each such point and at the
+    /// end is the same as with every read-back landing, title read first.
+    #[test]
+    fn dropped_read_backs_leave_the_same_bytes_wherever_the_title_looks() {
+        let layouts = layouts();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut drops = 0;
+        for flight in 0..300 {
+            // Two to three allocations end to end in title memory, with a
+            // gap of junk between.
+            let count = 2 + rng.below(2);
+            let picked: Vec<&Layout> = (0..count).map(|_| &layouts[rng.below(layouts.len())]).collect();
+            let mut at = Vec::new();
+            let mut end = 4096;
+            for l in &picked {
+                at.push(end);
+                end += (l.size as usize).next_multiple_of(4096) + 4096;
+            }
+            let mut hosts: Vec<Host> = picked.iter().map(|l| host_texture(l, &mut rng)).collect();
+            let mut steps = Vec::new();
+            for _ in 0..(4 + rng.below(10)) {
+                let n = rng.below(count);
+                let every = all_subresources(picked[n]);
+                steps.push(match rng.below(7) {
+                    0 | 1 => Step::Write(n, every[rng.below(every.len())]),
+                    2 => Step::Told,
+                    k => {
+                        let subs: Vec<_> = if k == 6 {
+                            every.iter().copied().filter(|_| rng.below(2) == 0).collect()
+                        } else {
+                            every.clone()
+                        };
+                        let subs = if subs.is_empty() { vec![every[0]] } else { subs };
+                        Step::Back(n, subs, rng.below(8) != 0)
+                    }
+                });
+            }
+            // What each read-back copies: the host texture as the queue
+            // reaches it.
+            let mut backs = Vec::new();
+            for step in &steps {
+                match step {
+                    Step::Write(n, sub) => rng.fill(hosts[*n].get_mut(sub).unwrap()),
+                    Step::Back(n, subs, valid) => {
+                        let (placed, data) = read_back(picked[*n], &hosts[*n], subs, &mut rng);
+                        backs.push(Some((*n, placed, data, *valid)));
+                    }
+                    Step::Told => backs.push(None),
+                }
+            }
+            let mut start = vec![0u8; end];
+            rng.fill(&mut start);
+            let run = |dedupe: bool, rng: &mut Rng| -> Vec<Vec<u8>> {
+                let shapes: Vec<Option<Shape>> = backs
+                    .iter()
+                    .map(|b| {
+                        b.as_ref().map(|(n, placed, _, valid)| Shape {
+                            range: (at[*n], at[*n] + picked[*n].size as usize),
+                            layout: picked[*n].clone(),
+                            subresources: placed.iter().map(|s| (s.slice, s.mip)).collect(),
+                            valid: *valid,
+                        })
+                    })
+                    .collect();
+                let drop = if dedupe { dropped(&shapes) } else { vec![false; backs.len()] };
+                let mut memory = start.clone();
+                let mut seen = Vec::new();
+                for (b, &d) in backs.iter().zip(&drop) {
+                    match b {
+                        None => seen.push(memory.clone()),
+                        Some((n, placed, data, valid)) => {
+                            if *valid && !d {
+                                let title = &mut memory[at[*n]..at[*n] + picked[*n].size as usize];
+                                land_model(picked[*n], title, placed, data, dedupe, rng);
+                            }
+                        }
+                    }
+                }
+                seen.push(memory);
+                seen
+            };
+            let old = run(false, &mut rng);
+            let new = run(true, &mut rng);
+            assert!(old == new, "flight {flight}");
+            let shapes: Vec<Option<Shape>> = backs
+                .iter()
+                .map(|b| b.as_ref().map(|(n, placed, _, valid)| Shape {
+                    range: (at[*n], at[*n] + picked[*n].size as usize),
+                    layout: picked[*n].clone(),
+                    subresources: placed.iter().map(|s| (s.slice, s.mip)).collect(),
+                    valid: *valid,
+                }))
+                .collect();
+            drops += dropped(&shapes).iter().filter(|&&d| d).count();
+        }
+        // The flights did drop read-backs, so the equality above meant
+        // something.
+        assert!(drops > 50, "{drops}");
     }
 }

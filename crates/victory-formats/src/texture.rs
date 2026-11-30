@@ -219,6 +219,78 @@ impl RenderPipeConfig {
         let block = (y / 128) * 2 + x / 128;
         block * 65536 + usize::from(axes[0][x] ^ axes[1][y])
     }
+
+    /// The per-axis tables [`RenderPipeConfig::offset`] XORs.
+    fn axes(self) -> &'static [[u16; 256]; 2] {
+        static S: [[u16; 256]; 2] = [
+            render_axis([4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000]),
+            render_axis([0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000]),
+        ];
+        static X: [[u16; 256]; 2] = [
+            render_axis([4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100]),
+            render_axis([0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100]),
+        ];
+        match self {
+            Self::Pipes8Packers4 => &S,
+            Self::Pipes32Packers8 => &X,
+        }
+    }
+
+    /// The 256x256 plane's 16-byte chunks between tiled memory and linear
+    /// rows `row_pitch` bytes apart, as the per-chunk [`RenderPipeConfig::offset`]
+    /// walk copies them (after trustno1-coder/VIctory-NVIDIA#3524, 4ff3f85d:
+    /// the address is linear over GF(2), so a column's part is made once and
+    /// each row only XORs its own in). X0 and X1 pick the dwords inside a
+    /// chunk, and every other bit of either axis is a multiple of 16, so a
+    /// chunk's index is `block * 4096 + (x part ^ y part) / 16`; the column
+    /// part also carries the block's x half (bit 12), which the row's part
+    /// (below 4096) leaves alone.
+    fn walk_fast<const DETILE: bool>(self, src: &[u8], dst: &mut [u8], row_pitch: usize) {
+        let [ax, ay] = self.axes();
+        let mut columns = [0usize; 64];
+        for (c, column) in columns.iter_mut().enumerate() {
+            let x = 4 * c;
+            debug_assert!(ax[x].is_multiple_of(16));
+            *column = (x / 128) * 4096 + usize::from(ax[x]) / 16;
+        }
+        for y in 0..256 {
+            debug_assert!(ay[y].is_multiple_of(16));
+            let base = (y / 128) * 2 * 4096;
+            let row = usize::from(ay[y]) / 16;
+            let linear_row = y * row_pitch;
+            if DETILE {
+                let tiled = src.as_chunks::<16>().0;
+                let line = dst[linear_row..][..1024].as_chunks_mut::<16>().0;
+                for (out, &column) in line.iter_mut().zip(&columns) {
+                    *out = tiled[base + (column ^ row)];
+                }
+            } else {
+                let tiled = dst.as_chunks_mut::<16>().0;
+                let line = src[linear_row..][..1024].as_chunks::<16>().0;
+                for (input, &column) in line.iter().zip(&columns) {
+                    tiled[base + (column ^ row)] = *input;
+                }
+            }
+        }
+    }
+}
+
+/// Whether the 256x256 render-XOR plane copies by 16-byte chunks with each
+/// row's part XORed in ([`RenderPipeConfig::walk_fast`]), the same bytes as
+/// the per-chunk walk (tested for both consoles, both ways). On unless
+/// `VICTORY_DETILE_FAST=0`.
+fn detile_fast() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCE_DETILE_FAST.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DETILE_FAST").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_DETILE_FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -661,6 +733,31 @@ impl Layout {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.render_xor.is_some()
     }
 
+    /// Whether tiling mip 0 of every subresource (every array slice; a 3D
+    /// texture's one) writes every byte of the layout's [`Layout::size`], so
+    /// that what the memory held before cannot show through. Conservative:
+    /// one mip, no tail, rows and columns with no padding, slices end to end
+    /// (a texture read-back that covers all of it need not read the title's
+    /// bytes first; trustno1-coder/VIctory-NVIDIA#3524, 4ff3f85d). Tested
+    /// byte for byte over the layouts made here.
+    pub fn mip0_fills_whole(&self) -> bool {
+        if self.render_xor.is_some() {
+            return true;
+        }
+        if !self.addressable() || self.thick || self.mips.len() != 1 || self.desc.samples != 1 {
+            return false;
+        }
+        let m = &self.mips[0];
+        let depth_ok = if self.desc.dimension == Dimension::Tex3d { m.depth == self.slices } else { m.depth == 1 };
+        depth_ok
+            && m.tail.is_none()
+            && m.offset == 0
+            && m.width == m.pitch
+            && m.height == m.rows
+            && self.slice_size == u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes)
+            && self.size == self.slice_size * u64::from(self.slices)
+    }
+
     /// The slice and the depth inside it for `z` (an array slice or a 3D
     /// depth slice).
     fn split(&self, z: u32) -> (u32, u32) {
@@ -860,6 +957,10 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if let Some(config) = self.render_xor {
+            if detile_fast() {
+                config.walk_fast::<DETILE>(src, dst, row_pitch);
+                return Ok(());
+            }
             for y in 0..256 {
                 // X0 and X1 select adjacent dwords in both equations.
                 for x in (0..256).step_by(4) {
@@ -1825,5 +1926,110 @@ mod tests {
         l.detile(&tiled, 0, 0, &mut back, row_pitch, slice_pitch).unwrap();
         assert_eq!(back, linear);
         FORCE_FAST.with(|f| f.set(None));
+    }
+
+    /// A small xorshift for the tests below (no extra crate).
+    fn noise(seed: &mut u64, bytes: &mut [u8]) {
+        for b in bytes {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *b = *seed as u8;
+        }
+    }
+
+    /// The render-XOR plane's fast walk ([`RenderPipeConfig::walk_fast`]) puts
+    /// and takes the same bytes as the per-chunk walk, for both consoles,
+    /// both ways, with tight and padded rows, over random bytes on both sides
+    /// (what tiling leaves alone stays as it was too).
+    #[test]
+    fn render_xor_fast_walk_is_the_per_chunk_walk() {
+        let desc = Desc { dimension: Dimension::Tex2d, width: 256, height: 256,
+            depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for cfg in [RenderPipeConfig::Pipes8Packers4, RenderPipeConfig::Pipes32Packers8] {
+            let mut layout = Layout::new(&desc).unwrap();
+            layout.configure_render_xor(cfg);
+            assert!(layout.mip0_fills_whole());
+            for pitch in [1024usize, 1040, 2048] {
+                let mut linear = vec![0u8; 255 * pitch + 1024 + 64];
+                let mut tiled_before = vec![0u8; layout.size as usize + 64];
+                for _ in 0..3 {
+                    noise(&mut seed, &mut linear);
+                    noise(&mut seed, &mut tiled_before);
+                    let mut out = [tiled_before.clone(), tiled_before.clone()];
+                    let mut back = [linear.clone(), linear.clone()];
+                    noise(&mut seed, &mut back[0]);
+                    back[1] = back[0].clone();
+                    for (i, fast) in [false, true].into_iter().enumerate() {
+                        FORCE_DETILE_FAST.with(|f| f.set(Some(fast)));
+                        layout.tile(&mut out[i], 0, 0, &linear, pitch, 256 * pitch).unwrap();
+                        layout.detile(&tiled_before, 0, 0, &mut back[i], pitch, 256 * pitch).unwrap();
+                        FORCE_DETILE_FAST.with(|f| f.set(None));
+                    }
+                    assert_eq!(out[0], out[1], "{cfg:?} pitch {pitch}: tile");
+                    assert_eq!(back[0], back[1], "{cfg:?} pitch {pitch}: detile");
+                    // Every byte of the plane is put (none of the old shows).
+                    let mut other = tiled_before.clone();
+                    other.iter_mut().for_each(|b| *b = !*b);
+                    layout.tile(&mut other, 0, 0, &linear, pitch, 256 * pitch).unwrap();
+                    let plane = layout.size as usize;
+                    assert_eq!(other[..plane], out[1][..plane]);
+                }
+            }
+        }
+    }
+
+    /// [`Layout::mip0_fills_whole`] is only true where tiling mip 0 of every
+    /// subresource writes every byte of the layout: tiled twice, from the
+    /// same random rows into memory of opposite bytes, the results are
+    /// equal. Over every swizzle mode, element size, block-compressed or
+    /// not, odd and even sizes, arrays and 3D. Also counts that it says yes
+    /// often enough to matter (the water's kinds among them).
+    #[test]
+    fn mip0_fills_whole_only_where_every_byte_is_written() {
+        let modes = [0u32, 1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 23, 24, 25, 26, 27];
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let (mut yes, mut checked) = (0, 0);
+        for &mode in &modes {
+            for dimension in [Dimension::Tex2d, Dimension::Tex3d] {
+                for &(w, h) in &[(1u32, 1u32), (3, 5), (16, 16), (64, 64), (100, 60), (128, 128), (256, 256), (257, 64), (512, 128)] {
+                    for depth in [1u32, 2, 3, 8] {
+                        for bpe in [1u32, 2, 4, 8, 16] {
+                            for block in [1u32, 4] {
+                                if block == 4 && bpe < 8 {
+                                    continue;
+                                }
+                                let desc = Desc { dimension, width: w, height: h, depth, mips: 1,
+                                    element_bytes: bpe, block, samples: 1, swizzle: Swizzle(mode) };
+                                let Ok(layout) = Layout::new(&desc) else { continue };
+                                checked += 1;
+                                if !layout.mip0_fills_whole() {
+                                    continue;
+                                }
+                                yes += 1;
+                                let m = layout.mips[0];
+                                let pitch = m.width as usize * bpe as usize;
+                                let depth_pitch = pitch * m.height as usize;
+                                let subresources = if dimension == Dimension::Tex3d { 1 } else { layout.slices };
+                                let mut linear = vec![0u8; depth_pitch * m.depth as usize];
+                                noise(&mut seed, &mut linear);
+                                let mut a = vec![0x00u8; layout.size as usize];
+                                let mut b = vec![0xffu8; layout.size as usize];
+                                for slice in 0..subresources {
+                                    layout.tile(&mut a, 0, slice, &linear, pitch, depth_pitch).unwrap();
+                                    layout.tile(&mut b, 0, slice, &linear, pitch, depth_pitch).unwrap();
+                                }
+                                assert!(a == b, "{desc:?}: a byte the tiling did not write");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The water's 256x256 R32 (render XOR) is checked above; here the
+        // predicate must hold for plenty of the rest.
+        assert!(yes > 100, "{yes} of {checked}");
     }
 }

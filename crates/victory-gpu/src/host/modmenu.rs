@@ -52,6 +52,7 @@ pub(crate) mod control;
 pub(crate) mod json;
 pub(crate) mod memory;
 pub(crate) mod controls;
+mod start_state;
 mod window;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -113,6 +114,11 @@ pub(crate) fn publish(frame: Frame, game_window: usize) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     if menu_on() || control_on() {
         STARTED.call_once(start);
+    }
+    // The launch-time start state (`VICTORY_START_*`): its thread, once.
+    static START_STATE: std::sync::Once = std::sync::Once::new();
+    if victory_core::start::config().is_some() || victory_core::start::config_error().is_some() {
+        START_STATE.call_once(start_state::spawn);
     }
 }
 
@@ -419,7 +425,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 78] = [
+pub(crate) const SWITCHES: [Switch; 106] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -466,6 +472,7 @@ pub(crate) const SWITCHES: [Switch; 78] = [
         choices: crate::perf::FROM_WRITERS_CHOICES,
     },
     Switch { name: "keep_ahead", var: "VICTORY_KEEP_AHEAD", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "written_at", var: "VICTORY_WRITTEN_AT", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "host_texture_scope", var: "VICTORY_HOST_TEXTURE_SCOPE", choices: &["0", "1"] },
     Switch { name: "bake_pass_skip", var: "VICTORY_BAKE_PASS_SKIP", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "wide_each_inline", var: "VICTORY_WIDE_EACH_INLINE", choices: crate::perf::ON_OFF_ALT },
@@ -474,6 +481,8 @@ pub(crate) const SWITCHES: [Switch; 78] = [
     Switch { name: "settle_unlocked", var: "VICTORY_SETTLE_UNLOCKED", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "send_free_first", var: "VICTORY_SEND_FREE_FIRST", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "texback_same", var: "VICTORY_TEXBACK_SAME", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "texback_whole", var: "VICTORY_TEXBACK_WHOLE", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "texback_dedupe", var: "VICTORY_TEXBACK_DEDUPE", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "attr_skip", var: "VICTORY_ATTR_SKIP", choices: &["0", "1", "2", "3"] },
     Switch { name: "pso_demand_first", var: "VICTORY_PSO_DEMAND_FIRST", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "pso_extra_workers", var: "VICTORY_PSO_EXTRA_WORKERS", choices: &["0", "4", "8", "16"] },
@@ -481,6 +490,7 @@ pub(crate) const SWITCHES: [Switch; 78] = [
     Switch { name: "pso_demand_most", var: "VICTORY_PSO_DEMAND_MOST", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "pso_dedupe", var: "VICTORY_PSO_DEDUPE", choices: &["0", "1"] },
     Switch { name: "guard_lock_split", var: "VICTORY_GUARD_LOCK_SPLIT", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "open_unlocked", var: "VICTORY_OPEN_UNLOCKED", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "pso_extra_prewarm", var: "VICTORY_PSO_EXTRA_PREWARM", choices: &["0", "1"] },
     Switch { name: "pso_base_first", var: "VICTORY_PSO_BASE_FIRST", choices: &["0", "1"] },
     Switch { name: "mesh_yz_old", var: "VICTORY_MESH_YZ_OLD", choices: crate::perf::DEV21_CHOICES },
@@ -506,6 +516,30 @@ pub(crate) const SWITCHES: [Switch; 78] = [
     Switch { name: "dstorage_overwrite", var: "VICTORY_DSTORAGE_OVERWRITE", choices: &["0", "1"] },
     Switch { name: "dstorage_file_hold", var: "VICTORY_DSTORAGE_FILE_HOLD", choices: &["0", "1"] },
     Switch { name: "hash_slices", var: "VICTORY_HASH_SLICES", choices: &["0", "1"] },
+    Switch { name: "wc_no_back", var: "VICTORY_WC_NO_BACK", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "land_free", var: "VICTORY_LAND_FREE", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "alias_protect_unlocked", var: "VICTORY_ALIAS_PROTECT_UNLOCKED", choices: crate::perf::ALIAS_PROTECT_CHOICES },
+    Switch { name: "window_idle_s", var: "VICTORY_WINDOW_IDLE_S", choices: &["0", "30", "10", "5", "2"] },
+    Switch { name: "window_budget_mb", var: "VICTORY_WINDOW_BUDGET_MB", choices: &["0", "4096", "3072", "2048", "1024"] },
+    Switch { name: "staging_trim", var: "VICTORY_STAGING_TRIM", choices: &["0", "1"] },
+    Switch { name: "submit_split", var: "VICTORY_SUBMIT_SPLIT", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "table_same", var: "VICTORY_TABLE_SAME", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "pass_frame", var: "VICTORY_PASS_FRAME", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "frame_throttle", var: "VICTORY_FRAME_THROTTLE", choices: crate::perf::FRAME_THROTTLE_CHOICES },
+    Switch { name: "range_memo", var: "VICTORY_RANGE_MEMO", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "parallel_copy_back", var: "VICTORY_PARALLEL_COPY_BACK", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "port_guard", var: "VICTORY_PORT_GUARD", choices: crate::perf::PORT_GUARD_CHOICES },
+    Switch { name: "written_epochs", var: "VICTORY_WRITTEN_EPOCHS", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "cheap_prep", var: "VICTORY_CHEAP_PREP", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "prep_split", var: "VICTORY_PREP_SPLIT", choices: crate::perf::PREP_SPLIT_CHOICES },
+    Switch { name: "stretch_route", var: "VICTORY_STRETCH_ROUTE", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "bury_aside", var: "VICTORY_BURY_ASIDE", choices: crate::perf::BURY_ASIDE_CHOICES },
+    Switch { name: "sweep_aside", var: "VICTORY_SWEEP_ASIDE", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "unified_back", var: "VICTORY_UNIFIED_BACK", choices: crate::perf::UNIFIED_BACK_CHOICES },
+    Switch { name: "wc_pieces", var: "VICTORY_WC_PIECES", choices: &["2", "1", "0"] },
+    Switch { name: "unified_alias", var: "VICTORY_UNIFIED_ALIAS", choices: &["1", "0", "2"] },
+    Switch { name: "unified_keep_stores", var: "VICTORY_UNIFIED_KEEP_STORES", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "unified_noncoherent", var: "VICTORY_UNIFIED_NONCOHERENT", choices: crate::perf::ON_OFF_ALT },
 ];
 
 /// Where `now` (a [`switch_value`]) stands in `choices`: the choice itself,
@@ -931,6 +965,8 @@ impl Stats {
                 ("player_z", n(round(f64::from(z), 100.0))),
             ]);
         }
+        // The start state, the cutscene watch and the seat (`start_state`), when on.
+        start_state::members(&mut members);
         // The live switches of `crate::perf` as they are now (the `alt`
         // half too), for samples binned by them.
         let perf: Vec<String> = crate::perf::ALL.iter().map(|l| format!("{}={}", l.name, l.now_text())).collect();

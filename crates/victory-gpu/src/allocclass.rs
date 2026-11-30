@@ -268,6 +268,11 @@ static RANGES: RwLock<Ranges> = RwLock::new(Ranges { map: BTreeMap::new() });
 
 /// The runtime handed out `[at, at + len)` with `attrs`.
 pub fn note(at: usize, len: usize, attrs: Attrs) {
+    // (`VICTORY_WRITE_TRACK_AUDIT` keeps the reservations itself.)
+    #[cfg(windows)]
+    if attrs.source == VIRTUAL {
+        crate::wtaudit::reserved(at, len, attrs);
+    }
     if on() {
         RANGES.write().unwrap_or_else(|e| e.into_inner()).note(at, len, attrs);
     }
@@ -275,6 +280,8 @@ pub fn note(at: usize, len: usize, attrs: Attrs) {
 
 /// The range noted at `at` was freed.
 pub fn forget(at: usize) {
+    #[cfg(windows)]
+    crate::wtaudit::released(at);
     if on() {
         RANGES.write().unwrap_or_else(|e| e.into_inner()).forget(at);
     }

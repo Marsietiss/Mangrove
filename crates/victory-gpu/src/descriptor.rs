@@ -1696,6 +1696,22 @@ pub(crate) extern "system" fn create_placed_uav(
     }
 }
 
+/// Tests elsewhere (`draw.rs`): a shader-visible view heap of `count` slots
+/// placed at `address` (title memory of the test's), as a title makes one;
+/// let go with its release slot (`0x10`).
+#[cfg(all(test, windows))]
+pub(crate) fn placed_view_heap_for_tests(address: u64, count: u32) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(
+        HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 1 },
+        Placement { address, size: u64::from(count) * 32 },
+    );
+    let mut out: This = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut out), crate::object::S_OK);
+    out
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     if let Some(desc) = words(desc) {
