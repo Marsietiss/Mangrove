@@ -1318,6 +1318,8 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         } else {
             victory_gpu::title_memory_written(at, bytes, true);
         }
+        // `stream_first`: the textures there go first (off: nothing).
+        victory_gpu::stream_written(at, bytes);
     }
 }
 

@@ -2166,6 +2166,10 @@ fn into_destination(
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
+        // `stream_first`: the textures there go first (off: nothing).
+        if filled.is_ok() {
+            victory_gpu::stream_written(request.destination as usize, len);
+        }
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
