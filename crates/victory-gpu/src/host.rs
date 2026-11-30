@@ -627,28 +627,75 @@ fn sweep() {
     {
         return;
     }
+    // (Timed step by step for the line of [`burial`], if that is kept.)
+    let mut timed = burial::Swept::begin();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::autotrim::start();
     crate::residency::refresh();
+    timed.step(0);
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    trim_upload_pool(upload_pool_budget());
+    timed.step(1);
+    let gone = trim_upload_pool_gone(upload_pool_budget());
+    sweep_spares(swept::UPLOADS, gone.len(), gone);
+    timed.step(2);
     let host = host();
     let memory = host.and_then(|h| h.video_memory());
+    timed.step(3);
     if let Some(host) = host {
         host.trim_title_stock(memory);
     }
+    timed.step(4);
     if entry_burst::level() >= 1 {
         entry_burst::tick();
     }
+    timed.step(5);
     crate::pool::room(memory);
+    timed.step(6);
     crate::bufferheaps::trim();
+    timed.step(7);
     crate::pipeline::trim_library();
+    timed.step(8);
     crate::shadow::let_go_idle();
+    timed.step(9);
     crate::texture::let_go_idle();
+    timed.step(10);
     crate::resource::let_go_idle();
+    timed.step(11);
+    timed.end();
+}
+
+pub(crate) use burial::swept;
+
+/// `count` spares of `kind` ([`swept`]) that the sweep trimmed are let go
+/// of: dropped here, by the submitting thread, as before; or, with
+/// `sweep_aside` (`VICTORY_SWEEP_ASIDE`, [`crate::perf::SWEEP_ASIDE`]),
+/// listed with the retired objects ([`retire_spares`]), which whoever
+/// buries drops (`victory-drops`, or the thread of [`burial`]). Only for
+/// what the sweep trims: who needs the memory back before going on (a
+/// commit refused, a hard flush) drops in place.
+pub(crate) fn sweep_spares<T: 'static>(kind: usize, count: usize, spares: T) {
+    if count == 0 {
+        return;
+    }
+    let aside = crate::perf::sweep_aside();
+    burial::trimmed(kind, count, aside);
+    if aside {
+        retire_spares(spares);
+    } else {
+        drop(spares);
+    }
+}
+
+/// `spares` wait with the retired objects for every submission begun or
+/// queued by now, and the lag ([`bury_lag`]) after that: never dropped
+/// here, whatever is running (not [`retire`]'s shortcut). No list names a
+/// spare; this keeps them even from one that would.
+fn retire_spares<T: 'static>(spares: T) {
+    let number = burial::held_until(STARTED.load(Ordering::Acquire), crate::queue::queued());
+    push_retired((number, Retired::Any(Box::new(spares))));
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2828,7 +2875,8 @@ fn trim_spare_chunks() {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    // (The sweep's alone: dropped here, or with `sweep_aside` apart.)
+    sweep_spares(swept::CHUNKS, count as usize, freed);
 }
 
 /// Drops every spare scratch chunk, whatever the floor, when a commit was
@@ -3447,21 +3495,24 @@ pub(crate) fn upload_pool_try() -> Option<u64> {
 }
 
 fn trim_upload_pool(budget: u64) {
-    let gone: Vec<UploadEntry> = {
-        let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.kept.is_empty() || pool.bytes <= budget {
-            return;
-        }
-        let mut drop_count = 0usize;
-        let mut remaining = pool.bytes;
-        while drop_count < pool.kept.len() && remaining > budget {
-            remaining = remaining.saturating_sub(pool.kept[drop_count].size);
-            drop_count += 1;
-        }
-        pool.bytes = remaining;
-        pool.kept.drain(..drop_count).collect()
-    };
-    drop(gone);
+    drop(trim_upload_pool_gone(budget));
+}
+
+/// [`trim_upload_pool`], the buffers let go of handed back (the pool's
+/// lock let go): for the sweep ([`sweep_spares`]).
+fn trim_upload_pool_gone(budget: u64) -> Vec<UploadEntry> {
+    let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.kept.is_empty() || pool.bytes <= budget {
+        return Vec::new();
+    }
+    let mut drop_count = 0usize;
+    let mut remaining = pool.bytes;
+    while drop_count < pool.kept.len() && remaining > budget {
+        remaining = remaining.saturating_sub(pool.kept[drop_count].size);
+        drop_count += 1;
+    }
+    pool.bytes = remaining;
+    pool.kept.drain(..drop_count).collect()
 }
 
 struct HeldUpload {

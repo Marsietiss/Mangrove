@@ -26,6 +26,14 @@
 //! go in number order. Only the thread and the moment (later, never
 //! earlier) change. [`super::bury_now`] (memory wanted back at once) is
 //! not touched.
+//!
+//! `sweep_aside` (`VICTORY_SWEEP_ASIDE`, default 0: as before): the spares
+//! the once-a-second sweep trims (scratch chunks, upload buffers, pool
+//! blocks, staging buffers of textures) are not dropped in the sweep, by
+//! the submitting thread with the next submission waiting, but listed
+//! with the retired objects ([`super::sweep_spares`]) under the number of
+//! the newest submission begun or queued ([`held_until`]); whoever buries
+//! drops them, after the lag. The sweep is timed here ([`Swept`]).
 
 use super::Retired;
 use std::collections::VecDeque;
@@ -109,7 +117,115 @@ static SEEN_ON: AtomicBool = AtomicBool::new(false);
 /// on. Else nothing here reads a clock and nothing is counted.
 pub(super) fn measuring() -> bool {
     static GIVEN: OnceLock<bool> = OnceLock::new();
-    SEEN_ON.load(Relaxed) || *GIVEN.get_or_init(|| std::env::var_os("VICTORY_BURY_ASIDE").is_some())
+    SEEN_ON.load(Relaxed)
+        || *GIVEN.get_or_init(|| ["VICTORY_BURY_ASIDE", "VICTORY_SWEEP_ASIDE"].iter().any(|v| std::env::var_os(v).is_some()))
+}
+
+/// The kinds of spares the sweep trims ([`super::sweep_spares`]).
+pub(crate) mod swept {
+    /// Scratch chunks no list holds, short of the PC's memory.
+    pub(crate) const CHUNKS: usize = 0;
+    /// Upload buffers the pool keeps beyond its budget.
+    pub(crate) const UPLOADS: usize = 1;
+    /// Empty 64 MiB blocks of the texture and staging pools.
+    pub(crate) const BLOCKS: usize = 2;
+    /// Staging buffers of textures no list holds, long unused.
+    pub(crate) const STAGING: usize = 3;
+    pub(super) const KINDS: usize = 4;
+}
+
+/// The number a spare trimmed now is listed under: that of the newest
+/// submission begun (`started`), and beyond it those the title made and
+/// the host has not begun (`queued`), as [`super::retire`] numbers. It is
+/// dropped once a bury is asked for that number plus the lag: nothing
+/// begun or queued when it was trimmed is still running then.
+pub(super) fn held_until(started: u64, queued: u64) -> u64 {
+    started + queued
+}
+
+/// The steps of the sweep, as [`Swept::step`] numbers them.
+const STEPS: [&str; 12] = [
+    "the checks before",
+    "spare chunks",
+    "the upload pool",
+    "asking the card's memory",
+    "the title stock",
+    "the entry burst",
+    "pool blocks",
+    "buffer heaps",
+    "the pipeline library",
+    "windows",
+    "staging buffers",
+    "textures",
+];
+
+/// Since the last frame line: sweeps, their nanoseconds; since the start:
+/// the longest.
+static SWEEPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Since the last frame line: the longest sweep's nanoseconds and its steps'.
+static LONGEST: Mutex<(u64, [u64; STEPS.len()])> = Mutex::new((0, [0; STEPS.len()]));
+/// Since the last frame line: spares trimmed by kind ([`swept`]), and of
+/// them those listed with the retired objects.
+static TRIMMED: [AtomicU64; swept::KINDS + 1] = [const { AtomicU64::new(0) }; swept::KINDS + 1];
+
+/// `count` spares of `kind` were trimmed by the sweep; `aside`: listed
+/// with the retired objects, not dropped there.
+pub(super) fn trimmed(kind: usize, count: usize, aside: bool) {
+    if aside && !SEEN_ON.load(Relaxed) {
+        SEEN_ON.store(true, Relaxed);
+    }
+    if measuring() {
+        TRIMMED[kind].fetch_add(count as u64, Relaxed);
+        if aside {
+            TRIMMED[swept::KINDS].fetch_add(count as u64, Relaxed);
+        }
+    }
+}
+
+/// A sweep under way, timed step by step if the line is kept.
+pub(super) struct Swept(Option<(Instant, Instant, [u64; STEPS.len()])>);
+
+impl Swept {
+    pub(super) fn begin() -> Self {
+        if !SEEN_ON.load(Relaxed) && crate::perf::sweep_aside() {
+            SEEN_ON.store(true, Relaxed);
+        }
+        Self(measuring().then(|| {
+            let now = Instant::now();
+            (now, now, [0; STEPS.len()])
+        }))
+    }
+
+    /// Step `step` ([`STEPS`]) ends here.
+    pub(super) fn step(&mut self, step: usize) {
+        if let Some((_, last, steps)) = &mut self.0 {
+            let now = Instant::now();
+            steps[step] += (now - *last).as_nanos() as u64;
+            *last = now;
+        }
+    }
+
+    pub(super) fn end(self) {
+        let Some((began, _, steps)) = self.0 else {
+            return;
+        };
+        let ns = began.elapsed().as_nanos() as u64;
+        SWEEPS[0].fetch_add(1, Relaxed);
+        SWEEPS[1].fetch_add(ns, Relaxed);
+        SWEEPS[2].fetch_max(ns, Relaxed);
+        let mut longest = LONGEST.lock().unwrap_or_else(|e| e.into_inner());
+        if ns >= longest.0 {
+            *longest = (ns, steps);
+        }
+    }
+}
+
+/// The steps of a sweep that took the longest, three at most, as text.
+fn longest_steps(steps: &[u64; STEPS.len()]) -> String {
+    let mut by: Vec<(u64, &str)> = steps.iter().copied().zip(STEPS).filter(|s| s.0 > 0).collect();
+    by.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let named: Vec<String> = by.iter().take(3).map(|(ns, step)| format!("{step} {:.2}", *ns as f64 / 1e6)).collect();
+    if named.is_empty() { "nothing timed".into() } else { named.join(", ") }
 }
 
 /// The start of a [`super::bury`] call under `mode`, if it is timed.
@@ -402,6 +518,28 @@ pub(super) fn line(frames: f64) {
         per(tables),
         ms(tables_ns),
     );
+    let sweeps = take(&SWEEPS[0]);
+    let sweep_ns = take(&SWEEPS[1]);
+    let (longest, steps) = std::mem::take(&mut *LONGEST.lock().unwrap_or_else(|e| e.into_inner()));
+    let trimmed = TRIMMED.each_ref().map(take);
+    if sweeps > 0 {
+        tracing::info!(
+            "sweeps since the last line (sweep_aside={}): {sweeps}, {:.2} ms each on the submitting thread, the longest {:.2} ms \
+             ({:.2} since the start), most of it (ms): {}; spares trimmed: {} scratch chunks, {} upload buffers, {} pool blocks, \
+             {} staging buffers of textures, {} of them listed with the retired objects (dropped apart, after the lag), the \
+             others dropped in the sweep",
+            crate::perf::SWEEP_ASIDE.text(),
+            sweep_ns as f64 / 1e6 / sweeps as f64,
+            longest as f64 / 1e6,
+            SWEEPS[2].load(Relaxed) as f64 / 1e6,
+            longest_steps(&steps),
+            trimmed[swept::CHUNKS],
+            trimmed[swept::UPLOADS],
+            trimmed[swept::BLOCKS],
+            trimmed[swept::STAGING],
+            trimmed[swept::KINDS],
+        );
+    }
 }
 
 #[cfg(test)]
@@ -691,6 +829,96 @@ mod tests {
         }
         assert_eq!(watch.by("victory-bury"), 1);
         assert_eq!(watch.early.load(Relaxed), 0);
+    }
+
+    /// What the sweep trims is listed under the newest submission begun or
+    /// queued then: it stays while one of those may still run, and through
+    /// the lag after them; then the thread drops it, not the caller.
+    #[test]
+    fn a_trimmed_spare_waits_for_what_was_begun_or_queued_and_the_lag() {
+        for mode in [1usize, 2] {
+            let (shards, counts, watch) = (shards(4), counts(), Watch::default());
+            let grave = Grave::open(shards, counts, "bury-test-spare").unwrap();
+            let bury = |finished: u64, lag: u64| {
+                watch.ask(finished);
+                if mode == 1 { grave.post(finished.saturating_sub(lag)) } else { grave.hand(finished.saturating_sub(lag)) }
+                assert!(grave.rest(Duration::from_secs(10)));
+            };
+            // 10 begun (8 of them finished), 3 more queued, lag 2.
+            let (started, queued, lag) = (10, 3, 2);
+            let number = held_until(started, queued);
+            assert_eq!(number, 13);
+            watch.retire(shards, 1, number, lag);
+            for finished in 8..=14 {
+                // 9, 10: begun then; 11-13: queued then; 14: the lag.
+                bury(finished, lag);
+                assert_eq!(watch.dropped(), 0, "mode {mode}: dropped with {finished} finished");
+            }
+            bury(15, lag);
+            assert_eq!(watch.dropped(), 1, "mode {mode}");
+            assert_eq!(watch.by("bury-test-spare"), 1, "mode {mode}: by the thread that buries");
+            assert_eq!(watch.early.load(Relaxed), 0);
+            grave.close();
+        }
+    }
+
+    /// The bound holds for trimmed spares as for anything retired: with
+    /// the thread 64 buries behind, the bury that makes one due drops it
+    /// in place, on the thread that buries (where flights land), not
+    /// earlier and not on a pile.
+    #[test]
+    fn a_trimmed_spare_is_buried_in_place_when_the_thread_is_too_far_behind() {
+        let (shards, counts, watch) = (shards(4), counts(), Watch::default());
+        let grave = Grave::open(shards, counts, "bury-test-spare-full").unwrap();
+        let (go, wait) = std::sync::mpsc::channel();
+        let entered = Arc::new(AtomicBool::new(false));
+        shards[0].lock().unwrap().push_back((0, Retired::Any(Box::new(Held(wait, entered.clone())))));
+        grave.post(0);
+        while !entered.load(Relaxed) {
+            std::thread::yield_now();
+        }
+        let number = held_until(5, 0);
+        watch.retire(shards, 2, number, 0);
+        for _ in 0..MOST {
+            watch.ask(4);
+            grave.post(4);
+        }
+        assert_eq!((watch.dropped(), counts.full.load(Relaxed)), (0, 0));
+        watch.ask(4);
+        grave.post(4);
+        assert_eq!((watch.dropped(), counts.full.load(Relaxed)), (0, 1), "in place, and not due yet");
+        watch.ask(5);
+        grave.post(5);
+        assert_eq!((watch.dropped(), counts.full.load(Relaxed)), (1, 2));
+        let me = std::thread::current().name().map(str::to_string).unwrap();
+        assert_eq!(watch.by(&me), 1, "by the thread that buried");
+        assert_eq!(watch.early.load(Relaxed), 0);
+        go.send(()).unwrap();
+        grave.close();
+    }
+
+    /// The real lists: a spare the sweep hands over is listed, never
+    /// dropped by the call (the submitting thread's), whatever runs.
+    #[test]
+    fn spares_handed_over_are_not_dropped_by_the_sweep() {
+        let watch = Watch::default();
+        let me = std::thread::current().name().map(str::to_string).unwrap();
+        let tracked = |watch: &Watch| Tracked {
+            number: 0,
+            lag: 0,
+            asked: watch.asked.clone(),
+            dropped: watch.dropped.clone(),
+            early: watch.early.clone(),
+            by: watch.by.clone(),
+        };
+        super::super::retire_spares(vec![tracked(&watch), tracked(&watch)]);
+        assert_eq!(watch.by(&me), 0);
+        // (Nothing trimmed: nothing listed, nothing counted.)
+        super::super::sweep_spares(swept::CHUNKS, 0, Vec::<Tracked>::new());
+        let mut text = [0u64; STEPS.len()];
+        assert_eq!(longest_steps(&text), "nothing timed");
+        (text[1], text[6], text[9], text[10]) = (7_000_000, 9_500_000, 1, 2_000_000);
+        assert_eq!(longest_steps(&text), "pool blocks 9.50, spare chunks 7.00, staging buffers 2.00");
     }
 
     /// Several threads bury and retire at once (the relay, a settle, the

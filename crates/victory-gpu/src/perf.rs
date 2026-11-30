@@ -965,6 +965,27 @@ pub(crate) static BURY_ASIDE: Live = Live::new(
     "Retired host objects taken out and dropped by a thread of their own, at most 64 buries behind (VICTORY_BURY_ASIDE)",
 );
 
+/// MAX-BURYASIDE-1, after trustno1-coder #3951 (Colej1921): the spares the
+/// once-a-second sweep trims (scratch chunks, upload buffers, pool blocks,
+/// staging buffers of textures) are not dropped by the submitting thread
+/// in the sweep but listed with the retired objects, and dropped by
+/// whoever buries, once every submission begun or queued at the sweep has
+/// finished and the lag after it (`VICTORY_SWEEP_ASIDE`, default 0: in the
+/// sweep, as before). What the sweep already retired or sent to the drop
+/// thread (windows, replaced textures, buffer heaps) is as it was. Read at
+/// each trim.
+pub(crate) static SWEEP_ASIDE: Live = Live::new(
+    "sweep_aside",
+    "VICTORY_SWEEP_ASIDE",
+    ON_OFF_ALT,
+    "Spares the sweep trims are dropped apart, after the lag, not by the submitting thread (VICTORY_SWEEP_ASIDE)",
+);
+
+/// [`SWEEP_ASIDE`] in effect now.
+pub(crate) fn sweep_aside() -> bool {
+    SWEEP_ASIDE.on()
+}
+
 /// [`BURY_ASIDE`] in effect now: 0, 1 or 2.
 pub(crate) fn bury_aside() -> usize {
     BURY_ASIDE.now()
@@ -1525,7 +1546,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 75] = [
+pub(crate) static ALL: [&Live; 76] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1601,6 +1622,7 @@ pub(crate) static ALL: [&Live; 75] = [
     &RANGE_MEMO,
     &PARALLEL_COPY_BACK,
     &BURY_ASIDE,
+    &SWEEP_ASIDE,
 ];
 
 /// The switch named `name`.
@@ -1703,6 +1725,20 @@ mod tests {
         assert_eq!(parse(live.choices, Some("batch")), None);
         assert!(live.is_alt(3) && !live.is_alt(2));
         let menu = crate::host::modmenu::SWITCHES.iter().find(|s| s.name == "bury_aside").expect("in the menu's table");
+        assert_eq!((menu.var, menu.choices), (live.var, live.choices));
+    }
+
+    /// MAX-BURYASIDE-1: `sweep_aside` is in the registry and the menu's
+    /// table, off first.
+    #[test]
+    fn sweep_aside_is_registered_and_off_at_launch() {
+        let live = find("sweep_aside").expect("registered");
+        assert!(std::ptr::eq(live, &SWEEP_ASIDE));
+        assert_eq!(live.var, "VICTORY_SWEEP_ASIDE");
+        assert_eq!(live.choices, ON_OFF_ALT);
+        assert_eq!(parse(live.choices, None), None, "not given: the first choice, the old path");
+        assert_eq!(parse(live.choices, Some("on")), Some(1));
+        let menu = crate::host::modmenu::SWITCHES.iter().find(|s| s.name == "sweep_aside").expect("in the menu's table");
         assert_eq!((menu.var, menu.choices), (live.var, live.choices));
     }
 
@@ -1855,6 +1891,7 @@ mod tests {
         assert_eq!(RANGE_MEMO.choices[0], "0", "off by default here, though upstream has it on");
         assert_eq!(PARALLEL_COPY_BACK.choices[0], "0", "the landing pool's launch count, as before");
         assert_eq!(BURY_ASIDE.choices[0], "0", "taken out where flights land, dropped by victory-drops, as before");
+        assert_eq!(SWEEP_ASIDE.choices[0], "0", "dropped in the sweep by the submitting thread, as before");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
