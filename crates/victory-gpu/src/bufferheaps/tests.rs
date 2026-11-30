@@ -206,7 +206,7 @@ fn churn_of_ten_thousand_rounds_does_not_creep() {
         seed % below
     };
     // Sizes as title buffers come: mostly one line, some big.
-    let mut size = |random: &mut dyn FnMut(u64) -> u64| match random(100) {
+    let size = |random: &mut dyn FnMut(u64) -> u64| match random(100) {
         0..70 => LINE,
         70..90 => (2 + random(6)) * LINE,
         90..98 => (8 + random(24)) * LINE,

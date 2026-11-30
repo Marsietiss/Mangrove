@@ -1280,7 +1280,6 @@ pub(crate) fn hash_slices() -> bool {
     HASH_SLICES.now_text() == "1"
 }
 
-/// Every live switch of this module, in the menu's order.
 /// Windows of title memory go once unasked for so many seconds, if that is
 /// sooner than the rule for this PC's RAM (`VICTORY_WINDOW_IDLE_S`; default
 /// 0: that rule alone, `crate::host::ram_idle_ms` -- five minutes with more

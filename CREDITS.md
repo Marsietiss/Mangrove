@@ -58,6 +58,9 @@ upstream repositories linked below.
   BAGCI), ad3lre (BvtterFvcker; out-of-memory back-off), flamingo
   (realblastex; view words, logs), and Marvisak/VIctory #3787 (shaneth4312).
 - **fever308**: Mangrove PR #7 (the NPC stretch findings).
+- **lxcky77**: shared-memory and lock-wait counters, window and write-tracking
+  audits, window idle cap and budget, staging trim, card and title buffer heaps,
+  root-signature sampler slot tags (all default off).
 - The F8 mod menu and its PRs (#17-#19) came from Codex-assisted work.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only): read for behaviour
   only; no code copied.
