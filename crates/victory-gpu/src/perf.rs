@@ -1002,6 +1002,18 @@ pub(crate) static CHEAP_PREP: Live = Live::new(
     "Fan-outs sized by measured work; title writes find what they touch by index (VICTORY_CHEAP_PREP)",
 );
 
+/// MAX-STRETCHROUTE-1: the counters L (bytes copies were given before the
+/// flight that changes them landed, by route) and A' (the title's bytes put
+/// in under a copy's declared writes over another copy's), measure only
+/// (`VICTORY_STRETCH_ROUTE`, default 0: nothing is looked at, kept or
+/// counted). `crate::stretchroute`.
+pub(crate) static STRETCH_ROUTE: Live = Live::new(
+    "stretch_route",
+    "VICTORY_STRETCH_ROUTE",
+    ON_OFF_ALT,
+    "Count bytes copies are given before the flight that changes them landed (VICTORY_STRETCH_ROUTE)",
+);
+
 /// With [`TABLE_SAME`]: table entries not made afresh, and those of them
 /// left as they were, since the last frame line (`crate::draw`).
 pub(crate) static TABLE_SAME_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1576,7 +1588,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 78] = [
+pub(crate) static ALL: [&Live; 79] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1655,6 +1667,7 @@ pub(crate) static ALL: [&Live; 78] = [
     &WRITTEN_EPOCHS,
     &CHEAP_PREP,
     &PREP_SPLIT,
+    &STRETCH_ROUTE,
 ];
 
 /// The switch named `name`.
@@ -1893,6 +1906,7 @@ mod tests {
         assert_eq!(PORT_GUARD.choices[0], "0", "askings wait for armings and for the lock, as before");
         assert_eq!(WRITTEN_EPOCHS.choices[0], "0", "the journal's map behind its lock, as before");
         assert_eq!(PREP_SPLIT.choices[0], "0", "MAX-PREPSPLIT-1: nothing timed, as before");
+        assert_eq!(STRETCH_ROUTE.choices[0], "0", "measure only, off unless asked for");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

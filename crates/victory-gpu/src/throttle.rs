@@ -528,6 +528,37 @@ impl Stats {
 static BOOK: Book = Book::new();
 static STATS: Stats = Stats::new();
 
+/// What a writer flight writes into title memory when it lands
+/// (`crate::host`'s `writes_title`): shader writes copied back or fetched
+/// from copies in the card's memory, read-backs (texels, buffers, queries),
+/// copies into title memory done on the card, bottom-of-pipe writes.
+pub(crate) const WRITES_BACK: u8 = 1;
+pub(crate) const WRITES_READ_BACK: u8 = 2;
+pub(crate) const WRITES_CARD_COPY: u8 = 4;
+pub(crate) const WRITES_BOTTOM: u8 = 8;
+
+/// Since the last frame line: flights sent ahead, writer flights, by kind
+/// (as the `WRITES_` bits), and those whose only title write is a
+/// bottom-of-pipe write.
+static KINDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// A flight entered the line writing `writes` (`WRITES_` bits; 0: none).
+pub(crate) fn writer_kinds(writes: u8) {
+    KINDS[0].fetch_add(1, Relaxed);
+    if writes == 0 {
+        return;
+    }
+    KINDS[1].fetch_add(1, Relaxed);
+    for (i, bit) in [WRITES_BACK, WRITES_READ_BACK, WRITES_CARD_COPY, WRITES_BOTTOM].into_iter().enumerate() {
+        if writes & bit != 0 {
+            KINDS[2 + i].fetch_add(1, Relaxed);
+        }
+    }
+    if writes == WRITES_BOTTOM {
+        KINDS[6].fetch_add(1, Relaxed);
+    }
+}
+
 /// The first thread of the title's origin wait, flip wait, present.
 static THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -614,7 +645,9 @@ pub(crate) fn line(frames: f64) {
          {:.2}, held {:.2} ms each (most {:.1}), given up {} (+{}), nothing to flip {:.2}; flights of a frame after its wait \
          passed {}; presents whose plane token was not an origin token {}; first threads: origin {}, flip {}, present {}; \
          origin held {:.2} ms per frame; per origin wait, of the frame it waited for: flights {:.1}, of them writing title \
-         memory {:.1}, still in the air at its return {:.2} (most {}), its present still in the air {:.2}",
+         memory {:.1}, still in the air at its return {:.2} (most {}), its present still in the air {:.2}; flights sent ahead \
+         {:.1}, writers {:.1} (copy-backs {:.1}, read-backs {:.1}, copies on the card {:.1}, bottom-of-pipe {:.1}; only \
+         bottom-of-pipe {:.1})",
         crate::perf::FRAME_THROTTLE.text(),
         ow as f64 / frames.max(1.0),
         ms(origin_us, ow),
@@ -644,6 +677,13 @@ pub(crate) fn line(frames: f64) {
         take(&fr[FRAME_IN_AIR]) as f64 / ow.max(1) as f64,
         take(&fr[FRAME_IN_AIR_MOST]),
         take(&fr[FRAME_PRESENT_IN_AIR]) as f64 / ow.max(1) as f64,
+        per(&KINDS[0]),
+        per(&KINDS[1]),
+        per(&KINDS[2]),
+        per(&KINDS[3]),
+        per(&KINDS[4]),
+        per(&KINDS[5]),
+        per(&KINDS[6]),
     );
     probe::line(frames);
 }
@@ -1213,6 +1253,19 @@ mod tests {
             eprintln!("random writer timelines (back {}): {waits} waits, {stalled} given up in stalled ones, {tail} origin returns with the frame's read-only tail in the air", i + 1);
         }
         assert!(out[0].1 >= 1, "a stall longer than the bound was never given up on");
+    }
+
+    /// Writer flights are counted by kind; one whose only title write is
+    /// a bottom-of-pipe write apart.
+    #[test]
+    fn writer_kinds_are_counted() {
+        let before: Vec<u64> = KINDS.iter().map(|k| k.load(Relaxed)).collect();
+        writer_kinds(0);
+        writer_kinds(WRITES_BACK | WRITES_BOTTOM);
+        writer_kinds(WRITES_BOTTOM);
+        writer_kinds(WRITES_READ_BACK | WRITES_CARD_COPY);
+        let d: Vec<u64> = KINDS.iter().zip(before).map(|(k, b)| k.load(Relaxed) - b).collect();
+        assert_eq!(d, [4, 3, 1, 1, 1, 2, 1]);
     }
 
     /// The live switch's choices, in the mod menu too.

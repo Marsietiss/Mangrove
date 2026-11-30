@@ -714,6 +714,12 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
+    // MAX-STRETCHROUTE-1 L: what lands, before anything is put.
+    if !copy.is_null() && crate::stretchroute::on() {
+        // SAFETY: the caller's: `now` and `held` are ours over the parts, and
+        // the copy is held until this is done.
+        unsafe { crate::stretchroute::landing_piece((*copy).id(), title, now, held, parts) };
+    }
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
