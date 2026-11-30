@@ -1,5 +1,5 @@
 @echo off
-rem Mangrove 0.4.5-dev.1 launcher. Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); copyall in any place = copy-back by memory class off and 32 lists in the air (as 0.4.0-dev.1; rt does the same); fast = accepted, changes nothing (its settings are the default now).
+rem Mangrove 0.4.5-dev.2 launcher. Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); copyall in any place = copy-back by memory class off and 32 lists in the air (as 0.4.0-dev.1; rt does the same); fast = accepted, changes nothing (its settings are the default now).
 rem Layout: this file sits in play-coolfox\ next to victory.exe; the title goes in game\ beside play-coolfox\; saves, caches and logs go to bvh-runs\ beside it.
 setlocal
 set "W=%~dp0.."
@@ -13,7 +13,7 @@ if not defined DISCORD_APP_ID set "DISCORD_APP_ID=1576370539780645025"
 set "VICTORY_DISCORD_APP_ID=%DISCORD_APP_ID%"
 rem the icon of the default app, and the text shown when hovering over it
 if "%DISCORD_APP_ID%"=="1576370539780645025" set "VICTORY_DISCORD_IMAGE=https://cdn.discordapp.com/app-icons/1576370539780645025/908b497fa32762ba216d76d60fe194e9.png"
-set "VICTORY_DISCORD_HOVER=Playing on Mangrove 0.4.5-dev.1"
+set "VICTORY_DISCORD_HOVER=Playing on Mangrove 0.4.5-dev.2"
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%t"
 set "CONSOLE=series-s"
 if /i "%~1"=="x" set "CONSOLE=series-x"
@@ -232,9 +232,9 @@ set "VICTORY_PRESENT_DRAIN=0"
 set "VICTORY_FLIGHT_CAPTURE=0"
 rem frame generation (DLSS FG): ready but off; the F8 menu (Graphics, Frame generation) switches it on, or start with the argument fg. The NVIDIA App's frame generation override, if set for victory.exe, wins over this.
 for %%a in (%*) do if /i "%%~a"=="fg" set "VICTORY_FRAMEGEN=1"
-rem --- 0.4.5-dev.1 defaults: the set judged in the batch runs on an RTX 5080 (frame generation off, 256 lists in the air above) ---
-rem descriptor table entries a list already brought up to date are left as they are (table_same; after trustno1-coder 426f5764a, 101Leafy)
-set "VICTORY_TABLE_SAME=1"
+rem --- 0.4.5-dev.2 defaults: the set judged in the batch runs on an RTX 5080 (frame generation off, 256 lists in the air above) ---
+rem table_same (descriptor table entries a list already brought up to date are left as they are; after trustno1-coder 426f5764a, 101Leafy) is OFF since 0.4.5-dev.2: it broke faces and shadows in close-ups
+set "VICTORY_TABLE_SAME=0"
 rem our helper threads on the processors whose last-level cache is not the title's (two-die processors; one die: nothing changes; after DoubleGhosty/cool_fox #183)
 set "VICTORY_OWN_CPUS=auto"
 rem our own writes of title memory flush only what reads the written bytes (written_at; after trustno1-coder #3524), mark only the 4 KiB parts they met (wrote_parts), and blocking fence waits wait for their own value (fence_narrow; both after trustno1 #3500, SackDipo). wrote_parts and fence_narrow were the argument fast in 0.4.0-dev.1.

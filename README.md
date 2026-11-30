@@ -58,6 +58,10 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   `alias_protect_unlocked`, own CPUs, `table_same`). `copyall` (and `rt`)
   turn copy-back by memory class off with 32 lists in the air. See the known
   risks in [CHANGES.md](CHANGES.md).
+- **0.4.5-dev.2** (development pre-release): as 0.4.5-dev.1, with `table_same`
+  off in the launchers (it broke faces and shadows in close-ups). Everything
+  else of 0.4.5-dev.1 stays on, including 256 lists in the air and copy-back by
+  memory class.
 
 ## Known issues
 
@@ -76,7 +80,7 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   start. More known issues are listed in CHANGES.md.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
 - PCs with 16 GB of RAM can run out of memory. Use `Play-mangrove-16gb.cmd`
-  (never tried on a 16 GB PC, and not run at all on 0.4.5-dev.1).
+  (never tried on a 16 GB PC, and not run at all on 0.4.5-dev.2).
 - Behaviour is judged on one machine; expect rough edges elsewhere.
 
 ## Requirements and tested hardware

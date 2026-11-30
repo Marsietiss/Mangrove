@@ -1,5 +1,32 @@
 # Changes
 
+## 0.4.5-dev.2 (since 0.4.5-dev.1)
+
+Development pre-release, a fix of 0.4.5-dev.1. Numbers are from our own runs on
+one PC (RTX 5080 16 GB, Series S mode, 1080p output): treat them as rough.
+
+### Fixed
+
+- **Broken faces and blocky shadows in close-up scenes.** In 0.4.5-dev.1 the
+  launchers started with `table_same` on (descriptor table entries a list
+  already brought up to date are left as they are; after trustno1-coder
+  426f5764a, 101Leafy). With it on, faces of characters came out broken and
+  shadows blocky in close-ups. Compared by eye in runs with it on and off, the
+  picture is fine with it off. The launchers now start with `table_same` off
+  (`VICTORY_TABLE_SAME=0`; the code's own default was already off). It was
+  worth about 1.7% of frame time. It can still be switched on in the F8 menu
+  (live switch `table_same`) for testing.
+- The fix is in the four launchers (`Play-mangrove.cmd`, `-16gb`, `-sweep`,
+  `Warm-mangrove.cmd`) and the test that reads their defaults.
+
+### What stays on
+
+As 0.4.5-dev.1: 256 lists in the air, copy-back by memory class (held off with
+ray-traced lighting, `copyall` turns it off), `written_at`, `wrote_parts`,
+`fence_narrow`, `alias_protect_unlocked`, `VICTORY_OWN_CPUS=auto`. The known
+risks and known issues of 0.4.5-dev.1 below still apply. The cache folder is
+still `bvh-runs\cache-0.4.5`.
+
 ## 0.4.5-dev.1 (since 0.4.0-dev.1)
 
 Development pre-release, shipped as is for testing. Every number below is from

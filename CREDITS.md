@@ -82,7 +82,7 @@ upstream repositories linked below.
   figures of its testers ColorC, Kassadd and NebulaeTUT; #3760 (ScymicX;
   `alias_protect_unlocked`, on); #3524 (Maverick0351a; `written_at` from
   commit a8ef506, on, the texture keep under it from fc05a1b5, and the texture
-  read-back parts from 4ff3f85d); 426f5764a (101Leafy; `table_same`, on);
+  read-back parts from 4ff3f85d); 426f5764a (101Leafy; `table_same`, off since 0.4.5-dev.2);
   #1418 (Biskwit, yeedgrthfgv), #3103 (qlfu, ghptc) and #3809 (KruIN689)
   (`submit_split`, off); #1358 (qlfu; test notes by upipibi and elsi06) and
   #3476 (nyxctura) (`bury_aside`, off); #3951 (Colej1921; `sweep_aside`,
