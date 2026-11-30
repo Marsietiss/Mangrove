@@ -2222,6 +2222,7 @@ mod state {
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            crate::dropwhy::uncounted(crate::dropwhy::Uncounted::MeshXIndirect);
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
@@ -2301,11 +2302,16 @@ extern "system" fn execute_indirect(
 ) {
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        crate::dropwhy::uncounted(crate::dropwhy::Uncounted::IndirectUnknownLayout);
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
+    // What was not run and why (`crate::dropwhy`): the host's execution
+    // says, else what is wrong with the signature or its buffers.
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut why = (crate::dropwhy::Op::Other, crate::dropwhy::Why::NoHostList);
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2319,10 +2325,25 @@ extern "system" fn execute_indirect(
             ONCE.call_once(|| tracing::warn!(stride, "an indirect signature of launch parameters alone: nothing to run"));
         }
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        why.0 = crate::dropwhy::Op::of_kind(kind);
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            why.1 = s.drop_why();
         });
     } else {
+        why = (
+            match args {
+                [[kind, ..]] => crate::dropwhy::Op::of_kind(*kind),
+                _ => crate::dropwhy::Op::Other,
+            },
+            if args.len() != 1 {
+                crate::dropwhy::Why::SignatureNotOne
+            } else if address.is_none() {
+                crate::dropwhy::Why::ArgumentBufferUnknown
+            } else {
+                crate::dropwhy::Why::CountBufferUnknown
+            },
+        );
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2333,7 +2354,7 @@ extern "system" fn execute_indirect(
     if ran {
         return;
     }
-    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::dropwhy::indirect_dropped(&INDIRECT, why.0, why.1);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {

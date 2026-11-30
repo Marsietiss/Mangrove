@@ -15518,6 +15518,8 @@ impl Meter {
         crate::perf::set_prep(crate::perf::prep::COPY_BACK_WAIT_MS, &[wait_ms, fetch_mb]);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
+        // Their reasons, taken with them (`VICTORY_DROP_REASONS=1`; else None).
+        let drop_reasons = crate::dropwhy::take(frames);
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         crate::memclass::indirect_largest(mesh_largest as u64);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -15788,6 +15790,10 @@ impl Meter {
             // right after it (the frame line's parsers read its "copying
             // back ... MB)" as it is).
             tracing::info!("copying back, per frame: {texback}");
+            // The frame line's drops by reason, over the same frames.
+            if let Some(line) = drop_reasons {
+                tracing::info!("{line}");
+            }
             crate::pipeline::gate_line();
             {
                 let [aliased, flushed, kept] = WRITTEN_AT.each_ref().map(|n| n.swap(0, Ordering::Relaxed));

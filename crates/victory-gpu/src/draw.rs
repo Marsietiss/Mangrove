@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
+use crate::dropwhy::{Op, Why};
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
@@ -835,6 +836,12 @@ pub(crate) struct State {
     /// The flicker counters of this recording ([`crate::flicker`]).
     #[cfg(feature = "diagnostics")]
     flick: crate::flicker::Counts,
+    /// Why the last preparation, binding or indirect execution failed, for
+    /// the drop counted next (`crate::dropwhy`; counting only).
+    drop_why: Why,
+    /// What the last draw prepared was drawn with (`crate::dropwhy`'s
+    /// `SLOT_EMPTY`, `SHADOW_MISSING`, `MASKED`; counting only).
+    drawn_flags: u8,
 }
 
 impl Drop for State {
@@ -846,6 +853,12 @@ impl Drop for State {
 
 impl State {
     const DYNAMIC_SLAB: u32 = 128;
+
+    /// Why the last [`State::execute_indirect`] (or the preparation in it)
+    /// failed, for the indirect drop counted next (`crate::dropwhy`).
+    pub(crate) fn drop_why(&self) -> Why {
+        self.drop_why
+    }
 
     /// The flicker counts this recording wrote, for its submission; `None`
     /// if nothing was counted (nothing collects, or no draw).
@@ -1313,6 +1326,12 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a drop in [`DROPPED`] and, in the same call, under what and why
+/// (`crate::dropwhy`): the only way [`DROPPED`] grows.
+fn drop_for(op: Op, why: Why) {
+    crate::dropwhy::dropped(&DROPPED, op, why);
+}
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -2102,6 +2121,8 @@ impl State {
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         // `prep_split` 2: this draw's parts timed.
         let mut lap = crate::prepsplit::draw_lap();
+        // Drop reasons (`crate::dropwhy`): set on each way out below.
+        self.drop_why = Why::Unattributed;
         // Flicker counters: the epoch is 0 unless something collects (one
         // relaxed load); counting never changes what is drawn.
         #[cfg(feature = "diagnostics")]
@@ -2114,6 +2135,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             self.flicker_skip(epoch, crate::flicker::C::SkipSkippedShader);
+            self.drop_why = Why::Skipped;
             return false;
         }
         // Under a sample mask: the pipeline whose pixel shader discards the
@@ -2127,9 +2149,12 @@ impl State {
         if epoch != 0 {
             self.flicker_mask(pixel_mask, masked.is_some());
         }
+        // What this draw is drawn with, if it is (`crate::dropwhy`).
+        let mut drawn = if masked.is_some() { crate::dropwhy::MASKED } else { 0 };
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             #[cfg(feature = "diagnostics")]
             self.flicker_skip(epoch, crate::flicker::C::SkipNoPipeline);
+            self.drop_why = crate::pipeline::why_none(self.pipeline as This);
             return false;
         };
         lap.part(crate::prepsplit::draw::PIPELINE);
@@ -2137,7 +2162,16 @@ impl State {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             #[cfg(feature = "diagnostics")]
             self.flicker_skip(epoch, crate::flicker::C::SkipWrongKind);
+            self.drop_why = Why::WrongKind;
             return false;
+        }
+        if masked.is_some() && crate::dropwhy::sample(crate::dropwhy::Sample::Masked) {
+            tracing::info!(target: "victory_gpu::host",
+                "drop reasons sample: a draw with the sample-mask twin (mask {:#x}) on frame {}; its pipeline {}",
+                pixel_mask.unwrap_or(0),
+                crate::frame::current(),
+                p.name
+            );
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -2165,12 +2199,34 @@ impl State {
                 {
                     unbound = true;
                 }
+                drawn |= crate::dropwhy::SLOT_EMPTY;
+                if crate::dropwhy::sample(crate::dropwhy::Sample::SlotEmpty) {
+                    tracing::info!(target: "victory_gpu::host",
+                        "drop reasons sample: a draw with vertex slot {slot} empty (title address {:#x}, {} bytes, stride {}) on frame {}; its pipeline {}",
+                        v.address,
+                        v.size,
+                        v.stride,
+                        crate::frame::current(),
+                        p.name
+                    );
+                }
                 continue;
             }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 #[cfg(feature = "diagnostics")]
                 {
                     no_shadow = true;
+                }
+                drawn |= crate::dropwhy::SHADOW_MISSING;
+                if crate::dropwhy::sample(crate::dropwhy::Sample::ShadowMissing) {
+                    tracing::info!(target: "victory_gpu::host",
+                        "drop reasons sample: a draw with vertex slot {slot} at title address {:#x} ({} bytes, stride {}) without a host copy on frame {}; its pipeline {}",
+                        v.address,
+                        v.size,
+                        v.stride,
+                        crate::frame::current(),
+                        p.name
+                    );
                 }
                 continue;
             };
@@ -2202,6 +2258,17 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 #[cfg(feature = "diagnostics")]
                 self.flicker_skip(epoch, crate::flicker::C::SkipIndexShadow);
+                self.drop_why = Why::IndexShadow;
+                if crate::dropwhy::sample(crate::dropwhy::Sample::IndexShadow) {
+                    tracing::info!(target: "victory_gpu::host",
+                        "drop reasons sample: an indexed draw dropped, its index buffer at title address {:#x} ({} bytes, format {}) without a host copy on frame {}; its pipeline {}",
+                        v.address,
+                        v.size,
+                        v.format,
+                        crate::frame::current(),
+                        p.name
+                    );
+                }
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -2246,6 +2313,7 @@ impl State {
         }
         lap.part(crate::prepsplit::draw::VERTEX_INDEX);
         lap.done();
+        self.drawn_flags = drawn;
         true
     }
 
@@ -2265,6 +2333,8 @@ impl State {
     fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool, lap: &mut crate::prepsplit::DrawLap) -> bool {
         use crate::prepsplit::draw as part;
         let l = &list.list;
+        // Drop reasons (`crate::dropwhy`): set on each way out below.
+        self.drop_why = Why::Unattributed;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2366,6 +2436,7 @@ impl State {
             lap.part(part::TABLES);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                self.drop_why = Why::BindTableSlots;
                 return false;
             }
             if stage.shader.ambient.is_some() {
@@ -2387,6 +2458,7 @@ impl State {
                 };
                 let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                    self.drop_why = Why::BindMemoryNoHeap;
                     return false;
                 };
                 Some(ready)
@@ -2616,6 +2688,7 @@ impl State {
         if !crate::pipeline::host::bounded_root_srvs() {
             let Some((a, s)) = address.and_then(|a| Some((a, find(a)?))) else {
                 once!("a root UAV with nothing to bind: the draw is dropped");
+                self.drop_why = Why::BindRootUavNothing;
                 return false;
             };
             ready(a, &s);
@@ -2639,6 +2712,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root UAV without a bound view heap: the draw is dropped");
+            self.drop_why = Why::BindRootViewNoHeap;
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
@@ -2647,6 +2721,7 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
+                    self.drop_why = Why::BindNoDynamicSlot;
                     return false;
                 };
                 if let Some((a, s)) = &shadow {
@@ -2704,6 +2779,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
+            self.drop_why = Why::BindRootViewNoHeap;
             return false;
         };
         // A view that begins early is another view than one that does not
@@ -2717,6 +2793,7 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
+                    self.drop_why = Why::BindNoDynamicSlot;
                     return false;
                 };
                 self.root_srv_slots
@@ -4145,13 +4222,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Op::Dispatch, Why::Skipped);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Op::Dispatch, Why::BuilderOff);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4164,7 +4241,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Op::Dispatch, crate::pipeline::why_none(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4175,15 +4252,17 @@ impl State {
         lap.part(crate::prepsplit::draw::PIPELINE);
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            crate::dropwhy::uncounted(crate::dropwhy::Uncounted::DispatchGraphicsPipeline);
             return;
         }
         // The alpha cascade pass skipped (live `cascade_alpha`): nothing recorded.
         if crate::pipeline::skips_dispatch(p) {
+            crate::dropwhy::uncounted(crate::dropwhy::Uncounted::CascadeAlphaSkipped);
             return;
         }
         self.march(list, p);
         if !self.bind_timed(list, p, true, &mut lap) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Op::Dispatch, self.drop_why);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4222,7 +4301,7 @@ impl State {
         let host_x = if p.stages[0].translated().host.split_console_group {
             if x > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION / 2 {
                 once!(x, "split console dispatch exceeds the host X limit");
-                DROPPED.fetch_add(1, Ordering::Relaxed);
+                drop_for(Op::Dispatch, Why::SplitTooLarge);
                 return;
             }
             x * 2
@@ -4697,8 +4776,8 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = mesh_test() != 1
-            && mesh_kept(self.pipeline)
+        let kept = mesh_test() != 1 && mesh_kept(self.pipeline);
+        let ran = kept
             && self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -4719,12 +4798,16 @@ impl State {
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    crate::dropwhy::drawn_anyway(self.drawn_flags, 0);
                     true
                 }
-                Err(_) => false,
+                Err(_) => {
+                    self.drop_why = Why::NoList6;
+                    false
+                }
             };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Op::Mesh, if kept { self.drop_why } else { Why::MeshOff });
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5338,9 +5421,11 @@ impl State {
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::dropwhy::drawn_anyway(self.drawn_flags, u64::from(count) * u64::from(instances));
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            // Prepared, then the rectangles could not be expanded.
+            drop_for(Op::Draw, if ready { Why::Rects } else { self.drop_why });
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5474,9 +5559,10 @@ impl State {
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::dropwhy::drawn_anyway(self.drawn_flags, u64::from(indices) * u64::from(instances));
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(Op::Indexed, if lost { Why::Rects } else { self.drop_why });
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5566,6 +5652,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // Drop reasons (`crate::dropwhy`, read by the caller): set on each
+        // way out below.
+        self.drop_why = Why::Unattributed;
         // Flicker counters: a maximum of 0 draws nothing, known without a readback.
         #[cfg(feature = "diagnostics")]
         {
@@ -5582,11 +5671,13 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
             self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
+            self.drop_why = Why::Skipped;
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             #[cfg(feature = "diagnostics")]
             self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
+            self.drop_why = Why::BuilderOff;
             return false;
         }
         const DRAW: u32 = 0;
@@ -5603,11 +5694,13 @@ impl State {
                 crate::pipeline::note_drop(self.pipeline as This);
                 self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
             }
+            self.drop_why = crate::pipeline::why_none(self.pipeline as This);
             return false;
         };
         // The alpha cascade pass skipped (live `cascade_alpha`): before the
         // clamp, nothing recorded; done as far as the list is concerned.
         if kind == 2 && crate::pipeline::skips_dispatch(p) {
+            crate::dropwhy::uncounted(crate::dropwhy::Uncounted::CascadeAlphaSkipped);
             return true;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -5640,6 +5733,7 @@ impl State {
             ));
             #[cfg(feature = "diagnostics")]
             self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
+            self.drop_why = Why::WrongKind;
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
@@ -5647,6 +5741,7 @@ impl State {
             why("arguments outside title buffers");
             #[cfg(feature = "diagnostics")]
             self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
+            self.drop_why = Why::ArgumentsOutside;
             return false;
         };
         let counter = match count {
@@ -5656,6 +5751,7 @@ impl State {
                     why("count outside title buffers");
                     #[cfg(feature = "diagnostics")]
                     self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
+                    self.drop_why = Why::CountOutside;
                     return false;
                 }
             },
@@ -5668,12 +5764,14 @@ impl State {
             why("no host signature");
             #[cfg(feature = "diagnostics")]
             self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
+            self.drop_why = Why::NoSignature;
             return false;
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             #[cfg(feature = "diagnostics")]
             self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
+            self.drop_why = Why::MeshOff;
             return false;
         }
         // A console group of two waves run as two host groups doubles X in
@@ -5766,6 +5864,7 @@ impl State {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     #[cfg(feature = "diagnostics")]
                     self.flicker_indirect(kind, crate::flicker::C::IndirectUnbounded);
+                    self.drop_why = Why::NotBounded;
                     return false;
                 };
                 self.host_pipeline = 0;
@@ -5794,6 +5893,7 @@ impl State {
             _ => false,
         };
         if !ran {
+            // (`drop_why`: what the preparation or binding said.)
             why("prepare failed");
             return false;
         }
@@ -5845,6 +5945,8 @@ impl State {
             self.reflection(list, p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            // (Prepared above: its flags are this draw's.)
+            crate::dropwhy::drawn_anyway(self.drawn_flags, 0);
         }
         true
     }

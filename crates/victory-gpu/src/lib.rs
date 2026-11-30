@@ -53,6 +53,7 @@ pub mod device;
 mod deser;
 #[cfg(windows)]
 mod draw;
+mod dropwhy;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
