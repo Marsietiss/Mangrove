@@ -14967,6 +14967,9 @@ impl Meter {
         if let Some(line) = crate::wcnoback::line(frames) {
             tracing::info!("{line}");
         }
+        if let Some(line) = crate::memclass::line(frames) {
+            tracing::info!("{line}");
+        }
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {

@@ -32,6 +32,9 @@
 //!
 //! Not seen by anything here: the title's CPU reading those bytes. The
 //! frame line counts what can be counted.
+//!
+//! While `unified_back` (`crate::memclass`) is not 0 it decides for every
+//! declared shader write, and this switch is not looked at.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};

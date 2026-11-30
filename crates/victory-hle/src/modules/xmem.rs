@@ -162,7 +162,9 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. (Its
+            // memory class: what the title asked for it.)
+            victory_gpu::title_memory_protection(base as usize, size, asked, flags, true, false);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -232,6 +234,13 @@ pub extern "system" fn XMemVirtualAlloc(
         }
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // The memory class of the range (`victory_gpu`'s `unified_back`): the
+    // protection asked, with the cache mode of its reservation (a commit
+    // cannot change that on the console).
+    if !at.is_null() {
+        let reserve = base.is_null() || asked_kind & MEM_RESERVE != 0;
+        victory_gpu::title_memory_protection(at as usize, size, asked, flags, reserve, base.is_null());
+    }
     // Reserved write-combined (0x400): memory the title's CPU writes and the
     // GPU reads. Fixed at reserve time on the console (a commit cannot change
     // it), so noted only for a reservation (`victory_gpu`'s `wc_no_back`).
@@ -520,13 +529,18 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
-        return XMemVirtualAlloc(
+        let at = XMemVirtualAlloc(
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
+        // Our protection, not the title's: its memory class is not known.
+        if !at.is_null() {
+            victory_gpu::title_memory_protection_unknown(at as usize, size);
+        }
+        return at;
     }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
@@ -2567,6 +2581,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         if kind & MEM_RELEASE != 0 {
             victory_gpu::title_memory_write_combined_released(address as usize, size);
         }
+        victory_gpu::title_memory_protection_freed(address as usize, size, kind & MEM_RELEASE != 0);
     }
     if kind & MEM_RELEASE != 0 {
         untrack_virtual(address as usize);
