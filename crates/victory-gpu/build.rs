@@ -50,20 +50,6 @@ fn main() {
     switch_index(&here);
 }
 
-/// The frozen order (`switch-order.txt`): the names of `section`.
-fn frozen(text: &str, section: &str) -> Vec<String> {
-    let mut on = false;
-    let mut out = Vec::new();
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            on = line == format!("[{section}]");
-        } else if on && !line.is_empty() && !line.starts_with('#') {
-            out.push(line.to_string());
-        }
-    }
-    out
-}
-
 /// `items` (name, anything) in the frozen order of `section`, the others
 /// after, by name.
 fn ordered<T: Clone>(items: &[(String, T)], order: &[String]) -> Vec<T> {
@@ -81,8 +67,8 @@ fn switch_index(here: &Path) {
     let order_file = here.join("switch-order.txt");
     println!("cargo:rerun-if-changed={}", src.display());
     println!("cargo:rerun-if-changed={}", order_file.display());
-    let order = std::fs::read_to_string(&order_file).unwrap_or_default();
-    let (port_order, perf_order) = (frozen(&order, "port"), frozen(&order, "perf"));
+    // Without the frozen order every list would be sorted by name: stop.
+    let (port_order, perf_order) = scan::read_order(&order_file).unwrap_or_else(|e| panic!("{e}"));
 
     let mut errors = Vec::new();
     // (switch name, (kind, path to the static)) and launch variables.
@@ -94,11 +80,7 @@ fn switch_index(here: &Path) {
             errors.push(format!("src/{rel}: {e}"));
         }
         for line in &scanned.old_tables {
-            errors.push(format!(
-                "src/{rel}:{line}: a hand-kept switch table (perf::ALL / modmenu::SWITCHES of before the index): \
-                 these are written from the declarations now; drop the table (and its length), keep the switch's \
-                 `static`, which the index takes as it is"
-            ));
+            errors.push(format!("src/{rel}:{line}: {}", scan::OLD_TABLE_ADVICE));
         }
         for d in &scanned.decls {
             let at = format!("src/{rel}:{}", d.line);

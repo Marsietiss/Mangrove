@@ -45,6 +45,14 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(ValueError, msg=str(bad)):
                 server.t_capture_frames(bad)
 
+    def test_set_switch_names_the_values_beyond_the_choices(self):
+        # These switches take values their listed choices do not show.
+        tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
+        text = tools["set_switch"]["description"]
+        for form in ("constant:<level>", "grey:<level>", "hh:mm", "0.1 to 2.0", "shader hashes"):
+            self.assertIn(form, text)
+        self.assertNotIn("to one of its choices", text)
+
     def test_screenshot_warns_it_copies_the_screen(self):
         tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
         self.assertIn("SCREEN", tools["screenshot"]["description"])

@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+victory_core::launch_var!("VICTORY_SKIP_CPU_CHECK", "0", "Starts the title on a CPU without AVX2 (1; under CPU emulation such as Intel SDE)");
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 

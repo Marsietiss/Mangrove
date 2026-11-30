@@ -29,6 +29,16 @@
 //! The tests below hold the index to the golden tables taken before it
 //! (`tests/golden/switches/`), and fail when a `VICTORY_*` name is read
 //! without a declaration and is not on `docs/switches-unregistered.txt`.
+//!
+//! Merging a branch made before the index: the hand-kept tables it edits
+//! (`perf::ALL`, `modmenu::SWITCHES`, each with its length) are gone, and
+//! the build stops if a merge brings one back (`scan::OLD_TABLE_ADVICE`).
+//! Drop the branch's table lines; keep a `Live` static it added (the index
+//! takes it). A change to one of the menu's hand-wired switches (its row's
+//! choices, the old `shown` / `switch_value` arms, the `live` rule of
+//! `control.rs`) has no static to keep: carry it into that switch's
+//! `Custom` in `host/modmenu/wired.rs` by hand. Nothing else notices it
+//! missing: the golden tables hold the values from before the branch.
 
 #[cfg(test)]
 pub(crate) mod scan;

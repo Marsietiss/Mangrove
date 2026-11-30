@@ -506,10 +506,13 @@ TOOLS = [
     ("list_registry", "Every live switch with its default, all its choices, what it does and when it is live, "
                       "and the launch variables of the GPU crate with their values now (the switch registry).", S,
      t_list_registry),
-    ("set_switch", "Change a live switch by name to one of its choices: list_switches gives every switch shown "
-                   "now with its value and choices, list_registry what each does and its default. A value is "
-                   "checked before anything changes; a switch that is not live now (frame_cap before an uncapped "
-                   "launch, the clock without its addresses) refuses and says why.",
+    ("set_switch", "Change a live switch by name: list_switches gives every switch shown now with its value and "
+                   "choices, list_registry what each does and its default. The value is one of its choices, or "
+                   "for these a form beyond them: ambient (a share like 0.8, constant:<level> e.g. constant:100), "
+                   "reflection_miss (grey:<level>), time_of_day (an hour 0-23 or hh:mm), time_scale (any 0.1 to "
+                   "2.0), mesh_yz_old_only (16-digit shader hashes, comma-separated). A value is checked before "
+                   "anything changes; a switch that is not live now (frame_cap before an uncapped launch, the "
+                   "clock without its addresses) refuses and says why.",
      {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "string"}},
       "required": ["name", "value"], "additionalProperties": False}, t_set_switch),
     ("set_time", "Set the game's clock (hour 0-23, optional minute): the time_of_day switch. Needs a launch with "

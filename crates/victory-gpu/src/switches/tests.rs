@@ -170,15 +170,29 @@ fn this_crate() -> Vec<(String, scan::Scanned)> {
     scan::scan_crate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
 }
 
+/// How many switches the shipped code of `text` makes, counted without the
+/// scanner's reading of a declaration: every `Live::new(`, and every
+/// `Custom { .. }` made with `=` outside a `const` (the plain value). A
+/// switch made in a form the scanner does not take shows as a difference.
+fn made_switches(text: &str) -> (usize, usize) {
+    let code = scan::shipped_code(text);
+    let lives = code.matches("Live::new(").count();
+    let customs = code
+        .lines()
+        .filter(|l| !l.split_whitespace().any(|w| w == "const"))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").matches("= Custom {").count())
+        .sum();
+    (lives, customs)
+}
+
 /// Every declaration in the sources is in the index, and nothing else: the
 /// `Live` and `Custom` statics, counted by the scanner and by a plain count
-/// of `Live::new(` outside test code (a declaration in a form the scanner
-/// does not take would show as a difference).
+/// of the switches the code makes ([`made_switches`]).
 #[test]
 fn every_declaration_is_in_the_index() {
     let mut lives = BTreeSet::new();
     let mut customs = BTreeSet::new();
-    let mut plain_count = 0;
+    let (mut made_lives, mut made_customs) = (0, 0);
     let mut launch = BTreeSet::new();
     for (rel, s) in this_crate() {
         assert!(s.errors.is_empty(), "src/{rel}: {:?}", s.errors);
@@ -190,15 +204,14 @@ fn every_declaration_is_in_the_index() {
             }
         }
         let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(&rel)).unwrap();
-        let (code, _) = scan::lex(&text);
-        let code = String::from_utf8_lossy(&code);
-        // Outside the test module at the end of the file.
-        let body = code.split("#[cfg(test)]\nmod tests").next().unwrap();
-        plain_count += body.matches(": Live = Live::new(").count();
+        let (l, c) = made_switches(&text);
+        made_lives += l;
+        made_customs += c;
     }
     let all: BTreeSet<String> = crate::perf::ALL.iter().map(|l| l.name.to_string()).collect();
     assert_eq!(all, lives, "crate::perf::ALL is every Live static");
-    assert_eq!(plain_count, crate::perf::ALL.len(), "every `: Live = Live::new(` is in the index");
+    assert_eq!(made_lives, crate::perf::ALL.len(), "every `Live::new(` is in the index");
+    assert_eq!(made_customs, customs.len(), "every `Custom {{ .. }}` is in the index");
     let port: BTreeSet<String> = PORT.iter().map(|e| e.name().to_string()).collect();
     assert_eq!(port, lives.union(&customs).cloned().collect(), "PORT is every Live and Custom static");
     assert_eq!(PORT.len(), lives.len() + customs.len());
@@ -229,7 +242,7 @@ fn workspace() -> Vec<(String, String, scan::Scanned)> {
 /// now, and the most there may be. The list may only shrink: declare a
 /// variable (`victory_core::launch_var!` beside its read) and take it off.
 const UNREGISTERED: &str = "docs/switches-unregistered.txt";
-const MOST_UNREGISTERED: usize = 472;
+const MOST_UNREGISTERED: usize = 467;
 
 fn unregistered() -> BTreeSet<String> {
     let text = std::fs::read_to_string(root().join(UNREGISTERED)).unwrap_or_else(|e| panic!("{UNREGISTERED}: {e}"));
@@ -272,7 +285,8 @@ fn every_victory_variable_read_is_declared() {
             problems.push(format!(
                 "{v} is read ({}) with no declaration: declare it beside its read with \
                  victory_core::launch_var!(\"{v}\", \"<default>\", \"<what it does>\"), or make it a live switch \
-                 (a `Live` or `Custom` static, src/switches.rs)",
+                 (a `Live` or `Custom` static, src/switches.rs). If it is a switch's variable already, its static \
+                 is in a form the index does not take (every_declaration_is_in_the_index says which)",
                 reads[*v].join(", ")
             ));
         }
@@ -329,10 +343,47 @@ fn the_parse_arms_are_found() {
     assert!(arms.contains(&"mesh_yz_old_only".to_string()) && !arms.contains(&"launch".to_string()), "{arms:?}");
 }
 
-/// Every variable a launcher sets (`play-coolfox\*.cmd`) is declared, but
-/// three read only where a declaration cannot go: the shader translator's
-/// crate and `shader_cache.rs` key every cached translation (their sources
-/// are hashed), so a line there would start every user's cache again.
+/// The `VICTORY_*` names a launch file sets, by the file's kind: a `.cmd`
+/// launcher's `set "VICTORY_..."`, a preset's `VICTORY_NAME=VALUE` lines
+/// (`play-coolfox\presets\*.txt`, applied through the launcher's settings
+/// file), a preset's commented-out line included: the preset tells the user
+/// to take its `# ` away.
+fn launcher_sets(path: &Path, text: &str) -> Vec<String> {
+    let name_of = |s: &str| -> String { s.chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect() };
+    let mut out = Vec::new();
+    if path.extension().is_some_and(|e| e == "cmd") {
+        for line in text.lines() {
+            let mut rest = line;
+            while let Some(p) = rest.find("set \"VICTORY_") {
+                out.push(name_of(&rest[p + 5..]));
+                rest = &rest[p + 5..];
+            }
+        }
+    } else {
+        for line in text.lines() {
+            let line = line.trim().trim_start_matches('#').trim_start();
+            if line.starts_with("VICTORY_") && line[name_of(line).len()..].starts_with('=') {
+                out.push(name_of(line));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn launch_files_are_read_by_kind() {
+    let cmd = launcher_sets(Path::new("a.cmd"), "if not defined VICTORY_RELAY set \"VICTORY_RELAY=2\"\nset \"X=1\"\n");
+    assert_eq!(cmd, ["VICTORY_RELAY"]);
+    let preset = launcher_sets(Path::new("p.txt"), "# 8 GB card\nVICTORY_CARD_BUFFERS_MB=1024\n# console: s\n# VICTORY_WINDOWS_BAR_MB=3072\n# VICTORY_ alone\n");
+    assert_eq!(preset, ["VICTORY_CARD_BUFFERS_MB", "VICTORY_WINDOWS_BAR_MB"]);
+}
+
+/// Every variable a launch file sets is declared: the launchers in
+/// `play-coolfox` (`*.cmd`), their presets (`presets\*.txt`) and the root
+/// launcher (`Play-VIctory.cmd`). But three, read only where a declaration
+/// cannot go: the shader translator's crate and `shader_cache.rs` key every
+/// cached translation (their sources are hashed), so a line there would
+/// start every user's cache again.
 #[test]
 fn the_launchers_set_only_declared_variables() {
     const LET_BE: [&str; 3] = ["VICTORY_LDS_BOUNDS", "VICTORY_LDS_LOOP_ATOMICS", "VICTORY_WAVE_WIDE_ONLY"];
@@ -340,23 +391,25 @@ fn the_launchers_set_only_declared_variables() {
     for (_, _, s) in workspace() {
         declared.extend(s.decls.iter().map(|d| d.var.clone()));
     }
-    let mut set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for entry in std::fs::read_dir(root().join("play-coolfox")).unwrap().flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "cmd") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).unwrap();
-        for line in text.lines() {
-            let mut rest = line;
-            while let Some(p) = rest.find("set \"VICTORY_") {
-                let name: String =
-                    rest[p + 5..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
-                set.entry(name).or_default().insert(path.file_name().unwrap().to_string_lossy().into_owned());
-                rest = &rest[p + 5..];
+    let mut files: Vec<PathBuf> = vec![root().join("Play-VIctory.cmd")];
+    for (dir, ext) in [("play-coolfox", "cmd"), ("play-coolfox/presets", "txt")] {
+        for entry in std::fs::read_dir(root().join(dir)).unwrap().flatten() {
+            if entry.path().extension().is_some_and(|e| e == ext) {
+                files.push(entry.path());
             }
         }
     }
+    let mut set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut kinds = BTreeSet::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let rel = path.strip_prefix(root()).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        for name in launcher_sets(path, &text) {
+            kinds.insert(rel.rsplit_once('/').map_or("root", |(d, _)| d).to_string());
+            set.entry(name).or_default().insert(rel.clone());
+        }
+    }
+    assert_eq!(kinds.len(), 3, "the root launcher, play-coolfox and its presets all read: {kinds:?}");
     let missing: Vec<String> = set
         .iter()
         .filter(|(v, _)| !declared.contains(*v) && !LET_BE.contains(&v.as_str()))
@@ -440,4 +493,91 @@ fn h() { let _ = "VICTORY_AFTER_THE_TESTS"; }
     assert_eq!(bad.errors.len(), 2, "{:?}", bad.errors);
     let old = scan::scan("pub(crate) static ALL: [&Live; 2] = [&A, &B];\npub(crate) const SWITCHES: [Switch; 1] = [];\n");
     assert_eq!(old.old_tables, [1, 2]);
+}
+
+/// A cfg is test code only when it holds only in test builds: an item under
+/// `cfg(any(windows, test))` ships in a Windows build, and a module declared
+/// under `cfg(all(windows, any(test, feature = "host")))` ships with the
+/// feature, so their reads count.
+#[test]
+fn the_scanner_takes_a_cfg_as_test_only_when_it_needs_test() {
+    let text = r##"
+#[cfg(any(windows, test))]
+const A: &str = "VICTORY_ANY_WINDOWS_TEST";
+#[cfg(all(windows, any(test, feature = "host")))]
+pub mod host;
+#[cfg(all(test, windows))]
+const B: &str = "VICTORY_ALL_TEST_WINDOWS";
+#[cfg(not(test))]
+const C: &str = "VICTORY_NOT_TEST";
+#[cfg(any(test, all(test, unix)))]
+const D: &str = "VICTORY_ANY_OF_TESTS";
+#[cfg(all(feature = "x", not(test)))]
+const E: &str = "VICTORY_FEATURE_NOT_TEST";
+#[cfg(test)]
+mod tests;
+#[cfg(all(test, feature = "diagnostics"))]
+mod golden;
+"##;
+    let s = scan::scan(text);
+    let reads: Vec<&str> = s.reads.iter().map(|(v, _)| v.as_str()).collect();
+    assert_eq!(reads, ["VICTORY_ANY_WINDOWS_TEST", "VICTORY_NOT_TEST", "VICTORY_FEATURE_NOT_TEST"]);
+    assert_eq!(s.test_children, ["tests", "golden"]);
+}
+
+/// A switch whose type is written with its path is a declaration like any
+/// other, and the plain count of what the code makes sees it too.
+#[test]
+fn the_scanner_takes_a_switch_type_with_its_path() {
+    let text = "pub(crate) static ONE: crate::perf::Live = Live::new(\"one\", \"VICTORY_ONE\", &[\"0\"], \"\");\n\
+                pub(crate) static TWO: perf::Live = Live::new(\"two\", \"VICTORY_TWO\", &[\"0\"], \"\");\n\
+                pub(crate) static THREE: crate::switches::Custom = Custom { name: \"three\", var: \"(none)\", ..Custom::PLAIN };\n\
+                pub(crate) const PLAIN: Custom = Custom { name: \"\", var: \"\" };\n\
+                static NOT: Option<Live> = None;\n";
+    let s = scan::scan(text);
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    let decls: Vec<(scan::Kind, &str, &str)> = s.decls.iter().map(|d| (d.kind, d.ident.as_str(), d.var.as_str())).collect();
+    assert_eq!(
+        decls,
+        [(scan::Kind::Live, "ONE", "VICTORY_ONE"), (scan::Kind::Live, "TWO", "VICTORY_TWO"), (scan::Kind::Custom, "THREE", "(none)")]
+    );
+    assert_eq!(made_switches(text), (2, 1));
+    let bad = scan::scan("pub(crate) static X: crate::perf::Live = make();\n");
+    assert_eq!(bad.errors.len(), 1, "{:?}", bad.errors);
+}
+
+/// Only the old tables stop the build: a `static` or `const` named `ALL` or
+/// `SWITCHES` of their types, not any array of switches.
+#[test]
+fn the_scanner_takes_only_the_old_tables_for_old_tables() {
+    let text = "fn f() { let pair: [&Live; 2] = [&A, &B]; }\n\
+                static PAIR: [&Live; 2] = [&A, &B];\n\
+                fn g(x: [Switch; 2]) {}\n\
+                pub(crate) static ALL: [&crate::perf::Live; 2] = [&A, &B];\n\
+                const SWITCHES: [Switch; 1] = [];\n";
+    assert_eq!(scan::scan(text).old_tables, [4, 5]);
+}
+
+/// The frozen order: a missing file or an empty section stops the build
+/// (`build.rs`), and the real file has both sections.
+#[test]
+fn the_frozen_order_must_be_there() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(scan::read_order(&here.join("no-such-switch-order.txt")).is_err());
+    let (port, perf) = scan::read_order(&here.join("switch-order.txt")).unwrap();
+    assert_eq!((port.len(), perf.len()), (107, 87));
+    let dir = std::env::temp_dir().join(format!("victory-switch-order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let half = dir.join("switch-order.txt");
+    std::fs::write(&half, "[port]\nlate_wait_lists\n[perf]\n").unwrap();
+    assert!(scan::read_order(&half).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the build says of an old table sends a hand-wired switch's change
+/// to where it now lives.
+#[test]
+fn the_old_table_advice_names_the_hand_wired_switches_home() {
+    assert!(scan::OLD_TABLE_ADVICE.contains("src/host/modmenu/wired.rs"));
+    assert!(scan::OLD_TABLE_ADVICE.contains("`Live`"));
 }

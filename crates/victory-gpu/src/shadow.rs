@@ -400,6 +400,7 @@ fn resolve_card_limits(
 }
 
 victory_core::launch_var!("VICTORY_CARD_BUFFERS_MIN_KB", "", "The smallest title buffer copied to the card's memory, in KiB (unset: scaled by the card's budget)");
+victory_core::launch_var!("VICTORY_CARD_BUFFERS_MB", "", "The most MiB of title buffer copies in the card's memory (unset: scaled by the card's budget, 512 up to 12 GiB, 2048 on 16 GB cards)");
 
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
@@ -921,6 +922,8 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
+
+victory_core::launch_var!("VICTORY_WINDOWS_BAR_MB", "0", "The most MB of title memory windows that lie in the card's memory, filled by the CPU through the bus (Resizable BAR; 0: none)");
 
 /// The most bytes of windows outside buffers that lie in the card's memory
 /// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
@@ -1449,6 +1452,8 @@ mod card_tests {
         }
     }
 }
+
+victory_core::launch_var!("VICTORY_RELAY", "2", "The relay: a submission waits only for the flights whose memory it reads (2), for everything in the air (1), or no relay (0)");
 
 /// Whether the copy-back of what shaders wrote runs on a thread of its own,
 /// beside the submitting thread and outside the submission lock
@@ -2190,6 +2195,8 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
         }
     });
 }
+
+victory_core::launch_var!("VICTORY_WIDE_BACK", "1", "A submission's snapshots taken together just before it goes to the card, and its compares run together after it, on a few kept threads (0: off)");
 
 /// Whether the snapshots of a submission's shader-written ranges, and the
 /// compare that finds what the shaders wrote, run on several threads

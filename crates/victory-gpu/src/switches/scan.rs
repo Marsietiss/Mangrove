@@ -5,15 +5,18 @@
 //!
 //! What counts as a declaration:
 //! - a live switch of `crate::perf`'s kind: `pub(crate) static NAME: Live =
-//!   Live::new("name", "VICTORY_VAR", choices, "what")` at column 0;
+//!   Live::new("name", "VICTORY_VAR", choices, "what")` at column 0 (the
+//!   type may be written with its path, `crate::perf::Live`);
 //! - a hand-wired switch: `pub(crate) static NAME: Custom = Custom { name:
-//!   "name", var: "VICTORY_VAR", .. }` at column 0;
+//!   "name", var: "VICTORY_VAR", .. }` at column 0 (also with a path);
 //! - a launch-only variable: `launch_var!("VICTORY_VAR", "default", "what")`
 //!   (`victory_core::launch_var`), anywhere.
 //!
 //! What counts as a read: a string literal that is a whole `VICTORY_*` name,
-//! outside test code (`#[cfg(test)]` items and the modules they declare)
-//! and outside comments.
+//! outside test code and outside comments. Test code is an item whose cfg
+//! holds only in test builds (`cfg(test)`, `cfg(all(test, ..))`; not
+//! `cfg(any(test, ..))`, which ships when its other part holds) and the
+//! modules such an item declares.
 //!
 //! The lexer knows comments (nested block comments too), strings, raw
 //! strings, byte strings and char literals; it is not a parser, so the rules
@@ -298,9 +301,139 @@ fn field(code: &str, from: usize, end: usize, name: &str) -> Option<usize> {
     None
 }
 
+/// Whether the cfg attribute `attr` (`#[cfg(..)]`, string insides blanked)
+/// holds only in test builds: its predicate is `test`, an `all(..)` with
+/// such a part, or an `any(..)` whose parts all are. `any(windows, test)`
+/// is not: it holds in a shipped Windows build. `not(..)` never is.
 fn is_test_cfg(attr: &str) -> bool {
-    let words: Vec<&str> = attr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
-    words.contains(&"test") && !attr.replace(' ', "").contains("not(test")
+    let Some(open) = attr.find("cfg(") else { return false };
+    Pred { s: attr[open + "cfg(".len()..].as_bytes(), i: 0 }.test_only()
+}
+
+/// A cfg predicate read from its text.
+struct Pred<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Pred<'_> {
+    fn skip_space(&mut self) {
+        while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) {
+            self.i += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    /// One predicate, from here: `name`, `name = "value"` or `name(list)`.
+    fn test_only(&mut self) -> bool {
+        self.skip_space();
+        let start = self.i;
+        while self.peek().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            self.i += 1;
+        }
+        let word = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
+        self.skip_space();
+        match self.peek() {
+            Some(b'(') => {
+                self.i += 1;
+                let mut parts = Vec::new();
+                loop {
+                    self.skip_space();
+                    match self.peek() {
+                        None => break,
+                        Some(b')') => {
+                            self.i += 1;
+                            break;
+                        }
+                        Some(b',') => self.i += 1,
+                        Some(_) => {
+                            let at = self.i;
+                            parts.push(self.test_only());
+                            if self.i == at {
+                                // Not a predicate: give up on this list.
+                                break;
+                            }
+                        }
+                    }
+                }
+                match word.as_str() {
+                    "all" => parts.iter().any(|&p| p),
+                    "any" => !parts.is_empty() && parts.iter().all(|&p| p),
+                    _ => false,
+                }
+            }
+            Some(b'=') => {
+                // `feature = "x"`: its literal.
+                self.i += 1;
+                self.skip_space();
+                if self.peek() == Some(b'"') {
+                    self.i += 1;
+                    while self.peek().is_some_and(|b| b != b'"') {
+                        self.i += 1;
+                    }
+                    self.i += 1;
+                }
+                false
+            }
+            _ => word == "test",
+        }
+    }
+}
+
+/// `text` as code (comments and literals blanked, as [`lex`] gives it) with
+/// its test code blanked too: what ships.
+pub fn shipped_code(text: &str) -> String {
+    let (mut code, _) = lex(text);
+    let (regions, _, all) = test_regions(&code);
+    if all {
+        return String::new();
+    }
+    for (a, b) in regions {
+        for c in &mut code[a..b] {
+            if *c != b'\n' {
+                *c = b' ';
+            }
+        }
+    }
+    String::from_utf8_lossy(&code).into_owned()
+}
+
+/// What the build says of a hand-kept switch table of before the index in
+/// the sources: a merge of a branch made before it, its side taken.
+pub const OLD_TABLE_ADVICE: &str = "a hand-kept switch table (perf::ALL / modmenu::SWITCHES of before the index): \
+these are written from the declarations now. Drop the table and its length. A `Live` switch the branch added: keep \
+its `static`, the index takes it as it is. A hand-wired switch of the menu (an old SWITCHES row with no `Live` static: \
+late_wait_lists, framegen, ambient, indirect_batch ...) has no static to keep: carry the branch's change to its row \
+(choices), or to the old `shown` / `switch_value` arms or the `live` rule of control.rs `switches()`, into its `Custom` \
+in src/host/modmenu/wired.rs by hand, else the change is lost and no check fails";
+
+/// The names of `section` in the frozen order's text (`switch-order.txt`).
+pub fn frozen(text: &str, section: &str) -> Vec<String> {
+    let mut on = false;
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            on = line == format!("[{section}]");
+        } else if on && !line.is_empty() && !line.starts_with('#') {
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
+/// The frozen order (`switch-order.txt`): its `[port]` and `[perf]` names.
+/// A missing file or an empty section is an error: without them every list
+/// would be sorted by name, and only the golden tests would notice.
+pub fn read_order(path: &std::path::Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e} (the frozen switch order)", path.display()))?;
+    let (port, perf) = (frozen(&text, "port"), frozen(&text, "perf"));
+    if port.is_empty() || perf.is_empty() {
+        return Err(format!("{}: no [port] or no [perf] names (the frozen switch order)", path.display()));
+    }
+    Ok((port, perf))
 }
 
 fn line_of(code: &[u8], at: usize) -> usize {
@@ -328,23 +461,54 @@ pub fn scan(text: &str) -> Scanned {
             out.reads.push((l.text.clone(), l.line));
         }
     }
+    // The old tables only: a `static` or `const` named ALL or SWITCHES of
+    // that type (another array of switches is no table of before).
     for table in ["[&Live;", "[&'static Live;", "[&perf::Live;", "[&crate::perf::Live;", "[Switch;"] {
         let mut from = 0;
         while let Some(p) = code_text[from..].find(table).map(|p| from + p) {
             from = p + table.len();
-            if !in_test(p) {
+            let line_start = code_text[..p].rfind('\n').map_or(0, |n| n + 1);
+            let head: Vec<&str> = code_text[line_start..p].split_whitespace().collect();
+            let item = head.iter().any(|w| *w == "static" || *w == "const");
+            let named = head.last().is_some_and(|w| *w == "ALL:" || *w == "SWITCHES:");
+            if item && named && !in_test(p) {
                 out.old_tables.push(line_of(&code, p));
             }
         }
     }
 
-    // Live and Custom statics.
-    for (kind, ty, opener) in [(Kind::Live, ": Live = ", "Live::new("), (Kind::Custom, ": Custom = ", "Custom {")] {
+    // Live and Custom statics: `static NAME: <path::>Live = ` and the same
+    // with Custom.
+    let ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = code_text.as_bytes();
+    for (kind, word, opener) in [(Kind::Live, "Live", "Live::new("), (Kind::Custom, "Custom", "Custom {")] {
+        let needle = format!("{word} = ");
         let mut from = 0;
-        while let Some(p) = code_text[from..].find(ty).map(|p| from + p) {
-            from = p + ty.len();
-            let line_start = code_text[..p].rfind('\n').map_or(0, |n| n + 1);
-            let head = &code_text[line_start..p];
+        while let Some(p) = code_text[from..].find(&needle).map(|p| from + p) {
+            from = p + needle.len();
+            if p > 0 && ident_byte(bytes[p - 1]) {
+                continue;
+            }
+            // Back over a path (`crate::perf::`) to the `:` of the type.
+            let mut start = p;
+            while start >= 2 && &code_text[start - 2..start] == "::" {
+                let mut s = start - 2;
+                while s > 0 && ident_byte(bytes[s - 1]) {
+                    s -= 1;
+                }
+                if s == start - 2 {
+                    break;
+                }
+                start = s;
+            }
+            let before = code_text[..start].trim_end();
+            if !before.ends_with(':') || before.ends_with("::") {
+                continue;
+            }
+            let colon = before.len() - 1;
+            let ty = &code_text[start..p + word.len()];
+            let line_start = code_text[..colon].rfind('\n').map_or(0, |n| n + 1);
+            let head = &code_text[line_start..colon];
             let Some(ident) = head.split_whitespace().last() else { continue };
             if !head.split_whitespace().any(|w| w == "static") {
                 continue;
@@ -356,8 +520,7 @@ pub fn scan(text: &str) -> Scanned {
             let after = &code_text[from..];
             if !after.starts_with(opener) {
                 out.errors.push(format!(
-                    "line {line}: static {ident}: {} is not made with `{opener}` directly; the switch index cannot read it",
-                    &ty[2..ty.len() - 3]
+                    "line {line}: static {ident}: {ty} is not made with `{opener}` directly; the switch index cannot read it"
                 ));
                 continue;
             }
