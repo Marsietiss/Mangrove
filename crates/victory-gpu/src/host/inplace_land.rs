@@ -62,6 +62,16 @@ use crate::shadow::Shadow;
 
 mod parts;
 pub(crate) use parts::section_gone;
+// S2 of the storing step (descriptor slots and the page map): only its tests
+// use it until the store pass (S3) binds the table.
+#[cfg_attr(not(test), allow(dead_code))]
+mod slots;
+
+// The store half's lease (ZEROCOPY-Z1-STORES 1c-1d, part S1): a model of who
+// owns each title block, the CPU or the card. Nothing calls it yet (parts S5
+// and S6 do, behind `store`), so the levels `0` and `count` are as before.
+#[cfg_attr(not(test), allow(dead_code))]
+mod lease;
 
 /// A piece: 64 KiB of title memory, as the compare cuts copies.
 const PIECE: u64 = 64 << 10;

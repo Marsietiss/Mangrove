@@ -35,10 +35,25 @@ pub(crate) struct PageAt {
 /// placed over it. Nothing writes through it here: the count only says what
 /// opens and what it locks.
 pub(crate) struct Part {
-    _buffer: Option<ID3D12Resource>,
+    buffer: Option<ID3D12Resource>,
     _heap: ID3D12Heap,
     bytes: u64,
     big: bool,
+}
+
+// (S2: read by the slot table, `super::slots`, which only its tests use yet.)
+#[cfg_attr(not(test), allow(dead_code))]
+impl Part {
+    /// The buffer placed over it, which its slot shows; `None` if placing
+    /// it was refused.
+    pub(crate) fn buffer(&self) -> Option<&ID3D12Resource> {
+        self.buffer.as_ref()
+    }
+
+    /// Its bytes: 2 MiB (less at a section's end) or one 64 KiB page.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 impl Drop for Part {
@@ -63,23 +78,55 @@ pub(crate) enum Got {
     Waiting,
 }
 
+/// What the host refused, in [`Parts::refusals`]: a 2 MiB part, a 64 KiB
+/// page, the buffer placed over a part that opened.
+pub(crate) const REFUSED_BIG: u8 = 0;
+pub(crate) const REFUSED_PAGE: u8 = 1;
+pub(crate) const REFUSED_PLACE: u8 = 2;
+
 /// The parts open, by section, offset in it and whether 2 MiB; and those the
 /// host refused (not asked again while the section lives).
 #[derive(Default)]
 pub(crate) struct Parts {
     open: HashMap<(usize, u64, bool), Part>,
     refused: HashSet<(usize, u64, bool)>,
+    /// Refusals by what was refused (`REFUSED_*`) and the host's HRESULT:
+    /// how many.
+    #[cfg_attr(not(test), allow(dead_code))]
+    codes: HashMap<(u8, i32), u64>,
 }
 
-fn open_part(device: &ID3D12Device, at: usize, bytes: u64, big: bool) -> windows::core::Result<Part> {
+/// A part opened, and the HRESULT if the buffer over it was refused.
+fn open_part(device: &ID3D12Device, at: usize, bytes: u64, big: bool) -> windows::core::Result<(Part, Option<windows::core::HRESULT>)> {
     let heap = crate::inplace::open(device, crate::inplace::From::Part(at, bytes as usize))?;
-    let buffer = crate::inplace::place(device, &heap, 0, bytes).ok();
+    let (buffer, refused) = match crate::inplace::place(device, &heap, 0, bytes) {
+        Ok(buffer) => (Some(buffer), None),
+        Err(e) => (None, Some(e.code())),
+    };
     PARTS_OPEN[usize::from(!big)].fetch_add(1, Relaxed);
     PARTS_OPEN[2].fetch_add(bytes, Relaxed);
-    Ok(Part { _buffer: buffer, _heap: heap, bytes, big })
+    Ok((Part { buffer, _heap: heap, bytes, big }, refused))
 }
 
 impl Parts {
+    fn note(&mut self, what: u8, code: windows::core::HRESULT) {
+        *self.codes.entry((what, code.0)).or_default() += 1;
+    }
+
+    /// The refusals so far: what (`REFUSED_*`), HRESULT, how many; in order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn refusals(&self) -> Vec<(u8, i32, u64)> {
+        let mut out: Vec<(u8, i32, u64)> = self.codes.iter().map(|(&(what, code), &n)| (what, code, n)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The parts open: (section, offset in it, whether 2 MiB), the part.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_parts(&self) -> impl Iterator<Item = ((usize, u64, bool), &Part)> {
+        self.open.iter().map(|(&key, part)| (key, part))
+    }
+
     /// The part that holds `page`: open, or opened now (2 MiB, else the page
     /// alone) while `opens` lasts and `room` allows, or why not.
     pub(crate) fn get(&mut self, device: &ID3D12Device, page: PageAt, opens: &mut usize, room: &dyn Fn(u64) -> bool) -> Got {
@@ -99,12 +146,16 @@ impl Parts {
             } else if room(bytes) {
                 *opens -= 1;
                 match open_part(device, page.base + big_at as usize, bytes, true) {
-                    Ok(part) => {
+                    Ok((part, placed)) => {
+                        if let Some(code) = placed {
+                            self.note(REFUSED_PLACE, code);
+                        }
                         self.open.insert((page.section, big_at, true), part);
                         return Got::Opened;
                     }
-                    Err(_) => {
+                    Err(e) => {
                         add(st::PARTS_REFUSED_BIG, 1);
+                        self.note(REFUSED_BIG, e.code());
                         self.refused.insert((page.section, big_at, true));
                     }
                 }
@@ -123,12 +174,16 @@ impl Parts {
         }
         *opens -= 1;
         match open_part(device, page.base + page.offset as usize, PIECE, false) {
-            Ok(part) => {
+            Ok((part, placed)) => {
+                if let Some(code) = placed {
+                    self.note(REFUSED_PLACE, code);
+                }
                 self.open.insert((page.section, page.offset, false), part);
                 Got::Opened
             }
-            Err(_) => {
+            Err(e) => {
                 add(st::PARTS_REFUSED_PAGE, 1);
+                self.note(REFUSED_PAGE, e.code());
                 self.refused.insert((page.section, page.offset, false));
                 Got::Refused
             }
