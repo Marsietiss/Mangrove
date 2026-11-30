@@ -419,7 +419,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 72] = [
+pub(crate) const SWITCHES: [Switch; 78] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -500,6 +500,12 @@ pub(crate) const SWITCHES: [Switch; 72] = [
     Switch { name: "wrote_parts", var: "VICTORY_WROTE_PARTS", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "flight_capture", var: "VICTORY_FLIGHT_CAPTURE", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "present_drain", var: "VICTORY_PRESENT_DRAIN", choices: crate::perf::PRESENT_DRAIN_CHOICES },
+    Switch { name: "map_first", var: "VICTORY_MAP_FIRST", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "stream_first", var: "VICTORY_STREAM_FIRST", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "show_new_only", var: "VICTORY_SHOW_NEW_ONLY", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "dstorage_overwrite", var: "VICTORY_DSTORAGE_OVERWRITE", choices: &["0", "1"] },
+    Switch { name: "dstorage_file_hold", var: "VICTORY_DSTORAGE_FILE_HOLD", choices: &["0", "1"] },
+    Switch { name: "hash_slices", var: "VICTORY_HASH_SLICES", choices: &["0", "1"] },
 ];
 
 /// Where `now` (a [`switch_value`]) stands in `choices`: the choice itself,
