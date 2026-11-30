@@ -1896,6 +1896,9 @@ pub(crate) struct HostList {
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    /// The heap pass asked for and carried since the reset
+    /// (`crate::passframe`, counters only).
+    pub(crate) pass_note: crate::passframe::Note,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -6497,6 +6500,25 @@ fn relay_wait_unlocked(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
 }
 
+/// With [`relay`]: things of the line landed so far (`Line::landed_items`);
+/// without it everything has landed (`crate::throttle`).
+pub(crate) fn landed_items() -> u64 {
+    if !relay() {
+        return u64::MAX;
+    }
+    line().landed_items
+}
+
+/// The line's count of things once everything in it now has landed (0
+/// without [`relay`]: nothing to wait for), for [`wait_landed`].
+pub(crate) fn line_mark() -> u64 {
+    if !relay() {
+        return 0;
+    }
+    let line = line();
+    line.landed_items + line.taking + line.line.len() as u64
+}
+
 /// With [`relay`]: waits until the line has landed `mark` things
 /// (`Line::landed_items`), or `most` has gone by: whether it has. Not
 /// counted as a settle (`drain::gate`). Nothing this waits for needs the
@@ -6750,6 +6772,8 @@ fn late_line(frames: f64) {
         s[14],
     );
     drain::line(late_most());
+    crate::passframe::line(frames);
+    crate::throttle::line(frames);
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
         tracing::info!(
@@ -8217,6 +8241,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
+                pass_note: crate::passframe::Note::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
@@ -9876,7 +9901,11 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            let most = *flying >= late_most();
+            // Of the frame the title gave it in, landed at this mark
+            // (`crate::throttle`, MAX-THROTTLE-1 A6).
+            crate::throttle::flight(crate::passframe::entry_frame(), line.landed_items + line.taking + line.line.len() as u64);
+            most
         };
         // Published: in the air from here on; the sender sends it.
         if let Some(handoff) = sent.handoff {
@@ -10861,6 +10890,7 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        crate::passframe::prepared(runs.iter().map(|l| &l.pass_note));
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
@@ -10885,7 +10915,9 @@ impl Host {
                 self.send_from_writers(plan, *submitted + 1, this_submission);
             }
             if refresh_from_writers_mode() == 2 && late {
-                crate::shadow::record_ahead_frame(crate::frame::current(), this_submission);
+                let key = crate::passframe::key(crate::passframe::Kind::Ahead);
+                crate::passframe::fired(crate::passframe::Kind::Ahead, crate::frame::current(), crate::passframe::line_frame());
+                crate::shadow::record_ahead_frame(key, this_submission);
             }
         }
         // The sends are taken: from here on the references hold what the
@@ -10905,7 +10937,7 @@ impl Host {
             // ([`Host::send_published`]).
             *submitted += 1;
             if refresh_from_writers_mode() == 2 && crate::shadow::any_ahead() {
-                crate::shadow::extend_ahead_for_frame(crate::frame::current(), *submitted);
+                crate::shadow::extend_ahead_for_frame(crate::passframe::key(crate::passframe::Kind::Ahead), *submitted);
             }
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
@@ -10991,7 +11023,7 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             if refresh_from_writers_mode() == 2 && crate::shadow::any_ahead() {
-                crate::shadow::extend_ahead_for_frame(crate::frame::current(), *submitted);
+                crate::shadow::extend_ahead_for_frame(crate::passframe::key(crate::passframe::Kind::Ahead), *submitted);
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
@@ -11626,6 +11658,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.pass_note.clear();
         {
             self.deferred().clear_keep_capacity();
         }
@@ -15322,6 +15355,9 @@ impl Host {
                     p.ahead[i].1 = flown;
                     if flown != 0 {
                         drain::sent_ahead(frame, mark);
+                        // Recorded here, before the host's present and frame
+                        // generation (MAX-THROTTLE-1 A4).
+                        crate::throttle::sent(frame, mark);
                     }
                     flown
                 }
@@ -15337,6 +15373,9 @@ impl Host {
                     0
                 }
             };
+            if flown == 0 {
+                crate::throttle::sent(frame, line_mark());
+            }
             if !drained {
                 drain::presented();
             }

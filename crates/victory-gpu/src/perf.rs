@@ -810,6 +810,47 @@ pub(crate) static TABLE_SAME: Live = Live::new(
     "Table entries a list already brought up to date are left as they are (VICTORY_TABLE_SAME)",
 );
 
+/// MAX-PASSFRAME-1: what our once-a-frame passes (the heap pass, the
+/// picked-view turn, the frame of `refresh_from_writers` 2's marks) take as
+/// "a frame" (`VICTORY_PASS_FRAME`, default 0: the title's origin count, as
+/// before; `1`: the frame of the lists they serve). `crate::passframe`.
+pub(crate) static PASS_FRAME: Live = Live::new(
+    "pass_frame",
+    "VICTORY_PASS_FRAME",
+    ON_OFF_ALT,
+    "Once-a-frame passes keyed by their lists' frame, not the title's origin count (VICTORY_PASS_FRAME)",
+);
+
+/// [`FRAME_THROTTLE`]'s choices (also the mod menu's).
+pub(crate) const FRAME_THROTTLE_CHOICES: &[&str] = &["0", "flip", "gate"];
+
+/// MAX-PASSFRAME-1 (MAX-THROTTLE-1 A2/A3): the title's frame waits held on
+/// the card's landings (`VICTORY_FRAME_THROTTLE`, default 0: the clock, as
+/// before). `flip`: a flip wait returns once the oldest presented frame not
+/// landed yet has landed. `gate`: the origin wait that hands out token T
+/// returns once the present whose plane token was T-1 has landed.
+/// `crate::throttle`.
+pub(crate) static FRAME_THROTTLE: Live = Live::new(
+    "frame_throttle",
+    "VICTORY_FRAME_THROTTLE",
+    FRAME_THROTTLE_CHOICES,
+    "The title's flip (flip) or origin (gate) wait held until its frame landed (VICTORY_FRAME_THROTTLE)",
+);
+
+/// [`PASS_FRAME`] in effect now.
+pub(crate) fn pass_frame() -> bool {
+    PASS_FRAME.now_text() == "1"
+}
+
+/// [`FRAME_THROTTLE`] in effect now: 0, 1 (flip) or 2 (gate).
+pub(crate) fn frame_throttle() -> u8 {
+    match FRAME_THROTTLE.now_text() {
+        "flip" => 1,
+        "gate" => 2,
+        _ => 0,
+    }
+}
+
 /// [`SUBMIT_SPLIT`] in effect now.
 pub(crate) fn submit_split() -> bool {
     SUBMIT_SPLIT.now_text() == "1"
@@ -1321,7 +1362,7 @@ pub(crate) fn hash_slices() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 65] = [
+pub(crate) static ALL: [&Live; 67] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1387,6 +1428,8 @@ pub(crate) static ALL: [&Live; 65] = [
     &ALIAS_PROTECT_UNLOCKED,
     &SUBMIT_SPLIT,
     &TABLE_SAME,
+    &PASS_FRAME,
+    &FRAME_THROTTLE,
 ];
 
 /// The switch named `name`.
@@ -1602,6 +1645,8 @@ mod tests {
         assert_eq!(ALIAS_PROTECT_UNLOCKED.choices[0], "0");
         assert_eq!(SUBMIT_SPLIT.choices[0], "0");
         assert_eq!(TABLE_SAME.choices[0], "0");
+        assert_eq!(PASS_FRAME.choices[0], "0", "the title's origin count, as before");
+        assert_eq!(FRAME_THROTTLE.choices[0], "0", "the clock, as before");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

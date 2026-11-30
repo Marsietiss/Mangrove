@@ -254,6 +254,8 @@ mod dynamic_bits_tests {
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    /// With `pass_frame`: the frames whose heap pass ran (`crate::passframe`).
+    pub(crate) pass_gate: crate::passframe::Gate,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -2127,6 +2129,7 @@ impl HostHeap {
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            pass_gate: crate::passframe::Gate::new(),
             heap,
             cpu,
             gpu,

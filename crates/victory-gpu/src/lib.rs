@@ -69,6 +69,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
+mod passframe;
+#[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
@@ -133,6 +135,8 @@ mod wcnoback;
 mod texback;
 #[cfg(windows)]
 mod title_raise;
+#[cfg(windows)]
+mod throttle;
 
 #[cfg(windows)]
 pub use host::on_failure;
