@@ -35,6 +35,8 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+victory_core::launch_var!("VICTORY_RENDERER_TEMPORAL", "0", "The renderer's temporal path, with a patched image of its own (1)");
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,

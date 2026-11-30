@@ -1491,6 +1491,8 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+victory_core::launch_var!("VICTORY_KEYS", "", "Scripted keys: ms:key,... pressed after launch (test runs)");
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {

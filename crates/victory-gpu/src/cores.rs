@@ -387,6 +387,8 @@ fn places() -> Vec<Place> {
     places
 }
 
+victory_core::launch_var!("VICTORY_OWN_CPUS", "", "The CPU sets our threads keep to (auto, or a list; unset: none)");
+
 /// The set ids our threads keep to (`VICTORY_OWN_CPUS`, launch only; see
 /// [`own_of`]); `None`: not set (the default: nothing asked, as before), or
 /// refused. Once chosen they are also the process's default, which every

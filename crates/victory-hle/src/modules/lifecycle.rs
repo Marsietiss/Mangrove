@@ -244,6 +244,8 @@ fn hook(hwnd: HWND) {
     }
 }
 
+victory_core::launch_var!("VICTORY_KEEP_ACTIVE", "0", "The title is told it stays active when its window loses focus (1)");
+
 /// `VICTORY_KEEP_ACTIVE=1` (see [`window_proc`]).
 fn keep_active() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

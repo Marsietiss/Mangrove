@@ -86,6 +86,11 @@ pub struct Asked {
     pub present_hook: bool,
 }
 
+victory_core::launch_var!("VICTORY_DLSS", "0", "DLSS Super Resolution through Streamline, where supported (1); makes frame generation ready");
+victory_core::launch_var!("VICTORY_FRAMEGEN", "", "Frame generation at launch: 1 on from the start (with VICTORY_DLSS=1), 0 not loaded; unset: with DLSS made ready but off");
+victory_core::launch_var!("VICTORY_STREAMLINE_DIR", "", "The Streamline folder (unset: the default beside the exe)");
+victory_core::launch_var!("VICTORY_STREAMLINE_PRESENT", "0", "Streamline's present hook (1)");
+
 impl Asked {
     /// The switches; an unknown mode or preset name is an error.
     pub fn from_env() -> Result<Self, String> {

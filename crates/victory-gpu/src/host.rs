@@ -256,6 +256,8 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
 }
 
+victory_core::launch_var!("VICTORY_TEXTURE_KEEP", "1", "Card textures idle on a card with room are kept, not let go after 5 s (0: let go)");
+
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
@@ -903,6 +905,8 @@ pub(crate) fn retire_in_batches() {
 pub(crate) fn flush_retired() {
     let _ = RETIRED_BATCH.try_with(|b| b.borrow_mut().flush());
 }
+
+victory_core::launch_var!("VICTORY_BURY_LAG", "64", "Submissions an object let go waits before it is dropped (16 with little host RAM)");
 
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
@@ -2691,6 +2695,8 @@ const SPARE_PRESSURED_FLOOR: u64 = 64 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
+victory_core::launch_var!("VICTORY_SCRATCH_SPARE_MB", "", "Spare scratch memory kept, in MB (unset: by host RAM and the pools)");
+
 fn spare_most() -> u64 {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
@@ -3203,6 +3209,8 @@ void main(uint3 id : SV_GroupID, uint t : SV_GroupIndex) {
 #endif
 "#;
 
+victory_core::launch_var!("VICTORY_COMPARE_WIDE", "0", "The compare on the card runs four threads per piece (1)");
+
 /// Whether the compare on the card runs four threads for each of the narrow
 /// build's ([`CARD_COMPARE`]'s WIDE): a pass waited for 64 loads one after
 /// another per piece (dkdknight: ~44 us a dispatch in the city, the card's
@@ -3299,6 +3307,8 @@ pub(crate) unsafe fn record_card_passes<'a>(
     }
     count
 }
+
+victory_core::launch_var!("VICTORY_CARD_REHASH_RUNS", "0", "Pieces hashed again after sends are hashed in runs that touch, each once (1)");
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
@@ -3941,6 +3951,8 @@ fn relay_exact() -> bool {
     *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_RELAY").is_none_or(|v| v == "2"))
 }
 
+victory_core::launch_var!("VICTORY_RELAY_COPY", "0", "The relay's fetches from the card come over the copy queue (1)");
+
 /// Whether the pieces the relay fetches from the card's memory come over the
 /// card's copy queue (`VICTORY_RELAY_COPY=1`) and not over the queue that
 /// draws.
@@ -4167,6 +4179,8 @@ pub(crate) fn late_most_asked() -> usize {
 pub(crate) fn set_late_most(most: usize) {
     LATE_MOST.store(most.max(1), Ordering::Relaxed);
 }
+
+victory_core::launch_var!("VICTORY_SETTLE_ROOM", "0", "Flights get twice the room before lists in the air settles them (1; alt in turn)");
 
 /// Whether the flights get twice the room before "lists in the air"
 /// settles them ([`late_most`]) and eight times the changed runs before
@@ -6353,6 +6367,8 @@ pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
 
+victory_core::launch_var!("VICTORY_JOIN_PARTS", "1", "Parts joined into one when sends are ahead of writes (with VICTORY_JOIN_LISTS, 48)");
+
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
@@ -8164,6 +8180,8 @@ mod late_tests {
         assert!(!touches(&[], 0, usize::MAX));
     }
 }
+
+victory_core::launch_var!("VICTORY_JOIN_COPIES", "0", "A title buffer copy that continues the one before it in its list becomes one step with it (1)");
 
 /// Whether a title buffer copy that continues the one recorded before it
 /// in its list becomes one step with it (`VICTORY_JOIN_COPIES=1`; off by
@@ -14105,6 +14123,8 @@ fn wide_fills() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+victory_core::launch_var!("VICTORY_CHECKS_BEFORE_HOST", "0", "Textures due a check are checked before each host callback of the submission's steps (1)");
+
 /// Whether the textures due a check ([`wide_textures`]) are checked before
 /// each host callback of the submission's steps, as they are one after the
 /// other (`VICTORY_CHECKS_BEFORE_HOST=1`; off by default, as before).
@@ -15357,6 +15377,8 @@ fn swap_buffers_from(raw: Option<&str>) -> u32 {
     raw.and_then(|v| v.trim().parse::<u32>().ok())
         .map_or(2, |n| n.clamp(2, 4))
 }
+
+victory_core::launch_var!("VICTORY_SWAP_BUFFERS", "2", "Swap chain back buffers, 2 to 4");
 
 /// Swap chain back buffer count (`VICTORY_SWAP_BUFFERS`, 2..=4; 2 by default
 /// = prior path). Setting `3` allows parallel prepare/render/present when

@@ -433,9 +433,13 @@ fn registry() -> Value {
     obj(vec![("switches", Value::Arr(switches)), ("launch", Value::Arr(launch))])
 }
 
+victory_core::launch_var!("VICTORY_RUN_DIR", "", "The run folder: the log, screenshots, captures (unset: beside the exe)");
+
 fn run_dir() -> Option<PathBuf> {
     std::env::var_os("VICTORY_RUN_DIR").map(PathBuf::from)
 }
+
+victory_core::launch_var!("VICTORY_CONTROL_LOG", "", "The log get_log_tail reads (unset: victory.log in VICTORY_RUN_DIR)");
 
 fn log_path() -> Option<PathBuf> {
     std::env::var_os("VICTORY_CONTROL_LOG").map(PathBuf::from).or_else(|| run_dir().map(|d| d.join("victory.log")))

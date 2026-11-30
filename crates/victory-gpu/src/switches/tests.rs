@@ -206,7 +206,7 @@ fn workspace() -> Vec<(String, String, scan::Scanned)> {
 /// now, and the most there may be. The list may only shrink: declare a
 /// variable (`victory_core::launch_var!` beside its read) and take it off.
 const UNREGISTERED: &str = "docs/switches-unregistered.txt";
-const MOST_UNREGISTERED: usize = 582;
+const MOST_UNREGISTERED: usize = 472;
 
 fn unregistered() -> BTreeSet<String> {
     let text = std::fs::read_to_string(root().join(UNREGISTERED)).unwrap_or_else(|e| panic!("{UNREGISTERED}: {e}"));
@@ -304,6 +304,47 @@ fn the_parse_arms_are_found() {
     assert_eq!(arms.len(), 20, "{arms:?}");
     assert_eq!(arms[0], "late_wait_lists");
     assert!(arms.contains(&"mesh_yz_old_only".to_string()) && !arms.contains(&"launch".to_string()), "{arms:?}");
+}
+
+/// Every variable a launcher sets (`play-coolfox\*.cmd`) is declared, but
+/// three read only where a declaration cannot go: the shader translator's
+/// crate and `shader_cache.rs` key every cached translation (their sources
+/// are hashed), so a line there would start every user's cache again.
+#[test]
+fn the_launchers_set_only_declared_variables() {
+    const LET_BE: [&str; 3] = ["VICTORY_LDS_BOUNDS", "VICTORY_LDS_LOOP_ATOMICS", "VICTORY_WAVE_WIDE_ONLY"];
+    let mut declared = BTreeSet::new();
+    for (_, _, s) in workspace() {
+        declared.extend(s.decls.iter().map(|d| d.var.clone()));
+    }
+    let mut set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in std::fs::read_dir(root().join("play-coolfox")).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "cmd") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for line in text.lines() {
+            let mut rest = line;
+            while let Some(p) = rest.find("set \"VICTORY_") {
+                let name: String =
+                    rest[p + 5..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
+                set.entry(name).or_default().insert(path.file_name().unwrap().to_string_lossy().into_owned());
+                rest = &rest[p + 5..];
+            }
+        }
+    }
+    let missing: Vec<String> = set
+        .iter()
+        .filter(|(v, _)| !declared.contains(*v) && !LET_BE.contains(&v.as_str()))
+        .map(|(v, at)| format!("{v} ({})", at.iter().cloned().collect::<Vec<_>>().join(", ")))
+        .collect();
+    assert!(missing.is_empty(), "set by a launcher with no declaration:\n{}", missing.join("\n"));
+    assert!(set.len() > 100, "{} variables read from the launchers", set.len());
+    let let_be = unregistered();
+    for v in LET_BE {
+        assert!(set.contains_key(v) && !declared.contains(v) && let_be.contains(v), "{v}");
+    }
 }
 
 /// The registry as a page (`docs/switches.md` or wherever asked):

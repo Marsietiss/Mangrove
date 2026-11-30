@@ -90,11 +90,15 @@ fn epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
 }
 
+victory_core::launch_var!("VICTORY_MOD_MENU", "0", "The mod menu, F8 (1)");
+
 /// Whether the menu is asked for.
 fn menu_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_MOD_MENU"))
 }
+
+victory_core::launch_var!("VICTORY_CONTROL", "0", "The control port for agents, JSON lines on 127.0.0.1 (1)");
 
 /// Whether the control port is asked for.
 fn control_on() -> bool {
@@ -122,6 +126,8 @@ pub(crate) fn publish(frame: Frame, game_window: usize) {
         START_STATE.call_once(start_state::spawn);
     }
 }
+
+victory_core::launch_var!("VICTORY_CONTROL_PORT", "47800", "The control port's TCP port (1024 and up)");
 
 fn start() {
     let _ = epoch();
@@ -242,6 +248,8 @@ pub(crate) const LISTS: [usize; 4] = [16, 32, 64, 512];
 /// `VICTORY_LATE_WAIT_LISTS_UNLOCK=1`: 64 and 512 cause stale data and a
 /// title crash (a read of 0xffffffffffffffff).
 pub(crate) const LISTS_LOCKED_MAX: usize = 32;
+
+victory_core::launch_var!("VICTORY_LATE_WAIT_LISTS_UNLOCK", "0", "The menu and the port may set late_wait_lists to 64 and 512 (1; stale data, a title crash)");
 
 /// Whether `VICTORY_LATE_WAIT_LISTS_UNLOCK=1` lifts [`LISTS_LOCKED_MAX`].
 pub(crate) fn lists_unlocked() -> bool {
@@ -398,6 +406,8 @@ impl Settings {
         out
     }
 }
+
+victory_core::launch_var!("VICTORY_MOD_SETTINGS", "", "Where the menu's export writes launcher lines (unset: mod-menu-settings.txt beside the exe)");
 
 /// Where the settings file goes: `VICTORY_MOD_SETTINGS`, else
 /// `mod-menu-settings.txt` beside the exe (the launchers' `play-coolfox`).
