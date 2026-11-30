@@ -74,7 +74,7 @@ impl Pass {
         // SAFETY: the blob's own bytes, alive through the calls.
         unsafe {
             let bytes = std::slice::from_raw_parts(cs.GetBufferPointer().cast::<u8>(), cs.GetBufferSize());
-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes)?;
+            let root: ID3D12RootSignature = crate::pipeline::create_root_signature(&host.device, bytes, "upscale fallback")?;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.GetBufferPointer(), BytecodeLength: cs.GetBufferSize() },
