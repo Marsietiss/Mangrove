@@ -1033,8 +1033,67 @@ pub(crate) fn let_go_stamp_kept() -> bool {
     LET_GO_STAMP_KEPT.now_text() == "1"
 }
 
+/// MAX-STREAMFIX 1: the title's page-mapping calls do not queue behind
+/// texture refreshes (`VICTORY_MAP_FIRST`, default 0: as before). With it
+/// on, a refresh group lets go of its take of the mapping lock between
+/// textures while a change of mapping waits, and a refresh whose bytes
+/// changed copies them out and lets go before it detiles; a mapping call
+/// leaves the pages that already show the page asked for as they are (the
+/// host unmaps and maps only from the first page that changes to the last),
+/// and a batch of page changes unmaps the pages it cuts out of one larger
+/// view with one unmap (`crate::watch::map_first`).
+pub(crate) static MAP_FIRST: Live = Live::new(
+    "map_first",
+    "VICTORY_MAP_FIRST",
+    ON_OFF_ALT,
+    "Mapping calls go before texture refreshes; same pages kept in place (VICTORY_MAP_FIRST)",
+);
+
+/// MAX-STREAMFIX 2: slots of textures picked by index whose memory a
+/// DirectStorage write just covered are served first, due at once, at most
+/// [`stream_first_cap`] a pass on top of the queue's own cap
+/// (`VICTORY_STREAM_FIRST`, default 0: as before;
+/// `crate::descriptor::host` `TextureQueue::due`).
+pub(crate) static STREAM_FIRST: Live = Live::new(
+    "stream_first",
+    "VICTORY_STREAM_FIRST",
+    ON_OFF_ALT,
+    "Index-picked textures a DirectStorage write just covered go first (VICTORY_STREAM_FIRST)",
+);
+
+/// MAX-STREAMFIX 3: with `VICTORY_SHOW_AFTER=1`, a slot shows the neutral
+/// texture until the upload has run only if its host texture is made in
+/// this frame; a slot of a host texture that exists already shows it at
+/// once, as with `SHOW_AFTER` off (`VICTORY_SHOW_NEW_ONLY`, default 0: as
+/// before; `crate::descriptor::host::neutral_wanted`).
+pub(crate) static SHOW_NEW_ONLY: Live = Live::new(
+    "show_new_only",
+    "VICTORY_SHOW_NEW_ONLY",
+    ON_OFF_ALT,
+    "SHOW_AFTER neutral texture only for host textures made this frame (VICTORY_SHOW_NEW_ONLY)",
+);
+
+/// [`STREAM_FIRST`] in effect now.
+pub(crate) fn stream_first() -> bool {
+    STREAM_FIRST.now_text() == "1"
+}
+
+/// Of [`STREAM_FIRST`]: streamed slots served a pass at most
+/// (`VICTORY_STREAM_FIRST_CAP`, default 1024).
+pub(crate) fn stream_first_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_STREAM_FIRST_CAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024).max(1)
+    })
+}
+
+/// [`SHOW_NEW_ONLY`] in effect now.
+pub(crate) fn show_new_only() -> bool {
+    SHOW_NEW_ONLY.now_text() == "1"
+}
+
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 48] = [
+pub(crate) static ALL: [&Live; 51] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1083,6 +1142,9 @@ pub(crate) static ALL: [&Live; 48] = [
     &ENTRY_BURST,
     &TITLE_RAISE,
     &GATE_ALWAYS,
+    &MAP_FIRST,
+    &STREAM_FIRST,
+    &SHOW_NEW_ONLY,
 ];
 
 /// The switch named `name`.
@@ -1272,6 +1334,9 @@ mod tests {
         assert_eq!(MAP_DECOUPLE.choices[0], "0");
         assert_eq!(ENTRY_BURST.choices[0], "0");
         assert_eq!(GATE_ALWAYS.choices[0], "0");
+        assert_eq!(MAP_FIRST.choices[0], "0");
+        assert_eq!(STREAM_FIRST.choices[0], "0");
+        assert_eq!(SHOW_NEW_ONLY.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

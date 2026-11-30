@@ -11,11 +11,100 @@
 //! requests dropped because too many were pending.
 //!
 //! Log-only: nothing here changes what is uploaded, when, or in which order.
+//! The line also carries the MAX-STREAMFIX counters ([`fix`]).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// MAX-STREAMFIX counters (`crate::perf` `map_first`, `stream_first`,
+/// `show_new_only`; the runtime's `VICTORY_DSTORAGE_RT_WORKERS`), counted
+/// whatever the trace and said on its line, since the last line. Atomics
+/// only: the counting sites hold locks of their own.
+pub mod fix {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// map_first: refresh groups that let go of their take of the mapping
+    /// lock for a change waiting.
+    pub const GROUP_LET_GO: usize = 0;
+    /// map_first: refreshes that copied their bytes out and let go before
+    /// detiling, for a change waiting.
+    pub const COPY_LET_GO: usize = 1;
+    /// map_first: changes of mapping that waited for the mapping lock.
+    pub const CHANGE_WAITS: usize = 2;
+    /// map_first: the longest such wait, microseconds (a maximum).
+    pub const CHANGE_WAIT_MOST_US: usize = 3;
+    /// map_first: mapping calls that found every page showing what was
+    /// asked (no host call, no lock on readers).
+    pub const CALLS_KEPT: usize = 4;
+    /// map_first: pages left in place because they show the page asked.
+    pub const PAGES_KEPT: usize = 5;
+    /// map_first: page unmaps joined into the unmap of a neighbour.
+    pub const UNMAPS_JOINED: usize = 6;
+    /// stream_first: slots made due at once by a DirectStorage write.
+    pub const STREAMED: usize = 7;
+    /// stream_first: of them, handed out first.
+    pub const STREAMED_SERVED: usize = 8;
+    /// stream_first: due streamed slots left to the next pass by the cap.
+    pub const STREAMED_CAPPED: usize = 9;
+    /// show_new_only: slots given the neutral texture (host texture made
+    /// this frame).
+    pub const NEUTRAL_NEW: usize = 10;
+    /// show_new_only: slots shown at once (host texture made before).
+    pub const AT_ONCE_OLD: usize = 11;
+    /// rt workers: requests run by a reserved real-time worker.
+    pub const RT_JOBS: usize = 12;
+    /// rt workers: reserved workers running (a gauge).
+    pub const RT_WORKERS: usize = 13;
+    const N: usize = 14;
+
+    static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+    /// Adds `n` to counter `i`.
+    pub fn add(i: usize, n: u64) {
+        COUNTS[i].fetch_add(n, Relaxed);
+    }
+
+    /// Counter `i` is at least `n` (for maxima).
+    pub fn most(i: usize, n: u64) {
+        COUNTS[i].fetch_max(n, Relaxed);
+    }
+
+    /// Counter `i` is `n` (for gauges).
+    pub fn set(i: usize, n: u64) {
+        COUNTS[i].store(n, Relaxed);
+    }
+
+    /// The counters, all but the gauge taken back to 0.
+    pub(super) fn take() -> [u64; N] {
+        std::array::from_fn(|i| if i == RT_WORKERS { COUNTS[i].load(Relaxed) } else { COUNTS[i].swap(0, Relaxed) })
+    }
+
+    /// The part of the trace's line.
+    pub(super) fn line(c: &[u64; N]) -> String {
+        format!(
+            "streamfix (map_first={} stream_first={} show_new_only={} rt_workers={}): mapping calls with nothing to change {}, pages kept in place {}, page unmaps joined {}, changes that waited for readers {} (longest {:.1} ms), refresh groups that let go for a change {}, refreshes copied out before detiling {}; streamed slots due at once {}, served first {}, left by the cap {}; neutral for textures made this frame {}, shown at once (made before) {}; requests on reserved real-time workers {}",
+            crate::perf::MAP_FIRST.text(),
+            crate::perf::STREAM_FIRST.text(),
+            crate::perf::SHOW_NEW_ONLY.text(),
+            c[RT_WORKERS],
+            c[CALLS_KEPT],
+            c[PAGES_KEPT],
+            c[UNMAPS_JOINED],
+            c[CHANGE_WAITS],
+            c[CHANGE_WAIT_MOST_US] as f64 / 1e3,
+            c[GROUP_LET_GO],
+            c[COPY_LET_GO],
+            c[STREAMED],
+            c[STREAMED_SERVED],
+            c[STREAMED_CAPPED],
+            c[NEUTRAL_NEW],
+            c[AT_ONCE_OLD],
+            c[RT_JOBS],
+        )
+    }
+}
 
 /// Whether the trace is on (`VICTORY_STREAM_TRACE=1`).
 pub fn on() -> bool {
@@ -142,7 +231,7 @@ impl Trace {
             .collect();
         tracing::info!(
             target: "victory_gpu::host",
-            "stream trace (VICTORY_STREAM_TRACE=1), last {seconds:.1} s, ms: {}; requests done {} ({} ranges), refreshes that covered one {}, pending {} (not seen by a texture in {} s: {}, dropped {}), waiting for a present {}, samples not kept {}",
+            "stream trace (VICTORY_STREAM_TRACE=1), last {seconds:.1} s, ms: {}; requests done {} ({} ranges), refreshes that covered one {}, pending {} (not seen by a texture in {} s: {}, dropped {}), waiting for a present {}, samples not kept {}; {}",
             steps.join("; "),
             self.done,
             self.ranges,
@@ -153,6 +242,7 @@ impl Trace {
             self.dropped,
             self.shown.len(),
             self.unkept,
+            fix::line(&fix::take()),
         );
         for v in &mut self.samples {
             v.clear();
@@ -289,6 +379,21 @@ mod tests {
             dropped: 0,
             since: Instant::now(),
         }
+    }
+
+    #[test]
+    fn the_fix_counters_go_back_to_zero_but_the_gauge_stays() {
+        fix::add(fix::PAGES_KEPT, 3);
+        fix::most(fix::CHANGE_WAIT_MOST_US, 1500);
+        fix::set(fix::RT_WORKERS, 2);
+        let c = fix::take();
+        assert!(c[fix::PAGES_KEPT] >= 3);
+        assert!(c[fix::CHANGE_WAIT_MOST_US] >= 1500);
+        let line = fix::line(&c);
+        assert!(line.contains("rt_workers=2"), "{line}");
+        assert!(line.contains("pages kept in place"), "{line}");
+        assert_eq!(fix::take()[fix::RT_WORKERS], 2);
+        fix::set(fix::RT_WORKERS, 0);
     }
 
     #[test]
