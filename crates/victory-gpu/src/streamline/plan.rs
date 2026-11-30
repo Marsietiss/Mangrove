@@ -97,21 +97,35 @@ pub enum FramegenAsk {
     ForcedOff,
     /// `VICTORY_FRAMEGEN=1`.
     Asked,
-    /// On because DLSS is (`VICTORY_DLSS=1`) and `VICTORY_FRAMEGEN` is unset:
-    /// it runs where Streamline, the GPU and the driver offer it, and is off
-    /// with one log line saying why where not.
+    /// DLSS is on (`VICTORY_DLSS=1`) and `VICTORY_FRAMEGEN` is unset: frame
+    /// generation is made ready where Streamline, the GPU and the driver offer
+    /// it (one log line says why where not), but it starts off: it generates
+    /// nothing until the live switch `framegen` (F8 menu) turns it on.
     Default,
 }
 
 impl FramegenAsk {
+    /// Whether frame generation is made ready at launch (loaded, our swap
+    /// chain Streamline's proxy), so that the live switch can turn it on.
     pub fn wanted(self) -> bool {
         matches!(self, FramegenAsk::Asked | FramegenAsk::Default)
     }
 }
 
-/// The launch rule for frame generation: `VICTORY_FRAMEGEN=0` forces it off,
-/// `=1` asks for it; unset (or anything else), it is on by default with DLSS
-/// and off without (a launch without DLSS is as before).
+/// Frames shown for each one rendered from the first present on: 0 (ready but
+/// off) unless frame generation was asked for with `VICTORY_FRAMEGEN=1`; then
+/// `VICTORY_FRAMEGEN_X` (`x`, 2 to 6, 2 unless set; 0 also starts it off).
+pub fn framegen_start_times(ask: FramegenAsk, x: Option<&str>) -> u32 {
+    if ask != FramegenAsk::Asked {
+        return 0;
+    }
+    x.and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
+}
+
+/// The launch rule for frame generation: `VICTORY_FRAMEGEN=0` forces it off
+/// (not loaded), `=1` asks for it on from the start; unset (or anything
+/// else), with DLSS it is made ready but starts off (the live switch turns it
+/// on), and without DLSS it is not loaded (as before).
 pub fn framegen_ask(framegen: Option<&str>, dlss: bool) -> FramegenAsk {
     match framegen.map(str::trim) {
         Some("0") => FramegenAsk::ForcedOff,
@@ -248,7 +262,7 @@ pub fn range_holds(render: [u32; 2], [optimal, min, max]: [[u32; 2]; 3]) -> bool
 pub fn refuse_framegen(times: u32, live: bool, generate_max: Option<u32>) -> Option<String> {
     if !live {
         return Some(
-            "framegen: not ready in this launch (it is on by default with VICTORY_DLSS=1 where supported, or VICTORY_FRAMEGEN=1; needs VICTORY_THIN=1 and the NVIDIA files from Get-DLSS.cmd)".into(),
+            "framegen: not ready in this launch (it is made ready, off, with VICTORY_DLSS=1 where supported, or on with VICTORY_FRAMEGEN=1; needs VICTORY_THIN=1 and the NVIDIA files from Get-DLSS.cmd)".into(),
         );
     }
     match generate_max {
@@ -685,10 +699,40 @@ mod tests {
         assert_eq!(endless.planes_in_order(), endless);
     }
 
-    /// Frame generation at launch: on by default with DLSS, `0` forces it
-    /// off, `1` asks for it, and a launch without DLSS is as before.
+    /// Frame generation at launch: off by default (with DLSS it is made
+    /// ready but generates nothing until the live switch turns it on),
+    /// `VICTORY_FRAMEGEN=1` starts it on (2x unless `VICTORY_FRAMEGEN_X`),
+    /// `0` does not load it.
     #[test]
-    fn frame_generation_is_on_by_default_with_dlss_only() {
+    fn frame_generation_is_off_by_default_and_on_with_1() {
+        // Unset, with DLSS: ready (the F8 switch can turn it on) but off.
+        let default = framegen_ask(None, true);
+        assert_eq!(default, FramegenAsk::Default);
+        assert!(default.wanted(), "ready at launch, so the live switch works");
+        assert_eq!(framegen_start_times(default, None), 0, "off by default");
+        assert_eq!(framegen_start_times(default, Some("2")), 0, "FRAMEGEN_X alone does not turn it on");
+        // Unset, without DLSS: not loaded, nothing generated.
+        assert_eq!(framegen_start_times(framegen_ask(None, false), None), 0);
+        // =1: on from the first present, 2x unless FRAMEGEN_X says otherwise.
+        for dlss in [true, false] {
+            let asked = framegen_ask(Some("1"), dlss);
+            assert_eq!(asked, FramegenAsk::Asked);
+            assert_eq!(framegen_start_times(asked, None), 2, "=1 turns it on (2x)");
+            assert_eq!(framegen_start_times(asked, Some(" 3 ")), 3);
+            assert_eq!(framegen_start_times(asked, Some("9")), 6);
+            assert_eq!(framegen_start_times(asked, Some("1")), 2);
+            assert_eq!(framegen_start_times(asked, Some("0")), 0, "=1 with FRAMEGEN_X=0: ready, off");
+            assert_eq!(framegen_start_times(asked, Some("x")), 2);
+        }
+        // =0: forced off, not loaded.
+        assert_eq!(framegen_start_times(framegen_ask(Some("0"), true), None), 0);
+        assert!(!framegen_ask(Some("0"), true).wanted());
+    }
+
+    /// The launch rule: `0` forces it off, `1` asks for it, unset with DLSS
+    /// makes it ready, and a launch without DLSS is as before.
+    #[test]
+    fn frame_generation_is_ready_with_dlss_only() {
         assert_eq!(framegen_ask(None, true), FramegenAsk::Default);
         assert_eq!(framegen_ask(Some("0"), true), FramegenAsk::ForcedOff);
         assert_eq!(framegen_ask(Some(" 0 "), true), FramegenAsk::ForcedOff);

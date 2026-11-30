@@ -10,7 +10,9 @@
 //!   ultraperformance) is the render scale the app patches the title's
 //!   renderer to; the DLSS mode follows the sizes the title then passes.
 //!   `VICTORY_DLSS_PRESET` (default, j, k, l, m) picks the model.
-//! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present. The
+//! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present from the
+//!   start. With `VICTORY_DLSS=1` and `VICTORY_FRAMEGEN` unset it is made
+//!   ready but off: the live switch `framegen` (F8 menu) turns it on. The
 //!   device's direct queue and the swap chain are made through Streamline's
 //!   proxies; every present tags the depth and motion vectors of the last
 //!   upscaling submitted before it, with constants made from it, and sends
@@ -61,8 +63,8 @@ const VIEWPORT_FG: u32 = 0;
 pub struct Asked {
     pub dlss: bool,
     pub framegen: bool,
-    /// How `framegen` came about ([`plan::framegen_ask`]: on by default with
-    /// DLSS, `VICTORY_FRAMEGEN=0` off, `=1` asked).
+    /// How `framegen` came about ([`plan::framegen_ask`]: ready but off by
+    /// default with DLSS, `VICTORY_FRAMEGEN=0` not loaded, `=1` on).
     pub framegen_ask: plan::FramegenAsk,
     pub mode: Mode,
     pub preset: u32,
@@ -420,8 +422,8 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let log_wide = asked.log_dir.as_deref().map(wide);
     // Frame generation presents from the line's thread, in order with the
     // submissions: without the line it is not loaded at all.
-    // Why frame generation is off for this launch although it was wanted
-    // (asked, or on by default with DLSS): one line says so at the end.
+    // Why frame generation is not ready for this launch although it was wanted
+    // (asked, or made ready by default with DLSS): one line says so at the end.
     let mut framegen_why: Option<String> = None;
     if asked.framegen && require_line && !line_asked() {
         framegen_why = Some("it needs the line of submissions (VICTORY_THIN=1 or VICTORY_ASYNC_SUBMIT=1)".into());
@@ -542,10 +544,10 @@ fn framegen_line(ask: plan::FramegenAsk, why: Option<&str>) {
     use plan::FramegenAsk::*;
     match (ask, why) {
         (Default, None) => tracing::info!(
-            "DLSS Frame Generation: on by default with DLSS (2x; live switch framegen; VICTORY_FRAMEGEN=0 keeps it off at launch)"
+            "DLSS Frame Generation: ready, off by default (turn it on with the live switch framegen in the F8 menu, or launch with VICTORY_FRAMEGEN=1 / the launcher argument fg)"
         ),
         (Default, Some(why)) => tracing::warn!(
-            "DLSS Frame Generation: off for this launch, though on by default with DLSS: {why}"
+            "DLSS Frame Generation: not ready in this launch, so the F8 switch cannot turn it on: {why}"
         ),
         (Asked, Some(why)) => tracing::warn!("DLSS Frame Generation (VICTORY_FRAMEGEN=1) stays off: {why}"),
         (ForcedOff, _) => tracing::info!("DLSS Frame Generation: off (VICTORY_FRAMEGEN=0)"),
@@ -1569,9 +1571,10 @@ pub(crate) fn ui_mode() -> UiMode {
     if at < 4 {
         return [UiMode::Premul, UiMode::Straight, UiMode::Scaled, UiMode::Off][at as usize];
     }
-    // Frame generation on by default (with DLSS): the interface plane scaled to
-    // the back buffer, which the user judged the better HUD (mod14fg2, live
-    // framegen_ui=scaled). Asked with VICTORY_FRAMEGEN=1: as before.
+    // Frame generation made ready by default (with DLSS, switched on live): the
+    // interface plane scaled to the back buffer, which the user judged the
+    // better HUD (mod14fg2, live framegen_ui=scaled). Asked with
+    // VICTORY_FRAMEGEN=1: as before.
     let default = if PLAN.get().is_some_and(|p| p.asked.framegen_ask == plan::FramegenAsk::Default) {
         UiMode::Scaled
     } else {
@@ -2137,12 +2140,14 @@ unsafe extern "C" fn present_error(error: *const i32) {
 }
 
 /// Frames shown for each one rendered with frame generation on, as asked at the start:
-/// `VICTORY_FRAMEGEN_X=2..6` (2 unless set); 0: ready but off until the settings menu asks.
+/// The start's frames shown for each one rendered ([`plan::framegen_start_times`]): 0, ready
+/// but off until the settings menu asks, unless `VICTORY_FRAMEGEN=1`; then
+/// `VICTORY_FRAMEGEN_X=2..6` (2 unless set; 0 also starts it off).
 fn framegen_times() -> u32 {
     static TIMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *TIMES.get_or_init(|| {
-        std::env::var("VICTORY_FRAMEGEN_X").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
-    })
+    // Before the plan is made nothing is ready (0, not kept).
+    let Some(p) = PLAN.get() else { return 0 };
+    *TIMES.get_or_init(|| plan::framegen_start_times(p.asked.framegen_ask, std::env::var("VICTORY_FRAMEGEN_X").ok().as_deref()))
 }
 
 /// Frames shown for each one rendered, as last given to frame generation.
@@ -2182,7 +2187,7 @@ pub(crate) const LIVE_CHOICES: [&str; 4] = ["off", "on", "3", "4"];
 /// launch did not make frame generation ready.
 pub(crate) fn live_text() -> String {
     if !framegen_live() {
-        return "not ready (on by default with VICTORY_DLSS=1 where supported)".into();
+        return "not ready (made ready with VICTORY_DLSS=1 where supported; run Get-DLSS.cmd)".into();
     }
     match framegen_wanted() {
         0 => "off".into(),
