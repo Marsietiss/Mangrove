@@ -1,154 +1,184 @@
-# Mangrove
+<p align="center">
+  <img src="docs/art/banner.svg" width="100%" alt="Mangrove banner: dusk over mangroves in still water, drawn by our own code">
+</p>
+
+# <img src="docs/art/icon.svg" width="40" height="40" alt=""> Mangrove
 
 *Many contributors' work, rooted together.*
 
 Mangrove is a performance-focused fork of
 [VIctory](https://github.com/Marvisak/VIctory) (upstream, by Marvisak and
-contributors). It tracks the NVIDIA line,
+contributors): a research and preservation emulator project, a compatibility
+layer that runs a console title natively on Windows. It tracks the NVIDIA line,
 [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
-and carries ports from many other forks (see [CREDITS.md](CREDITS.md)).
+and carries ports from many other forks ([CREDITS.md](CREDITS.md)). Speed
+and picture results here are from our own runs on one PC unless marked as a
+tester's. **It ships no game files:** you need your own legally obtained copy.
+Mangrove is an independent project; its name and artwork use no third-party
+trademarks or logos.
 
-It is a research and preservation emulator project: a compatibility layer that
-runs a console title natively on Windows. **It ships no game files.** You
-need your own legally obtained copy. Mangrove is an independent project; its
-name and artwork use no third-party trademarks or logos.
+## Status (2026-11-30)
 
-## What is different from upstream
-
-- **Launchers tuned for an RTX 5080** (Series S mode by default), plus a
-  16 GB-RAM launcher.
-- **A measured A/B method** ([docs/HOW-WE-MEASURE.md](docs/HOW-WE-MEASURE.md)):
-  teleport to a fixed spot, fixed time of day, walk the player a step and
-  teleport back before every sample (turning the camera does not end the idle
-  cinematic camera; only moving the player does), sample many frames, compare
-  median **ms/frame** at matching draw counts (not single fps readings). Live switches are flipped ON/OFF in cycles in one session;
-  launch-only switches get relaunch pairs. Picture-affecting changes need a
-  human look.
-- **F8 mod menu**: key rebinding, overlay, presets, teleport spots, live
-  switches (also reachable from a local control port for scripts).
-- **Native 1:1 mouse aiming and seat-based vehicle controls** (port of
-  trustno1 #1356).
-- **Memory and CPU work**: lazy landing with a `keep_ahead` stale-read fix,
-  journal batching, a staging limit, a sweep for 8 GB cards, and
-  `WATCH_LARGE_XMEM` off by default (it caused ground flicker).
-
-## Current progress (0.2.0-dev.20, 2026-11-29)
-
-Newest release: [v0.2.0-dev.20](https://github.com/Marsietiss/Mangrove/releases/tag/v0.2.0-dev.20)
-(branch `dev/0.2.0-dev.20`; `main` stays 0.1.0 until its picture is checked). Since 0.1.0:
-
-- **Leaf flicker workaround, `VICTORY_RENDERER_TEMPORAL=1`** (idea from #1299, mrp1no), on in the
-  launchers: Series S mode uses the title's own temporal anti-aliasing instead of its FidelityFX path.
-- **Cold shader cache: pipelines that draws wait for are built first** (`VICTORY_PSO_DEMAND_FIRST=1`)
-  with extra demand workers, priority, most-blocking first and dedupe (`VICTORY_PSO_EXTRA_WORKERS=8`,
-  `_BOOST`, `_DEMAND_MOST`, `_DEDUPE`), on in the launchers. Fewer missing objects and black frames
-  while a fresh cache fills (numbers below).
-- **Console API fixes** checked against the platform headers: sample-mask reset on pipeline bind,
-  32-bit allocator upload, full working-set structure, longer queue table, wait/barrier/texture-layout
-  widths, ClearUnorderedAccessView, DirectStorage explicit submit and set-event (switches).
-- **Upstream shader fixes** #1891 (Melow-code) and #1860 (cloph-dsp).
-
-Next: moving the frame's refresh work off the submitting thread (the census says ~74 % of it could
-start with the frame's first submission), then the in-flight cap.
-
-## Measurements
-
-RTX 5080 16 GB, Ryzen 9 9950X3D, Series S mode, fixed spot, diagnostics
-build, medians of 16 samples per launch. Single machine; treat as direction,
-not a promise.
-
-**Where a frame goes** (0.2.0-dev.11/12 logs, 48-55 ms frames): the
-submitting thread is busy the whole frame and sets the pace; the card is only
-about half busy.
-
-| Part of the frame | ms |
+| Release | State |
 |---|---|
-| preparing (of which list steps ~17.5, refreshes ~11.8) | ~31 |
-| waiting for the card (of which ~8.7 at the 32-lists-in-flight cap) | ~11 |
-| copying back to title memory | 12-14 |
+| **Use** | [0.4.0-dev.1](https://github.com/Marsietiss/Mangrove/releases/tag/v0.4.0-dev.1), a pre-release |
+| **Do not use** | 0.4.5-dev.1: marked broken on its release page (with its defaults, faces get a dark mask and spikes) |
+| **Next** | 0.4.5-dev.2, being prepared, not released: safe default, repeat-launch face fix, launcher window |
+| **`main`** | 0.1.0 code plus this page. Every release is built from its tag. |
+| **Tested on** | one PC: RTX 5080 16 GB, Ryzen 9 9950X3D, 32 GB RAM, Series S mode, 1080p output. Other PCs: testers' logs only |
 
-About 87 % of refresh flushes find nothing new to copy, so the biggest levers
-are copy-back, the in-flight cap wait and the empty refresh work.
+**What works and what does not**
 
-**Frames** (each row = one launch; draws = draws per frame at the spot,
-which move frame time by about 1-1.5 ms per 1,000 draws, so compare rows at
-similar draw counts)
+| Area | State |
+|---|---|
+| Faces and people at the safe default (32 lists in the air, everything the card writes copied back) | no stretched faces or people in our cold and warm starts |
+| Dark patch over faces and blocky shadows from the second launch on | fixed in 0.4.5-dev.2: samplers are made in a fixed order before the frame generation plugin gets the device (after lxcky77's canonical seed); seen fixed cold, then warm |
+| Freezes of several seconds | fixed in 0.4.0-dev.1: one 2 s pause, at world entry, in a 26-minute run |
+| Upscaling, frame generation | NVIDIA's upscaler after `Get-DLSS.cmd`; frame generation built in, off by default |
+| F8 mod menu, native 1:1 mouse aiming, seat-based vehicle controls | in every release |
+| Fast copy (`fastcopy`, 0.4.5 line) | **picture broken**: stretches faces and people, cold or warm; opt-in only |
+| Launcher window | 0.4.5-dev.2 only; checked with snapshots and tests, not yet clicked through live |
+| PCs with 16 GB of RAM | a tester's PC ran out of memory at world entry (0.4.5-dev.1, 16 GB launcher) |
+| 8 GB cards | a tester's RTX 4060 8 GB: about 5 fps (192 ms a frame) on 0.4.0-dev.1, held up by the card |
 
-| Build | Upscaler | ms/frame | fps | Draws |
+**Open picture bugs**
+
+| Bug | Seen with, or since |
+|---|---|
+| Surfaces flash white for a moment, then come back (ground, a streak in a shadow); cause not known | the safe default too |
+| Heads missing or speckled in a crowded indoor scene: their textures never arrive | fast copy on; not yet checked at the safe default |
+| People and cars stretch with more than 32 lists in the air | fast copy off (why the default is 32) |
+| Ground and objects missing for a few seconds, above all on a first start | since 0.3.0-dev.1 |
+| Blocks of light and dark shading on and around characters; stair-step edges underwater | since 0.3.0-dev.1 |
+| Hair colour can be wrong; haze in some interiors; one car model's rear hatch is not drawn | since 0.4.0-dev.1 |
+| Ground flicker | only with `VICTORY_WATCH_LARGE_XMEM=1` (off by default) |
+
+Also open: a first start waits long at world entry while pipelines are made,
+and some textures take seconds to refresh after loading.
+
+**Frame times** (RTX 5080 16 GB, Ryzen 9 9950X3D, Series S mode, 1080p output;
+median ms a frame)
+
+| Settings | ms a frame | fps | Spot | Build, date, how |
 |---|---|---|---|---|
-| 0.2.0-dev.12 | FidelityFX | 47.1 | 21.3 | 6,000 |
-| 0.2.0-dev.12 | FidelityFX | 48.4 | 20.7 | 7,260 |
-| 0.2.0-dev.15 | FidelityFX | 45.5 | 22.0 | 6,890 |
-| 0.2.0-dev.15 | FidelityFX | 46.3 | 21.6 | 6,280 |
-| 0.2.0-dev.15 | title TAA | 41.4 | 24.2 | 5,370 |
-| 0.2.0-dev.15 | title TAA | 33.8 | 29.6 | 3,320 (different view) |
-| 0.2.0-dev.18 | title TAA | 47.0 | 21.3 | 6,830 (heavier spot from here on) |
-| 0.2.0-dev.20 | title TAA | 47.0 | 21.3 | 6,920 |
+| 32 lists, everything copied back: **the safe default** | 40.1 | ~25 | shop front | 0.4.5 development build, 2026-11-30, run 154708, phases in one launch |
+| 32 lists, copy-back by memory class | 33.6 | ~30 | shop front | same launch |
+| 256 lists, everything copied back (people stretch) | 34.8 | ~29 | shop front, ~5,200 draws | 0.4.5 development build (lean), 2026-11-30, A-B-A-B x4 in one launch at matched draws |
+| 256 lists, copy-back by memory class: **`fastcopy`** | 29.7 | ~34 | shop front, ~5,200 draws | same launch: 5.2 ms faster, 95 % range 3.9-6.3 ms |
+| 0.4.0-dev.1 default (32 lists, everything copied back) | 46.2-46.9 | ~21 | heavy spot, ~7,000 draws | 0.4.0-dev.1 release notes (released 2026-11-30) |
 
-**A/B results**
+Rows from different launches differ in draws and spot: compare within a launch.
 
-| Change | Result |
+## Quick start
+
+**With the scripts** (every release):
+
+1. Download the zip from the [0.4.0-dev.1 release](https://github.com/Marsietiss/Mangrove/releases/tag/v0.4.0-dev.1)
+   and unpack it to a folder you can write to (for example Documents).
+2. Put your own copy of the title in `game\` beside `play-coolfox\`, or set
+   `VICTORY_GAME_DIR` to its folder.
+3. Once, for NVIDIA's upscaler: `play-coolfox\Get-DLSS.cmd` (it downloads
+   NVIDIA's files; none ship here).
+4. Start `play-coolfox\Play-mangrove.cmd`. Saves, caches and logs go to
+   `bvh-runs\` beside `play-coolfox\`. The first start makes every pipeline
+   and waits long at world entry.
+
+| Launcher | For |
 |---|---|
-| 0.2.0-dev.15 vs 0.2.0-dev.12 | ~1-2.5 ms faster at matched draws (45.5 @ 6.9k, 46.3 @ 6.3k vs 47.1 @ 6.0k, 48.4 @ 7.3k) |
-| TAA (`RENDERER_TEMPORAL=1`) vs FidelityFX, dev.15 | ~4 ms faster at matched draws (41.4 @ 5.4k); copy-back 9.5-9.8 ms vs 13.6-13.9 ms. No leaf flicker |
-| `VICTORY_CACHE_CORES` 0 vs 1 | unresolved (one sample was disturbed by a build) |
-| TAA vs FidelityFX at the heavier spot | about equal frame time; the -4 ms above was the lighter spot |
-| Cold cache, `PSO_DEMAND_FIRST` (A-B-B-A) | dropped draws 349k/98k (off) vs 234k/66k (on): ~-33 % |
-| Cold cache, + throughput set (A-B-B-A) | dropped draws 42k/154k (off) vs 12k/45k (on): ~-71 %; wait p50 1.5-5 s -> 0.4-1.7 s |
-| Live switches #1802, #1728 | neutral |
-| `texback_same` (#1714 port) | causes white/black flashes: keep off |
-| `attr_skip` (skip copy-back of write-combine memory) | -3.4 ms, but the title reads and writes those blocks: unsafe, off |
-| `tabled_frames` 60, `upload_pool` 0 (live) | no change in leaf flicker |
+| `Play-mangrove.cmd` | the default |
+| `Play-mangrove-16gb.cmd` | PCs with 16 GB of RAM (on 0.4.5-dev.1 it did not keep the tester's PC above from running out) |
+| `Play-mangrove-sweep.cmd` | 8 GB cards (untested on one) |
+| `Play-mangrove-fg.cmd` | frame generation on from the start |
+| `Play-mangrove-rt.cmd` | ray-traced lighting |
+| `Warm-mangrove.cmd all` | builds the shader cache once, with the switches of `Play-mangrove.cmd` |
+| `Report-Log.cmd` | after a session: the report to attach to an issue |
 
-## Known issues
+Words after the launcher name: 1st `s` (default) or `x` (console mode), 2nd
+`rt`, 3rd `30` (cap at 30 fps), 4th `auto` (scripted menu keys); `fg` anywhere.
+Example: `Play-mangrove.cmd s rt 30`.
 
-- Leaf flicker in Series S mode on the FidelityFX path (see above;
-  `VICTORY_RENDERER_TEMPORAL=1` avoids it in the tested scene). Power-line
-  flicker is not explained yet.
-- Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
-- Rectangles in the sky (stuck cloud tiles).
-- Far trees fade with a wrong tint.
-- PCs with 16 GB of RAM can run out of shared GPU memory; a fix is in progress.
-- Behaviour is judged on one machine; expect rough edges elsewhere.
+**With the launcher window** (from 0.4.5-dev.2; not in a release yet):
+`Mangrove.exe` in the unpacked release folder. It finds the title (`game\`
+beside `play-coolfox\`, or a folder you pick), reads this PC's card, RAM and
+CPU, picks a hardware preset, and shows the launcher line and every setting it
+will apply before PLAY (or Enter) starts the game hidden. Choices: console
+mode, frame generation, ray-traced lighting, fast copy, frame rate cap, and
+the preset (16 GB card is the tested one; 8 GB card and 16 GB RAM are marked
+untested). Your own settings go in `my-settings.txt` (Edit settings).
 
-## Requirements and tested hardware
-
-Windows 10/11 x64, an AVX2 CPU, a Direct3D 12 GPU with shader model 6.6 and
-mesh shaders, the pinned Rust toolchain (`rust-toolchain.toml`) and the MSVC
-build tools with a Windows SDK.
-
-Tested on: RTX 5080 16 GB, Ryzen 9 9950X3D, Series S mode. Other hardware is
-untested.
-
-## Build
+**From source**: `main` holds 0.1.0 code, so build a release tag. Windows
+10/11 x64, an AVX2 CPU, a Direct3D 12 GPU with shader model 6.6 and mesh
+shaders, the pinned Rust toolchain (`rust-toolchain.toml`) and the MSVC build
+tools with a Windows SDK.
 
 ```powershell
-cargo build --release -p victory --features diagnostics
+git clone https://github.com/Marsietiss/Mangrove
+cd Mangrove
+git checkout v0.4.0-dev.1
+cargo build --locked --release -p victory
 ```
 
-## Run
+Release zips are built this way (lean); `--features diagnostics` adds frame
+capture and timing lines at about 2 ms a frame. Run the exe from a release's
+`play-coolfox\` folder: the zip carries small hash and key lists (no game data)
+that this repository does not.
 
-Point the launcher at your own dump (`VICTORY_GAME_DIR`, or `CF_GAME_DIR` for
-the scripts in `scripts/coolfox-play`). The ready-made launchers are in
-[`play-coolfox/`](play-coolfox): put the built `victory.exe` next to them and
-the title in `game\` beside that folder, or set `VICTORY_GAME_DIR`. Start with
-`Play-mangrove.cmd s`; `-16gb`, `-sweep` (8 GB cards), `-fg` (frame
-generation; run `Get-DLSS.cmd` once) and `-rt` (ray tracing) are variants.
-`Warm-mangrove.cmd all` builds the shader cache once. scripts/coolfox-play
-holds the base launcher and test rig ([README](scripts/coolfox-play/README.md)). Nothing from the game is
-ever committed ([docs/asset-policy.md](docs/asset-policy.md)).
+## Settings that matter
 
-## Reporting problems
+| Setting | Default | What it does | Known fault |
+|---|---|---|---|
+| Safe pair: 32 lists in the air, everything the card writes copied back | on (0.4.0-dev.1, 0.4.5-dev.2) | correct faces | slower: 5-6.5 ms a frame more than copy-back by memory class at the same number of lists (table above) |
+| `fastcopy` (0.4.5 line; "Fast copy" in the window) | off since 0.4.5-dev.2 | 256 lists in the air and copy-back by memory class | stretches faces and people, cold or warm; switching it off in the F8 menu does not heal the running game. Not how the console works: the game can see older bytes. The 16 GB launcher keeps 32 lists |
+| `fast` (0.4.0-dev.1) | off | 256 lists in the air: about 20 % faster per draw | people and cars can briefly stretch into long spikes, rarely |
+| `rt` (ray-traced lighting) | off | ray-traced lighting; always with the safe pair | upstream testers saw it blink with copy-back by memory class, hence the safe pair |
+| `fg`, or F8, Graphics, Frame generation | off | generated frames between rendered ones (needs `Get-DLSS.cmd`) | input still answers at the real frame rate, with about one more real frame of latency |
+| Activity status | on | shows the title's name and play time in a desktop chat app, to people who can see your activity | how to turn it off: the comment at the top of `Play-mangrove.cmd` |
 
-Run `play-coolfox\Report-Log.cmd` after a session.
-It writes a short `victory-report.txt` from the newest run's log (hardware
-names, frame times, memory lines; no personal data) to attach to an issue.
+## How we measure
+
+| Rule | Why |
+|---|---|
+| Own runs on one PC; numbers from other forks or testers are marked as theirs until we repeat them | speed depends on the card, CPU and memory |
+| Fixed spot, fixed time of day, gameplay camera held | the idle camera pans and swings draws by about 1,000 |
+| Median ms a frame at matched draw counts, never a single fps reading | 1,000 draws cost about 1-1.5 ms a frame |
+| Live switches: A-B-A-B phases in one launch, with a 95 % range and a noise floor; launch-only switches: off, on, off, on relaunches | draws differ between launches (5,400-6,800 at one spot), so single launches are not compared |
+| A gain that breaks the picture does not become a default | copy-back by memory class is 5.2 ms faster but stretches faces, so it is opt-in |
+
+Details: [docs/HOW-WE-MEASURE.md](docs/HOW-WE-MEASURE.md).
+
+## Roadmap
+
+- Picture at the safe default: the white flashes and the heads whose textures never arrive.
+- Smaller PCs, from testers' logs: memory on 16 GB of RAM, speed on 8 GB cards.
+- Research: land the card's writes in the title's memory in place instead of copying them back. Card tests only so far, on one RTX 5080; in no release, no dates.
+
+## Reporting a bug
+
+1. After the session, run `play-coolfox\Report-Log.cmd`. It writes
+   `victory-report.txt` beside the newest run's `victory.log` in `bvh-runs\`
+   and copies it to your Desktop. It holds no personal data except your
+   hardware names.
+2. [Open an issue](https://github.com/Marsietiss/Mangrove/issues) and attach
+   `victory-report.txt` (and `victory.log` from the same folder if asked).
+3. Say which release and launcher words you used (for example `s rt` or
+   `fastcopy`), whether it was the first start after unpacking, where in the
+   game you were, and what you saw.
+
+## More
+
+- [docs/README.md](docs/README.md): index of the docs.
+- [Release notes](https://github.com/Marsietiss/Mangrove/releases): what changed in each release.
+- Nothing from the game is ever committed: [docs/asset-policy.md](docs/asset-policy.md).
 
 ## Credits
 
-See [CREDITS.md](CREDITS.md).
+Mangrove is built on upstream VIctory and the NVIDIA line, with ports from many
+forks and testers. Who did what: [CREDITS.md](CREDITS.md).
 
-## License
+## Licence
 
-GPL-3.0. See [LICENSE](LICENSE). The source of every release is this repository
-at the tagged commit.
+GPL-3.0, see [LICENSE](LICENSE). The source of every release is this repository
+at the tagged commit. From 0.4.5-dev.2, release zips also carry a newer
+Direct3D 12 runtime beside the exe under its own licence
+(`LICENSE-D3D12Core.txt`); it is not covered by the GPL and is never in this
+repository.
