@@ -33,7 +33,7 @@ class Protocol(unittest.TestCase):
         self.assertIsNone(rpc("notifications/initialized", id=None))
         names = [t["name"] for t in rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["session_status", "launch_session", "stop_session", "get_stats", "list_switches",
-                                 "set_switch", "set_time", "set_time_scale", "get_log_tail", "press_keys", "capture_frames", "screenshot", "read_memory",
+                                 "list_registry", "set_switch", "set_time", "set_time_scale", "get_log_tail", "press_keys", "capture_frames", "screenshot", "read_memory",
                                  "scan_memory", "write_memory", "get_position", "get_camera", "set_camera", "teleport"])
         for t in rpc("tools/list")["result"]["tools"]:
             self.assertEqual(t["inputSchema"]["type"], "object")

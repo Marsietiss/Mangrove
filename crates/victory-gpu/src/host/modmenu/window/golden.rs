@@ -101,3 +101,32 @@ fn dump_the_switch_tables() {
     let port_refusal = menu::control::handle(r#"{"id":2,"cmd":"set_switch","name":"nothing_such","value":"1"}"#);
     write("refusals.txt", format!("parse_change: {refusal}\nset_switch: {port_refusal}"));
 }
+
+/// The menu's pages that hold switches keep their rows: the same actions in
+/// the same places, each label the same up to its value (`  ·  ` and what
+/// follows changes with the other tests of this process).
+#[test]
+fn the_menu_pages_keep_their_rows() {
+    let golden = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/switches/menu-pages.txt"),
+    )
+    .unwrap();
+    let name = |label: &str| label.split("  ·  ").next().unwrap_or(label).to_string();
+    for (page_name, page) in [
+        ("Main", Page::Main),
+        ("Graphics", Page::Graphics),
+        ("Presets", Page::Presets),
+        ("Performance", Page::Performance),
+        ("AdvancedPerformance", Page::AdvancedPerformance),
+        ("Dev", Page::Dev),
+    ] {
+        let before: Vec<(String, String)> = golden
+            .lines()
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .filter(|f| f[0] == page_name)
+            .map(|f| (f[2].to_string(), name(f[3])))
+            .collect();
+        let now: Vec<(String, String)> = rows(page).into_iter().map(|(a, label)| (format!("{a:?}"), name(&label))).collect();
+        assert_eq!(now, before, "{page_name}");
+    }
+}

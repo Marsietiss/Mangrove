@@ -129,6 +129,8 @@ pub mod stream_trace;
 #[cfg(windows)]
 pub mod upscale_fallback;
 mod switch;
+#[cfg(windows)]
+mod switches;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]
