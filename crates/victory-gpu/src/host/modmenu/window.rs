@@ -98,6 +98,7 @@ enum Action {
     NoHit,
     Ambient,
     Framegen,
+    DlssMode,
     Reflection,
     Cascade,
     Water,
@@ -363,6 +364,7 @@ fn rows(page: Page) -> Vec<(Action, String)> {
             label(Presets, "Presets  ›"),
             (Ambient, format!("Ambient stand-in  ·  {}", crate::ambient::live_text())),
             (Framegen, format!("Frame generation  ·  {}", crate::streamline::live_text())),
+            (DlssMode, format!("DLSS mode  ·  {}", crate::streamline::dlss_mode_text())),
             (Reflection, format!("Reflection misses  ·  {}", crate::reflection::live_text())),
             (NoHit, format!("Ray node tests return no hit  ·  {}", state(s.no_hit))),
             (Cascade, format!("Skip alpha cascade shadows  ·  {}", state(s.cascade_skip))),
@@ -692,10 +694,32 @@ fn activate(hwnd: HWND) {
                 .unwrap_or(super::LISTS[0]);
             apply(Change::Lists(next))
         }
-        Ambient | Framegen | Reflection | Batch | Window => {
+        // Choices this launch refuses (3x on a card without it, a DLSS mode
+        // that does not take the scene) are stepped over, with the first
+        // refusal shown if none is taken.
+        Framegen | DlssMode => {
+            let (name, choices): (&str, &[&'static str]) = if matches!(action, Framegen) {
+                ("framegen", &crate::streamline::LIVE_CHOICES)
+            } else {
+                ("dlss_mode", &crate::streamline::plan::DLSS_MODE_CHOICES)
+            };
+            let now = super::switch_value(name).unwrap_or_default();
+            let at = super::choice_index(&now, choices).unwrap_or(choices.len() - 1);
+            let mut first = None;
+            (1..=choices.len())
+                .map(|k| choices[(at + k) % choices.len()])
+                .find_map(|c| match parse_change(name, c).and_then(apply) {
+                    Ok(()) => Some(()),
+                    Err(e) => {
+                        first.get_or_insert(e);
+                        None
+                    }
+                })
+                .ok_or_else(|| first.unwrap_or_default())
+        }
+        Ambient | Reflection | Batch | Window => {
             let (name, choices): (&str, &[&'static str]) = match action {
                 Ambient => ("ambient", &crate::ambient::CHOICES),
-                Framegen => ("framegen", &crate::streamline::LIVE_CHOICES),
                 Reflection => ("reflection_miss", &crate::reflection::LIVE_CHOICES),
                 Batch => ("indirect_batch", &["launch", "0", "1", "2"]),
                 _ => ("indirect_window", &["launch", "0", "1"]),
