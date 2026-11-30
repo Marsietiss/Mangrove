@@ -15,7 +15,7 @@
 //! packet after the header stays zero: titles only copy it inline, which
 //! our null command-list limits keep from running. `VICTORY_PIPELINE_PACKET=1`
 //! fills it as the console does where known, and answers 0x58/0x60 by the
-//! kit's slot order ([`contract`]).
+//! the console's slot order ([`contract`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
@@ -885,7 +885,7 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// MAX-GATE `gate_always`: its line of the waits by class (with the frame
+/// Gate `gate_always`: its line of the waits by class (with the frame
 /// line); closes a scene's window that has passed.
 #[cfg(windows)]
 pub(crate) fn gate_line() {
@@ -1270,7 +1270,7 @@ extern "system" fn set_option(_this: This, kind: u32, _flags: u64, size: u32, _d
     crate::object::S_OK
 }
 
-/// Slot 0x58 by the kit's order, `GetInformationX(info, extra options, out
+/// Slot 0x58 by the console's order, `GetInformationX(info, extra options, out
 /// blob)` (`VICTORY_PIPELINE_PACKET`): the scratch size answered as a blob,
 /// the symbol table refused ([`contract::information`]). The title's one
 /// caller seen, the AMD upscaler (`amd_fidelityfx_upscaler_xbox.dll` call at
@@ -1292,7 +1292,7 @@ extern "system" fn get_information(this: This, info: u32, _extra: u64, out: *mut
     }
 }
 
-/// Slot 0x60 by the kit's order, `SetOptionX(type, extra flags, size, data)`
+/// Slot 0x60 by the console's order, `SetOptionX(type, extra flags, size, data)`
 /// (`VICTORY_PIPELINE_PACKET`): recorded ([`contract::set_option`]); the LDS
 /// size is checked against the program at each dispatch.
 extern "system" fn set_option_x(this: This, kind: u32, _flags: u64, size: u32, data: *const u8) -> HRESULT {
@@ -1311,8 +1311,8 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-/// With `VICTORY_PIPELINE_PACKET`: the kit's order (`d3d12_xs.h`
-/// `D3D12PipelineState_Function_Table`): GetCachedBlob 0x40, GetGraphicsDesc
+/// With `VICTORY_PIPELINE_PACKET`: the console's order (its pipeline
+/// state's function table): GetCachedBlob 0x40, GetGraphicsDesc
 /// 0x48, GetComputeDesc 0x50, GetInformationX 0x58, SetOptionX 0x60,
 /// PatchShadersX 0x68 (the getters and the patcher stay unwritten and log).
 static CONTRACT_FUNCTIONS: Table<24> = {
@@ -1595,9 +1595,9 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 
-    /// `VICTORY_PIPELINE_PACKET` (MAX-CONTRACT-1): the packet's wave-32 bit
+    /// `VICTORY_PIPELINE_PACKET`: the packet's wave-32 bit
     /// where the title's inline `IsWave32` reads it (object +0x10, dword 4),
-    /// `GetInformationX` at 0x58 and `SetOptionX` at 0x60 as the kit orders
+    /// `GetInformationX` at 0x58 and `SetOptionX` at 0x60 in the console's order
     /// them; off, the packet is zero and 0x58 is the old option stub.
     #[test]
     fn the_packet_switch_fills_is_wave32_and_takes_the_kit_slots() {

@@ -11,14 +11,14 @@
 //! requests dropped because too many were pending.
 //!
 //! Log-only: nothing here changes what is uploaded, when, or in which order.
-//! The line also carries the MAX-STREAMFIX counters ([`fix`]).
+//! The line also carries the stream fix counters ([`fix`]).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// MAX-STREAMFIX counters (`crate::perf` `map_first`, `stream_first`,
+/// Stream fix counters (`crate::perf` `map_first`, `stream_first`,
 /// `show_new_only`; the runtime's `VICTORY_DSTORAGE_RT_WORKERS`), counted
 /// whatever the trace and said on its line, since the last line. Atomics
 /// only: the counting sites hold locks of their own.
@@ -127,7 +127,7 @@ const AGE_OUT: Duration = Duration::from_secs(10);
 /// The window of a line.
 const WINDOW: Duration = Duration::from_secs(5);
 /// Destination bytes of one request at most, for the overlap search
-/// (the kit's limit on a decompressed stream is 32 MiB).
+/// (the console's limit on a decompressed stream is 32 MiB).
 const LONGEST: usize = 64 << 20;
 
 /// The steps, in order.

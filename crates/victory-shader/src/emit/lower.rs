@@ -1144,7 +1144,7 @@ fn meeting_mode() -> u32 {
 }
 
 // SKY-LDS: the cloud ray-tile sort's two fixes, ported from gurvancampion/VIctory-NVIDIA
-// 2d58acc5a (Gurvan Campion), itself a port of readmet3xt-lab/foxhound 9f8838b1, with
+// 2d58acc5a, itself a port of readmet3xt-lab/foxhound 9f8838b1, with
 // trustno1-coder/VIctory-NVIDIA #938's face programs left out of the bounds. GPL-3.0, as the
 // rest of this file. Both are off unless asked for (upstream has them on): unset, the
 // translation is the one before, byte for byte.
@@ -1198,7 +1198,7 @@ fn loop_atomics() -> bool {
 
 /// The programs the SKY-LDS switches apply to while one of them is on, by default: the cloud
 /// pass's ray-tile sort (`scattering_transmittance_system` `CS_SortRayTiles`, the program both
-/// fixes were made for; MAX-SKYSCOPE-1). By the first 16 hex digits of the container's BLAKE3.
+/// fixes were made for). By the first 16 hex digits of the container's BLAKE3.
 pub const LDS_ONLY_DEFAULT: [&str; 1] = ["a1bf269d5b19f025"];
 
 /// Which programs the SKY-LDS switches apply to ([`lds_only`]).
@@ -1363,7 +1363,7 @@ pub fn lds_switch_scope(native: &crate::native::NativeProgram) -> bool {
 /// atomics back to a barrier, and what comes behind it meets first, which every thread does
 /// only once its loop is done. Among themselves atomics need no order: the console's two
 /// halves of a wave64 run each atomic one after the other, and in which order the lanes get
-/// their old values is not given (GDKX-WAVE64.md item 8), so only the set of results counts.
+/// their old values is not given, so only the set of results counts.
 pub(super) fn lds_looped(p: &crate::ir::Program, st: &Structured) -> HashSet<(usize, usize)> {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {

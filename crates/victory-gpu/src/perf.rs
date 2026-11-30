@@ -965,7 +965,7 @@ pub(crate) static TILE_LISTS: Live = Live::new(
 /// The choices of [`MAP_DECOUPLE`].
 pub(crate) const MAP_DECOUPLE_CHOICES: &[&str] = &["0", "1", "2", "3"];
 
-/// MAX-FREEZE: how mapping calls and frees meet the guards' lock and the
+/// Freeze fix: how mapping calls and frees meet the guards' lock and the
 /// views' lock (`VICTORY_MAP_DECOUPLE`, default 0: as before). `1`: a free
 /// of a whole allocation finds its end before it takes the guards' lock,
 /// and a batch of page-mapping copies takes the views' lock one range at a
@@ -985,7 +985,7 @@ pub(crate) static MAP_DECOUPLE: Live = Live::new(
 /// The choices of [`ENTRY_BURST`].
 pub(crate) const ENTRY_BURST_CHOICES: &[&str] = &["0", "1", "2"];
 
-/// MAX-ENTRY: the world-entry burst of new host memory
+/// Entry burst: the world-entry burst of new host memory
 /// (`VICTORY_ENTRY_BURST`, default 0: as before). `1`: the prewarmed title
 /// stock is kept (never trimmed), a line says when it runs out, and the
 /// residency waits are counted by caller site; `2`: that, and new windows
@@ -999,7 +999,7 @@ pub(crate) static ENTRY_BURST: Live = Live::new(
     "World-entry memory burst: stock kept, windows off the table lock (VICTORY_ENTRY_BURST)",
 );
 
-/// MAX-THREADS: a title thread our priority shim left below normal runs
+/// Threads: a title thread our priority shim left below normal runs
 /// at above normal while it is inside our locked code, and goes back to
 /// what the shim gave it after (`VICTORY_TITLE_RAISE`, default 0: as
 /// before; `crate::title_raise`).
@@ -1013,7 +1013,7 @@ pub(crate) static TITLE_RAISE: Live = Live::new(
 /// The choices of [`GATE_ALWAYS`].
 pub(crate) const GATE_ALWAYS_CHOICES: &[&str] = &["0", "1", "2", "3"];
 
-/// MAX-GATE: a draw whose drop leaves a hole (compute, depth and shadow
+/// Gate: a draw whose drop leaves a hole (compute, depth and shadow
 /// passes, opaque colour, depth-writing blends) waits for its pipeline at
 /// any time, not only in the world-entry gate, within a shared frame budget
 /// (the gate's milliseconds, 250 unset), and its pipeline goes to the front
@@ -1021,7 +1021,7 @@ pub(crate) const GATE_ALWAYS_CHOICES: &[&str] = &["0", "1", "2", "3"];
 /// only blends on top is dropped at once (`VICTORY_GATE_ALWAYS`, default 0:
 /// as before). `2`: as 1, and pipelines known to take long wait from a
 /// quarter budget of their own, so they cannot use up the quick ones' time.
-/// `3` (MAX-GATE3): as 2, and after a loading or fade screen hole draws wait
+/// `3` (gate level 3): as 2, and after a loading or fade screen hole draws wait
 /// with no frame budget until their pipeline is made (within a 20 s stall
 /// and a cap of `VICTORY_GATE_MAX_S`, 60 s), and loading screens run the slow
 /// prewarm as before world entry. `pipeline::make` (`wait_always`,
@@ -1033,7 +1033,7 @@ pub(crate) static GATE_ALWAYS: Live = Live::new(
     "Draws that would leave a hole wait for their pipeline at every scene (VICTORY_GATE_ALWAYS)",
 );
 
-/// MAX-FLIGHT-1 (MAX-FENCE-1 s3): with the relay's fetches on the copy
+/// Flight capture: with the relay's fetches on the copy
 /// queue (`VICTORY_RELAY_COPY=1`), the compare after each flight's lists
 /// also copies the pieces it flags, of copies in the card's memory that
 /// several flights in the air write, into an arena of ours in the card's
@@ -1110,7 +1110,7 @@ pub(crate) fn let_go_stamp_kept() -> bool {
     LET_GO_STAMP_KEPT.now_text() == "1"
 }
 
-/// MAX-STREAMFIX 1: the title's page-mapping calls do not queue behind
+/// Stream fix 1: the title's page-mapping calls do not queue behind
 /// texture refreshes (`VICTORY_MAP_FIRST`, default 0: as before). With it
 /// on, a refresh group lets go of its take of the mapping lock between
 /// textures while a change of mapping waits, and a refresh whose bytes
@@ -1126,7 +1126,7 @@ pub(crate) static MAP_FIRST: Live = Live::new(
     "Mapping calls go before texture refreshes; same pages kept in place (VICTORY_MAP_FIRST)",
 );
 
-/// MAX-STREAMFIX 2: slots of textures picked by index whose memory a
+/// Stream fix 2: slots of textures picked by index whose memory a
 /// DirectStorage write just covered are served first, due at once, at most
 /// [`stream_first_cap`] a pass on top of the queue's own cap
 /// (`VICTORY_STREAM_FIRST`, default 0: as before;
@@ -1138,7 +1138,7 @@ pub(crate) static STREAM_FIRST: Live = Live::new(
     "Index-picked textures a DirectStorage write just covered go first (VICTORY_STREAM_FIRST)",
 );
 
-/// MAX-STREAMFIX 3: with `VICTORY_SHOW_AFTER=1`, a slot shows the neutral
+/// Stream fix 3: with `VICTORY_SHOW_AFTER=1`, a slot shows the neutral
 /// texture until the upload has run only if its host texture is made in
 /// this frame; a slot of a host texture that exists already shows it at
 /// once, as with `SHOW_AFTER` off (`VICTORY_SHOW_NEW_ONLY`, default 0: as

@@ -437,7 +437,7 @@ pub(crate) fn show_after() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
 }
 
-/// MAX-STREAMFIX 3 (`crate::perf::SHOW_NEW_ONLY`, live, default off): with
+/// Stream fix 3 (`crate::perf::SHOW_NEW_ONLY`, live, default off): with
 /// [`show_after`], whether a slot shows the neutral texture until the upload
 /// has run, for a texture whose host copy was made in frame `made` (`None`:
 /// not made yet, so made by this upload) at frame `frame`. Only a host copy
@@ -998,12 +998,12 @@ static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// texture pass last took the ranges ([`streamed`]).
 static STREAMED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// MAX-STREAMFIX 2 (`crate::perf::STREAM_FIRST`, live, default off: nothing
+/// Stream fix 2 (`crate::perf::STREAM_FIRST`, live, default off: nothing
 /// kept): a DirectStorage request's bytes are in title memory `[at, at +
 /// len)` (where the title sees them). The placed textures there are due at
 /// once at the next texture pass and served before the rest of the queue
 /// ([`HostHeap::texture_slots_remapped`], [`TextureQueue::due_first`]).
-/// The console (GDKX 10.0.26100.9661, `features\console\storage\directstorage\directstorage-overview.md`):
+/// The console:
 /// the data of a request is usable once its completion is seen, with no
 /// step between that and the GPU's read. Locks one mutex and calls nothing.
 pub(crate) fn streamed(at: usize, len: usize) {
@@ -6487,11 +6487,11 @@ mod tests {
         }
     }
 
-    /// MAX-STREAMFIX 2: slots a DirectStorage write covered are handed out
+    /// Stream fix 2: slots a DirectStorage write covered are handed out
     /// first, the oldest write first and at most the cap of their own; the
     /// rest follow in the queue's own order, up to `max` of them; a look at
     /// one ends its turn ahead.
-    /// MAX-STREAMFIX 3: the neutral texture only for a host copy made in
+    /// Stream fix 3: the neutral texture only for a host copy made in
     /// this frame, or made by the upload itself; one made before is shown at
     /// once.
     #[test]

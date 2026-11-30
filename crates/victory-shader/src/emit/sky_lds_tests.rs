@@ -187,8 +187,8 @@ fn ticket_loop() -> NativeProgram {
 /// With `VICTORY_LDS_LOOP_ATOMICS=1` the loop's two atomics get a fence where the halves met
 /// (and only they), the program stays in waves of 32 and validates, and on the card every
 /// round of both halves is counted before any lane reads the bins: the console's sums, and
-/// the tickets one each (the console gives no order among the lanes of an atomic, GDKX-WAVE64
-/// item 8, so only the set is checked). Without the switch the meetings stay as they were;
+/// the tickets one each (the console gives no order among the lanes of an atomic,
+/// so only the set is checked). Without the switch the meetings stay as they were;
 /// what the card gives then is reported, not checked (the halves' barriers do not pair up:
 /// the bug this fixes).
 #[test]
@@ -318,7 +318,7 @@ fn scope_with(native: &NativeProgram, switches: (bool, bool), only: lower::LdsOn
     r
 }
 
-// MAX-SKYSCOPE-1: `VICTORY_LDS_ONLY`, the programs the two switches apply to.
+// `VICTORY_LDS_ONLY`, the programs the two switches apply to.
 
 /// The cloud pass's ray-tile sort, the default list's one program.
 const SORT: &str = "a1bf269d5b19f025";

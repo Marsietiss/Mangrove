@@ -6676,7 +6676,7 @@ mod land_tests {
         assert!(card.capture_wanted(6_700) && !card.capture_wanted(6_800));
     }
 
-    /// `VICTORY_FLIGHT_CAPTURE` (MAX-FENCE-1 s3 (d)): merged from what flight
+    /// `VICTORY_FLIGHT_CAPTURE` (d): merged from what flight
     /// N left (its capture), behind N's sends, title memory takes exactly the
     /// bytes N's shaders wrote, whatever went up later (title bytes sent for
     /// the next flight, already in the CPU's side) and whatever the next

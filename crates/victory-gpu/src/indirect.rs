@@ -1811,7 +1811,7 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
-    /// `VICTORY_FLIGHT_CAPTURE` (MAX-FLIGHT-1): the compare that captures,
+    /// `VICTORY_FLIGHT_CAPTURE`: the compare that captures,
     /// narrow and WIDE, on the software adapter. It flags and hashes as the
     /// compare does; a flagged piece takes the next of the plan's slots
     /// while there is one and its hashed bytes (widened to 16 at both ends)
@@ -1841,7 +1841,7 @@ void main() {
         // The bytes the compare hashes of a piece. Skew 8 (pieces widened
         // past 64 KiB) narrow only: the WIDE loop, as `CARD_COMPARE`'s, walks
         // 64 KiB from the widened start, and `torn::hash_wide` takes the last
-        // 16 bytes too (an older difference of the WIDE compare, MAX-FLIGHT-1).
+        // 16 bytes too (an older difference of the WIDE compare).
         let hashed_at = |piece: usize, skew: u32| {
             let lo = (piece * PIECE).saturating_sub(skew as usize) & !15;
             let hi = ((piece + 1) * PIECE - skew as usize).min(size).next_multiple_of(16);

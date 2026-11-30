@@ -6420,7 +6420,7 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    /// Launch parameters last until the next compute pipeline (the kit's
+    /// Launch parameters last until the next compute pipeline (the console's
     /// rule); a graphics pipeline leaves them.
     #[test]
     fn launch_parameters_end_at_the_next_compute_pipeline() {

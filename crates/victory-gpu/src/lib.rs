@@ -183,7 +183,7 @@ pub use title_raise::{
     RAISED_TO, TitleRaise, title_priority_forget, title_priority_given, title_priority_set, title_raise, title_raise_here,
 };
 
-/// MAX-STREAMFIX 2 (live switch `stream_first`, default off: nothing done):
+/// Stream fix 2 (live switch `stream_first`, default off: nothing done):
 /// a DirectStorage request's bytes are in title memory `[at, at + len)`, an
 /// address where the title sees them. The placed textures there go first at
 /// the next pass over textures picked by index.

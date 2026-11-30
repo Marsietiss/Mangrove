@@ -215,12 +215,12 @@ impl GraphicsState {
         (0..(self.targets.NumRenderTargets as usize).min(8)).filter(|&i| self.target_blend(i).RenderTargetWriteMask & 0xf != 0)
     }
 
-    /// MAX-GATE: whether its draws write a colour channel of any target.
+    /// Gate: whether its draws write a colour channel of any target.
     pub(crate) fn writes_colour(&self) -> bool {
         self.written_targets().next().is_some()
     }
 
-    /// MAX-GATE: whether its draws write depth.
+    /// Gate: whether its draws write depth.
     pub(crate) fn writes_depth(&self) -> bool {
         self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.depth.DepthEnable.as_bool()
@@ -232,13 +232,13 @@ impl GraphicsState {
         self.depth_format != DXGI_FORMAT_UNKNOWN && self.depth.StencilEnable.as_bool() && self.depth.StencilWriteMask != 0
     }
 
-    /// MAX-GATE: whether it has a depth bias, fixed or slope-scaled (shadow
+    /// Gate: whether it has a depth bias, fixed or slope-scaled (shadow
     /// map casters; the gate's counts only).
     pub(crate) fn depth_biased(&self) -> bool {
         self.rasterizer.DepthBias != 0 || self.rasterizer.SlopeScaledDepthBias != 0.0
     }
 
-    /// MAX-GATE (`VICTORY_GATE_ALWAYS`): whether a draw dropped for want of
+    /// Gate (`VICTORY_GATE_ALWAYS`): whether a draw dropped for want of
     /// it only leaves out what it adds on top of what is there. It writes no
     /// depth or stencil and at least one colour channel, and every target it
     /// writes blends and keeps what the target holds: a format the host

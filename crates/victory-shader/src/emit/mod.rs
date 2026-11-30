@@ -425,7 +425,7 @@ pub fn lds_switch_key() -> Option<Vec<u8>> {
         key.extend_from_slice(v.as_encoded_bytes());
     }
     key.push(0);
-    // `VICTORY_LDS_ONLY` (MAX-SKYSCOPE-1): the programs the switches apply to, as parsed (the
+    // `VICTORY_LDS_ONLY`: the programs the switches apply to, as parsed (the
     // default list spelled out, so a change of the default rekeys too)
     key.extend_from_slice(b"only=");
     key.extend_from_slice(lower::lds_only().key().as_bytes());

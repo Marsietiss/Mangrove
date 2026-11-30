@@ -1,6 +1,5 @@
 //! What flight N's shaders left in copies in the card's memory, captured at
-//! N's end in queue order (`VICTORY_FLIGHT_CAPTURE`, MAX-FENCE-1 s3,
-//! MAX-FLIGHT-1).
+//! N's end in queue order (`VICTORY_FLIGHT_CAPTURE`).
 //!
 //! With [`relay_copy`] a landing's fetch runs on the copy queue once N's
 //! fence is crossed, beside N+1, N+2 ... on the drawing queue. It reads the

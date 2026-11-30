@@ -78,7 +78,7 @@ pub(crate) struct Pending {
     deferred: AtomicBool,
     /// Counted as made in the first-scene set ([`count_scene_made`]).
     scene_counted: AtomicBool,
-    /// MAX-GATE: what a draw dropped for want of it leaves out
+    /// Gate: what a draw dropped for want of it leaves out
     /// ([`hole_class`], a [`Hole`]), and whether it is in [`Queue::holes`].
     hole: u8,
     in_holes: AtomicBool,
@@ -336,7 +336,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    // MAX-GATE3: draws per frame, to tell a loading screen from the world.
+    // Gate level 3: draws per frame, to tell a loading screen from the world.
     if crate::perf::gate_always() >= 3 {
         note_lookup(crate::frame::current());
     }
@@ -843,10 +843,10 @@ fn wait_inner(p: &Arc<Pending>, frame: u64, once: bool) {
     // PIPE-SPEED-1 world-entry gate: while it is open every draw waits
     // (`VICTORY_PIPELINE_WAIT_ONCE` included) within its larger budget.
     let gate = if screen { None } else { gate_budget() };
-    // MAX-GATE `gate_always`: holes wait at any time, blends never.
+    // Gate `gate_always`: holes wait at any time, blends never.
     let always = if screen { 0 } else { crate::perf::gate_always() };
     if always != 0 {
-        // MAX-GATE3 level 3: no frame budget at a load transition.
+        // Gate level 3: no frame budget at a load transition.
         if always >= 3 && wait_hold(p, frame, gate) {
             return;
         }
@@ -1147,7 +1147,7 @@ struct Queue {
     slow_later: VecDeque<Arc<Pending>>,
     /// The shader sets queued so far with `pso_base_first`.
     sets: Option<std::collections::HashSet<u64>>,
-    /// MAX-GATE `gate_always`: requested pipelines a draw that would leave a
+    /// Gate `gate_always`: requested pipelines a draw that would leave a
     /// hole is waiting for ([`hole_first`]), each in `requested` too; taken
     /// after the passes over the screen and before everything else, past
     /// the memory policy's worker limit too. `holes_first`: the switch, read
@@ -1352,7 +1352,7 @@ impl Queue {
         allow_prewarm: bool,
         demand: Demand,
     ) -> Option<Arc<Pending>> {
-        // MAX-GATE `gate_always`: past the memory policy's limit the hole
+        // Gate `gate_always`: past the memory policy's limit the hole
         // lane alone is taken (with the switch off: nothing, as before).
         let limited = !screens_only && self.active_now >= active_limit.max(1);
         if limited && !(self.holes_first && !self.holes.is_empty()) {
@@ -2019,7 +2019,7 @@ fn slow_limit_choice(prefetch: Option<usize>, before_world: bool, base: usize) -
 
 fn slow_limit_now() -> usize {
     let before_world = WORLD_AT.load(Ordering::Relaxed) == 0 && GATE_OPENED.load(Ordering::Relaxed) == 0;
-    // MAX-GATE3: every later loading screen too, at level 3.
+    // Gate level 3: every later loading screen too, at level 3.
     slow_limit_choice(prefetch_slow(), before_world || loading_now(), slow_limit())
 }
 
@@ -2172,9 +2172,9 @@ fn log_gate_waits(last: bool) {
     );
 }
 
-// MAX-GATE (`gate_always`, `VICTORY_GATE_ALWAYS`). On the console a
+// Gate (`gate_always`, `VICTORY_GATE_ALWAYS`). On the console a
 // pipeline the title creates is usable at its first draw and a draw is never
-// skipped for it (PIPELINE-SPEED-GDKX section 4, R1/R3). The world-entry gate
+// skipped for it. The world-entry gate
 // kept that promise only once, so on a cold cache the first frames of a new
 // area or a cutscene still lost their shadow casters and heads. With the
 // switch a draw whose drop leaves a hole waits at any time (bounded per
@@ -2344,8 +2344,8 @@ fn note_scene_first(frame: u64) {
     } else {
         SCENE_FIRST[1].fetch_add(1, Ordering::Relaxed) + 1
     };
-    // MAX-GATE3: the frame's first new pipeline after a loading screen opens
-    // the hold before any of its draws waits; MAX-GATE3b: at any new
+    // Gate level 3: the frame's first new pipeline after a loading screen opens
+    // the hold before any of its draws waits; Gate level 3 (b): at any new
     // pipeline, a hold past its tail closes first, and the world's first
     // frame and the streaming in after a load open one too.
     if crate::perf::gate_always() >= 3 {
@@ -2465,10 +2465,10 @@ pub(crate) fn gate_tick() {
     );
 }
 
-// MAX-GATE3 (`gate_always=3`): the load hold. The console never shows a
+// Gate level 3 (`gate_always=3`): the load hold. The console never shows a
 // draw without its pipeline: a pipeline the title created is usable at its
 // first draw, and a slow driver compile pauses the game instead of skipping
-// the draw (MAX-GATE3-1 section 1, GDKX 10.0.26100.9661). Within a 250 ms
+// the draw. Within a 250 ms
 // frame budget a cold world entry still dropped ~3,000 hole draws (missing
 // heads and shadows). Level 3 holds the first frames after a load transition
 // (the player still sees the loading or fade screen) until every hole draw
@@ -2480,7 +2480,7 @@ pub(crate) fn gate_tick() {
 //   2,000-8,000). A camera or cutscene cut in the world has busy frames just
 //   before it: it stays at level 2 (budgeted), so the picture never freezes
 //   in play.
-// - MAX-GATE3b (run 025444: world entry was not held). Every new pipeline
+// - Gate level 3 (b) (run 025444: world entry was not held). Every new pipeline
 //   first closes a hold whose tail or cap has passed, then looks for a load
 //   transition; any new pipeline of the frame may open it, not only the
 //   first. Also a load: the world's first frame (`burst`, 256 new pipelines
@@ -2490,7 +2490,7 @@ pub(crate) fn gate_tick() {
 //   `scene` (8) new pipelines opens a hold again: the world streaming in
 //   after the load (the old 6 s and 12 s staircase). Such holds share the
 //   load's cap (60 s in all). After that, cuts are level 2 again.
-// - Limits. The kit sets no GPU or hang time-out for a GDK title, but the
+// - Limits. The console sets no GPU or hang time-out for a console title, but the
 //   title has its own: a frame over 30 s ended a run (decision 0007), and
 //   certification fails a static screen over 20 s. So one continuous stall
 //   (waits with less than `gap_us` of free running between them) is cut at
@@ -2521,7 +2521,7 @@ struct HoldCfg {
     /// `VICTORY_GATE_LOAD_QUIET_MS` (1000): quiet frames for this long make
     /// the next new pipeline a load transition.
     quiet_us: u64,
-    /// MAX-GATE3b `VICTORY_GATE_LOAD_FIRSTS` (256, 32 to 100,000): a frame
+    /// Gate level 3 (b) `VICTORY_GATE_LOAD_FIRSTS` (256, 32 to 100,000): a frame
     /// asking for this many new pipelines is the world's first frame (1,061
     /// to 1,205 measured; a menu frame never more than 30). It opens a load at
     /// the first world entry, or within `recent_us` of a loading screen.
@@ -2617,7 +2617,7 @@ fn quiet_now(now: u64) -> bool {
     quiet_at(LOOK_LAST.load(Ordering::Relaxed), LOOK_BUSY_AT.load(Ordering::Relaxed), now, &hold_cfg())
 }
 
-/// MAX-GATE3b: [`now_us`] when the last quiet run of at least `quiet_us`
+/// Gate level 3 (b): [`now_us`] when the last quiet run of at least `quiet_us`
 /// ended (its first busy frame finished; 0: none yet), and when the load
 /// being held began (0: none yet).
 static QUIET_END_AT: AtomicU64 = AtomicU64::new(0);
@@ -2628,7 +2628,7 @@ const BY_QUIET: &str = "a loading screen";
 const BY_BURST: &str = "the world's first frame";
 const BY_SETTLE: &str = "streaming in after a load";
 
-/// MAX-GATE3b: what tells a load transition, read together ([`LoadSig::now`]).
+/// Gate level 3 (b): what tells a load transition, read together ([`LoadSig::now`]).
 /// Batch4 opened a hold only at a frame's first new pipeline and only if no
 /// hold was on: a menu moment's hold whose tail had passed (it was closed
 /// lazily, at the next hole wait or 5 s frame line) still counted as on at
@@ -2731,7 +2731,7 @@ struct Hold {
     at: u64,
     frame: u64,
     quiet_us: u64,
-    /// MAX-GATE3b: where its cap counts from (the load it belongs to: a hold
+    /// Gate level 3 (b): where its cap counts from (the load it belongs to: a hold
     /// that opens again while the world streams in shares its load's cap),
     /// and why it opened.
     cap_at: u64,
@@ -2970,7 +2970,7 @@ fn wait_hold(p: &Arc<Pending>, frame: u64, gate: Option<Duration>) -> bool {
         let mut begin = h.begin(began, &cfg);
         if let Begin::Closed(why) = begin {
             hold_close(&mut h, began, why);
-            // MAX-GATE3b: a hold closed here (its tail passed) does not hide
+            // Gate level 3 (b): a hold closed here (its tail passed) does not hide
             // a loading screen just before this draw.
             begin = if hold_step(&mut h, 0, began, frame, &cfg) { h.begin(began, &cfg) } else { Begin::Off };
         }
@@ -3656,7 +3656,7 @@ mod tests {
         assert_eq!(quantile(&mut [7], 0.99), 7);
     }
 
-    /// MAX-GATE: a graphics state for the classing tests: one target of
+    /// Gate: a graphics state for the classing tests: one target of
     /// `format` (or none), `blend` on it, depth written if `depth_write`, `bias`.
     fn state(
         format: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>,
@@ -3683,7 +3683,7 @@ mod tests {
         g
     }
 
-    /// MAX-GATE: what a dropped draw leaves out, by its state; the old
+    /// Gate: what a dropped draw leaves out, by its state; the old
     /// `VICTORY_GATE_HOLES` rule is unchanged (and dropped the cases marked).
     #[test]
     fn holes_are_classed_by_what_their_drop_leaves_out() {
@@ -3748,7 +3748,7 @@ mod tests {
         assert_eq!(p.hole, Hole::Shadow as u8);
     }
 
-    /// MAX-GATE: a hole waits within its budget on every frame (not once),
+    /// Gate: a hole waits within its budget on every frame (not once),
     /// the budget is shared within a frame, a pipeline made meanwhile ends
     /// the wait, and a blend never waits.
     #[test]
@@ -3797,7 +3797,7 @@ mod tests {
         assert!(ALWAYS[Hole::Blend as usize][3].load(Ordering::Relaxed) > dropped);
     }
 
-    /// MAX-GATE: the hole lane goes before the demand lane and the requested
+    /// Gate: the hole lane goes before the demand lane and the requested
     /// FIFO, each pipeline once, and past the memory policy's worker limit;
     /// with the switch off neither.
     #[test]
@@ -3845,7 +3845,7 @@ mod tests {
         assert!(scene_starts(SCENE_FIRSTS, Some(SCENE_GAP_US)));
     }
 
-    /// MAX-GATE3: the hold's settings, their defaults and bounds; level 3 is
+    /// Gate level 3: the hold's settings, their defaults and bounds; level 3 is
     /// a choice of the live switch.
     #[test]
     fn the_load_hold_settings_default_and_stay_in_bounds() {
@@ -3879,7 +3879,7 @@ mod tests {
         assert_eq!(crate::perf::GATE_ALWAYS_CHOICES, ["0", "1", "2", "3"]);
     }
 
-    /// MAX-GATE3: a load transition is a new pipeline after quiet frames (a
+    /// Gate level 3: a load transition is a new pipeline after quiet frames (a
     /// loading screen draws 4-10 a frame); a cut in the world, whose frames
     /// just before were busy, is not.
     #[test]
@@ -3894,7 +3894,7 @@ mod tests {
         assert!(!quiet_at(501, 10 * s, 12 * s, &c));
     }
 
-    /// MAX-GATE3b: the level-3 hold on a clock of its own, driven as the
+    /// Gate level 3 (b): the level-3 hold on a clock of its own, driven as the
     /// title drives it (frames, new pipelines, hole draws, frame lines) with
     /// the same steps as the code ([`Hold::step`], [`Hold::begin`],
     /// [`LoadSig`]); only the globals are left out.
@@ -3988,7 +3988,7 @@ mod tests {
     const MS: u64 = 1_000;
     const S: u64 = 1_000_000;
 
-    /// MAX-GATE3b: run 20261130-025444 replayed (seconds after 00:54:45;
+    /// Gate level 3 (b): run 20261130-025444 replayed (seconds after 00:54:45;
     /// loading and menu frames draw 5-13 lookups, the world 1,000-4,000).
     /// Batch4 held three menu moments and not world entry: the third hold's
     /// tail had passed but it was still on at the world's first new
@@ -4086,7 +4086,7 @@ mod tests {
         assert_eq!(sim.lines.len(), 6);
     }
 
-    /// MAX-GATE3b: the world's first frame (256 new pipelines) is a load at
+    /// Gate level 3 (b): the world's first frame (256 new pipelines) is a load at
     /// the first entry even if the loading screen was never quiet, and at a
     /// later one within 5 s of a loading screen's end; a cut in play is not.
     #[test]
@@ -4121,7 +4121,7 @@ mod tests {
         }
     }
 
-    /// MAX-GATE3b: holds that open again after a load share its 60 s cap; at
+    /// Gate level 3 (b): holds that open again after a load share its 60 s cap; at
     /// the cap the rest is level 2 until the world draws a busy frame.
     #[test]
     fn holds_after_a_load_share_its_cap() {
@@ -4162,7 +4162,7 @@ mod tests {
         assert!(!sim.h.on);
     }
 
-    /// MAX-GATE3: the hold's level logic on a clock of its own: a wait has
+    /// Gate level 3: the hold's level logic on a clock of its own: a wait has
     /// no frame budget (only the stall bound and the cap), a stall is cut at
     /// its bound and rests at level 2, a hold ends after its tail, and at its
     /// cap it falls back to level 2 for good.
@@ -4225,7 +4225,7 @@ mod tests {
         assert_eq!(busy.idle(t0 + 70 * s, &c), None);
     }
 
-    /// MAX-GATE3: under a hold a hole draw waits past the level-2 budget
+    /// Gate level 3: under a hold a hole draw waits past the level-2 budget
     /// until its pipeline is made; a blend and no hold go to level 2; a
     /// deadline ends a wait for one never made. Timing: run alone (`--exact`).
     #[test]

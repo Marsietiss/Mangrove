@@ -1107,7 +1107,7 @@ mod tests {
         }
     }
 
-    /// The two-process probe of the BAD state (MAX-SAMPLER-1): a compute
+    /// The two-process probe of the BAD state: a compute
     /// pipeline with a comparison static sampler (`SampleCmpLevelZero` on a
     /// depth ramp) is made and stored in a pipeline library by one process,
     /// then loaded by another that made its samplers in another order, and

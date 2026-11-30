@@ -2235,7 +2235,7 @@ fn take_spinning<T>(m: &Mutex<T>, spin: std::time::Duration) -> std::sync::Mutex
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// MAX-FREEZE `map_decouple` (`crate::perf::MAP_DECOUPLE`, live, default 0:
+// Freeze fix `map_decouple` (`crate::perf::MAP_DECOUPLE`, live, default 0:
 // all as before). 1: a free of a whole allocation finds the allocation's
 // end before it takes the guards' lock ([`title_memory_freed`]), and the
 // runtime's batches of page-mapping copies take the views' lock one range
@@ -4490,7 +4490,7 @@ thread_local! {
     static MAP_FIRST_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// MAX-STREAMFIX 1 (`crate::perf::MAP_FIRST`, live, default off: all as
+/// Stream fix 1 (`crate::perf::MAP_FIRST`, live, default off: all as
 /// before): the title's mapping calls do not queue behind texture
 /// refreshes. A change of mapping counts itself as waiting while it waits
 /// for the mapping lock ([`remap_waiting`]); a refresh group lets go of its
@@ -4500,11 +4500,10 @@ thread_local! {
 /// in place, and a batch of page changes unmaps what it cuts out of one
 /// larger view with one unmap (`victory_hle` `xmem`).
 ///
-/// The console contract (GDKX 10.0.26100.9661,
-/// `reference\system\xmem\functions\xmemmapphysicalpages.md`): a map call
+/// The console contract (its page-mapping call): a map call
 /// over mapped pages replaces them, and a page may be shown at several
 /// addresses; it is a page-table edit, and nothing of the title's waits for
-/// it. Readers of ours are not in the kit at all.
+/// it. Readers of ours are not in the console's contract at all.
 pub fn map_first() -> bool {
     if let Some(on) = MAP_FIRST_HERE.get() {
         return on;
@@ -7842,7 +7841,7 @@ mod mapping_tests {
         assert!(read.load(Ordering::SeqCst));
     }
 
-    /// MAX-STREAMFIX 1: with `map_first` a change that waits for a read in
+    /// Stream fix 1: with `map_first` a change that waits for a read in
     /// place is seen waiting (a refresh group then lets go between textures,
     /// `crate::texture::refresh_group`), and is not once it has its turn.
     /// Off, nothing is counted.

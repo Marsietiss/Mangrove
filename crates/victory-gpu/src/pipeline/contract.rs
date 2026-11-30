@@ -1,5 +1,5 @@
-//! The console pipeline contract past the creation description
-//! (MAX-CONTRACT-1; GDKX 10.0.26100.9661, `d3d12_xs.h`): the 32-byte packet
+//! The console pipeline contract past the creation description: the
+//! 32-byte packet
 //! inside the object that the title's inline code reads (`IsWave32`,
 //! `GetDescriptorX`, the copy `SetPipelineState` makes), the methods at 0x58
 //! `GetInformationX` and 0x60 `SetOptionX`, and the launch parameters a list
@@ -175,7 +175,7 @@ pub(crate) fn packet(level: u8, shaders: &[(&str, Option<Facts>)]) -> [u32; 8] {
                 p[..7].copy_from_slice(&real);
             } else {
                 // Where the serialized packet keeps them (an observed layout:
-                // the kit names only the wave-32 bit).
+                // the console API names only the wave-32 bit).
                 p[3] = (f.threads[0] & 0xFFFF) | (f.threads[1] & 0xFFFF) << 16;
                 p[4] = f.threads[2] & 0xFFFF;
                 p[6] = f.rsrc2;
@@ -239,8 +239,8 @@ impl Options {
 }
 
 /// `SetOptionX(type, extra flags, size, data)` on a pipeline (`compute`: its
-/// stage). The kit's four types; the three with a value take one dword.
-/// Error codes for bad calls are ours (the kit names none).
+/// stage). The console's four types; the three with a value take one dword.
+/// Error codes for bad calls are ours (the console API names none).
 pub(crate) fn set_option(options: &Options, compute: bool, kind: u32, size: u32, data: *const u8) -> HRESULT {
     static FIRST: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
     let value = || -> Option<u32> {
@@ -380,7 +380,7 @@ impl Launch {
 ///   with; a smaller override is a subset of it (nothing to do), a larger
 ///   one is not given.
 /// - Group size: the host group is the compiled `numthreads`; a different
-///   one is not run (the kit warns the system values follow the compiled
+///   one is not run (the console API warns the system values follow the compiled
 ///   size anyway).
 /// - Bulky and WGP modes: scheduling only, no host form.
 pub(crate) fn unfollowed(launch: Option<&Launch>, option_lds: Option<u32>, facts: &Facts) -> Vec<&'static str> {
@@ -405,7 +405,7 @@ pub(crate) fn unfollowed(launch: Option<&Launch>, option_lds: Option<u32>, facts
 }
 
 /// Whether a `DispatchX`'s W32 flag agrees with the program's wave size
-/// (the kit: set it exactly for programs compiled as wave 32).
+/// (the console API: set it exactly for programs compiled as wave 32).
 pub(crate) fn w32_agrees(flags: u32, wave32: bool) -> bool {
     (flags & DISPATCH_W32 != 0) == wave32
 }
@@ -459,7 +459,7 @@ mod tests {
             assert_eq!((f.threads, f.lds_bytes(), f.scratch()), ([64, 1, 1], 2048, true));
             let real = f.packet.expect("the FSPX packet");
             assert_eq!(real[0], 0xC005_1234);
-            // The kit's IsWave32 bit is where the serialized packet keeps its flag.
+            // The console's IsWave32 bit is where the serialized packet keeps its flag.
             assert_eq!(real[4] & WAVE32 != 0, wave32);
             let p = packet(1, &[("compute", Some(f))]);
             assert_eq!(&p[..7], &real);

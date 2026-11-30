@@ -1975,13 +1975,13 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 }
 
 /// `SetComputeShaderLaunchParametersX(parameters)`, 0x488 in newer lists (the
-/// kit's slot, between `OMSetSampleMaskX` and the enhanced barrier): with
+/// the console's slot, between `OMSetSampleMaskX` and the enhanced barrier): with
 /// `VICTORY_PIPELINE_PACKET` the override (LDS size, group size, bulky and
 /// WGP modes) is kept for the dispatches after it until the next compute
-/// pipeline (the kit's rule) and checked at each one
+/// pipeline (the console's rule) and checked at each one
 /// (`crate::pipeline::check_dispatch`): the host runs the program at its
 /// compiled sizes, so what it cannot follow is logged. A null pointer ends
-/// the override (the kit says nothing of null). Off: logged once as before.
+/// the override (the console API says nothing of null). Off: logged once as before.
 /// No run up to 2026-11-30 calls it.
 extern "system" fn launch_parameters(this: This, parameters: *const u32) {
     use crate::pipeline::contract;
@@ -2824,7 +2824,7 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
-    /// `SetComputeShaderLaunchParametersX` sits at the kit's 0x488 in newer
+    /// `SetComputeShaderLaunchParametersX` sits at the console's 0x488 in newer
     /// lists only, between `OMSetSampleMaskX` (0x470) and the enhanced
     /// barrier (0x490).
     #[test]

@@ -178,7 +178,7 @@ fn lds_switch_key(build: [u8; 32], container: &[u8]) -> [u8; 32] {
     let Some(switches) = victory_shader::emit::lds_switch_key() else {
         return build;
     };
-    // `VICTORY_LDS_ONLY` (MAX-SKYSCOPE-1): which programs the switches apply to, once
+    // `VICTORY_LDS_ONLY`: which programs the switches apply to, once
     static TOLD: std::sync::Once = std::sync::Once::new();
     TOLD.call_once(|| {
         // (under the pipeline target, which the launchers' log filter shows)

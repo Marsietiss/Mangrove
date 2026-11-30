@@ -32,7 +32,7 @@
 //! F-[`gate_frames`] has landed ([`gate`]). On the console the frame period
 //! bounds how far the title records ahead of the card, and a frame begun
 //! early cannot present before its origin, which waits for past frames to
-//! finish (`id3d12device_waitframeeventx.md`, `id3d12device_setframeintervalx.md`);
+//! finish (its frame event wait and frame interval);
 //! our origin and flip events are clock ticks and our present returns once
 //! the one before it was handed to the card. If 2 is clean, the cross-frame
 //! state is title memory the title rewrites for frame F+1 while an older

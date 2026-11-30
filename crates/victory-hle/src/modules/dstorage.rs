@@ -949,15 +949,13 @@ fn boost_ms() -> u64 {
     *MS.get_or_init(|| std::env::var("VICTORY_DSTORAGE_BOOST_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// MAX-STREAMFIX 4: workers of their own for the real-time queues
+/// Stream fix 4: workers of their own for the real-time queues
 /// (`VICTORY_DSTORAGE_RT_WORKERS=<n>`, 1 to 8, 2 to 4 meant; unset or 0:
 /// none, as before). Only with `VICTORY_DSTORAGE_PRIORITY=below`: they run
 /// at normal priority from the start and take requests of real-time queues
 /// alone, beside the workers below normal (which take every queue's, and
 /// are lifted by [`boost_ms`] only after one has taken a request that
-/// waited). The console (GDKX 10.0.26100.9661,
-/// `features\console\storage\directstorage\directstorage-white-paper.md`,
-/// real-time queues): a submit on a real-time queue sends its requests to
+/// waited). The console (real-time queues): a submit on a real-time queue sends its requests to
 /// the hardware at once, with no heartbeat between the stages; the title's
 /// streaming queues are all real-time.
 fn rt_workers() -> usize {
@@ -1331,9 +1329,8 @@ impl Read {
 
 /// A reference on the file a read is of, so that the title releasing its
 /// last one with reads of the file in flight does not free the file under
-/// the workers. Kit: the console's `IDStorageFileX::Close` waits for the
-/// reads of the file, and they complete with its bytes (see
-/// `MAX-STREAMPORT-1.md` for the page). Only with `VICTORY_DSTORAGE_FILE_HOLD`
+/// the workers. On the console `IDStorageFileX::Close` waits for the
+/// reads of the file, and they complete with its bytes. Only with `VICTORY_DSTORAGE_FILE_HOLD`
 /// (live `dstorage_file_hold`); trustno1 #3586.
 struct FileHold(*mut Instance<File>);
 
@@ -3109,7 +3106,7 @@ mod tests {
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
     }
 
-    /// MAX-STREAMFIX 4: a reserved real-time worker takes the real-time
+    /// Stream fix 4: a reserved real-time worker takes the real-time
     /// queues' requests alone, oldest first within its queue, and none of
     /// another queue's; the other workers still take every queue's.
     #[test]

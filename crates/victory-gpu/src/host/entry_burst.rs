@@ -1,4 +1,4 @@
-//! MAX-ENTRY `entry_burst` (`crate::perf::ENTRY_BURST`, live, launch
+//! Entry burst `entry_burst` (`crate::perf::ENTRY_BURST`, live, launch
 //! variable `VICTORY_ENTRY_BURST`, default 0: everything as before).
 //!
 //! At world entry some 12,400 host objects are made in about 3 s, each with

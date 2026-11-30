@@ -24,7 +24,7 @@ pub(crate) struct Sample {
     pub(crate) threads: HashMap<usize, (u32, u32, u32)>,
     /// By thread id: its scheduling priority now and its base priority
     /// (both 0-31; in an above-normal process a title thread at idle is 1
-    /// and one at lowest 8, MAX-GDKX-THREADS-1 2.2).
+    /// and one at lowest 8).
     pub(crate) priorities: HashMap<usize, (i32, i32)>,
 }
 

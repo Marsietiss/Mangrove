@@ -1577,8 +1577,7 @@ fn shows(physical: &Physical, at: usize, slice: &Slice) -> bool {
 /// the first page that changes to the last one, all is as before (unmapped,
 /// then mapped by runs). A call all of whose pages show what is asked
 /// changes nothing and does not take the mapping lock, so it waits for no
-/// reader. The console's map over mapped pages replaces them (GDKX
-/// 10.0.26100.9661, `reference\system\xmem\functions\xmemmapphysicalpages.md`):
+/// reader. The console's map over mapped pages replaces them:
 /// a page replaced by itself holds what it held, and so does it here.
 /// `None`: the old path does the call (a page unknown, or none to keep);
 /// else whether the host did it.
@@ -3222,7 +3221,7 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
 
-    /// MAX-STREAMFIX 1: with `map_first` the title's calls leave pages that
+    /// Stream fix 1: with `map_first` the title's calls leave pages that
     /// show what is asked as they are, and a scatter cuts neighbouring pages
     /// out of one view with one unmap: the views made are those of the old
     /// path, and no byte written is lost.
