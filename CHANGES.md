@@ -10,8 +10,9 @@ Pre-release. Every number below is from our own runs on one PC (RTX 5080
 As 0.3.0-dev.1: your own copy of the title in `game\` next to
 `play-coolfox\` (or `VICTORY_GAME_DIR`), then `play-coolfox\Play-mangrove.cmd`
 (`s` / `x`, `rt`, `30`, `auto` as before). New: `fg` anywhere in the
-arguments (or `Play-mangrove-fg.cmd`) starts with frame generation on. This
-version keeps its own cache (`bvh-runs\cache-0.4.0`), so the first start makes
+arguments (or `Play-mangrove-fg.cmd`) starts with frame generation on, and
+`fast` anywhere in the arguments puts more GPU work in flight (off by default,
+see New). This version keeps its own cache (`bvh-runs\cache-0.4.0`), so the first start makes
 every pipeline again and is slow.
 
 For DLSS, run `play-coolfox\Get-DLSS.cmd` once: it downloads NVIDIA's
@@ -69,6 +70,15 @@ while DLSS runs.
   about one more real frame of latency. If the NVIDIA App has a frame
   generation override set for `victory.exe`, that override wins over ours: with
   "dynamic" we saw about 5 generated frames for each rendered one.
+- **`fast` launcher argument, off by default**: more GPU work in flight (256
+  lists in the air instead of 32, plus `wrote_parts` and `fence_narrow`, after
+  trustno1-coder #3500, SackDipo). About 20% faster per draw at our heavy test
+  spot on an RTX 5080 (37-38 ms against 46-48 ms a frame at matched draws, one
+  session). That session also had later changes that this exe does not have,
+  so do not expect more than that. But people and cars can briefly stretch
+  into long spikes, rarely, so it stays off by default while we fix that. With
+  `fast` the F8 menu's lists row also offers 64 and 512; its next step from
+  256 is 512, which has crashed the title, so leave that row alone.
 - **Lean build**: the release exe is built without the `diagnostics` feature,
   about 2 ms a frame faster at the same spot (3-4% per draw). Frame capture and
   some timing lines are not in it.
@@ -100,7 +110,7 @@ while DLSS runs.
   counting method DoubleD17). With 64 lists in the air it stopped the
   character stretch, but it was no faster than 32.
 - Flight capture (`VICTORY_FLIGHT_CAPTURE`), `wrote_parts` and `fence_narrow`
-  (after trustno1-coder #3500, SackDipo), `VICTORY_LIST_BELOW_SUBMIT`, the
+  (after trustno1-coder #3500, SackDipo; both on with `fast`), `VICTORY_LIST_BELOW_SUBMIT`, the
   title thread placement switch (`VICTORY_TITLE_AFFINITY=ignore`; Marvisak/VIctory
   #3635, TG0000), `title_raise`, the stream trace (`VICTORY_STREAM_TRACE=1`) and
   `show_new_only` (it made textures flicker).
@@ -108,13 +118,15 @@ while DLSS runs.
 ### Pacing
 
 At our heavy spot with 32 lists in the air: about 46 ms a frame at about
-7,000 draws (46.2-46.9 ms). 64 lists were about 20% faster per draw but
-stretch characters, so the cap stays at 32.
+7,000 draws (46.2-46.9 ms). More lists in the air are about 20% faster per
+draw but stretch characters, so the default stays at 32. With `fast`: 37-38 ms
+against 46-48 ms a frame at matched draws (about 5,200), one session.
 
 ### Known issues
 
-- Characters stretch with more than 32 lists in the air, so the cap stays at 32
-  (being worked on).
+- Characters stretch with more than 32 lists in the air, so the default stays
+  at 32 (being worked on).
+- With `fast`: people and cars can briefly stretch into long spikes, rarely.
 - One car model's rear hatch is not drawn.
 - Some textures can still take seconds to refresh after loading.
 - Hair colour can be wrong.

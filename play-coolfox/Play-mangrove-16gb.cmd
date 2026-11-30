@@ -1,5 +1,5 @@
 @echo off
-rem Mangrove 0.4.0-dev.1 launcher for PCs with 16 GB of RAM (as Play-mangrove.cmd, plus low-RAM shedding and smaller host-memory pools; untested on a 16 GB PC). Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation).
+rem Mangrove 0.4.0-dev.1 launcher for PCs with 16 GB of RAM (as Play-mangrove.cmd, plus low-RAM shedding and smaller host-memory pools; untested on a 16 GB PC). Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); fast in any place = more GPU work in flight (off by default, see the fast lines below).
 rem Layout: this file sits in play-coolfox\ next to victory.exe; the title goes in game\ beside play-coolfox\; saves, caches and logs go to bvh-runs\ beside it.
 setlocal
 set "W=%~dp0.."
@@ -228,12 +228,20 @@ rem streaming ports: DirectStorage buffers not zeroed before being written over 
 set "VICTORY_DSTORAGE_OVERWRITE=1"
 set "VICTORY_DSTORAGE_FILE_HOLD=1"
 set "VICTORY_HASH_SLICES=1"
-rem OFF on purpose: show_new_only (texture flicker), present_drain (clean at 64 lists but no faster than 32), flight_capture (no visible gain), more than 32 lists in the air (64 stretches characters: no VICTORY_LATE_WAIT_LISTS_UNLOCK), wrote_parts, fence_narrow, title_raise, the stream trace and the DirectStorage log
+rem OFF on purpose: show_new_only (texture flicker), present_drain (clean at 64 lists but no faster than 32), flight_capture (no visible gain), more than 32 lists in the air (64 stretches characters), wrote_parts and fence_narrow (these three are on with the argument fast, below), title_raise, the stream trace and the DirectStorage log
 set "VICTORY_SHOW_NEW_ONLY=0"
 set "VICTORY_PRESENT_DRAIN=0"
 set "VICTORY_FLIGHT_CAPTURE=0"
 rem frame generation (DLSS FG): ready but off; the F8 menu (Graphics, Frame generation) switches it on, or start with the argument fg. The NVIDIA App's frame generation override, if set for victory.exe, wins over this.
 for %%a in (%*) do if /i "%%~a"=="fg" set "VICTORY_FRAMEGEN=1"
+rem fast (off by default): more GPU work in flight: 256 lists in the air instead of 32, our own writes of title memory mark only the 4 KiB parts they met (wrote_parts) and blocking fence waits wait for their own value (fence_narrow; both after trustno1 #3500, SackDipo).
+rem    About 20% faster per draw at our heavy test spot on an RTX 5080, but people and cars can briefly stretch into long spikes, rarely. With fast the F8 lists row also offers 64 and 512 (its next step from 256 is 512, which has crashed the title: leave that row alone).
+set "FAST="
+for %%a in (%*) do if /i "%%~a"=="fast" set "FAST=1"
+if defined FAST set "VICTORY_LATE_WAIT_LISTS=256"
+if defined FAST set "VICTORY_LATE_WAIT_LISTS_UNLOCK=1"
+if defined FAST set "VICTORY_WROTE_PARTS=1"
+if defined FAST set "VICTORY_FENCE_NARROW=1"
 rem --- 16 GB RAM (as Mangrove 0.3.0-dev.1 Play-mangrove-16gb.cmd) ---
 rem low-RAM shedding: under 1536 MB free RAM, idle host copies (title memory windows, texture copies) go, least lately used first, up to 256 MB a second, until free RAM is 512 MB above that floor (VICTORY_LOW_RAM_FLOOR_MB / _TARGET_MB / _SHED_MB / _WINDOWS_MB / _TEXTURES_MB; _PIPELINES=1 also slows pipeline making, off)
 set "VICTORY_LOW_RAM=1"

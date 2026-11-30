@@ -225,12 +225,20 @@ rem streaming ports: DirectStorage buffers not zeroed before being written over 
 set "VICTORY_DSTORAGE_OVERWRITE=1"
 set "VICTORY_DSTORAGE_FILE_HOLD=1"
 set "VICTORY_HASH_SLICES=1"
-rem OFF on purpose: show_new_only (texture flicker), present_drain (clean at 64 lists but no faster than 32), flight_capture (no visible gain), more than 32 lists in the air (64 stretches characters: no VICTORY_LATE_WAIT_LISTS_UNLOCK), wrote_parts, fence_narrow, title_raise, the stream trace and the DirectStorage log
+rem OFF on purpose: show_new_only (texture flicker), present_drain (clean at 64 lists but no faster than 32), flight_capture (no visible gain), more than 32 lists in the air (64 stretches characters), wrote_parts and fence_narrow (these three are on with the argument fast, below), title_raise, the stream trace and the DirectStorage log
 set "VICTORY_SHOW_NEW_ONLY=0"
 set "VICTORY_PRESENT_DRAIN=0"
 set "VICTORY_FLIGHT_CAPTURE=0"
 rem frame generation (DLSS FG): ready but off; the F8 menu (Graphics, Frame generation) switches it on, or start with the argument fg. The NVIDIA App's frame generation override, if set for victory.exe, wins over this.
 for %%a in (%*) do if /i "%%~a"=="fg" set "VICTORY_FRAMEGEN=1"
+rem fast (off by default): more GPU work in flight: 256 lists in the air instead of 32, our own writes of title memory mark only the 4 KiB parts they met (wrote_parts) and blocking fence waits wait for their own value (fence_narrow; both after trustno1 #3500, SackDipo).
+rem    About 20% faster per draw at our heavy test spot on an RTX 5080, but people and cars can briefly stretch into long spikes, rarely. With fast the F8 lists row also offers 64 and 512 (its next step from 256 is 512, which has crashed the title: leave that row alone).
+set "FAST="
+for %%a in (%*) do if /i "%%~a"=="fast" set "FAST=1"
+if defined FAST set "VICTORY_LATE_WAIT_LISTS=256"
+if defined FAST set "VICTORY_LATE_WAIT_LISTS_UNLOCK=1"
+if defined FAST set "VICTORY_WROTE_PARTS=1"
+if defined FAST set "VICTORY_FENCE_NARROW=1"
 set "EXE=%~dp0victory.exe"
 set "VICTORY_LOG=info"
 set > "%RUN%\env.txt"

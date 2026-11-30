@@ -47,13 +47,16 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   "BAD state" (sampler order), the loading hold (no dropped hole draws after a
   loading screen), cloud tiles and green tree tops; DLSS Super Resolution with
   your own NVIDIA files (`Get-DLSS.cmd`); frame generation built in but off by
-  default (F8 menu, or the launcher argument `fg`); streaming fixes; a lean
+  default (F8 menu, or the launcher argument `fg`); an opt-in launcher
+  argument `fast` (more GPU work in flight); streaming fixes; a lean
   release build. See [CHANGES.md](CHANGES.md).
 
 ## Known issues
 
 - Characters stretch with more than 32 lists in the air, so the launchers keep
   the cap at 32 (being worked on).
+- With the launcher argument `fast`: people and cars can briefly stretch into
+  long spikes, rarely.
 - One car model's rear hatch is not drawn.
 - Some textures can still take seconds to refresh after loading.
 - Hair colour can be wrong; haze in some interiors.
@@ -94,6 +97,11 @@ generation on from the start) and `-rt` (ray tracing) are variants. Run
 `Get-DLSS.cmd` once for DLSS (it downloads NVIDIA's files; none ship here).
 Frame generation is off by default: switch it on in the F8 menu (Graphics,
 Frame generation) or pass `fg`.
+`fast` anywhere in the arguments puts more GPU work in flight (256 lists in
+the air, `wrote_parts`, `fence_narrow`): about 20% faster per draw at our heavy
+test spot on an RTX 5080 (37-38 ms against 46-48 ms at matched draws, one
+session), but people and cars can briefly stretch into long spikes, rarely. It
+is off by default while we fix that.
 The early list and first-use order (`early-seed-0.2.0.bin`,
 `first-use-0.2.0.txt`) are in the release ZIP, not in this repository.
 `Warm-mangrove.cmd all` builds the shader cache once (with the switches of
