@@ -1313,6 +1313,10 @@ impl Staging {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now(mapping);
+        // `VICTORY_STREAM_TRACE=1`: streamed bytes there reach the host copy.
+        if read > 0 && crate::stream_trace::on() {
+            crate::stream_trace::covered(self.memory as usize, self.read);
+        }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
