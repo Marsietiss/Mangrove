@@ -882,6 +882,26 @@ pub(crate) static PARALLEL_COPY_BACK: Live = Live::new(
     "A landing's merges into title memory on more threads (VICTORY_PARALLEL_COPY_BACK; _THREADS, 8)",
 );
 
+/// [`PORT_GUARD`]'s: off, both parts, one part alone, both and off in turn.
+pub(crate) const PORT_GUARD_CHOICES: &[&str] = &["0", "1", "skip", "free", "alt"];
+
+/// MAX-PORTGUARD-1 (after dyshay ca21195b, trustno1-coder/VIctory-NVIDIA
+/// #2415, `VICTORY_PORT_GUARD`, by hand): what of that port this tree lacked
+/// beside `guard_outside` and `alias_protect_unlocked`, which already make
+/// the askings' protection changes outside the guards' lock
+/// (`crate::watch` `Arming`). `skip`: an asking that meets blocks another
+/// asking is arming tells them as written and leaves them as they are,
+/// rather than waiting for that arming (`settled`). `free`: an arming that
+/// is done settles its notes only if the guards' lock is free, else leaves
+/// them to the lock's next holder (`Held::new`), rather than waiting for
+/// it. `1`: both. Default 0: both wait, as before.
+pub(crate) static PORT_GUARD: Live = Live::new(
+    "port_guard",
+    "VICTORY_PORT_GUARD",
+    PORT_GUARD_CHOICES,
+    "Askings neither wait for another's arming nor for the guards' lock when theirs is done (VICTORY_PORT_GUARD; skip, free: one part)",
+);
+
 /// The threads, the landing thread counted, that `VICTORY_PARALLEL_COPY_BACK=1`
 /// merges on (`VICTORY_PARALLEL_COPY_BACK_THREADS`, 2-16, 8 if not given).
 pub(crate) fn parallel_copy_back_threads() -> usize {
@@ -1500,7 +1520,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 74] = [
+pub(crate) static ALL: [&Live; 75] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1575,6 +1595,7 @@ pub(crate) static ALL: [&Live; 74] = [
     &FRAME_THROTTLE,
     &RANGE_MEMO,
     &PARALLEL_COPY_BACK,
+    &PORT_GUARD,
 ];
 
 /// The switch named `name`.
@@ -1810,6 +1831,7 @@ mod tests {
         assert_eq!(FRAME_THROTTLE.choices[0], "0", "the clock, as before");
         assert_eq!(RANGE_MEMO.choices[0], "0", "off by default here, though upstream has it on");
         assert_eq!(PARALLEL_COPY_BACK.choices[0], "0", "the landing pool's launch count, as before");
+        assert_eq!(PORT_GUARD.choices[0], "0", "askings wait for armings and for the lock, as before");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

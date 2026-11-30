@@ -2683,6 +2683,11 @@ impl Held {
         if SETTLE_N.load(std::sync::atomic::Ordering::SeqCst) != 0 {
             settle_unlocked(&mut g);
         }
+        // And the notes of armings left to the lock's next holder
+        // (`port_guard` `free`; none: one load).
+        if ARM_DONE_N.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            settle_armings_left(&mut g);
+        }
         Self { g: std::mem::ManuallyDrop::new(g), since, holder: (crate::holders::Token::none(), None), raised: Some(crate::title_raise::title_raise()) }
     }
 
@@ -2713,7 +2718,17 @@ impl Held {
         std::mem::forget(self);
         #[cfg(test)]
         IN_GUARDS.set(IN_GUARDS.get() - 1);
-        let g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        // (Once `port_guard` `free` was on: timed, a holder that settles
+        // what an arming left may tell before this waits.)
+        let g = if FREE_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+            let (g, timeout) = cv.wait_timeout(g, std::time::Duration::from_micros(500)).unwrap_or_else(|e| e.into_inner());
+            if timeout.timed_out() {
+                port_count(PS_TIMED_OUT, 1);
+            }
+            g
+        } else {
+            cv.wait(g).unwrap_or_else(|e| e.into_inner())
+        };
         let again = Held::new(g, since.map(|(site, ..)| (site, std::time::Instant::now(), 0, false)));
         // (The raise taken again with it: this one ends without a change.)
         drop(raised);
@@ -3199,6 +3214,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // block, kept for the looks below when nothing is asked of Windows in
     // between (and the handler is in: [`install`] asks for nothing then).
     let one = one_take();
+    // `port_guard` `skip` (MAX-PORTGUARD-1): another asking's armed blocks
+    // told as written and left, not waited for.
+    let skip = port_parts().0;
     let mut held: Option<Held> = None;
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
@@ -3230,9 +3248,10 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
-        let g = settled(held.take().unwrap_or_else(|| guards_timed()), first, last);
+        let g = asked_settled(held.take().unwrap_or_else(|| guards_timed()), first, last, skip, false);
         if (if one { g.clean.all(first, last) } else { g.clean.range(first..last).count() == last - first })
             && !BESIDE.any(first, last)
+            && !(skip && g.arming.range(first..last).next().is_some())
         {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
@@ -3286,7 +3305,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
-    let mut g = settled(kept_guards.unwrap_or_else(|| guards_timed()), first, last);
+    let mut g = asked_settled(kept_guards.unwrap_or_else(|| guards_timed()), first, last, skip, true);
     // With [`guard_outside`]: the blocks to make read-only once the lock is
     // let go, before the caller reads them.
     let later = guard_outside();
@@ -3311,7 +3330,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // clean.
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
-        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+        let mut known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+        if skip {
+            // (Being armed by another: told as written, `skip`.)
+            known &= !g.arming.word(word);
+        }
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
@@ -3329,6 +3352,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         // Told as written by this, and read by the caller after.
         if BESIDE.take(block) {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        // `skip`: being armed by another asking: told as written and left as
+        // it is, neither covered nor noted (G1 above `port_parts`).
+        if skip && g.arming.contains(block) && !arming.owns(block) {
+            if let Some((from, to)) = run.take() {
+                guard_run(&mut g, from, to, later, &mut arming);
+            }
+            port_count(PS_LEFT, 1);
+            continue;
         }
         if g.protected.contains(block) {
             // Read-only by way of another view of its page, or not clean
@@ -3543,7 +3575,7 @@ impl Arming {
 
     /// (What is taken of `this` is done; a second call does nothing.)
     fn arm(this: &mut Arming) {
-        use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
         let (runs, views, rests_on, counted) = (
             std::mem::take(&mut this.runs),
             std::mem::take(&mut this.views),
@@ -3615,8 +3647,57 @@ impl Arming {
             ALIAS_STATS[ALIAS_VIEWS_OUT].fetch_add(views.len() as u64, std::sync::atomic::Ordering::Relaxed);
             ALIAS_STATS[ALIAS_VIEWS_NS].fetch_add(changing.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        let done = ArmDone { runs, views, rests_on, failed, views_failed, counted };
+        // `port_guard` `free` (MAX-PORTGUARD-1): the notes now if the lock is
+        // free, else by its next holder ([`Held::new`]); not waited for.
+        if port_parts().1 {
+            FREE_EVER.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(mut held) = guards_if_free() {
+                settle_arming(&mut held, done);
+                drop(held);
+                port_count(PS_NOW, 1);
+            } else {
+                {
+                    let mut left = ARM_DONE.lock().unwrap_or_else(|e| e.into_inner());
+                    left.push(done);
+                    ARM_DONE_N.store(left.len(), std::sync::atomic::Ordering::SeqCst);
+                }
+                port_count(PS_QUEUED, 1);
+            }
+            // (Who waits for it takes the lock again, and settles it first.)
+            ARMED.notify_all();
+            return;
+        }
+        let began = std::time::Instant::now();
         let mut held = guards();
-        let g = &mut *held;
+        port_count(PS_TAKEN, 1);
+        port_count(PS_TAKEN_NS, began.elapsed().as_nanos() as u64);
+        settle_arming(&mut held, done);
+        drop(held);
+        ARMED.notify_all();
+    }
+}
+
+/// What an arming did with the lock let go ([`Arming::arm`]), for its notes
+/// to be settled under the lock ([`settle_arming`]).
+struct ArmDone {
+    runs: Vec<(usize, usize)>,
+    views: Vec<usize>,
+    rests_on: Vec<(usize, usize)>,
+    /// Blocks of `runs` whose change failed.
+    failed: Vec<usize>,
+    /// Blocks of `views` whose change failed.
+    views_failed: Vec<usize>,
+    counted: bool,
+}
+
+/// Under the guards' lock: the notes of an arming that is done ([`ArmDone`]),
+/// by the arming asking itself or (`port_guard` `free`) by the lock's next
+/// holder ([`Held::new`]); the caller tells [`ARMED`] after.
+fn settle_arming(g: &mut Guards, done: ArmDone) {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let ArmDone { runs, views, rests_on, failed, views_failed, counted } = done;
+    {
         // What rested on a change that failed is clean no longer (before the
         // asking returns: nothing of it is published yet).
         if !rests_on.is_empty() && !(failed.is_empty() && views_failed.is_empty()) {
@@ -3703,8 +3784,6 @@ impl Arming {
         if counted {
             ALIAS_ARMINGS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
-        drop(held);
-        ARMED.notify_all();
     }
 }
 
@@ -4529,13 +4608,15 @@ pub(crate) fn guard_lock_line(frames: f64) -> String {
         [0, 1, 2, 3, 4].map(|i| SPLIT_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
     let opens_now = [0, 1, 2, 3].map(|i| OPENS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
     let aliased_now = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| ALIAS_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
+    let port_now: [f64; 10] = std::array::from_fn(|i| PORT_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
     format!(
-        "guards' lock per frame, all threads: {waits:.0} takes waited {:.2} ms; guard_lock_split={}: {opens:.0} protection changes outside the lock, {opening_waits:.1} waits for such an opening {:.3} ms; {}; {}",
+        "guards' lock per frame, all threads: {waits:.0} takes waited {:.2} ms; guard_lock_split={}: {opens:.0} protection changes outside the lock, {opening_waits:.1} waits for such an opening {:.3} ms; {}; {}; {}",
         wait_ns / 1e6,
         u8::from(guard_lock_split()),
         opening_ns / 1e6,
         open_unlocked_part(open_unlocked_on(), opens_now),
         alias_protect_part(alias_protect_text(), aliased_now),
+        port_guard_part(port_text(), port_now),
     )
 }
 
@@ -4783,6 +4864,186 @@ fn alias_note(g: &mut Guards, block: usize, rests: usize, arming: &mut Arming) -
     arming.views.push(block);
     arming.rests_on.push((block, rests));
     true
+}
+
+// --- What of renderer port 6 this tree lacked: `port_guard` --------------
+//
+// MAX-PORTGUARD-1 (`port_guard`, `VICTORY_PORT_GUARD`, live, default 0: as
+// before). After dyshay ca21195b (`VICTORY_PORT_GUARD`, trustno1-coder/
+// VIctory-NVIDIA #2415), by hand. That port makes a refresh's protection
+// changes with the guards' lock let go, each block it changes claimed by a
+// bit. Here [`guard_outside`] and `alias_protect_unlocked` ([`Arming`]) do
+// that already, runs and other views alike. What it has that this tree had
+// not, two parts:
+// - `skip`: an asking that meets a block another asking is arming tells it
+//   as written and leaves it as it is (no cover, no note, no change), where
+//   this tree's askings waited for that arming ([`settled`]). Askings of
+//   overlapping ranges go one after another anyway ([`Asking`]), so what is
+//   met is another view of an arming's pages: the aliased pool.
+// - `free`: an arming that is done settles its notes (out of `arming`,
+//   what failed, what was opened meanwhile) only if the guards' lock is
+//   free; else they are left to the lock's next holder, who settles them
+//   before it looks at anything ([`Held::new`]), where this tree's arming
+//   waited for the lock.
+//
+// The console's contract (kit 10.0.26100.9661; our kit notes MEM-5, MEM-7,
+// AL-1, AL-2): the GPU is owed every CPU store made before the
+// submission that reads it, through any view of the page; the kit has no
+// fault and no wait in a store. Both parts are host bookkeeping (which
+// thread waits, and who settles notes when), and must keep what
+// MAX-ALIASPROTECT-1 kept:
+// G1, no lost write: an asking that met another's armed block told it as
+// written and the caller reads it after; a write after that read and before
+// the arming's change is in the arming's own copy, which reads after the
+// change, and every page an asking tells is noted in the journal with a
+// later number than any noted before, so whichever of the two askings noted
+// its pages first, the other's copy is the later one or is taken again. The
+// met block is not noted clean, guarded or covered by the asking that met
+// it: an armed view noted clean on the strength of a change not made yet
+// would let a write through it be missed for good.
+// G2, no window: the notes of an arming are settled under the lock before
+// anything is published of them; a holder settles what was left before it
+// looks ([`Held::new`]), and the asking's own publish takes the lock.
+// G3, no protection change on other memory: with `free` (ever), a change of
+// mapping or a free waits for every arming of its range, not only those
+// with other views ([`armed_and_opened`]), so no arming's notes (nor a
+// restore of a block opened meanwhile) are settled after the range went.
+
+/// `port_guard` (`crate::perf::PORT_GUARD`), read once an asking (`skip`)
+/// and once an arming (`free`): (skip, free).
+fn port_parts() -> (bool, bool) {
+    #[cfg(test)]
+    if let Some(parts) = PORT_HERE.get() {
+        return parts;
+    }
+    match crate::perf::PORT_GUARD.now_text() {
+        "1" => (true, true),
+        "skip" => (true, false),
+        "free" => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// For the frame line: the switch's choice now.
+fn port_text() -> &'static str {
+    #[cfg(test)]
+    if let Some(parts) = PORT_HERE.get() {
+        return match parts {
+            (true, true) => "1",
+            (true, false) => "skip",
+            (false, true) => "free",
+            (false, false) => "0",
+        };
+    }
+    crate::perf::PORT_GUARD.now_text()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`port_parts`] for this thread, whatever the switch says.
+    static PORT_HERE: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Of `port_guard` since the last line: askings that went past another's
+/// arming (`skip`), blocks of it they told as written and left; askings that
+/// waited for another's arming, their nanoseconds (at 0 as well: the load
+/// `skip` takes away); armings settled at once with the lock free (`free`),
+/// left to the next holder, of those settled by a holder; armings settled
+/// after a take of the lock that may wait (as before), the nanoseconds of
+/// those takes; waits on [`ARMED`] that ran out (timed once `free` was on).
+static PORT_STATS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+const PS_PASSED: usize = 0;
+const PS_LEFT: usize = 1;
+const PS_WAITS: usize = 2;
+const PS_WAIT_NS: usize = 3;
+const PS_NOW: usize = 4;
+const PS_QUEUED: usize = 5;
+const PS_APPLIED: usize = 6;
+const PS_TAKEN: usize = 7;
+const PS_TAKEN_NS: usize = 8;
+const PS_TIMED_OUT: usize = 9;
+
+fn port_count(what: usize, n: u64) {
+    PORT_STATS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Armings done whose notes wait for the guards' lock's next holder
+/// (`port_guard` `free`), and how many (none: one load a take).
+static ARM_DONE: Mutex<Vec<ArmDone>> = Mutex::new(Vec::new());
+static ARM_DONE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `free` was ever in effect for an arming: from then on waits on
+/// [`ARMED`] are timed (a holder that settles what was left tells them, but
+/// one may begin to wait just after), and a change of mapping or a free
+/// waits for every arming of its range ([`armed_and_opened`]).
+static FREE_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The guards' lock if nobody holds it (nor waits for it as urgent:
+/// [`UrgentGuards`] go first), as [`guards`] gives it; else `None`.
+#[track_caller]
+fn guards_if_free() -> Option<Held> {
+    use std::sync::TryLockError;
+    let site = std::panic::Location::caller();
+    if URGENT_WAITERS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return None;
+    }
+    let g = match GUARDS.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    let since = lock_profile().then(|| (site, std::time::Instant::now(), 0, false));
+    Some(Held::new(g, since).noted(site))
+}
+
+/// Under the guards' lock, at every take while there are any ([`Held::new`]):
+/// the notes of the armings left to it ([`ARM_DONE`]), then [`ARMED`] told.
+fn settle_armings_left(g: &mut Guards) {
+    let left = {
+        let mut left = ARM_DONE.lock().unwrap_or_else(|e| e.into_inner());
+        ARM_DONE_N.store(0, std::sync::atomic::Ordering::SeqCst);
+        std::mem::take(&mut *left)
+    };
+    if left.is_empty() {
+        return;
+    }
+    port_count(PS_APPLIED, left.len() as u64);
+    for done in left {
+        settle_arming(g, done);
+    }
+    ARMED.notify_all();
+}
+
+/// [`guard`]'s look before it walks `[first, last)` (`walk`) or before its
+/// first look: with `skip`, past another's arming there (counted once, not
+/// waited for); else [`settled`], a wait counted.
+fn asked_settled(g: Held, first: usize, last: usize, skip: bool, walk: bool) -> Held {
+    if g.arming.range(first..last).next().is_none() {
+        return g;
+    }
+    if skip {
+        if walk {
+            port_count(PS_PASSED, 1);
+        }
+        return g;
+    }
+    let began = std::time::Instant::now();
+    let g = settled(g, first, last);
+    port_count(PS_WAITS, 1);
+    port_count(PS_WAIT_NS, began.elapsed().as_nanos() as u64);
+    g
+}
+
+/// [`guard_lock_line`]'s part of [`PORT_STATS`], per frame.
+fn port_guard_part(
+    on: &str,
+    [passed, left, waits, wait_ns, now, queued, applied, taken, taken_ns, timed_out]: [f64; 10],
+) -> String {
+    format!(
+        "port_guard={on}: askings past another's arming {passed:.1} ({left:.1} blocks told as written and left), askings that waited for one {waits:.1} ({:.3} ms); armings settled at once {now:.1}, left to the next holder {queued:.1} ({applied:.1} settled by it, {timed_out:.1} timed waits ran out), settled after a take that may wait {taken:.1} (waited {:.3} ms)",
+        wait_ns / 1e6,
+        taken_ns / 1e6,
+    )
 }
 
 /// [`guard_lock_line`]'s part of [`OPENS`], per frame.
@@ -5619,7 +5880,9 @@ fn armed_and_opened(mut g: Held, first: usize, last: usize, shut: bool) -> Held 
     // says by then: one may have begun while the lock was let go.)
     let mut waited = false;
     loop {
-        if ALIAS_ARMINGS.load(SeqCst) != 0 && g.arming.range(first..last).next().is_some() {
+        // (Once `port_guard` `free` was on, every arming: its notes may be
+        // settled by whoever takes the lock next, after the range went.)
+        if (ALIAS_ARMINGS.load(SeqCst) != 0 || FREE_EVER.load(SeqCst)) && g.arming.range(first..last).next().is_some() {
             g = g.wait(&ARMED);
         } else if (waited || ALIAS_ARMINGS.load(SeqCst) != 0) && opening_any(first, last) {
             drop(g);
@@ -7862,6 +8125,283 @@ mod tests {
         drop_views(section, &[one, two], SIZE);
     }
 
+    /// `port_guard` `skip` (MAX-PORTGUARD-1): while an asking arms a block
+    /// and another view of its page outside the lock, another asking of
+    /// either view does not wait for it: both blocks are told as written and
+    /// left as they are (nothing published, the armed view not covered nor
+    /// noted clean, and a third view of the page, which that arming does not
+    /// hold, not made read-only for the armed view's sake). Once the arming
+    /// is done the view is told as written again, then covered. Without
+    /// `skip` the asking waits for the arming (the old path) and the run's
+    /// block is clean by then.
+    #[test]
+    fn an_asking_passes_another_askings_arming_and_tells_it_written() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+        const SIZE: usize = 2 * BLOCK;
+        let told_at = |told: &(u64, Vec<(usize, u64)>), page: usize| told.1.iter().find(|w| w.0 == page).map_or(0, |w| w.1);
+        for skip in [true, false] {
+            ALIAS_HERE.set(Some(true));
+            GUARD_OUTSIDE_HERE.set(Some(true));
+            PORT_HERE.set(Some((skip, false)));
+            let (section, one, two) = two_views(SIZE);
+            let (p, x) = (one / BLOCK, two / BLOCK);
+            // A third view of the first block (a fresh view is writable).
+            // SAFETY: a view of the section's first block, unmapped below.
+            let third = unsafe { MapViewOfFile(section as _, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize };
+            assert_ne!(third, 0);
+            title_memory_remapped(third, BLOCK);
+            crate::inplace::title_memory_view(third, BLOCK, section, 0);
+            // Another asking's arming of the run `p` and of its view `x`
+            // only, as `guard_run` notes them (`arm_run`, `alias_note`).
+            let mut arming = Arming::new(true);
+            {
+                let mut g = guards();
+                arming.with_aliases();
+                arm_run(&mut g, p, p + 1, &mut arming);
+                assert!(alias_note(&mut g, x, p, &mut arming));
+                assert!(g.arming.contains(p) && g.arming.contains(x), "skip {skip}: armed with its view");
+                assert!(g.clean.contains(p) && !g.clean.contains(x) && !g.arming.contains(third / BLOCK));
+            }
+            let [left, waits] = [PS_LEFT, PS_WAITS].map(|i| PORT_STATS[i].load(SeqCst));
+            let asking = std::thread::spawn(move || {
+                PORT_HERE.set(Some((skip, false)));
+                ALIAS_HERE.set(Some(true));
+                GUARD_OUTSIDE_HERE.set(Some(true));
+                let told = [one, two].map(|v| writes(v, v + BLOCK, true).expect("a view"));
+                PORT_HERE.set(None);
+                ALIAS_HERE.set(None);
+                GUARD_OUTSIDE_HERE.set(None);
+                told
+            });
+            let began = std::time::Instant::now();
+            let patience = std::time::Duration::from_millis(if skip { 2000 } else { 200 });
+            while !asking.is_finished() && began.elapsed() < patience {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let went_on = asking.is_finished();
+            if went_on {
+                let g = guards();
+                let notes = (g.arming.contains(p), g.arming.contains(x), g.clean.contains(p), g.clean.contains(x), g.protected.contains(x));
+                assert_eq!(notes, (true, true, true, false, true), "skip {skip}: the arming's notes as they were");
+                assert!(!PUBLISHED.any(p, p + 1) && !PUBLISHED.any(x, x + 1), "skip {skip}: nothing published of it");
+                assert!(writable(third), "skip {skip}: the third view left as it is");
+            }
+            arming.finish();
+            let told = asking.join().unwrap();
+            assert_eq!(went_on, skip, "skip {skip}: waited for the arming only without skip");
+            if skip {
+                assert_eq!(told_at(&told[0], p), told[0].0, "the run's block told as written");
+                assert_eq!(told_at(&told[1], x), told[1].0, "the armed view told as written");
+                assert!(PORT_STATS[PS_LEFT].load(SeqCst) >= left + 2, "both left as they are");
+                // The view is not clean yet: told again, then covered.
+                let again = writes(two, two + BLOCK, true).expect("a view");
+                assert!(told_at(&again, x) > told[1].0, "the view told again once armed");
+            } else {
+                assert!(told_at(&told[0], p) < told[0].0, "clean once the arming was waited for");
+                assert!(PORT_STATS[PS_WAITS].load(SeqCst) > waits, "the wait counted");
+            }
+            assert!(!writable(one) && !writable(two), "skip {skip}: read-only");
+            {
+                let g = guards();
+                assert!(!g.arming.contains(p) && !g.arming.contains(x), "skip {skip}: nothing armed left");
+            }
+            {
+                let _changing = title_memory_remapping();
+                title_memory_unmapping(third, BLOCK);
+                // SAFETY: the third view mapped above.
+                unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: third as *mut _ }) };
+            }
+            PORT_HERE.set(None);
+            ALIAS_HERE.set(None);
+            GUARD_OUTSIDE_HERE.set(None);
+            drop_views(section, &[one, two], SIZE);
+        }
+    }
+
+    /// `port_guard` `free`: an arming that is done with the guards' lock free
+    /// settles its notes at once; one done while another thread holds the
+    /// lock does not wait for it: its run is read-only when it returns, and
+    /// its notes are settled by the lock's next holder before that looks at
+    /// anything (here a view whose change failed: not guarded, the block that
+    /// rested on it not clean, nothing armed left). The holder of before
+    /// still saw the notes of the arming as they were.
+    #[test]
+    fn an_arming_done_while_the_lock_is_held_is_settled_by_its_next_holder() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const SIZE: usize = 2 * BLOCK;
+        ALIAS_HERE.set(Some(true));
+        GUARD_OUTSIDE_HERE.set(Some(true));
+        PORT_HERE.set(Some((false, true)));
+        // (One test at a time makes a view fail: the setting is shared.)
+        let _fail = SLOW_OPEN_ONE.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let (section, one, two) = two_views(SIZE);
+            let (p, x) = (one / BLOCK, two / BLOCK);
+            let now = PORT_STATS[PS_NOW].load(SeqCst);
+            let mut arming = Arming::new(true);
+            {
+                let mut g = guards();
+                guard_run(&mut g, p, p + 1, true, &mut arming);
+            }
+            arming.finish();
+            assert!(PORT_STATS[PS_NOW].load(SeqCst) > now, "settled at once");
+            assert!(!writable(one) && !writable(two));
+            {
+                let g = guards();
+                assert!(!g.arming.contains(p) && !g.arming.contains(x) && g.clean.contains(p) && g.protected.contains(x));
+            }
+            drop_views(section, &[one, two], SIZE);
+        }
+        let (section, one, two) = two_views(SIZE);
+        let (p, x) = (one / BLOCK, two / BLOCK);
+        FAIL_VIEW_TEST.store(x, SeqCst);
+        let mut arming = Arming::new(true);
+        {
+            let mut g = guards();
+            guard_run(&mut g, p, p + 1, true, &mut arming);
+        }
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let g = guards();
+            held_tx.send(()).unwrap();
+            // (Let go after 2 s at most: a failing test does not hang.)
+            let _ = go_rx.recv_timeout(std::time::Duration::from_secs(2));
+            (g.arming.contains(p), g.arming.contains(x))
+        });
+        held_rx.recv().unwrap();
+        let [queued, applied] = [PS_QUEUED, PS_APPLIED].map(|i| PORT_STATS[i].load(SeqCst));
+        let began = std::time::Instant::now();
+        arming.finish();
+        let took = began.elapsed();
+        let left = ARM_DONE_N.load(SeqCst);
+        let protections = (writable(one), writable(two));
+        go_tx.send(()).unwrap();
+        let seen = holder.join().unwrap();
+        FAIL_VIEW_TEST.store(0, SeqCst);
+        assert!(took < std::time::Duration::from_secs(1), "the arming did not wait for the lock: {took:?}");
+        assert!(PORT_STATS[PS_QUEUED].load(SeqCst) > queued && left > 0, "left to the next holder");
+        assert_eq!(protections, (false, true), "the run read-only, the view's change failed");
+        assert_eq!(seen, (true, true), "the holder of before saw the arming's notes as they were");
+        {
+            let g = guards();
+            assert!(!g.arming.contains(p) && !g.arming.contains(x), "settled before the next holder looks");
+            assert!(!g.protected.contains(x) && !g.clean.contains(x), "the failed view not guarded");
+            assert!(g.protected.contains(p) && !g.clean.contains(p), "what rested on it not clean");
+        }
+        assert!(PORT_STATS[PS_APPLIED].load(SeqCst) > applied);
+        assert_eq!(ARM_DONE_N.load(SeqCst), 0);
+        assert!(!PROTECTED.any(x, x + 1) && !PUBLISHED.any(p, p + 1));
+        // Told as written until the view can be covered.
+        assert!(guard(one, one + SIZE).unwrap().contains(&(one / PAGE)));
+        PORT_HERE.set(None);
+        ALIAS_HERE.set(None);
+        GUARD_OUTSIDE_HERE.set(None);
+        drop_views(section, &[one, two], SIZE);
+    }
+
+    /// `port_guard` `free`: our write that waits for an arming of its block
+    /// ([`settled`]) goes on when the arming's notes are left to the lock's
+    /// next holder (it takes the lock again, which settles them first) and
+    /// finds its block writable; once `free` was on, a change of mapping
+    /// waits for an arming of its range with no other view too (G3: its
+    /// notes, and a restore of a block opened meanwhile, never come after
+    /// the range went).
+    #[test]
+    fn waiters_for_an_arming_go_on_when_its_notes_are_left_to_the_next_holder() {
+        const SIZE: usize = 2 * BLOCK;
+        GUARD_OUTSIDE_HERE.set(Some(true));
+        ALIAS_HERE.set(Some(false));
+        PORT_HERE.set(Some((false, true)));
+        let (section, view) = one_view(SIZE);
+        let b = view / BLOCK;
+        let arm = |b: usize| {
+            let mut arming = Arming::new(false);
+            let mut g = guards();
+            g.protected.remove(b);
+            g.clean.remove(b);
+            PROTECTED.clear(b);
+            guard_run(&mut g, b, b + 1, true, &mut arming);
+            assert!(g.arming.contains(b));
+            arming
+        };
+        let arming = arm(b);
+        let ours = std::thread::spawn(move || {
+            writing(view, 8);
+            writable(view)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let waited = !ours.is_finished();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let g = guards();
+            held_tx.send(()).unwrap();
+            let _ = go_rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(g);
+        });
+        held_rx.recv().unwrap();
+        arming.finish();
+        let left = ARM_DONE_N.load(std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let still = !ours.is_finished();
+        go_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(ours.join().unwrap(), "writable for our write");
+        assert!(waited && still, "ours waited for the arming, then for the lock");
+        assert!(left > 0, "the arming's notes were left to the next holder");
+        assert!(guards().arming.range(b..b + 1).next().is_none());
+        // A change of mapping and a lone arming of its range.
+        let arming = arm(b + 1);
+        let unmapping = std::thread::spawn(move || {
+            let _changing = title_memory_remapping();
+            title_memory_unmapping(view + BLOCK, BLOCK);
+            let g = guards();
+            g.arming.range(b + 1..b + 2).next().is_none() && g.disturbed.range(b + 1..b + 2).next().is_none()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let waiting = !unmapping.is_finished();
+        arming.finish();
+        assert!(unmapping.join().unwrap(), "nothing armed there when it went on");
+        assert!(waiting, "the change of mapping waited for the lone arming");
+        PORT_HERE.set(None);
+        ALIAS_HERE.set(None);
+        GUARD_OUTSIDE_HERE.set(None);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// `port_guard`, randomized: the race of the aliased blocks
+    /// ([`aliased_race`]) with the switch's parts mixed over the threads
+    /// (both, `skip`, `free`, neither), as a live switch leaves them.
+    #[test]
+    fn port_guard_races_writers_refreshers_and_mappings() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let before = [PS_NOW, PS_QUEUED, PS_LEFT, PS_PASSED].map(|i| PORT_STATS[i].load(SeqCst));
+        aliased_race_ported(None, true);
+        let after = [PS_NOW, PS_QUEUED, PS_LEFT, PS_PASSED].map(|i| PORT_STATS[i].load(SeqCst));
+        assert!(after[0] + after[1] > before[0] + before[1], "no arming settled the `free` way");
+        eprintln!(
+            "port_guard race: settled at once {}, left {}, blocks passed {}, askings passed {}",
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2],
+            after[3] - before[3]
+        );
+    }
+
+    /// The frame line says what `port_guard` did (its part alone).
+    #[test]
+    fn the_guard_lock_line_counts_port_guard() {
+        assert_eq!(
+            port_guard_part("1", [12.0, 30.0, 0.0, 0.0, 200.0, 25.0, 25.0, 0.0, 0.0, 1.0]),
+            "port_guard=1: askings past another's arming 12.0 (30.0 blocks told as written and left), askings that waited for one 0.0 (0.000 ms); armings settled at once 200.0, left to the next holder 25.0 (25.0 settled by it, 1.0 timed waits ran out), settled after a take that may wait 0.0 (waited 0.000 ms)"
+        );
+        assert!(port_guard_part("0", [0.0, 0.0, 3.0, 1_500_000.0, 0.0, 0.0, 0.0, 225.0, 2_250_000.0, 0.0]).contains(
+            "askings that waited for one 3.0 (1.500 ms); armings settled at once 0.0, left to the next holder 0.0 (0.0 settled by it, 0.0 timed waits ran out), settled after a take that may wait 225.0 (waited 2.250 ms)"
+        ));
+    }
+
     /// The frame line says how aliased blocks went (its part alone).
     #[test]
     fn the_guard_lock_line_counts_aliased_protection_changes() {
@@ -7896,6 +8436,12 @@ mod tests {
     /// `fixed`: the switch as given on every thread; `None`: flipped as
     /// above.
     fn aliased_race(fixed: Option<bool>) {
+        aliased_race_ported(fixed, false);
+    }
+
+    /// [`aliased_race`]; `ported`: each thread with `port_guard`'s parts of
+    /// its own (both, `skip`, `free`, neither, in turn by thread).
+    fn aliased_race_ported(fixed: Option<bool>, ported: bool) {
         use std::sync::atomic::Ordering::{Relaxed, SeqCst};
         /// Counts a thread done however it ends (a panic would leave the
         /// others waiting for good).
@@ -7920,8 +8466,15 @@ mod tests {
             map_decouple_here(None);
             ALIAS_HERE.set(None);
             GUARD_OUTSIDE_HERE.set(None);
+            PORT_HERE.set(None);
+        };
+        let port = move |k: usize| {
+            if ported {
+                PORT_HERE.set(Some([(true, true), (true, false), (false, true), (false, false)][k % 4]));
+            }
         };
         here(true);
+        port(0);
         let (section, one, two) = two_views(SIZE);
         let views = [one, two];
         let before = [ALIAS_FAULTS_OUT, ALIAS_RUNS_OUT].map(|i| ALIAS_STATS[i].load(SeqCst));
@@ -7952,6 +8505,7 @@ mod tests {
                 let refresh = &refresh;
                 s.spawn(move || {
                     here(true);
+                    port(0);
                     let mut last = [[0u64; BLOCKS]; 2];
                     let mut copies = copies.lock().unwrap();
                     let mut flip = false;
@@ -7970,6 +8524,7 @@ mod tests {
                 s.spawn(move || {
                     let _done = Done(stop);
                     here(true);
+                    port(t + 1);
                     let mut seed = t as u64 * 104729 + 11;
                     let mut next = |n: u64| {
                         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -8004,6 +8559,7 @@ mod tests {
             s.spawn(move || {
                 let _done = Done(stop);
                 here(true);
+                port(2);
                 let mut last = [[0u64; BLOCKS]; 2];
                 for round in 0..MAPS {
                     let block = round * 3 % BLOCKS;
@@ -8037,6 +8593,7 @@ mod tests {
             for a in 0..2usize {
                 s.spawn(move || {
                     here(a == 0);
+                    port(a);
                     let mut flip = a == 0;
                     while stop.load(Relaxed) < WRITERS + 1 {
                         pick(flip);
@@ -9639,12 +10196,44 @@ mod many_askers_tests {
         super::map_decouple_here(None);
     }
 
+    /// `port_guard`: the same with both its parts on every thread, at
+    /// `map_decouple=3`, with `guard_outside` and `alias_protect_unlocked`
+    /// on: askings pass others' armings, and armings settle their notes the
+    /// `free` way.
+    #[test]
+    fn no_write_is_lost_between_askers_when_askings_pass_armings() {
+        use std::sync::atomic::Ordering::Relaxed;
+        super::map_decouple_here(Some(3));
+        super::ALIAS_HERE.set(Some(true));
+        super::GUARD_OUTSIDE_HERE.set(Some(true));
+        super::PORT_HERE.set(Some((true, true)));
+        let count = || [super::PS_NOW, super::PS_QUEUED, super::PS_LEFT].map(|i| super::PORT_STATS[i].load(Relaxed));
+        let before = count();
+        writes_to_views_are_not_lost::<3>(0);
+        writes_to_views_are_not_lost::<3>(50);
+        writes_to_views_are_not_lost::<1>(0);
+        let after = count();
+        assert!(after[0] + after[1] > before[0] + before[1], "no arming settled the free way");
+        eprintln!(
+            "views race with port_guard: settled at once {}, left {}, blocks passed {}",
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2]
+        );
+        super::PORT_HERE.set(None);
+        super::GUARD_OUTSIDE_HERE.set(None);
+        super::ALIAS_HERE.set(None);
+        super::map_decouple_here(None);
+    }
+
     /// (Every thread at the caller's `map_decouple` level.)
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64) {
         let level = super::DECOUPLE_HERE.get();
         let open_first = super::OPEN_FIRST_IN_TEST.get();
         // (`alias_protect_unlocked` and `guard_outside` as the caller's.)
         let (aliases, outside) = (super::ALIAS_HERE.get(), super::GUARD_OUTSIDE_HERE.get());
+        // (`port_guard`'s parts as the caller's.)
+        let port = super::PORT_HERE.get();
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -9681,6 +10270,7 @@ mod many_askers_tests {
                     super::OPEN_UNLOCKED_HERE.set(open_first.then_some(true));
                     super::ALIAS_HERE.set(aliases);
                     super::GUARD_OUTSIDE_HERE.set(outside);
+                    super::PORT_HERE.set(port);
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
@@ -9715,6 +10305,7 @@ mod many_askers_tests {
                     super::OPEN_UNLOCKED_HERE.set(open_first.then_some(true));
                     super::ALIAS_HERE.set(aliases);
                     super::GUARD_OUTSIDE_HERE.set(outside);
+                    super::PORT_HERE.set(port);
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {
