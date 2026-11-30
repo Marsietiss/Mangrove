@@ -3319,6 +3319,24 @@ enum Step {
     Placed(place::Placed),
 }
 
+impl Step {
+    /// Its kind for MAX-PREPSPLIT-1 ([`crate::prepsplit::STEP_KINDS`]).
+    fn kind(&self) -> usize {
+        use crate::prepsplit::step;
+        match self {
+            Step::Refresh(..) => step::REFRESH,
+            Step::Fill(..) => step::FILL,
+            Step::Copy(..) => step::COPY,
+            Step::Placed(_) => step::PLACED,
+            Step::Run(_) => step::RUN,
+            Step::Host(..) => step::HOST,
+            Step::Texture(_) => step::TEXTURE,
+            Step::GpuWrite(..) => step::GPU_WRITE,
+            Step::Plane(..) => step::PLANE,
+        }
+    }
+}
+
 /// Largest single buffer kept in [`UPLOAD_POOL`].
 const UPLOAD_POOL_MAX_ONE: u64 = 32 << 20;
 
@@ -8550,7 +8568,11 @@ impl Host {
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
     fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+        // MAX-PREPSPLIT-1: the gathering and the recording, each.
+        let gathering = crate::prepsplit::sub(crate::prepsplit::sub::CARD_GATHER);
         let (take, order) = self.card_gather(declared, picked)?;
+        drop(gathering);
+        let _recording = crate::prepsplit::sub(crate::prepsplit::sub::CARD_RECORD);
         self.card_record(take, order, flown)
     }
 
@@ -8600,6 +8622,8 @@ impl Host {
     /// CPU sides do not reach them. The order of the queue is let go here;
     /// the numbers are given in publishing order, which is the sender's.
     fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges) -> Option<CardTake> {
+        // MAX-PREPSPLIT-1: gathered and taken, together.
+        let _taking = crate::prepsplit::sub(crate::prepsplit::sub::CARD_TAKE);
         let (mut take, order) = self.card_gather(declared, picked)?;
         // (Not under CARD_WORK's lock, which the thread that sends holds while
         // it records: the work is made once, before any copy is the card's.)
@@ -10023,6 +10047,9 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        // MAX-PREPSPLIT-1: the flight noted and what follows, beside the
+        // preparing.
+        let after = crate::prepsplit::since();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         // MAX-THROTTLE-2: whether it lands anything in title memory (the
@@ -10101,6 +10128,7 @@ impl Host {
             let _landing = crate::timeline::span("landed lists reset and given back");
             land();
         }
+        after.beside(crate::prepsplit::beside::AFTER);
     }
 
     /// [`sender`]: the rest of [`Host::submit`] for a published submission
@@ -10741,6 +10769,9 @@ impl Host {
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let _submitting = crate::watch::submitwait::submitting();
+        // MAX-PREPSPLIT-1: this submission's time cut at each stage
+        // (`prep_split`; at 0 no clock is read).
+        let mut lap = crate::prepsplit::Lap::begin();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10768,6 +10799,7 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
+        lap.beside(crate::prepsplit::beside::LOCK);
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
@@ -10799,6 +10831,7 @@ impl Host {
         } else {
             None
         };
+        lap.beside(crate::prepsplit::beside::CARD_PLAN);
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
@@ -10824,6 +10857,7 @@ impl Host {
                 wait.finished(began.elapsed());
             }
         }
+        lap.beside(crate::prepsplit::beside::WAITS);
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
@@ -10910,6 +10944,9 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        // (The frame line's preparing is from here.)
+        lap.beside(crate::prepsplit::beside::SWEEP);
+        lap.preparing();
         #[cfg(feature = "diagnostics")]
         ahead.part(14);
         #[cfg(feature = "diagnostics")]
@@ -10940,6 +10977,7 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
+            lap.stage(crate::prepsplit::stage::GATHER);
             stage.next("submit: asking the write watch");
             match beside.take().map(|(asking, _)| asking.end() && !redo) {
                 Some(true) => {
@@ -10956,6 +10994,7 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&ranges),
             }
+            lap.stage(crate::prepsplit::stage::ASK);
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -10971,15 +11010,18 @@ impl Host {
             }
             let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
             if !stale.is_empty() {
+                lap.stage(crate::prepsplit::stage::UNDER);
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges);
                 settled += settling.elapsed();
+                lap.beside(crate::prepsplit::beside::SETTLES);
             }
             // The plan holds only for the line it was made against, and
             // for writers the title did not write since: else decided
             // again, or the wait after all and the asking again (as for
             // `stale`).
             if let Some(plan) = from_writers.take() {
+                lap.stage(crate::prepsplit::stage::UNDER);
                 let settling = std::time::Instant::now();
                 from_writers = self.from_writers_checked(&mut submitted, runs, &parts, plan);
                 // (Flights may have landed: title memory written.)
@@ -10987,12 +11029,16 @@ impl Host {
                     crate::watch::ask_once(&ranges);
                 }
                 settled += settling.elapsed();
+                lap.beside(crate::prepsplit::beside::SETTLES);
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
+            lap.stage(crate::prepsplit::stage::UNDER);
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
+            lap.beside(crate::prepsplit::beside::SETTLES);
         }
+        lap.stage(crate::prepsplit::stage::UNDER);
         #[cfg(feature = "diagnostics")]
         split.part(1);
         // What flights in the air may write.
@@ -11012,11 +11058,13 @@ impl Host {
             refresh_from_writers_mode() == 2,
             from_writers.as_ref().map(|p| p.0.as_slice()).unwrap_or(&[]),
         );
+        lap.stage(crate::prepsplit::stage::AIR);
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        lap.stage(crate::prepsplit::stage::FRONT);
         stage.next("submit: the lists' steps");
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -11026,10 +11074,12 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        lap.stage(crate::prepsplit::stage::STEPS);
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
+        lap.stage(crate::prepsplit::stage::FLUSH);
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
@@ -11043,6 +11093,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        lap.stage(crate::prepsplit::stage::SNAPSHOTS);
         #[cfg(feature = "diagnostics")]
         split.part(3);
         stage.next("submit: copies in the card's memory");
@@ -11052,9 +11103,11 @@ impl Host {
         let flown = late && relay();
         // (Published: the thread that sends it waits, for the flights ahead.)
         if flown && !publish && self.card_results_low() {
+            lap.stage(crate::prepsplit::stage::DECLARE);
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
+            lap.beside(crate::prepsplit::beside::SETTLES);
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
@@ -11064,6 +11117,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        lap.stage(crate::prepsplit::stage::DECLARE);
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides; the list that
         // sends it is recorded by the thread that sends ([`split_send`]).
@@ -11072,6 +11126,7 @@ impl Host {
         } else {
             (self.card_before(&declared, &picked, flown), None)
         };
+        lap.stage(crate::prepsplit::stage::CARD);
         // Behind the copies in the card's memory brought up to date, ahead
         // of the lists: the writers' bytes over what the refreshes sent.
         _planned_ahead.clear();
@@ -11088,6 +11143,7 @@ impl Host {
                 crate::shadow::record_ahead_frame(key, this_submission);
             }
         }
+        lap.stage(crate::prepsplit::stage::WRITERS);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -11097,6 +11153,7 @@ impl Host {
         // decay to COMMON between ExecuteCommandLists calls, so submit
         // the compare separately before signalling this submission's fence.
         let check = card.as_ref().and_then(|c| c.check.clone()).map(|list| [Some(list)]);
+        lap.stage(crate::prepsplit::stage::PLACED);
         #[cfg(feature = "diagnostics")]
         split.part(4);
         if publish {
@@ -11115,6 +11172,8 @@ impl Host {
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add(started.elapsed().saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            lap.stage(crate::prepsplit::stage::TAIL);
+            lap.prepared();
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -11139,16 +11198,25 @@ impl Host {
                 handoff: Some(Box::new(handoff)),
             };
             working(was_working);
+            lap.beside(crate::prepsplit::beside::SENDING);
             return Some((submitted, sent));
         }
         stage.next("submit: waiting for the heaps' records");
-        drop(heaps_synced);
+        {
+            let _heaps = crate::prepsplit::sub(crate::prepsplit::sub::HEAPS_WAIT);
+            drop(heaps_synced);
+        }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
-        crate::descriptor::make_waiting();
+        {
+            let _waiting = crate::prepsplit::sub(crate::prepsplit::sub::MAKE_WAITING);
+            crate::descriptor::make_waiting();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
+        lap.stage(crate::prepsplit::stage::TAIL);
+        lap.prepared();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -11216,6 +11284,7 @@ impl Host {
                 handoff: None,
             };
             working(was_working);
+            lap.beside(crate::prepsplit::beside::SENDING);
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
@@ -11285,6 +11354,8 @@ impl Host {
             }
             let _ = (i, started);
         }
+        // (A synchronous submission: its wait for the card with it.)
+        lap.beside(crate::prepsplit::beside::SENDING);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -13001,10 +13072,13 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        // MAX-PREPSPLIT-1: the steps counted by kind (timed at 2).
+        let mut kinds = crate::prepsplit::Steps::begin();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
+            kinds.step(step.kind());
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
@@ -13012,11 +13086,14 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    if crate::perf::WRITTEN_AT.on() {
-                        batch.title_written_at(dst, len);
-                    } else {
-                        batch.fill();
-                        batch.title_wrote(dst, len, crate::perf::KEEP_AHEAD.on());
+                    {
+                        let _flushed = crate::prepsplit::sub(crate::prepsplit::sub::WRITTEN_AT);
+                        if crate::perf::WRITTEN_AT.on() {
+                            batch.title_written_at(dst, len);
+                        } else {
+                            batch.fill();
+                            batch.title_wrote(dst, len, crate::perf::KEEP_AHEAD.on());
+                        }
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
@@ -13053,14 +13130,17 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     // (Not free: title memory is not written, and what the
                     // fills read stays; only the old path does them here.)
-                    if crate::perf::WRITTEN_AT.on() {
-                        if free {
-                            batch.title_written_at(p.dst, p.len);
-                        }
-                    } else {
-                        batch.fill();
-                        if free {
-                            batch.title_wrote(p.dst, p.len, crate::perf::KEEP_AHEAD.on());
+                    {
+                        let _flushed = crate::prepsplit::sub(crate::prepsplit::sub::WRITTEN_AT);
+                        if crate::perf::WRITTEN_AT.on() {
+                            if free {
+                                batch.title_written_at(p.dst, p.len);
+                            }
+                        } else {
+                            batch.fill();
+                            if free {
+                                batch.title_wrote(p.dst, p.len, crate::perf::KEEP_AHEAD.on());
+                            }
                         }
                     }
                     if let Some(bytes) = p.prepare(free) {
@@ -13078,11 +13158,15 @@ impl HostList {
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
+                    // (A step that writes title memory: what is pending is
+                    // done first, as for our copies.)
+                    let flushed = matches!(step, Step::Run(_)).then(|| crate::prepsplit::sub(crate::prepsplit::sub::WRITTEN_AT));
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
+                        drop(flushed);
                     } else if !batch.due.is_empty() && checks_before_host() {
                         // Host callbacks can use a check's result: levels on
                         // demand read the levels it detiled, `note_held` what
@@ -13954,6 +14038,8 @@ impl Batch {
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
         let mut due = Vec::new();
         let textures = &mut self.textures;
+        // MAX-PREPSPLIT-1: every step of every list walked for the spans.
+        let gathering = crate::prepsplit::sub(crate::prepsplit::sub::FRONT_SPANS);
         let spans = collect_front_spans(runs, parts, |staging| {
             let (at, len) = staging.memory();
             let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
@@ -13965,6 +14051,7 @@ impl Batch {
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        drop(gathering);
         #[cfg(feature = "diagnostics")]
         {
             FLUSHES[0].fetch_add(1, Ordering::Relaxed);
@@ -14057,6 +14144,8 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        // MAX-PREPSPLIT-1: the steps walked for the spans.
+        let gathering = crate::prepsplit::sub(crate::prepsplit::sub::FRONT_SPANS);
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
@@ -14081,6 +14170,7 @@ impl Batch {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        drop(gathering);
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
@@ -14969,6 +15059,11 @@ impl Meter {
         }
         #[cfg(feature = "diagnostics")]
         split_line(frames);
+        // MAX-PREPSPLIT-1 (`prep_split`): the preparing's stages over the
+        // same frames as the frame line's preparing and copies.
+        if let Some(line) = crate::prepsplit::line(frames, cpu, copy_ms, STARTED.load(Ordering::Relaxed)) {
+            tracing::info!(target: "victory_gpu::host", "{line}");
+        }
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {

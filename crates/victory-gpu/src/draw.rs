@@ -2100,6 +2100,8 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        // MAX-PREPSPLIT-1 (`prep_split` 2): this draw's parts timed.
+        let mut lap = crate::prepsplit::draw_lap();
         // Flicker counters: the epoch is 0 unless something collects (one
         // relaxed load); counting never changes what is drawn.
         #[cfg(feature = "diagnostics")]
@@ -2130,6 +2132,7 @@ impl State {
             self.flicker_skip(epoch, crate::flicker::C::SkipNoPipeline);
             return false;
         };
+        lap.part(crate::prepsplit::draw::PIPELINE);
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             #[cfg(feature = "diagnostics")]
@@ -2140,7 +2143,7 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
-        if !self.bind(list, p, false) {
+        if !self.bind_timed(list, p, false, &mut lap) {
             #[cfg(feature = "diagnostics")]
             self.flicker_skip(epoch, crate::flicker::C::SkipBindFailed);
             return false;
@@ -2241,6 +2244,8 @@ impl State {
                 self.last_depth_state = state;
             }
         }
+        lap.part(crate::prepsplit::draw::VERTEX_INDEX);
+        lap.done();
         true
     }
 
@@ -2252,12 +2257,20 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_timed(list, p, compute, &mut crate::prepsplit::DrawLap::none())
+    }
+
+    /// [`State::bind`], its parts timed on `lap` (MAX-PREPSPLIT-1,
+    /// `prep_split` 2; else nothing is read).
+    fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool, lap: &mut crate::prepsplit::DrawLap) -> bool {
+        use crate::prepsplit::draw as part;
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
+        lap.part(part::EARLY_TEXTURES);
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -2340,6 +2353,7 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        lap.part(part::SET);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -2349,6 +2363,7 @@ impl State {
             let zero = zero_views(&stage.shader.hash);
             let made = self.tables(list, &t.tables, compute, &zero);
             STORES.set(true);
+            lap.part(part::TABLES);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
@@ -2417,6 +2432,7 @@ impl State {
                     }
                 }
             }
+            lap.part(part::CONSTANTS);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -2541,6 +2557,7 @@ impl State {
                     return false;
                 }
             }
+            lap.part(part::ROOT_VIEWS);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -4122,6 +4139,8 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        // MAX-PREPSPLIT-1 (`prep_split` 2): this dispatch's parts timed.
+        let mut lap = crate::prepsplit::draw_lap();
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -4153,6 +4172,7 @@ impl State {
             }
             return;
         };
+        lap.part(crate::prepsplit::draw::PIPELINE);
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
             return;
@@ -4162,7 +4182,7 @@ impl State {
             return;
         }
         self.march(list, p);
-        if !self.bind(list, p, true) {
+        if !self.bind_timed(list, p, true, &mut lap) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -4171,6 +4191,7 @@ impl State {
             }
             return;
         }
+        lap.done();
         self.tile_lists(list, p, None);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));

@@ -882,6 +882,21 @@ pub(crate) static PARALLEL_COPY_BACK: Live = Live::new(
     "A landing's merges into title memory on more threads (VICTORY_PARALLEL_COPY_BACK; _THREADS, 8)",
 );
 
+/// [`PREP_SPLIT`]'s choices (also the mod menu's).
+pub(crate) const PREP_SPLIT_CHOICES: &[&str] = &["0", "1", "2"];
+
+/// MAX-PREPSPLIT-1 (measure only): where the frame line's "preparing" goes
+/// (`VICTORY_PREP_SPLIT`, default 0: no clock is read). `1`: the preparing
+/// cut into its stages, each with the copies inside it, and parts of them
+/// timed by call; `2`: also every list step by kind and each draw's parts on
+/// the recording threads. One line a second (`crate::prepsplit`).
+pub(crate) static PREP_SPLIT: Live = Live::new(
+    "prep_split",
+    "VICTORY_PREP_SPLIT",
+    PREP_SPLIT_CHOICES,
+    "Time the preparing's stages (1), and list steps and draws too (2); measure only (VICTORY_PREP_SPLIT)",
+);
+
 /// The threads, the landing thread counted, that `VICTORY_PARALLEL_COPY_BACK=1`
 /// merges on (`VICTORY_PARALLEL_COPY_BACK_THREADS`, 2-16, 8 if not given).
 pub(crate) fn parallel_copy_back_threads() -> usize {
@@ -1500,7 +1515,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 74] = [
+pub(crate) static ALL: [&Live; 75] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1575,6 +1590,7 @@ pub(crate) static ALL: [&Live; 74] = [
     &FRAME_THROTTLE,
     &RANGE_MEMO,
     &PARALLEL_COPY_BACK,
+    &PREP_SPLIT,
 ];
 
 /// The switch named `name`.
@@ -1810,6 +1826,7 @@ mod tests {
         assert_eq!(FRAME_THROTTLE.choices[0], "0", "the clock, as before");
         assert_eq!(RANGE_MEMO.choices[0], "0", "off by default here, though upstream has it on");
         assert_eq!(PARALLEL_COPY_BACK.choices[0], "0", "the landing pool's launch count, as before");
+        assert_eq!(PREP_SPLIT.choices[0], "0", "MAX-PREPSPLIT-1: nothing timed, as before");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
