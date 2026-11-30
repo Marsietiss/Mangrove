@@ -425,7 +425,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 106] = [
+pub(crate) const SWITCHES: [Switch; 107] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -540,6 +540,7 @@ pub(crate) const SWITCHES: [Switch; 106] = [
     Switch { name: "unified_alias", var: "VICTORY_UNIFIED_ALIAS", choices: &["1", "0", "2"] },
     Switch { name: "unified_keep_stores", var: "VICTORY_UNIFIED_KEEP_STORES", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "unified_noncoherent", var: "VICTORY_UNIFIED_NONCOHERENT", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "inplace_land", var: "VICTORY_INPLACE_LAND", choices: crate::perf::INPLACE_LAND_CHOICES },
 ];
 
 /// Where `now` (a [`switch_value`]) stands in `choices`: the choice itself,
@@ -714,8 +715,13 @@ pub(crate) fn parse_change(name: &str, value: &str) -> Result<Change, String> {
                     .iter()
                     .copied()
                     .find(|c| *c == v || matches!((v, *c), ("on" | "true", "1") | ("off" | "false", "0")));
-                choice.map(|c| Change::Perf(live.name, c)).ok_or_else(|| {
-                    format!("{}: {v:?} is not one of {}", live.name, live.choices.join(", "))
+                choice.map(|c| Change::Perf(live.name, c)).ok_or_else(|| match crate::perf::reserved(live.name, Some(v)) {
+                    // A value kept for a later step (`inplace_land` 1): said.
+                    Some(why) => {
+                        tracing::warn!("{why}");
+                        why.to_owned()
+                    }
+                    None => format!("{}: {v:?} is not one of {}", live.name, live.choices.join(", ")),
                 })
             }
             None => Err(format!(

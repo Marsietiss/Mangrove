@@ -99,8 +99,13 @@ upstream repositories linked below.
 - **fever308**: Mangrove PR #7 (the NPC stretch findings) and the 64-list test
   that showed where the stretch comes from.
 - **lxcky77**: shared-memory and lock-wait counters, window and write-tracking
-  audits, window idle cap and budget, staging trim, card and title buffer heaps,
-  root-signature sampler slot tags (all default off).
+  audits, window idle cap and budget, staging trim, card and title buffer heaps
+  (all default off); the canonical static-sampler seed and root-signature
+  sampler slot tags (re-implemented, both on since 0.4.5-dev.2); the zero-copy
+  stage 1/2 design: title memory opened in 2 MiB parts on our own view of the
+  section, the pass at a flight's end through an indirect dispatch, and our
+  view given up only after its parts (ideas re-implemented for `inplace_land`,
+  count only, default off).
 - The F8 mod menu and its PRs (#17-#19) came from Codex-assisted work.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only): read for behaviour
   only; no code copied.

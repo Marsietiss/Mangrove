@@ -320,6 +320,9 @@ struct Card {
     capture_until: AtomicU64,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// `inplace_land` (`crate::host::inplace_land`): the card side's twin in
+    /// the card's memory, made when the switch counts; none at 0.
+    land: crate::host::inplace_land::TwinSlot,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -1530,6 +1533,13 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    // `inplace_land` counting: the CPU's side of the cross-check, the same
+    // classes the count pass takes on the card (nothing changes here).
+    // (Where the merge is is not known here: counted as neither view memory
+    // nor not.)
+    if crate::host::inplace_land::counting() {
+        crate::host::inplace_land::cpu_merged(crate::host::inplace_land::classes(now, held), now.len() as u64, false);
+    }
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -6870,6 +6880,24 @@ impl Shadow {
         self.card.as_ref()?.before.get().map(|b| b.gpu)
     }
 
+    /// `inplace_land`: of a copy in the card's memory, its twin's slot.
+    pub(crate) fn land_twin(&self) -> Option<&crate::host::inplace_land::TwinSlot> {
+        self.card.as_ref().map(|c| &c.land)
+    }
+
+    /// `inplace_land`: the memory classes of title memory `[address, address
+    /// + len)` (inside the copy), and the whole copy's class if it has one,
+    /// as `unified_back` looks them up.
+    pub(crate) fn land_classes(&self, address: u64, len: u64) -> (Vec<(u64, u64, usize)>, Option<usize>) {
+        self.unified_classes(address, len)
+    }
+
+    /// `inplace_land`: title memory `[address, address + len)` cut to the
+    /// copy, as offsets in it.
+    pub(crate) fn inside_of(&self, address: usize, len: usize) -> (usize, usize) {
+        self.inside(address, len)
+    }
+
     /// Shader writes are declared for a copy in the card's memory: makes
     /// its hashes' place with `make` (bytes to buffer, the hashes' bytes) if
     /// it has none: a slice of a shared buffer with `hash_slices`, else a
@@ -7169,8 +7197,37 @@ impl Shadow {
                 me: std::sync::OnceLock::new(),
                 capture_until: AtomicU64::new(0),
                 size: len.next_multiple_of(PIECE as u64),
+                land: Default::default(),
             });
         }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// A copy in the card's memory whose card side is `card` (a live buffer)
+    /// and whose hashes are `hashes`, of title memory `[start, start + len)`,
+    /// its CPU side at `data` (`inplace_land`'s tests). It is never let go.
+    pub(crate) fn carded_for_test(card: ID3D12Resource, hashes: ID3D12Resource, data: *mut u8, start: u64, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls (the CPU side's buffer).
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        // SAFETY: live buffers.
+        let (gpu, hashes_gpu) = unsafe { (card.GetGPUVirtualAddress(), hashes.GetGPUVirtualAddress()) };
+        let mut shadow = Shadow::new(card, data, gpu, start, len);
+        let before = std::sync::OnceLock::new();
+        let _ = before.set(Before { buffer: hashes, gpu: hashes_gpu, class: None });
+        shadow.card = Some(Card {
+            staging: none(),
+            before,
+            before_lock: Mutex::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            capture_until: AtomicU64::new(0),
+            size: len.next_multiple_of(PIECE as u64),
+            land: Default::default(),
+        });
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
@@ -7498,6 +7555,7 @@ mod land_tests {
                 me: std::sync::OnceLock::new(),
                 capture_until: std::sync::atomic::AtomicU64::new(0),
             size: len as u64,
+            land: Default::default(),
         });
         Some(shadow)
     }
@@ -8872,6 +8930,7 @@ fn copied_buffer(start: u64, len: u64, size: u64, buffer: ID3D12Resource, data: 
                 me: std::sync::OnceLock::new(),
                 capture_until: AtomicU64::new(0),
                 size,
+                land: Default::default(),
             };
             (on_card, Some(card))
         }
@@ -9110,6 +9169,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         me: std::sync::OnceLock::new(),
         capture_until: AtomicU64::new(0),
         size: len,
+        land: Default::default(),
     });
     let shadow = Arc::new(shadow);
     note_carded(&shadow);
@@ -9403,6 +9463,7 @@ fn new_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 me: std::sync::OnceLock::new(),
                 capture_until: AtomicU64::new(0),
                 size: len,
+                land: Default::default(),
             };
             (on_card, Some(card))
         }

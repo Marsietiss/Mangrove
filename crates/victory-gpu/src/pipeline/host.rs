@@ -1164,7 +1164,7 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
-    // `VICTORY_SAMPLER_SLOT_TAG=1` (`super::samplers::slot_tag_on`): the
+    // `VICTORY_SAMPLER_SLOT_TAG` (on unless 0; `super::samplers::slot_tag_on`): the
     // samplers take their places first, and the root signature carries their
     // tag as one more root constant that nothing binds or reads.
     let (bytes, late) = if super::samplers::slot_tag_on() && !samplers.is_empty() {

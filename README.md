@@ -58,6 +58,12 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   `alias_protect_unlocked`, own CPUs, `table_same`). `copyall` (and `rt`)
   turn copy-back by memory class off with 32 lists in the air. See the known
   risks in [CHANGES.md](CHANGES.md).
+- **0.4.5-dev.2** (development pre-release): fixes the dark patch over faces
+  and blocky shadows in close-ups from the second launch on. Cause: a pipeline
+  library stored by a first launch with the frame generation plugin loaded.
+  The samplers are now made in a fixed order before the plugin gets the
+  device. Old caches are rebuilt once: the first launch is slow, like a new
+  install. Everything else of 0.4.5-dev.1 stays on, `table_same` included.
 
 ## Known issues
 
@@ -76,7 +82,7 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   start. More known issues are listed in CHANGES.md.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
 - PCs with 16 GB of RAM can run out of memory. Use `Play-mangrove-16gb.cmd`
-  (never tried on a 16 GB PC, and not run at all on 0.4.5-dev.1).
+  (never tried on a 16 GB PC, and not run at all on 0.4.5-dev.2).
 - Behaviour is judged on one machine; expect rough edges elsewhere.
 
 ## Requirements and tested hardware

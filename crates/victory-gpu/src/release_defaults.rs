@@ -1,4 +1,4 @@
-//! The release launchers' defaults (0.4.5-dev.1: `play-coolfox\Play-mangrove.cmd`,
+//! The release launchers' defaults (0.4.5-dev.2: `play-coolfox\Play-mangrove.cmd`,
 //! its 16 GB and 8 GB variants and `Warm-mangrove.cmd`), read as cmd reads
 //! them and checked against the switch registry: what each launch starts
 //! with, what the `rt` and `copyall` arguments change, what stays unset, and
@@ -64,7 +64,7 @@ impl Launch {
     }
 }
 
-/// What 0.4.5-dev.1 starts with: 256 lists in the air; copy-back by memory
+/// What 0.4.5-dev.2 starts with: 256 lists in the air; copy-back by memory
 /// class with whole-page sends (the set judged in the batch 11 run); the
 /// baseline's launch set (own CPUs, table_same, written_at, wrote_parts,
 /// fence_narrow, alias_protect_unlocked); show_new_only off.
@@ -87,7 +87,7 @@ const RELEASE: [(&str, &str); 13] = [
 /// Batch 10 and 11 switches (and the earlier batches' measured-neutral
 /// ones) that stay on the old path: never set, or set to their first
 /// choice.
-const OLD_PATH: [&str; 18] = [
+const OLD_PATH: [&str; 19] = [
     "port_guard",
     "cheap_prep",
     "written_epochs",
@@ -106,6 +106,7 @@ const OLD_PATH: [&str; 18] = [
     "open_unlocked",
     "wc_no_back",
     "land_free",
+    "inplace_land",
 ];
 
 /// Variables that would change what runs or what is logged although their

@@ -751,6 +751,23 @@ unsafe fn piece_at(
         crate::watch::landing(from, to - from);
         spent(stat::NOTES, opening);
     }
+    // `inplace_land` counting: the CPU's side of the cross-check, the classes
+    // of the dwords this landing changes in the copy's reference, read before
+    // anything is put (nothing changes here).
+    if crate::host::inplace_land::counting() {
+        let (mut classes, mut bytes) = ([0u64; 3], 0u64);
+        for_pages(title, parts, |from, n| {
+            bytes += n as u64;
+            if differing[(title + from) / PAGE - base] {
+                // SAFETY: the caller's: `now` and `held` are ours over the parts.
+                let found = unsafe { crate::host::inplace_land::classes_at(now.add(from), held.add(from), n) };
+                for (all, one) in classes.iter_mut().zip(found) {
+                    *all += one;
+                }
+            }
+        });
+        crate::host::inplace_land::cpu_merged(classes, bytes, beside.is_some());
+    }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);

@@ -1457,6 +1457,12 @@ impl Taken {
         !self.copied.is_empty()
     }
 
+    /// The host copies it copies into on the card (title addresses), for
+    /// `inplace_land`: their twins do not see those bytes.
+    pub(super) fn copied_ranges(&self) -> &[(Arc<Shadow>, usize, usize)] {
+        &self.copied
+    }
+
     fn copied(&self) -> impl Iterator<Item = Writer> {
         self.copied.iter().map(|(shadow, from, to)| Writer {
             shadow: Some(shadow.clone()),

@@ -40,7 +40,13 @@ impl Live {
     pub(crate) fn chosen(&self) -> usize {
         match self.state.load(Relaxed) {
             0 => {
-                let at = parse(self.choices, std::env::var(self.var).ok().as_deref()).unwrap_or(0);
+                let given = std::env::var(self.var).ok();
+                let at = parse(self.choices, given.as_deref()).unwrap_or_else(|| {
+                    if let Some(why) = reserved(self.name, given.as_deref()) {
+                        tracing::warn!("{}: {why} ({}={})", self.var, self.var, given.as_deref().unwrap_or_default());
+                    }
+                    0
+                });
                 // A value set meanwhile (the menu, the port) is kept.
                 if self.state.compare_exchange(0, at as u8 + 1, Relaxed, Relaxed).is_ok() && self.is_alt(at) {
                     alt_begin();
@@ -75,6 +81,10 @@ impl Live {
     /// Sets the switch from `value` (one of its choices), or says why not.
     pub(crate) fn set(&self, value: &str) -> Result<(), String> {
         let Some(at) = parse(self.choices, Some(value)) else {
+            if let Some(why) = reserved(self.name, Some(value)) {
+                tracing::warn!("{why}");
+                return Err(why.to_owned());
+            }
             return Err(format!("{}: {value:?} is not one of {}", self.name, self.choices.join(", ")));
         };
         if self.is_alt(at) {
@@ -962,6 +972,39 @@ pub(crate) static UNIFIED_NONCOHERENT: Live = Live::new(
 /// [`UNIFIED_BACK`]'s choices: `alt` takes `0` and `1` in turn.
 pub(crate) const UNIFIED_BACK_CHOICES: &[&str] = &["0", "1", "ro", "alt"];
 
+/// `inplace_land` (ZEROCOPY-NEXT Z1, parts (a) and (b), count only;
+/// `crate::host::inplace_land`): `0` (the default) nothing, as before.
+/// `count`: each copy in the card's memory with view memory gets a twin in
+/// the card's memory, and after each flight's compare a pass of ours counts
+/// the dwords its shaders changed (whole, half, lone) and opens the parts of
+/// title memory a landing in place would write through (counted, never
+/// written); nothing is stored into title memory or a copy's CPU side.
+/// `alt`: `0` and `count` in turn. `1`, the storing step, is not built: it
+/// is refused with a warning ([`RESERVED`]). `VICTORY_INPLACE_LAND_MB`
+/// (launch, 1024) bounds the twins and the locked parts together.
+pub(crate) static INPLACE_LAND: Live = Live::new(
+    "inplace_land",
+    "VICTORY_INPLACE_LAND",
+    INPLACE_LAND_CHOICES,
+    "Land in place, count only: twins on the card and a count pass after each flight, nothing stored; 1 (storing) is not built (VICTORY_INPLACE_LAND)",
+);
+
+/// [`INPLACE_LAND`]'s choices: `alt` takes `0` and `count` in turn.
+pub(crate) const INPLACE_LAND_CHOICES: &[&str] = &["0", "count", "alt"];
+
+/// Values kept for a later step: refused with a warning, the switch as it was.
+const RESERVED: &[(&str, &[&str], &str)] = &[(
+    "inplace_land",
+    &["1", "on", "true"],
+    "inplace_land=1 (stores into title memory) is kept for the storing step and not built: refused; use count",
+)];
+
+/// Why `value` is refused for `name`, if it is kept for a later step.
+pub(crate) fn reserved(name: &str, value: Option<&str>) -> Option<&'static str> {
+    let value = value?.trim();
+    RESERVED.iter().find(|(n, values, _)| *n == name && values.contains(&value)).map(|r| r.2)
+}
+
 /// With [`UNIFIED_BACK`] `1`: which copies' write-combined pieces the floor
 /// takes (`VICTORY_WC_PIECES`; #3838's measured `2` first: any copy at least
 /// the floor long, in the card's memory or not; `1`: copies in the card's
@@ -1705,7 +1748,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 86] = [
+pub(crate) static ALL: [&Live; 87] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1792,6 +1835,7 @@ pub(crate) static ALL: [&Live; 86] = [
     &UNIFIED_ALIAS,
     &UNIFIED_KEEP_STORES,
     &UNIFIED_NONCOHERENT,
+    &INPLACE_LAND,
 ];
 
 /// The switch named `name`.
@@ -1956,6 +2000,35 @@ mod tests {
         assert!(!mesh_yz_old());
     }
 
+    /// `inplace_land` is in the registry and the menu's table, at 0 first;
+    /// `1` (the storing step, not built) is refused, as are its other names,
+    /// and the switch keeps its value.
+    #[test]
+    fn inplace_land_is_registered_count_only_and_refuses_1() {
+        let live = find("inplace_land").expect("registered");
+        assert!(std::ptr::eq(live, &INPLACE_LAND));
+        assert_eq!(live.var, "VICTORY_INPLACE_LAND");
+        assert_eq!(parse(live.choices, None), None, "not given: 0, as before");
+        assert_eq!(parse(live.choices, Some("count")), Some(1));
+        assert_eq!(parse(live.choices, Some("1")), None, "1 is not a choice");
+        assert_eq!(parse(live.choices, Some("on")), None, "nor on");
+        let before = live.chosen();
+        for value in ["1", "on", "true", " 1 "] {
+            let refused = live.set(value).unwrap_err();
+            assert!(refused.contains("storing step") && refused.contains("refused"), "{value}: {refused}");
+            assert_eq!(live.chosen(), before, "{value}: unchanged");
+        }
+        assert!(live.set("2").unwrap_err().contains("not one of"));
+        // The menu and the control port refuse it the same way.
+        assert!(crate::host::modmenu::parse_change("inplace_land", "1").unwrap_err().contains("storing step"));
+        assert!(crate::host::modmenu::parse_change("inplace_land", "count").is_ok());
+        assert_eq!(reserved("inplace_land", Some("count")), None);
+        assert_eq!(reserved("unified_back", Some("1")), None, "only inplace_land keeps 1 back");
+        assert!(live.is_alt(2) && !live.is_alt(1));
+        let menu = crate::host::modmenu::SWITCHES.iter().find(|s| s.name == "inplace_land").expect("in the menu's table");
+        assert_eq!((menu.var, menu.choices), (live.var, live.choices));
+    }
+
     #[test]
     fn values_are_read_as_their_choices() {
         let c = ["8", "60", "240", "alt"];
@@ -2072,6 +2145,7 @@ mod tests {
         assert_eq!(UNIFIED_ALIAS.choices[0], "1");
         assert_eq!(UNIFIED_KEEP_STORES.choices[0], "0", "upstream's whole-page sends");
         assert_eq!(UNIFIED_NONCOHERENT.choices[0], "0", "the class list as given");
+        assert_eq!(INPLACE_LAND.choices, ["0", "count", "alt"], "inplace_land: 0 as before, alt takes 0 and count in turn");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

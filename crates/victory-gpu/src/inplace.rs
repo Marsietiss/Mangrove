@@ -406,18 +406,97 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
+///
+/// `inplace_land` (`crate::host::inplace_land`): parts of the section opened
+/// on that view of ours lock it (unmapping it would fail with error 87), so
+/// they go first, through `crate::host::retire`, and the view with them,
+/// after them. With none open (the switch at 0) the view goes at once, as
+/// before.
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
-    if let Some(base) = whole.filter(|&base| base != 0) {
-        // SAFETY: a view of ours. Who writes through it found the section
-        // in a view the title saw and holds off its unmapping
-        // (`crate::watch::title_memory_reading`), which came before this.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+    // (The views' lock is let go: the parts' lock is taken ahead of it.)
+    let parts = crate::host::inplace_land::section_gone(section);
+    match whole.filter(|&base| base != 0) {
+        Some(base) if parts.is_empty() => {
+            // SAFETY: a view of ours. Who writes through it found the section
+            // in a view the title saw and holds off its unmapping
+            // (`crate::watch::title_memory_reading`), which came before this.
+            unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
+        }
+        // The parts first, then the view (a tuple drops in order).
+        Some(base) => crate::host::retire((parts, SectionView(base))),
+        None if !parts.is_empty() => crate::host::retire(parts),
+        None => {}
     }
+}
+
+/// `inplace_land`: moves whenever the runtime maps a view or forgets one, so
+/// that what was looked up of the views can be known to be current.
+static VIEWS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// [`VIEWS_GENERATION`] now.
+pub(crate) fn views_generation() -> u64 {
+    VIEWS_GENERATION.load(Ordering::Acquire)
+}
+
+/// `inplace_land`: the views forgotten lately, with the generation they were
+/// forgotten in (address, bytes); the last [`REMOVED_KEPT`], and only while
+/// `inplace_land` is in use.
+static REMOVED: std::sync::Mutex<std::collections::VecDeque<(u64, usize, usize)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+const REMOVED_KEPT: usize = 4096;
+
+/// Whether a view that showed one of `pages` (64 KiB title pages, sorted) was
+/// forgotten after generation `since`; `None` if the record no longer reaches
+/// back that far.
+pub(crate) fn views_removed_over(since: u64, pages: &[usize]) -> Option<bool> {
+    let removed = REMOVED.lock().unwrap_or_else(|e| e.into_inner());
+    if removed.len() == REMOVED_KEPT && removed.front().is_some_and(|r| r.0 > since) {
+        return None;
+    }
+    Some(removed.iter().filter(|r| r.0 > since).any(|&(_, at, len)| {
+        let first = pages.partition_point(|&p| p + K64 <= at);
+        pages.get(first).is_some_and(|&p| p < at + len)
+    }))
+}
+
+/// `inplace_land`: of each 64 KiB title page of `pages`, the section and the
+/// offset in it that a view shows there; `None` where none does. Under one
+/// look at the views.
+pub(crate) fn page_sections(pages: &[usize]) -> Vec<Option<(usize, u64)>> {
+    let v = views();
+    pages
+        .iter()
+        .map(|&page| {
+            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
+            let within = page.wrapping_sub(base);
+            (within < bytes).then(|| (section, offset + within as u64))
+        })
+        .collect()
+}
+
+/// `inplace_land`: our view of the whole of `section` ([`beside`]'s, made now
+/// if `page` is in a view of it and there is none) and the section's bytes;
+/// `None` if the host gave none.
+pub(crate) fn whole_of(section: usize, page: usize) -> Option<(usize, u64)> {
+    let known = |v: &Views| {
+        let base = v.whole.iter().find(|w| w.0 == section).map(|w| w.1)?;
+        let bytes = v.sections.iter().find(|s| s.0 == section).map(|s| s.1)?;
+        Some((base, bytes))
+    };
+    if let Some(found) = known(&views()) {
+        return (found.0 != 0).then_some(found);
+    }
+    beside(page, K64)?;
+    known(&views()).filter(|found| found.0 != 0)
+}
+
+/// `inplace_land`: whether `base` is still our view of `section`.
+pub(crate) fn whole_is(section: usize, base: usize) -> bool {
+    views().whole.iter().any(|w| *w == (section, base))
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -432,6 +511,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
         }
+        VIEWS_GENERATION.fetch_add(1, Ordering::Release);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -453,6 +533,18 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    if !gone.is_empty() {
+        let generation = VIEWS_GENERATION.fetch_add(1, Ordering::Release) + 1;
+        if crate::host::inplace_land::active() {
+            let mut removed = REMOVED.lock().unwrap_or_else(|e| e.into_inner());
+            for &base in &gone {
+                if removed.len() == REMOVED_KEPT {
+                    removed.pop_front();
+                }
+                removed.push_back((generation, base, v.views.get(&base).map_or(0, |view| view.0)));
+            }
+        }
+    }
     for base in gone {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;

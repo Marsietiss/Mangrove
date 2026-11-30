@@ -3347,6 +3347,9 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// With [`flight`]: its room in the arena, until `Host::card_done`.
     capture: Option<flight::Taken>,
+    /// `inplace_land`: the twins' copies and the count, read in
+    /// `Host::card_done`.
+    land: Option<inplace_land::LandPlan>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4258,6 +4261,9 @@ struct CardTake {
     whole: Option<Vec<std::sync::Arc<crate::shadow::Shadow>>>,
     /// The bytes going up, taken already ([`Host::card_take`]).
     own: Option<Option<send::Own>>,
+    /// `inplace_land`: what the submission's own copies write on the card
+    /// sides ([`inplace_land::written`]).
+    land_written: inplace_land::Written,
 }
 
 /// A published submission ([`split_send`]), for [`sender`].
@@ -7115,6 +7121,8 @@ mod lazy;
 #[cfg(feature = "diagnostics")]
 mod panel;
 pub(crate) mod place;
+/// `inplace_land` (`VICTORY_INPLACE_LAND`): land in place, count only.
+pub(crate) mod inplace_land;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -8687,10 +8695,21 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        land_written: inplace_land::Written,
+    ) -> Option<CardPlan> {
         // `prep_split`: the gathering and the recording, each.
         let gathering = crate::prepsplit::sub(crate::prepsplit::sub::CARD_GATHER);
-        let (take, order) = self.card_gather(declared, picked)?;
+        let Some((mut take, order)) = self.card_gather(declared, picked) else {
+            // `inplace_land`: no plan, but the twins miss these copies.
+            inplace_land::mark_stale(&land_written);
+            return None;
+        };
+        take.land_written = land_written;
         drop(gathering);
         let _recording = crate::prepsplit::sub(crate::prepsplit::sub::CARD_RECORD);
         self.card_record(take, order, flown)
@@ -8732,7 +8751,7 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
-        Some((CardTake { declared, looked, sent_as, dirty, whole: None, own: None }, order))
+        Some((CardTake { declared, looked, sent_as, dirty, whole: None, own: None, land_written: Vec::new() }, order))
     }
 
     /// With [`split_send`]: [`Host::card_gather`], and then on this thread,
@@ -8741,15 +8760,21 @@ impl Host {
     /// they are now ([`send::take`]): the next submission's refreshes of the
     /// CPU sides do not reach them. The order of the queue is let go here;
     /// the numbers are given in publishing order, which is the sender's.
-    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges) -> Option<CardTake> {
+    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, land_written: inplace_land::Written) -> Option<CardTake> {
         // `prep_split`: gathered and taken, together.
         let _taking = crate::prepsplit::sub(crate::prepsplit::sub::CARD_TAKE);
-        let (mut take, order) = self.card_gather(declared, picked)?;
+        // `inplace_land`: with no plan the twins still miss these copies.
+        let Some((mut take, order)) = self.card_gather(declared, picked) else {
+            inplace_land::mark_stale(&land_written);
+            return None;
+        };
         // (Not under CARD_WORK's lock, which the thread that sends holds while
         // it records: the work is made once, before any copy is the card's.)
         if !self.card_ready() {
+            inplace_land::mark_stale(&land_written);
             return None;
         }
+        take.land_written = land_written;
         take.whole = Some(self.card_whole(&take.declared, &take.looked, &mut take.dirty));
         let taking = crate::timeline::span("copies in the card's memory: taken");
         take.own = Some(if send::own() { send::take(self, &take.dirty) } else { None });
@@ -8798,7 +8823,7 @@ impl Host {
         flown: bool,
     ) -> Option<CardPlan> {
         use std::sync::Arc;
-        let CardTake { declared, looked, sent_as, mut dirty, whole: taken_whole, own: taken_own } = take;
+        let CardTake { declared, looked, sent_as, mut dirty, whole: taken_whole, own: taken_own, land_written } = take;
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
         let batched = crate::perf::CARD_PASS_BATCH.on()
@@ -8957,6 +8982,10 @@ impl Host {
             taken
         };
         let gear = capture.and_then(|_| work.capture.as_ref());
+        // `inplace_land`: the twins' copies and the count (only while it is in
+        // use: at 0 nothing is looked at). Its list runs behind the sync list.
+        let land = if inplace_land::active() { inplace_land::plan_for(self, &ranges, &dirty, &land_written) } else { None };
+        let mut land_prelude = land.as_ref().filter(|l| l.follows()).map(|_| work.sync.pop().or_else(|| self.make_prelude()));
         let sync_prelude = if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -9121,6 +9150,10 @@ impl Host {
                     );
                     CARD_PASSES[2].fetch_add(passes, Ordering::Relaxed);
                 }
+                // `inplace_land`: the count, behind the compare.
+                if let Some(land) = &land {
+                    land.record_count(list, &work.differs.0);
+                }
                 list.Close()?;
                 list.cast()
             }
@@ -9148,6 +9181,9 @@ impl Host {
                     Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
                 }
                 used.push((false, sync));
+            }
+            if let (Some(land), Some(prelude)) = (&land, land_prelude.take()) {
+                used.extend(inplace_land::send_follow(self, land, prelude).map(|p| (false, p)));
             }
             drop(order);
             let check_cmd = check_prelude.map(|check| {
@@ -9245,6 +9281,9 @@ impl Host {
                 }
                 used.push((false, sync));
             }
+            if let (Some(land), Some(prelude)) = (&land, land_prelude.take()) {
+                used.extend(inplace_land::send_follow(self, land, prelude).map(|p| (false, p)));
+            }
             drop(order);
             let check_cmd = check_prelude.map(|check| {
                 let cmd = match check_res.into_inner().unwrap_or_else(|e| e.into_inner()) {
@@ -9266,6 +9305,7 @@ impl Host {
             looks,
             sends: own.map(send::Own::memory),
             capture,
+            land,
         };
         work.out += 1;
         Some(plan)
@@ -9297,6 +9337,13 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
+        // `inplace_land`: its totals, and what its compare flagged out of
+        // scope (the results are still this plan's).
+        if let Some(land) = plan.land {
+            // SAFETY: the mapping of the compare's results, which have run.
+            let differs = unsafe { std::slice::from_raw_parts(work.differs.1 as *const u32, (work.differs.2 / 4) as usize) };
+            land.done(Some(differs));
+        }
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
@@ -9372,6 +9419,11 @@ impl Host {
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         let gathering = std::time::Instant::now();
+        for (plan, _) in plans {
+            if let Some(land) = &plan.land {
+                land.fenced();
+            }
+        }
         let (differs, gear) = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             let gear = work.as_ref().and_then(|w| w.capture.as_ref());
@@ -9937,6 +9989,9 @@ impl Host {
         submitted: &mut u64,
         seen: &mut std::collections::HashSet<(usize, usize, usize)>,
     ) {
+        if let Some(land) = &plan.land {
+            land.fenced();
+        }
         if plan.ranges.is_empty() {
             return;
         }
@@ -11261,13 +11316,16 @@ impl Host {
         }
         let declared = declared_writes(runs);
         lap.stage(crate::prepsplit::stage::DECLARE);
+        // `inplace_land`: the submission's own copies into card sides, which
+        // the twins do not see (nothing is looked at while it is not in use).
+        let land_written = if inplace_land::active() { inplace_land::written(runs, own.as_ref(), from_writers.as_ref()) } else { Vec::new() };
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides; the list that
         // sends it is recorded by the thread that sends ([`split_send`]).
         let (card, take) = if publish {
-            (None, self.card_take(&declared, &picked))
+            (None, self.card_take(&declared, &picked, land_written))
         } else {
-            (self.card_before(&declared, &picked, flown), None)
+            (self.card_before(&declared, &picked, flown, land_written), None)
         };
         lap.stage(crate::prepsplit::stage::CARD);
         // Behind the copies in the card's memory brought up to date, ahead
@@ -15513,6 +15571,9 @@ impl Meter {
             tracing::info!("{line}");
         }
         if let Some(line) = crate::memclass::line(frames) {
+            tracing::info!("{line}");
+        }
+        if let Some(line) = inplace_land::line(frames) {
             tracing::info!("{line}");
         }
         #[cfg(feature = "diagnostics")]
