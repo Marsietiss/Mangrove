@@ -24,14 +24,167 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
-struct CopiedState {
+pub(crate) struct CopiedState {
     pages: Vec<u64>,
     ranged: [(usize, usize, u64); 2],
+    /// With `range_memo` (MAX-RANGEMEMO-1, after trustno1-coder/VIctory-NVIDIA
+    /// #3818): more ranges taken whole, one slot each by the hash of the
+    /// range's ends ([`memo_slot`]), [`MEMO_SLOTS`] once the first is noted.
+    /// Empty with the switch off: it is dropped at the next note then.
+    memo: Vec<(usize, usize, u64)>,
+}
+
+/// Slots of a copy's memo ([`CopiedState::memo`]): 64 of 24 bytes.
+const MEMO_SLOTS: usize = 64;
+
+/// Copies of this many bytes or fewer keep no memo (as upstream).
+const MEMO_MIN_LEN: usize = 4096;
+
+/// The memo's slot of `[from, to)`.
+pub(crate) fn memo_slot(from: usize, to: usize) -> usize {
+    let h = (from as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (to as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((h ^ (h >> 29)) as usize) & (MEMO_SLOTS - 1)
+}
+
+/// Since the last frame line, what the memo answered (`range_memo`): 0 the
+/// ranges it alone knew as taken whole (looks that copied nothing by it,
+/// and refreshes it kept pages of), 1 their bytes not read again.
+pub(crate) static MEMO_SERVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn memo_served(bytes: usize) {
+    MEMO_SERVED[0].fetch_add(1, Ordering::Relaxed);
+    MEMO_SERVED[1].fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
 impl CopiedState {
-    fn ranged(&self, from: usize, to: usize) -> u64 {
+    pub(crate) fn new(pages: usize) -> Self {
+        Self { pages: vec![0; pages], ranged: [(0, 0, 0); 2], memo: Vec::new() }
+    }
+
+    /// The latest asking after which a range that holds `[from, to)` was
+    /// taken whole (0: none is known), by the two slots alone.
+    pub(crate) fn ranged(&self, from: usize, to: usize) -> u64 {
         self.ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    }
+
+    /// [`CopiedState::ranged`], and what the memo's slot of `[from, to)` says
+    /// (0 off, or where it holds another range or none).
+    fn ranged_parts(&self, from: usize, to: usize, memo: bool) -> (u64, u64) {
+        let slots = self.ranged(from, to);
+        let memo = if memo {
+            self.memo.get(memo_slot(from, to)).filter(|r| r.0 <= from && to <= r.1).map_or(0, |r| r.2)
+        } else {
+            0
+        };
+        (slots, memo)
+    }
+
+    /// The two slots and, with `memo`, the memo: the latest asking after
+    /// which a range that holds `[from, to)` was taken whole (the tests'
+    /// question; the code asks [`CopiedState::ranged_parts`] for the count).
+    #[cfg(test)]
+    pub(crate) fn ranged_with(&self, from: usize, to: usize, memo: bool) -> u64 {
+        let (slots, memo) = self.ranged_parts(from, to, memo);
+        slots.max(memo)
+    }
+
+    /// All of `[from, to)` is in the copy as of asking `now`: the last, the
+    /// longest, and with `memo` (a copy of more than [`MEMO_MIN_LEN`] bytes,
+    /// `copy_len`) the range's memo slot. With `memo` off a memo is let go.
+    pub(crate) fn took_whole(&mut self, from: usize, to: usize, now: u64, memo: bool, copy_len: usize) {
+        self.ranged[0] = (from, to, now);
+        if to - from >= self.ranged[1].1 - self.ranged[1].0 {
+            self.ranged[1] = (from, to, now);
+        }
+        if memo && copy_len > MEMO_MIN_LEN {
+            if self.memo.is_empty() {
+                self.memo = vec![(0, 0, 0); MEMO_SLOTS];
+            }
+            self.memo[memo_slot(from, to)] = (from, to, now);
+        } else if !memo && !self.memo.is_empty() {
+            self.memo = Vec::new();
+        }
+    }
+
+    /// What [`Shadow::copy_stale`] decides for `[from, to)` of a copy of
+    /// title memory `[start, end)`, given this asking `now` and the pages'
+    /// last writes `written` (in page order): the runs to take (from, to,
+    /// taken before), the pages taken before and written since, and the
+    /// bytes the memo alone kept from being taken. Notes the pages taken.
+    /// `light`: the slots (and with `memo` the memo) count.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stale_runs(
+        &mut self,
+        (start, end): (usize, usize),
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        light: bool,
+        memo: bool,
+    ) -> (Vec<(usize, usize, bool)>, Vec<(usize, u64)>, usize) {
+        let base = start / PAGE;
+        let mut writes = written.iter().peekable();
+        // Pages the range holds in part are never noted in `copied`, and
+        // were copied again at every refresh of the range, written or not:
+        // of the heap's buffer views alone two ends for each of 4,400
+        // copies, every frame. A range that was taken whole, and not written
+        // since, is as it was.
+        let (ranged, ranged_slots) = if light {
+            let (slots, memo) = self.ranged_parts(from, to, memo);
+            (slots.max(memo), slots)
+        } else {
+            (0, 0)
+        };
+        let mut memo_kept = 0usize;
+        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
+        // Pages taken before and written since: in the order of their runs.
+        let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let last = (to - 1) / PAGE;
+        for page in from / PAGE..=last {
+            let write = match writes.peek() {
+                Some(&&(p, w)) if p == page => {
+                    writes.next();
+                    w
+                }
+                _ => 0,
+            };
+            let at = &mut self.pages[page - base];
+            let taken = (*at).max(ranged);
+            if ranged > ranged_slots && !(taken == 0 || write > taken) {
+                // Left alone by the memo alone: the slots would have taken it.
+                let without = (*at).max(ranged_slots);
+                if without == 0 || write > without {
+                    memo_kept += ((page + 1) * PAGE).min(to) - (page * PAGE).max(from);
+                }
+            }
+            if taken == 0 || write > taken {
+                // A page only partly in the range is copied in part: it
+                // stays stale for the rest.
+                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                    *at = now;
+                }
+                // Cut where pages taken before meet pages never taken.
+                let again = taken != 0;
+                if again {
+                    again_at.push((page, taken));
+                }
+                if let Some((first, known)) = run
+                    && known != again
+                {
+                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    run = None;
+                }
+                run.get_or_insert((page, again));
+            } else if let Some((first, known)) = run.take() {
+                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+            }
+        }
+        // Cut to the range: next to it shaders may be writing the copy.
+        if let Some((first, known)) = run {
+            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+        }
+        (runs, again_at, memo_kept)
     }
 }
 
@@ -4487,10 +4640,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(CopiedState {
-                pages: vec![0; pages as usize],
-                ranged: [(0, 0, 0); 2],
-            }),
+            copied: Mutex::new(CopiedState::new(pages as usize)),
             watched: AtomicU8::new(0),
             has_pending: AtomicBool::new(false),
             pending: Mutex::default(),
@@ -5702,7 +5852,13 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to));
+        let memo = crate::watch::light() && crate::perf::range_memo();
+        let (slots, by_memo) = copied.ranged_parts(from, to, memo);
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots.max(by_memo));
+        // Known by the memo alone: the slots would have had it refreshed.
+        if same && by_memo > slots && !crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots) {
+            memo_served(to - from);
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -5737,20 +5893,26 @@ impl Shadow {
         let Some(taken) = first.checked_sub(base).and_then(|at| copied.pages.get(at..last - base)) else {
             return CopySnap::Update;
         };
-        let ranged = copied.ranged(from, to);
+        let memo = crate::watch::light() && crate::perf::range_memo();
+        let (slots, by_memo) = copied.ranged_parts(from, to, memo);
+        let ranged = slots.max(by_memo);
         let (mut min_taken, mut max_taken) = (u64::MAX, 0u64);
+        // Whether the slots alone would have had a page never taken: the
+        // memo alone keeps it from the refresh, if the journal agrees.
+        let mut memo_alone = false;
         for &at in taken {
             let effective = at.max(ranged);
             if effective == 0 {
                 return CopySnap::Update;
             }
+            memo_alone |= at.max(slots) == 0;
             min_taken = min_taken.min(effective);
             max_taken = max_taken.max(effective);
         }
         if min_taken == u64::MAX {
             return CopySnap::Update;
         }
-        CopySnap::Check { from, to, min_taken, exact: min_taken == max_taken }
+        CopySnap::Check { from, to, min_taken, exact: min_taken == max_taken, memo_alone }
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -5844,64 +6006,20 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
-        let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
-        // Pages the range holds in part are never noted in `copied`, and
-        // were copied again at every refresh of the range, written or not:
-        // of the heap's buffer views alone two ends for each of 4,400
-        // copies, every frame. A range that was taken whole, and not written
-        // since, is as it was.
-        let ranged = if crate::watch::light() { copied.ranged(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let at = &mut copied.pages[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
-                    again_at.push((page, taken));
-                }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
-                }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-            }
-        }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
-        }
+        let light = crate::watch::light();
+        // Read once: the runs and the note agree (`range_memo` is live).
+        let memo = light && crate::perf::range_memo();
+        let span = (self.start as usize, (self.start + self.len) as usize);
+        let (runs, again_at, memo_kept) = copied.stale_runs(span, from, to, now, written, light, memo);
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
-        if crate::watch::light() {
+        if light {
             // All of the range is in the copy as of this asking.
-            copied.ranged[0] = (from, to, now);
-            if to - from >= copied.ranged[1].1 - copied.ranged[1].0 {
-                copied.ranged[1] = (from, to, now);
-            }
+            copied.took_whole(from, to, now, memo, self.len as usize);
+        }
+        if memo_kept != 0 {
+            memo_served(memo_kept);
         }
         bytes
     }
@@ -6800,7 +6918,8 @@ impl Shadow {
 enum CopySnap {
     Skip,
     Update,
-    Check { from: usize, to: usize, min_taken: u64, exact: bool },
+    /// `memo_alone`: with the two slots alone it would have been `Update`.
+    Check { from: usize, to: usize, min_taken: u64, exact: bool, memo_alone: bool },
 }
 
 /// [`Shadow::nothing_new`] of up to 32 spans under one read of the journal
@@ -6835,9 +6954,12 @@ pub(crate) fn nothing_new_chunk(batch: &[(Arc<Shadow>, usize, usize)]) -> (u32, 
     if any {
         let journal = crate::watch::journal_read();
         for (i, snap) in snaps.iter().enumerate().take(batch.len()) {
-            let CopySnap::Check { from, to, min_taken, exact } = *snap else { continue };
+            let CopySnap::Check { from, to, min_taken, exact, memo_alone } = *snap else { continue };
             if journal.nothing_new_min(from, to, min_taken) {
                 skipped += 1;
+                if memo_alone {
+                    memo_served(to - from);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -9064,11 +9186,371 @@ mod window_tests {
         let state = CopiedState {
             pages: Vec::new(),
             ranged: [(100, 300, 10), (150, 500, 25)],
+            memo: Vec::new(),
         };
         assert_eq!(state.ranged(150, 300), 25);
         assert_eq!(state.ranged(100, 200), 10);
         assert_eq!(state.ranged(300, 450), 25);
         assert_eq!(state.ranged(50, 300), 0);
+    }
+}
+
+/// MAX-RANGEMEMO-1: the memo of ranges taken whole (`range_memo`) against a
+/// model of title memory, its copy and the write journal.
+#[cfg(test)]
+mod memo_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{CopiedState, MEMO_SLOTS, PAGE, memo_slot};
+
+    /// A tiny xorshift, so that a failure repeats.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// `copy_stale`'s decision before the memo, word for word (with the
+    /// copy's span given): the memo switched off must decide the same.
+    #[allow(clippy::type_complexity)]
+    fn old_stale_runs(
+        pages: &mut [u64],
+        ranged_slots: &mut [(usize, usize, u64); 2],
+        (start, end): (usize, usize),
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+    ) -> (Vec<(usize, usize, bool)>, Vec<(usize, u64)>) {
+        let base = start / PAGE;
+        let mut writes = written.iter().peekable();
+        let ranged = ranged_slots.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0);
+        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
+        let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let last = (to - 1) / PAGE;
+        for page in from / PAGE..=last {
+            let write = match writes.peek() {
+                Some(&&(p, w)) if p == page => {
+                    writes.next();
+                    w
+                }
+                _ => 0,
+            };
+            let at = &mut pages[page - base];
+            let taken = (*at).max(ranged);
+            if taken == 0 || write > taken {
+                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                    *at = now;
+                }
+                let again = taken != 0;
+                if again {
+                    again_at.push((page, taken));
+                }
+                if let Some((first, known)) = run
+                    && known != again
+                {
+                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    run = None;
+                }
+                run.get_or_insert((page, again));
+            } else if let Some((first, known)) = run.take() {
+                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+            }
+        }
+        if let Some((first, known)) = run {
+            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+        }
+        ranged_slots[0] = (from, to, now);
+        if to - from >= ranged_slots[1].1 - ranged_slots[1].0 {
+            ranged_slots[1] = (from, to, now);
+        }
+        (runs, again_at)
+    }
+
+    /// Title memory, a copy of it, and the journal of writes, as
+    /// `crate::watch` keeps it: a page's last write is the number of the
+    /// asking that found it; writes not asked about yet are `dirty`.
+    struct World {
+        start: usize,
+        title: Vec<u8>,
+        copy: Vec<u8>,
+        state: CopiedState,
+        journal: BTreeMap<usize, u64>,
+        dirty: BTreeSet<usize>,
+        asking: u64,
+        /// Bytes written since the asking that stands: a refresh under way
+        /// may or may not hold them (the title wrote after its
+        /// submission), the next asking owes them.
+        late: Vec<(usize, usize)>,
+    }
+
+    impl World {
+        fn new(start: usize, len: usize) -> Self {
+            let pages = (start + len - 1) / PAGE - start / PAGE + 1;
+            Self {
+                start,
+                title: vec![0; len],
+                // Not the title's bytes: a page never taken is seen.
+                copy: vec![0xEE; len],
+                state: CopiedState::new(pages),
+                journal: BTreeMap::new(),
+                dirty: BTreeSet::new(),
+                asking: 0,
+                late: Vec::new(),
+            }
+        }
+        fn end(&self) -> usize {
+            self.start + self.title.len()
+        }
+        /// The title writes `[at, at + len)` (any byte, any time).
+        fn write(&mut self, rng: &mut Rng, at: usize, len: usize) {
+            let len = len.min(self.end() - at);
+            for a in at..at + len {
+                self.title[a - self.start] = rng.next() as u8;
+            }
+            for page in at / PAGE..=(at + len - 1) / PAGE {
+                self.dirty.insert(page);
+            }
+        }
+        /// A submission's asking: what was written since is noted.
+        fn ask(&mut self) -> u64 {
+            self.asking += 1;
+            for page in std::mem::take(&mut self.dirty) {
+                self.journal.insert(page, self.asking);
+            }
+            self.late.clear();
+            self.asking
+        }
+        fn written(&self, from: usize, to: usize) -> Vec<(usize, u64)> {
+            self.journal.range(from / PAGE..to.div_ceil(PAGE)).map(|(&p, &w)| (p, w)).collect()
+        }
+        /// `Shadow::nothing_new`: known to copy nothing, with what it uses.
+        fn nothing_new(&self, from: usize, to: usize, memo: bool) -> bool {
+            let base = self.start / PAGE;
+            let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+            let taken = &self.state.pages[first - base..last - base];
+            let ranged = self.state.ranged_with(from, to, memo);
+            crate::watch::taken_holds(first, taken, ranged, self.written(from, to).into_iter())
+        }
+        /// `Shadow::copy_stale` at asking `now`; `late` writes land between
+        /// the decision and the copy. Returns the bytes the memo kept.
+        fn refresh(&mut self, rng: &mut Rng, from: usize, to: usize, now: u64, memo: bool, late: bool) -> usize {
+            let span = (self.start, self.end());
+            let written = self.written(from, to);
+            let (runs, _, kept) = self.state.stale_runs(span, from, to, now, &written, true, memo);
+            if late {
+                let at = from + rng.below(to - from);
+                let len = 1 + rng.below(64);
+                self.write(rng, at, len);
+                self.late.push((at, at + len));
+            }
+            for (a, b, _) in runs {
+                let (a, b) = (a - self.start, b - self.start);
+                self.copy[a..b].copy_from_slice(&self.title[a..b]);
+            }
+            self.state.took_whole(from, to, now, memo, self.title.len());
+            kept
+        }
+        /// The copy holds the title's bytes in `[from, to)`, but for bytes
+        /// written after the asking that stands.
+        fn assert_holds(&self, from: usize, to: usize, what: &str) {
+            for a in from..to {
+                if self.late.iter().any(|&(x, y)| (x..y).contains(&a)) {
+                    continue;
+                }
+                let i = a - self.start;
+                assert_eq!(self.copy[i], self.title[i], "{what}: stale byte at {a:#x} of {from:#x}..{to:#x}");
+            }
+        }
+    }
+
+    /// Ranges inside the copy: within a page, across a page's end, over
+    /// several pages; more of them than the memo has slots.
+    fn ranges(rng: &mut Rng, start: usize, end: usize, n: usize) -> Vec<(usize, usize)> {
+        (0..n)
+            .map(|_| {
+                let len = match rng.below(4) {
+                    0 => 1 + rng.below(256),
+                    1 => 1 + rng.below(PAGE / 4),
+                    2 => PAGE / 2 + rng.below(PAGE),
+                    _ => 1 + rng.below(3 * PAGE),
+                };
+                let from = start + rng.below(end - start - 1);
+                (from, (from + len).min(end))
+            })
+            .collect()
+    }
+
+    /// Submissions with title writes before each, at random, a refresh or
+    /// a look for each range a draw asks for, writes now and then between a
+    /// refresh's decision and its copy: no byte is ever stale, with the memo
+    /// on, off, or switched while the title runs. With it off the refresh
+    /// decides exactly as before.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Memo {
+        On,
+        Off,
+        /// Off first, switched every so many submissions.
+        Every(u64),
+    }
+
+    fn run(seed: u64, mode: Memo) -> (u64, u64) {
+        let mut rng = Rng(seed);
+        // A copy that starts and ends inside pages, as title buffers do.
+        let start = 5 * PAGE + 0x340;
+        let mut world = World::new(start, 11 * PAGE - 0x520);
+        let end = world.end();
+        let pool = ranges(&mut rng, start, end, 3 * MEMO_SLOTS);
+        // The old decision, beside: fed the same with the memo off.
+        let mut old_pages = world.state.pages.clone();
+        let mut old_slots = [(0, 0, 0); 2];
+        let (mut kept, mut looks_by_memo) = (0u64, 0u64);
+        let mut memo = mode == Memo::On;
+        // With it off throughout: the old decision is asked too.
+        let old = mode == Memo::Off;
+        for sub in 0..2500u64 {
+            if let Memo::Every(every) = mode
+                && sub > 0
+                && sub % every == 0
+            {
+                memo = !memo;
+            }
+            for _ in 0..rng.below(4) {
+                let at = start + rng.below(end - start);
+                let len = if rng.below(8) == 0 { 1 + rng.below(2 * PAGE) } else { 1 + rng.below(128) };
+                world.write(&mut rng, at, len);
+            }
+            let now = world.ask();
+            for _ in 0..1 + rng.below(24) {
+                let (from, to) = pool[rng.below(pool.len())];
+                if world.nothing_new(from, to, memo) {
+                    if memo && !world.nothing_new(from, to, false) {
+                        looks_by_memo += 1;
+                    }
+                    world.assert_holds(from, to, "looked at");
+                    continue;
+                }
+                if old {
+                    let written = world.written(from, to);
+                    let (runs, again) =
+                        old_stale_runs(&mut old_pages, &mut old_slots, (start, end), from, to, now, &written);
+                    let mut probe = CopiedState {
+                        pages: world.state.pages.clone(),
+                        ranged: world.state.ranged,
+                        memo: Vec::new(),
+                    };
+                    let (new_runs, new_again, k) = probe.stale_runs((start, end), from, to, now, &written, true, false);
+                    assert_eq!((new_runs, new_again, k), (runs, again, 0), "off: as before");
+                }
+                let late = rng.below(10) == 0;
+                kept += world.refresh(&mut rng, from, to, now, memo, late) as u64;
+                if old {
+                    assert_eq!(world.state.pages, old_pages, "off: the same pages noted");
+                    assert_eq!(world.state.ranged, old_slots, "off: the same slots");
+                }
+                world.assert_holds(from, to, "refreshed");
+            }
+        }
+        (kept, looks_by_memo)
+    }
+
+    #[test]
+    fn the_memo_never_serves_stale_bytes_under_random_title_writes() {
+        for seed in [0x9E37_79B9_7F4A_7C15, 0x1234_5678_9ABC_DEF1, 0xDEAD_BEEF_0BAD_F00D, 7] {
+            let (kept, looks) = run(seed, Memo::On);
+            assert!(kept > 0 && looks > 0, "seed {seed:#x}: the memo served nothing (kept {kept}, looks {looks})");
+        }
+    }
+
+    #[test]
+    fn with_the_memo_off_the_refresh_decides_as_before() {
+        for seed in [3, 0xFEED_FACE_CAFE_BEEF] {
+            assert_eq!(run(seed, Memo::Off), (0, 0));
+        }
+    }
+
+    #[test]
+    fn switching_the_memo_while_the_title_runs_serves_no_stale_bytes() {
+        for seed in [11, 0x0F0F_F0F0_1357_9BDF] {
+            let (kept, looks) = run(seed, Memo::Every(37));
+            assert!(kept > 0 && looks > 0, "seed {seed:#x}: the memo's halves served nothing");
+        }
+    }
+
+    /// One range taken whole, then pushed out of both slots by others: the
+    /// memo alone knows it, and a write to any of its bytes, or to the rest
+    /// of a page it holds in part, has it taken again.
+    #[test]
+    fn any_write_in_a_memoized_range_has_it_taken_again() {
+        let mut rng = Rng(5);
+        let start = 2 * PAGE;
+        let mut world = World::new(start, 6 * PAGE);
+        // In part of two pages: never noted page by page.
+        let r = (start + PAGE + 100, start + 2 * PAGE + 50);
+        let longest = (start + 3 * PAGE + 10, start + 6 * PAGE - 10);
+        let other = (start + 10, start + 20);
+        assert_ne!(memo_slot(r.0, r.1), memo_slot(longest.0, longest.1));
+        assert_ne!(memo_slot(r.0, r.1), memo_slot(other.0, other.1));
+        let probes = [r.0, r.0 + 1, start + 2 * PAGE - 1, start + 2 * PAGE, r.1 - 1, start + PAGE + 3, start + 2 * PAGE + 60];
+        for &at in &probes {
+            world.write(&mut rng, start, 6 * PAGE);
+            let now = world.ask();
+            for (from, to) in [r, longest, other] {
+                world.refresh(&mut rng, from, to, now, true, false);
+            }
+            let now = world.ask();
+            assert!(world.state.ranged(r.0, r.1) == 0, "out of both slots");
+            assert!(world.nothing_new(r.0, r.1, true), "the memo knows it");
+            assert!(!world.nothing_new(r.0, r.1, false), "the slots alone do not");
+            let kept = world.refresh(&mut rng, r.0, r.1, now, true, false);
+            assert_eq!(kept, r.1 - r.0, "nothing of it taken again");
+            world.assert_holds(r.0, r.1, "memo");
+            // One byte written: in it, or beside it in a page it holds in part.
+            world.write(&mut rng, at, 1);
+            let now = world.ask();
+            assert!(!world.nothing_new(r.0, r.1, true), "a write at {at:#x} is seen");
+            world.refresh(&mut rng, r.0, r.1, now, true, false);
+            world.assert_holds(r.0, r.1, "after a write");
+        }
+    }
+
+    /// The memo keeps one range a slot; another range in the same slot
+    /// takes it over (forgetting the first), and one that holds a range
+    /// answers for it only if its whole span holds it.
+    #[test]
+    fn a_memo_slot_answers_only_for_ranges_it_holds() {
+        let mut state = CopiedState::new(16);
+        let len = 16 * PAGE;
+        state.took_whole(1000, 5000, 7, true, len);
+        assert_eq!(state.ranged_with(1000, 5000, true), 7);
+        assert_eq!(state.ranged_with(1000, 5000, false), 7, "the last slot");
+        // Find another range in the same slot, and one in another.
+        let same = (1..).map(|i| (1000 + i, 5000 + i)).find(|&(a, b)| memo_slot(a, b) == memo_slot(1000, 5000)).unwrap();
+        for (a, b) in [(20_000, 30_000), (40_000, 90_000)] {
+            assert_ne!(memo_slot(a, b), memo_slot(1000, 5000), "the test's ranges need slots of their own");
+        }
+        state.took_whole(20_000, 30_000, 8, true, len);
+        state.took_whole(40_000, 90_000, 9, true, len);
+        assert_eq!(state.ranged(1000, 5000), 0);
+        assert_eq!(state.ranged_with(1000, 5000, true), 7);
+        assert_eq!(state.ranged_with(1000, 5001, true), 0, "not held whole");
+        state.took_whole(same.0, same.1, 10, true, len);
+        state.took_whole(40_000, 90_000, 11, true, len);
+        assert_eq!(state.ranged_with(1000, 5000, true), 0, "its slot was taken over: forgotten");
+        // Off: a note lets the memo go.
+        state.took_whole(1, 2, 12, false, len);
+        assert!(state.memo.is_empty());
+        // Small copies keep none.
+        let mut small = CopiedState::new(1);
+        small.took_whole(0, 100, 1, true, 4096);
+        assert!(small.memo.is_empty());
     }
 }
 

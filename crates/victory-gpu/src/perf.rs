@@ -820,6 +820,25 @@ pub(crate) fn table_same() -> bool {
     TABLE_SAME.now_text() == "1"
 }
 
+/// MAX-RANGEMEMO-1: a host copy remembers more of the ranges it took whole
+/// than the last one and the longest (a memo of 64 slots by the hash of the
+/// range's ends, `shadow::CopiedState`), so a range the next submission
+/// asks for again is not read and compared again unless a page of it was
+/// written since (`VICTORY_RANGE_MEMO`, default 0: the two slots alone, as
+/// before; upstream has it on). After trustno1-coder/VIctory-NVIDIA#3818
+/// (stasadance).
+pub(crate) static RANGE_MEMO: Live = Live::new(
+    "range_memo",
+    "VICTORY_RANGE_MEMO",
+    ON_OFF_ALT,
+    "Copies remember the ranges they took whole, unwritten ones not read again (VICTORY_RANGE_MEMO)",
+);
+
+/// [`RANGE_MEMO`] in effect now.
+pub(crate) fn range_memo() -> bool {
+    RANGE_MEMO.now_text() == "1"
+}
+
 /// With [`TABLE_SAME`]: table entries not made afresh, and those of them
 /// left as they were, since the last frame line (`crate::draw`).
 pub(crate) static TABLE_SAME_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1367,7 +1386,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 68] = [
+pub(crate) static ALL: [&Live; 69] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1436,6 +1455,7 @@ pub(crate) static ALL: [&Live; 68] = [
     &STAGING_TRIM,
     &SUBMIT_SPLIT,
     &TABLE_SAME,
+    &RANGE_MEMO,
 ];
 
 /// The switch named `name`.
@@ -1651,6 +1671,7 @@ mod tests {
         assert_eq!(ALIAS_PROTECT_UNLOCKED.choices[0], "0");
         assert_eq!(SUBMIT_SPLIT.choices[0], "0");
         assert_eq!(TABLE_SAME.choices[0], "0");
+        assert_eq!(RANGE_MEMO.choices[0], "0", "off by default here, though upstream has it on");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

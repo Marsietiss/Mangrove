@@ -1196,8 +1196,15 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    taken_holds(first, taken, ranged, j.written.range(first..last).map(|(&page, &write)| (page, write)))
+}
+
+/// [`nothing_new`] once the journal may be read: whether a copy whose pages
+/// from page `first` on were taken after the askings `taken`, and of which a
+/// range that holds them all was taken whole after `ranged` (or 0), holds
+/// every page's last write in `written` (page, asking; pages from `first`).
+pub(crate) fn taken_holds(first: usize, taken: &[u64], ranged: u64, mut written: impl Iterator<Item = (usize, u64)>) -> bool {
+    (ranged != 0 || taken.iter().all(|&at| at != 0)) && written.all(|(page, write)| write <= taken[page - first].max(ranged))
 }
 
 /// Whether many `nothing_new` checks run under one shared read of the
@@ -8787,6 +8794,68 @@ mod tests {
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
         drop_views(section, &[guarded, other], SIZE);
+    }
+
+    /// MAX-RANGEMEMO-1: a range of a copy at one view that the copy's memo
+    /// alone knows as taken whole (`range_memo`) is taken again once the
+    /// title writes its pages through the other view, both ways round.
+    #[test]
+    fn a_memoized_range_is_taken_again_after_a_write_through_another_view() {
+        use crate::shadow::{CopiedState, memo_slot};
+        const SIZE: usize = 4 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let read = |at: usize, len: usize| -> Vec<u8> {
+            // SAFETY: inside a view, readable whatever the guards made it.
+            unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec()
+        };
+        struct HostCopy {
+            at: usize,
+            state: CopiedState,
+            bytes: Vec<u8>,
+        }
+        let mut copies = [one, two].map(|at| HostCopy { at, state: CopiedState::new(SIZE / PAGE), bytes: vec![0xEE; SIZE] });
+        // `Shadow::copy_stale` with the memo: the bytes it took.
+        let refresh = |c: &mut HostCopy, from: usize, to: usize| -> usize {
+            let (now, written) = writes(from, to, true).expect("view memory is guarded");
+            let (runs, _, _) = c.state.stale_runs((c.at, c.at + SIZE), from, to, now, &written, true, true);
+            let mut taken = 0;
+            for (a, b, _) in runs {
+                c.bytes[a - c.at..b - c.at].copy_from_slice(&read(a, b - a));
+                taken += b - a;
+            }
+            c.state.took_whole(from, to, now, true, SIZE);
+            taken
+        };
+        // Copy `i` is memoized; the title writes through `writer`.
+        for (i, writer) in [(0usize, two), (1, one)] {
+            let at = copies[i].at;
+            // In part of two pages (never noted page by page), then pushed
+            // out of both slots by a longer range and a last one, each in a
+            // memo slot of its own.
+            let r = (at + BLOCK + 100, at + 2 * BLOCK + 50);
+            let slot = memo_slot(r.0, r.1);
+            let longest = (0..).map(|k| (at + 2 * BLOCK + 100 + k, at + 4 * BLOCK - 10)).find(|&(a, b)| memo_slot(a, b) != slot).unwrap();
+            let last = (0..).map(|k| (at + 10 + k, at + 20 + k)).find(|&(a, b)| memo_slot(a, b) != slot).unwrap();
+            for (from, to) in [r, longest, last] {
+                refresh(&mut copies[i], from, to);
+            }
+            assert_eq!(copies[i].state.ranged(r.0, r.1), 0, "out of both slots");
+            assert_eq!(refresh(&mut copies[i], r.0, r.1), 0, "the memo alone knows it");
+            assert_eq!(&copies[i].bytes[r.0 - at..r.1 - at], &read(r.0, r.1 - r.0)[..]);
+            // One byte of it written through the other view.
+            let off = BLOCK + 200 + i;
+            let value = 0x5A + i as u8;
+            // SAFETY: the other view, read-write once the handler opened it.
+            unsafe { ((writer + off) as *mut u8).write(value) };
+            assert!(refresh(&mut copies[i], r.0, r.1) > 0, "taken again");
+            assert_eq!(copies[i].bytes[off], value);
+            assert_eq!(&copies[i].bytes[r.0 - at..r.1 - at], &read(r.0, r.1 - r.0)[..]);
+            // And known again by the memo, with nothing written since.
+            refresh(&mut copies[i], longest.0, longest.1);
+            refresh(&mut copies[i], last.0, last.1);
+            assert_eq!(refresh(&mut copies[i], r.0, r.1), 0);
+        }
+        drop_views(section, &[one, two], SIZE);
     }
 
     /// The told blocks of `[at, at + len)` (for the tests that write there),
