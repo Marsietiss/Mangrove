@@ -12220,7 +12220,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.texture_due_at(staging, staging.memory()) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -12309,8 +12309,8 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 
 /// Since the last frame-rate line, title writes of ours with
 /// [`crate::perf::WRITTEN_AT`]: all flushed as before (an alias, or empty);
-/// the refreshes flushed (one read the bytes, or textures were due); none
-/// flushed.
+/// the refreshes flushed (one read the bytes), or else the textures due
+/// (one read them); none.
 static WRITTEN_AT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Since the last frame-rate line: refresh ranges examined and retained after narrow writes.
@@ -12553,8 +12553,10 @@ struct Batch {
     /// comparisons a frame.
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    textures: std::collections::HashSet<usize>,
+    /// or due to be, each with the title memory it reads (from, to): a
+    /// write of ours elsewhere leaves them refreshed
+    /// ([`Batch::title_written_at`]).
+    textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -12958,9 +12960,16 @@ impl Batch {
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
-    /// notes it refreshed).
+    /// notes it refreshed), as one that reads all of title memory: any write
+    /// of ours makes it due again.
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        self.texture_due_at(staging, (0, usize::MAX))
+    }
+
+    /// [`Batch::texture_due`] of a texture reading `(at, len)` of title
+    /// memory, which is noted with it.
+    fn texture_due_at<T>(&mut self, staging: &std::sync::Arc<T>, (at, len): (usize, usize)) -> bool {
+        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize, (at, at.saturating_add(len))).is_none()
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -12994,15 +13003,18 @@ impl Batch {
     /// Before a copy of ours writes title memory `[dst, dst + len)`
     /// ([`crate::perf::WRITTEN_AT`]; in place of [`Batch::fill`] and
     /// [`Batch::title_wrote`]): the pending fills are done first only if one
-    /// reads those bytes, the pending refreshes only if one reads them or
-    /// textures are due, and only the `ahead` spans over them are forgotten.
-    /// Textures are checked again after it, as before. Pages the title shows
-    /// at another address too (or an empty write) do all of it, as before:
-    /// a write through one address is a write of the bytes the other shows.
+    /// reads those bytes, the pending refreshes only if one reads them, the
+    /// textures due only if one reads them, and only the `ahead` spans and
+    /// the refreshed textures over them are forgotten (those are checked
+    /// again after it). Pages the title shows at another address too (or an
+    /// empty write) do all of it, as before: a write through one address is
+    /// a write of the bytes the other shows.
     ///
-    /// After trustno1-coder/VIctory-NVIDIA pull request #3524, commit
-    /// a8ef506 (Maverick0351a): 32-46 full flushes a frame on an RTX 5080
-    /// Laptop, frame preparing 151-172 ms there with the commit's sibling.
+    /// After trustno1-coder/VIctory-NVIDIA pull request #3524, commits
+    /// a8ef506 and fc05a1b5 (Maverick0351a): 32-46 full flushes a frame on an
+    /// RTX 5080 Laptop, frame preparing 151-172 ms there with the commit's
+    /// sibling; then 25-31 a frame left, from textures every own write
+    /// made due again.
     fn title_written_at(&mut self, dst: usize, len: usize) {
         let end = dst.saturating_add(len);
         if len == 0 || crate::inplace::has_alias(dst, end) {
@@ -13015,14 +13027,20 @@ impl Batch {
         if self.fills.iter().any(|&(_, src, n)| over(src, src.saturating_add(n))) {
             self.fill();
         }
-        if !self.due.is_empty() || self.refreshes.iter().any(|r| over(r.1, r.2)) {
+        if self.refreshes.iter().any(|r| over(r.1, r.2)) {
             WRITTEN_AT[1].fetch_add(1, Ordering::Relaxed);
             self.flush();
+        } else if self.due.iter().any(|staging| {
+            let (at, len) = staging.memory();
+            over(at, at.saturating_add(len))
+        }) {
+            WRITTEN_AT[1].fetch_add(1, Ordering::Relaxed);
+            self.refresh_textures();
         } else {
             WRITTEN_AT[2].fetch_add(1, Ordering::Relaxed);
         }
         self.ahead.retain(|_, &mut (from, to)| !over(from, to));
-        self.textures.clear();
+        self.textures.retain(|_, &mut (from, to)| !over(from, to));
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -13031,7 +13049,9 @@ impl Batch {
         let mut due = Vec::new();
         let textures = &mut self.textures;
         let spans = collect_front_spans(runs, parts, |staging| {
-            if wide_textures() && textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize) {
+            let (at, len) = staging.memory();
+            let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
+            if wide_textures() && textures.insert(key, (at, at.saturating_add(len))).is_none() {
                 due.push(staging.clone());
             }
         });
@@ -14226,7 +14246,7 @@ impl Meter {
                 let [aliased, flushed, kept] = WRITTEN_AT.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 if aliased + flushed + kept != 0 {
                     tracing::info!(
-                        "title writes of ours per frame (VICTORY_WRITTEN_AT): {:.1} flushed all (alias or empty), {:.1} flushed the refreshes they read, {:.1} flushed none",
+                        "title writes of ours per frame (VICTORY_WRITTEN_AT): {:.1} flushed all (alias or empty), {:.1} flushed the refreshes or textures they read, {:.1} flushed none",
                         aliased as f64 / frames,
                         flushed as f64 / frames,
                         kept as f64 / frames
@@ -16661,6 +16681,40 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // A fresh submission starts over.
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
+    }
+
+    /// `VICTORY_WRITTEN_AT` (#3524 fc05a1b5): a write of ours into title
+    /// memory makes due again only the textures that read the written
+    /// bytes; one refreshed before a write elsewhere is not checked again.
+    /// The old path (`title_written`) and an aliased or empty write make
+    /// every texture due again, as before.
+    #[test]
+    fn title_writes_at_range_only_invalidate_overlapping_textures() {
+        let mut batch = Batch::default();
+        let (a, b, c) = (Arc::new(1u32), Arc::new(2u32), Arc::new(3u32));
+        assert!(batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // One that reads all of title memory (as `texture_due` notes it).
+        assert!(batch.texture_due(&c));
+        // A write elsewhere: `a` and `b` stay refreshed.
+        batch.title_written_at(0x2000, 0x100);
+        assert!(!batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(!batch.texture_due_at(&b, (0x4000, 0x1000)));
+        assert!(batch.texture_due(&c), "a texture of unknown memory is due after any write");
+        // A write over `a` (its last byte) makes only `a` due again.
+        batch.title_written_at(0x1fff, 0x100);
+        assert!(batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(!batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // Right after `b`'s end: none.
+        batch.title_written_at(0x5000, 0x10);
+        assert!(!batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // An empty write does all of it, as before.
+        batch.title_written_at(0x9000, 0);
+        assert!(batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // The old path forgets them all.
+        batch.title_written();
+        assert!(batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(batch.texture_due_at(&b, (0x4000, 0x1000)));
     }
 
     /// The hashing a submission does for textures in physical-page memory,
