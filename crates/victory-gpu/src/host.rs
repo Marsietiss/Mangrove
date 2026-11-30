@@ -4315,6 +4315,65 @@ fn send_line(frames: f64) {
     );
 }
 
+/// Whether a submission sent ahead writes title memory when it lands: a
+/// writer flight of the `writer` frame throttle (MAX-THROTTLE-2). The same
+/// things [`card_steps::writers`] names, and the copies in the card's memory
+/// it fetches and merges:
+/// - `back`: shader writes declared into host copies, copied back or (copies
+///   in the card's memory) compared, fetched and merged ([`Host::relay_land`]);
+/// - `card`: those fetches, also the pieces `lazy` left pending and sweeps
+///   now (not the ranges only looked at, `picked`);
+/// - `texture_back_ranges` and the lists' read-backs (`HostList::defer_read_back`,
+///   [`read_backs`]): texels and query or buffer read-backs put into title
+///   memory;
+/// - `own`: copies into title memory done on the card ([`card_steps`]);
+/// - `writes`: its bottom-of-pipe writes (`Late::Write`).
+///
+/// Not writers: fence signals behind it (whoever reads one waits for it), and
+/// everything that only writes the card's own memory (render targets, host
+/// textures, the present's copy).
+fn writes_title(sent: &Sent, runs: &[&HostList]) -> bool {
+    sent.back.iter().any(|(_, ranges)| !ranges.is_empty())
+        || !sent.texture_back_ranges.is_empty()
+        || !sent.writes.is_empty()
+        || sent.card.as_ref().is_some_and(|c| c.ranges.iter().any(|r| !r.picked))
+        || sent.own.as_ref().is_some_and(card_steps::Taken::copies_any)
+        || runs.iter().any(|list| {
+            let d = list.deferred();
+            !d.backs.is_empty() || !d.texture_backs.is_empty()
+        })
+}
+
+/// The title memory `runs` read (or wrote on the CPU) when they were
+/// prepared, for the throttle probe (`crate::throttle::probe`).
+fn prepared_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            match step {
+                &Step::Copy(dst, src, len) => {
+                    out.push((src, src.saturating_add(len)));
+                    out.push((dst, dst.saturating_add(len)));
+                }
+                &Step::Fill(_, src, len, _) => out.push((src, src.saturating_add(len))),
+                &Step::Refresh(_, at, len) => out.push((at, at.saturating_add(len))),
+                &Step::Host(_, (from, to)) => out.push((from, to)),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    out.push((at, at.saturating_add(len)));
+                }
+                &Step::Plane((at, len), _) => out.push((at, at.saturating_add(len))),
+                Step::Placed(p) => {
+                    out.push((p.src, p.src.saturating_add(p.len)));
+                    out.push((p.dst, p.dst.saturating_add(p.len)));
+                }
+                Step::Run(_) | Step::GpuWrite(..) => {}
+            }
+        }
+    }
+    out
+}
+
 /// A submission on the card that has not been waited for ([`late`]): its
 /// host lists, taken from the title's (which it may reset meanwhile), and
 /// what is to be done once it has run.
@@ -9624,6 +9683,7 @@ impl Host {
             } = &mut *line;
             kept.extend(landed);
             *landed_items += std::mem::take(taking);
+            crate::throttle::probe::landed(*landed_items);
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.
@@ -9918,8 +9978,15 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        // MAX-THROTTLE-2: whether it lands anything in title memory (the
+        // `writer` throttle), and with the probe what it read when prepared.
+        let (writer, prepared) = {
+            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            (writes_title(&sent, &runs), crate::throttle::probe::on().then(|| prepared_ranges(&runs)))
+        };
         let most = {
             let mut line = line();
+            let first = line.line.len();
             line.joined(&sent.back, &sent.texture_back_ranges);
             let Line { line: items, lists: flying, target, by_copy, .. } = &mut *line;
             add_copy_writes(by_copy, &sent.back, &sent.texture_back_ranges);
@@ -9939,8 +10006,14 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             let most = *flying >= late_most();
             // Of the frame the title gave it in, landed at this mark
-            // (`crate::throttle`, MAX-THROTTLE-1 A6).
-            crate::throttle::flight(crate::passframe::entry_frame(), line.landed_items + line.taking + line.line.len() as u64);
+            // (`crate::throttle`, MAX-THROTTLE-1 A6), and whether it writes
+            // title memory (MAX-THROTTLE-2).
+            let mark = line.landed_items + line.taking + line.line.len() as u64;
+            crate::throttle::flight(crate::passframe::entry_frame(), mark, writer);
+            if let Some(prepared) = prepared {
+                let writes: Vec<(usize, usize)> = card_steps::writers(&line.line[first..]).iter().map(card_steps::Writer::span).collect();
+                crate::throttle::probe::flight(crate::passframe::entry_frame(), mark, prepared, writes);
+            }
             most
         };
         // Published: in the air from here on; the sender sends it.
@@ -10091,8 +10164,11 @@ impl Host {
             return (0, 0);
         };
         let number = sent.number;
+        let writer = writes_title(&sent, &[list]);
+        let prepared = crate::throttle::probe::on().then(|| prepared_ranges(&[list]));
         let mark = {
             let mut line = line();
+            let first = line.line.len();
             line.joined(&sent.back, &sent.texture_back_ranges);
             let Line { line: items, lists: flying, target, by_copy, .. } = &mut *line;
             add_copy_writes(by_copy, &sent.back, &sent.texture_back_ranges);
@@ -10110,7 +10186,17 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            line.landed_items + line.taking + line.line.len() as u64
+            let mark = line.landed_items + line.taking + line.line.len() as u64;
+            // (The present's copy writes no title memory; anything of ours
+            // that does is a writer of the frame, MAX-THROTTLE-2.)
+            if writer {
+                crate::throttle::flight(crate::passframe::entry_frame(), mark, true);
+            }
+            if let Some(prepared) = prepared {
+                let writes: Vec<(usize, usize)> = card_steps::writers(&line.line[first..]).iter().map(card_steps::Writer::span).collect();
+                crate::throttle::probe::flight(crate::passframe::entry_frame(), mark, prepared, writes);
+            }
+            mark
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();

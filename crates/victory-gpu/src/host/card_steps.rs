@@ -364,6 +364,13 @@ pub(super) struct Writer {
     copy: bool,
 }
 
+impl Writer {
+    /// The title memory it writes (from, to).
+    pub(super) fn span(&self) -> (usize, usize) {
+        (self.from, self.to)
+    }
+}
+
 /// What `items` of the line write.
 pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     let mut out = Vec::new();
@@ -1438,6 +1445,11 @@ impl Taken {
     /// Whether step `i` of `list` is done by this.
     pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
+    }
+
+    /// Whether it copies anything into title memory on the card.
+    pub(super) fn copies_any(&self) -> bool {
+        !self.copied.is_empty()
     }
 
     fn copied(&self) -> impl Iterator<Item = Writer> {

@@ -5854,6 +5854,7 @@ pub(crate) fn install() {
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
             crate::wtaudit::beside(at);
+            crate::throttle::probe::wrote(at);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // With `map_decouple=3` (read once a fault), the block is opened
@@ -5972,6 +5973,7 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                 }
                 crate::wtaudit::fault(at, audit);
+                crate::throttle::probe::wrote(at);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }

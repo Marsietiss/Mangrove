@@ -822,19 +822,21 @@ pub(crate) static PASS_FRAME: Live = Live::new(
 );
 
 /// [`FRAME_THROTTLE`]'s choices (also the mod menu's).
-pub(crate) const FRAME_THROTTLE_CHOICES: &[&str] = &["0", "flip", "gate"];
+pub(crate) const FRAME_THROTTLE_CHOICES: &[&str] = &["0", "flip", "gate", "writer", "writer_n"];
 
 /// MAX-PASSFRAME-1 (MAX-THROTTLE-1 A2/A3): the title's frame waits held on
 /// the card's landings (`VICTORY_FRAME_THROTTLE`, default 0: the clock, as
 /// before). `flip`: a flip wait returns once the oldest presented frame not
 /// landed yet has landed. `gate`: the origin wait that hands out token T
 /// returns once the present whose plane token was T-1 has landed.
-/// `crate::throttle`.
+/// MAX-THROTTLE-2: `writer`: that origin wait returns once frame T-1's (and
+/// older frames') flights that write title memory have landed; `writer_n`:
+/// frame T-2's. `crate::throttle`.
 pub(crate) static FRAME_THROTTLE: Live = Live::new(
     "frame_throttle",
     "VICTORY_FRAME_THROTTLE",
     FRAME_THROTTLE_CHOICES,
-    "The title's flip (flip) or origin (gate) wait held until its frame landed (VICTORY_FRAME_THROTTLE)",
+    "The title's flip (flip) or origin (gate; writer, writer_n: its title-memory writers) wait held until its frame landed (VICTORY_FRAME_THROTTLE)",
 );
 
 /// [`PASS_FRAME`] in effect now.
@@ -842,11 +844,14 @@ pub(crate) fn pass_frame() -> bool {
     PASS_FRAME.now_text() == "1"
 }
 
-/// [`FRAME_THROTTLE`] in effect now: 0, 1 (flip) or 2 (gate).
+/// [`FRAME_THROTTLE`] in effect now: 0, 1 (flip), 2 (gate), 3 (writer) or 4
+/// (writer_n).
 pub(crate) fn frame_throttle() -> u8 {
     match FRAME_THROTTLE.now_text() {
         "flip" => 1,
         "gate" => 2,
+        "writer" => 3,
+        "writer_n" => 4,
         _ => 0,
     }
 }
