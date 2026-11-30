@@ -175,12 +175,22 @@ pub use watch::{
     writing as kernel_will_write,};
 #[cfg(windows)]
 pub use watch::{
-    UrgentGuards, map_decouple, map_decouple_batch, map_decouple_here, map_decouple_noted, map_decouple_say, urgent_guards,
+    UrgentGuards, map_decouple, map_decouple_batch, map_decouple_here, map_decouple_noted, map_decouple_say, map_first,
+    map_first_here, urgent_guards,
 };
 #[cfg(windows)]
 pub use title_raise::{
     RAISED_TO, TitleRaise, title_priority_forget, title_priority_given, title_priority_set, title_raise, title_raise_here,
 };
+
+/// MAX-STREAMFIX 2 (live switch `stream_first`, default off: nothing done):
+/// a DirectStorage request's bytes are in title memory `[at, at + len)`, an
+/// address where the title sees them. The placed textures there go first at
+/// the next pass over textures picked by index.
+#[cfg(windows)]
+pub fn stream_written(at: usize, len: usize) {
+    descriptor::host::streamed(at, len);
+}
 
 /// `VICTORY_WATCH_LARGE_XMEM` (live switch `watch_large_xmem`, default off):
 /// whether `XMemAllocDefault` reserves blocks of 1 MiB or more with write

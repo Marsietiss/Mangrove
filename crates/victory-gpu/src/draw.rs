@@ -3784,6 +3784,11 @@ impl State {
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+            // `show_new_only`: not for a host copy made before this frame,
+            // which is shown at once (as with `VICTORY_SHOW_AFTER` off).
+            let late = late
+                && (!crate::perf::show_new_only()
+                    || heap.handle(index).is_none_or(crate::descriptor::host::neutral_for_new));
             let (view, bake_key) = if sync_bake {
                 match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
                     Some((view, key)) => (Some(view), Some(key)),

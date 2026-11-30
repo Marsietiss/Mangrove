@@ -4485,6 +4485,78 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 }
 
 
+thread_local! {
+    /// Tests: this thread's `map_first`, in place of the live switch.
+    static MAP_FIRST_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// MAX-STREAMFIX 1 (`crate::perf::MAP_FIRST`, live, default off: all as
+/// before): the title's mapping calls do not queue behind texture
+/// refreshes. A change of mapping counts itself as waiting while it waits
+/// for the mapping lock ([`remap_waiting`]); a refresh group lets go of its
+/// take between textures while one waits, and a refresh whose bytes changed
+/// copies them out and lets go before it detiles (`crate::texture`). The
+/// runtime's mapping calls leave pages that already show the page asked for
+/// in place, and a batch of page changes unmaps what it cuts out of one
+/// larger view with one unmap (`victory_hle` `xmem`).
+///
+/// The console contract (GDKX 10.0.26100.9661,
+/// `reference\system\xmem\functions\xmemmapphysicalpages.md`): a map call
+/// over mapped pages replaces them, and a page may be shown at several
+/// addresses; it is a page-table edit, and nothing of the title's waits for
+/// it. Readers of ours are not in the kit at all.
+pub fn map_first() -> bool {
+    if let Some(on) = MAP_FIRST_HERE.get() {
+        return on;
+    }
+    crate::perf::MAP_FIRST.now_text() == "1"
+}
+
+/// Tests (of this crate and of the runtime's): this thread's [`map_first`],
+/// or `None` for the live switch's.
+#[doc(hidden)]
+pub fn map_first_here(on: Option<bool>) {
+    MAP_FIRST_HERE.set(on);
+}
+
+/// Changes of mapping waiting for the mapping lock now, counted with
+/// [`map_first`] on ([`ChangeWaiting`]).
+static REMAP_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a change of mapping waits for the mapping lock now (counted only
+/// with [`map_first`] on at the changing thread).
+pub(crate) fn remap_waiting() -> bool {
+    REMAP_WAITING.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// A change of mapping waiting for the mapping lock, while it lives, with
+/// [`map_first`] on; told to the stream trace's counters when dropped.
+struct ChangeWaiting(Option<std::time::Instant>);
+
+impl ChangeWaiting {
+    fn begin() -> ChangeWaiting {
+        if !map_first() {
+            return ChangeWaiting(None);
+        }
+        REMAP_WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ChangeWaiting(Some(std::time::Instant::now()))
+    }
+}
+
+impl Drop for ChangeWaiting {
+    fn drop(&mut self) {
+        use crate::stream_trace::fix;
+        if let Some(asked) = self.0 {
+            REMAP_WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let us = asked.elapsed().as_micros() as u64;
+            if us >= 50 {
+                fix::add(fix::CHANGE_WAITS, 1);
+                fix::most(fix::CHANGE_WAIT_MOST_US, us);
+            }
+        }
+    }
+}
+
 /// The runtime is about to map, unmap or move physical pages of title
 /// memory: until what it returns is dropped, no read of title memory in
 /// place is under way and none begins ([`title_memory_reading`]). Taken
@@ -4494,6 +4566,7 @@ pub fn title_memory_remapping() -> Remapping {
     let site = std::panic::Location::caller();
     prepare_remapping();
     let waiting = crate::holders::waiting(crate::holders::Lock::Mapping, true, site);
+    let change = ChangeWaiting::begin();
     let (legacy, stripes) = if mapping_stripes() == 1 {
         let started = std::time::Instant::now();
         let guard = MAPPING.write().unwrap_or_else(|e| e.into_inner());
@@ -4502,6 +4575,7 @@ pub fn title_memory_remapping() -> Remapping {
     } else {
         (None, mapping::take(MappingRanges::all(), true, false).unwrap())
     };
+    drop(change);
     drop(waiting);
     begin_remapping(legacy, stripes, crate::holders::holding(crate::holders::Lock::Mapping, true, site))
 }
@@ -4521,7 +4595,9 @@ pub fn title_memory_remapping_in(needed: impl FnOnce() -> MappingRanges) -> Rema
     let started = std::time::Instant::now();
     let ranges = needed().nonempty();
     let waiting = crate::holders::waiting(crate::holders::Lock::Mapping, true, site);
+    let change = ChangeWaiting::begin();
     let pins = mapping::take(ranges, true, false).unwrap();
+    drop(change);
     drop(waiting);
     mapping::waited(started);
     begin_remapping(None, pins, crate::holders::holding(crate::holders::Lock::Mapping, true, site))
@@ -7764,6 +7840,37 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+
+    /// MAX-STREAMFIX 1: with `map_first` a change that waits for a read in
+    /// place is seen waiting (a refresh group then lets go between textures,
+    /// `crate::texture::refresh_group`), and is not once it has its turn.
+    /// Off, nothing is counted.
+    #[test]
+    fn a_change_waiting_for_a_reader_is_seen_with_map_first() {
+        for on in [false, true] {
+            let reading = title_memory_reading();
+            let (began, wait) = mpsc::channel();
+            let change = std::thread::spawn(move || {
+                super::map_first_here(Some(on));
+                began.send(()).unwrap();
+                let _changing = title_memory_remapping();
+            });
+            wait.recv().unwrap();
+            let asked = std::time::Instant::now();
+            while on && !super::remap_waiting() {
+                assert!(asked.elapsed() < Duration::from_secs(5), "the change is not seen waiting");
+                std::thread::yield_now();
+            }
+            if !on {
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!super::remap_waiting(), "counted with map_first off");
+            }
+            // The reader lets go, as a group does when it sees the change.
+            drop(reading);
+            change.join().unwrap();
+            assert!(!super::remap_waiting());
+        }
     }
 }
 
