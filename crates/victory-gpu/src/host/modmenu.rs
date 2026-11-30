@@ -425,7 +425,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 106] = [
+pub(crate) const SWITCHES: [Switch; 107] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -524,6 +524,7 @@ pub(crate) const SWITCHES: [Switch; 106] = [
     Switch { name: "staging_trim", var: "VICTORY_STAGING_TRIM", choices: &["0", "1"] },
     Switch { name: "submit_split", var: "VICTORY_SUBMIT_SPLIT", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "table_same", var: "VICTORY_TABLE_SAME", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "tabled_keep", var: "VICTORY_TABLED_KEEP", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "pass_frame", var: "VICTORY_PASS_FRAME", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "frame_throttle", var: "VICTORY_FRAME_THROTTLE", choices: crate::perf::FRAME_THROTTLE_CHOICES },
     Switch { name: "range_memo", var: "VICTORY_RANGE_MEMO", choices: crate::perf::ON_OFF_ALT },
