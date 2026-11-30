@@ -4711,6 +4711,9 @@ fn open_aliased_note(g: &mut Guards, block: usize) -> Option<Vec<usize>> {
 /// `arming` ([`alias_note`]). Whether all are covered.
 fn cover_armed(g: &mut Guards, from: usize, to: usize, arming: &mut Arming) -> bool {
     let _timed = under(COVER);
+    // (Counted before any view is armed: a mapping change or a free of a
+    // view's range waits for it, and nobody else counts on it.)
+    arming.with_aliases();
     let mut all = true;
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
@@ -5591,16 +5594,21 @@ pub fn title_memory_freed(at: usize, len: usize) {
 /// caller frees or unmaps the memory next: no protection change may land on
 /// what is there after it.
 fn armed_and_opened(mut g: Held, first: usize, last: usize, shut: bool) -> Held {
-    while ALIAS_ARMINGS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-        if g.arming.range(first..last).next().is_some() {
+    use std::sync::atomic::Ordering::SeqCst;
+    // (Once it has waited, openings are looked at again whatever the count
+    // says by then: one may have begun while the lock was let go.)
+    let mut waited = false;
+    loop {
+        if ALIAS_ARMINGS.load(SeqCst) != 0 && g.arming.range(first..last).next().is_some() {
             g = g.wait(&ARMED);
-        } else if opening_any(first, last) {
+        } else if (waited || ALIAS_ARMINGS.load(SeqCst) != 0) && opening_any(first, last) {
             drop(g);
             wait_opening(first, last);
             g = guards();
         } else {
             break;
         }
+        waited = true;
         if shut {
             shut_unlocked(&g, first, last);
         }
