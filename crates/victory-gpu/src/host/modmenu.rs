@@ -419,7 +419,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 80] = [
+pub(crate) const SWITCHES: [Switch; 81] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -482,6 +482,7 @@ pub(crate) const SWITCHES: [Switch; 80] = [
     Switch { name: "pso_demand_most", var: "VICTORY_PSO_DEMAND_MOST", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "pso_dedupe", var: "VICTORY_PSO_DEDUPE", choices: &["0", "1"] },
     Switch { name: "guard_lock_split", var: "VICTORY_GUARD_LOCK_SPLIT", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "open_unlocked", var: "VICTORY_OPEN_UNLOCKED", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "pso_extra_prewarm", var: "VICTORY_PSO_EXTRA_PREWARM", choices: &["0", "1"] },
     Switch { name: "pso_base_first", var: "VICTORY_PSO_BASE_FIRST", choices: &["0", "1"] },
     Switch { name: "mesh_yz_old", var: "VICTORY_MESH_YZ_OLD", choices: crate::perf::DEV21_CHOICES },
