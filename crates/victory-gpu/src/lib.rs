@@ -38,6 +38,10 @@ mod copystat;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+/// `VICTORY_OWN_CPUS` (launch only; unset: nothing): our threads' processors
+/// apart from the title's, given before any title thread runs.
+#[cfg(windows)]
+pub use cores::own_cpus_at_launch;
 #[cfg(windows)]
 mod oomrec;
 #[cfg(windows)]
