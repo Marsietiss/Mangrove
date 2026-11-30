@@ -72,6 +72,16 @@ impl Journal {
         before
     }
 
+    /// [`Journal::note`], or into [`EPOCHS`] where the notes are kept there
+    /// (the journal is held for writing, and the caller counted in on the
+    /// page's leaf: [`epochs_noting`]).
+    fn note_any(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        if on_locked(self) {
+            return EPOCHS.note(page, epochs_parts(parts), now);
+        }
+        self.note(page, parts, now)
+    }
+
     /// The parts of `page` written by an asking after `taken`.
     fn parts_since(&self, page: usize, taken: u64) -> u16 {
         match self.parts.get(&page) {
@@ -85,16 +95,271 @@ impl Journal {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    if epochs_on() {
+        return pages.iter().map(|&(page, taken)| EPOCHS.parts_since(page, taken)).collect();
+    }
     let j = journal();
+    if on_locked(&j) {
+        drop(j);
+        return pages.iter().map(|&(page, taken)| EPOCHS.parts_since(page, taken)).collect();
+    }
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
-/// (shared will do: what notes an answer holds it alone).
+/// (shared will do: what notes an answer holds it alone), or, with
+/// `written_epochs`, by a writer counted in on the leaves it notes into
+/// ([`EPOCHS`]).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn next_asking() -> u64 {
-    ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    // Sequentially consistent (the same instruction as before on x86): with
+    // `written_epochs` what a writer did before its number is seen by a
+    // reader that took a higher one.
+    ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// The journal's page notes with the live switch `written_epochs`
+/// (`crate::epochs`, after trustno1-coder/VIctory-NVIDIA #3756): read and
+/// noted without the journal's lock. Its `ahead`, `ahead_asked` and `kept`
+/// stay under the lock.
+static EPOCHS: crate::epochs::Table = crate::epochs::Table::new();
+
+/// Even: the notes are in the journal's map (as before); odd: in [`EPOCHS`].
+/// Changed only with the journal held for writing ([`epochs_follow`]), so
+/// stable for whoever holds the journal.
+static EPOCHS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the launch value of `written_epochs` was taken up.
+static EPOCHS_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The launch value of `written_epochs` is taken up at the first use of the
+/// journal (by whoever finds it free: no wait, so callable with nothing of
+/// the journal held by this thread or not).
+fn epochs_start() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if EPOCHS_STARTED.load(Acquire) {
+        return;
+    }
+    if let Ok(mut j) = JOURNAL.try_write()
+        && !EPOCHS_STARTED.load(Acquire)
+    {
+        epochs_follow(&mut j);
+        EPOCHS_STARTED.store(true, Release);
+    }
+}
+
+/// Whether the notes are in [`EPOCHS`] now (for a reader or writer that
+/// holds nothing of the journal: it may change just after).
+fn epochs_on() -> bool {
+    epochs_start();
+    EPOCHS_GEN.load(std::sync::atomic::Ordering::SeqCst) & 1 == 1
+}
+
+/// [`epochs_on`] for one that holds the journal (shared or alone): stable.
+fn on_locked(_held: &Journal) -> bool {
+    EPOCHS_GEN.load(std::sync::atomic::Ordering::Relaxed) & 1 == 1
+}
+
+/// What a note's parts are kept as: all of them unless the parts are
+/// ([`parts_on`]), as [`Journal::note`] does.
+fn epochs_parts(parts: u16) -> u16 {
+    if parts_on() { parts } else { WHOLE }
+}
+
+/// For one that holds the journal alone and is about to take a number and
+/// note `pages`: with the notes in [`EPOCHS`], counts it in on their leaves.
+fn epochs_noting(held: &Journal, pages: impl Iterator<Item = usize>) -> Option<crate::epochs::Noting<'static>> {
+    on_locked(held).then(|| EPOCHS.noting(pages))
+}
+
+/// For one that holds nothing of the journal and is about to take a number
+/// and note `pages`: with the notes in [`EPOCHS`], counts it in on their
+/// leaves and makes sure they stay there; `None`: the journal's lock is
+/// needed.
+fn epochs_noting_free(pages: impl Iterator<Item = usize>) -> Option<crate::epochs::Noting<'static>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !epochs_on() {
+        return None;
+    }
+    let at = EPOCHS_GEN.load(SeqCst);
+    if at & 1 == 0 {
+        return None;
+    }
+    let noting = EPOCHS.noting(pages);
+    // A change of mode says so before it waits for writers counted in: seen
+    // here, or this one is waited for.
+    (EPOCHS_GEN.load(SeqCst) == at).then_some(noting)
+}
+
+/// Since the last frame line, with `written_epochs`: answers and notes made
+/// without the journal's lock, leaves waited for (notes under way), the
+/// nanoseconds of it, quick answers given up on for a note under way,
+/// changes of where the notes are kept.
+#[cfg(feature = "diagnostics")]
+static EPOCH_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+fn epoch_stat(what: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
+    if n != 0 {
+        EPOCH_STATS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn epoch_waits(waits: crate::epochs::Waits) {
+    epoch_stat(2, waits.waited);
+    epoch_stat(3, waits.ns);
+    epoch_stat(4, waits.gave_up);
+}
+
+/// The pages of `[first, last)` noted written and their last notes, from
+/// [`EPOCHS`], with every note under a number taken before this was called.
+fn epochs_list(first: usize, last: usize) -> Vec<(usize, u64)> {
+    let mut waits = crate::epochs::Waits::default();
+    let list = EPOCHS.list(first, last, &mut waits);
+    epoch_waits(waits);
+    list
+}
+
+/// [`taken_holds`] from [`EPOCHS`]: `false` (ask) where a note is under way.
+fn epochs_holds(first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+    if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
+        return false;
+    }
+    let mut waits = crate::epochs::Waits::default();
+    let held = EPOCHS.scan(first, last, crate::epochs::Under::GiveUp, &mut waits, |page, write| write <= taken[page - first].max(ranged));
+    epoch_waits(waits);
+    held == Some(true)
+}
+
+/// With the journal held for writing: the notes go where the live switch
+/// `written_epochs` says, and move there if they were in the other place.
+/// (A writer in the table counted in before the change says so is waited
+/// for; one after sees it. A reader that took a number before it reads
+/// what it would have; one after takes the lock.)
+fn epochs_follow(j: &mut Journal) {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let on = EPOCHS_GEN.load(Relaxed) & 1 == 1;
+    if crate::perf::written_epochs() == on {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut pages = 0usize;
+    if on {
+        // To the map: said first, then the writers under way are waited for.
+        EPOCHS_GEN.fetch_add(1, SeqCst);
+        EPOCHS.settle_all();
+        j.written.clear();
+        j.parts.clear();
+        EPOCHS.for_each_noted(|page, last, whole, parts| {
+            pages += 1;
+            j.written.insert(page, last);
+            // A part's number is the larger of its own and the page's
+            // whole-page number; all of them the last note: held whole.
+            if let Some(parts) = parts.map(|parts| parts.map(|at| at.max(whole)))
+                && parts.iter().any(|&at| at != last)
+            {
+                j.parts.insert(page, parts);
+            }
+        });
+    } else {
+        // To the table (nobody notes there now: the journal is held, and
+        // the writers of the last time in it were waited for then).
+        for (&page, &last) in &j.written {
+            pages += 1;
+            EPOCHS.put(page, last, j.parts.get(&page));
+        }
+        EPOCHS_GEN.fetch_add(1, SeqCst);
+    }
+    epoch_stat(5, 1);
+    tracing::info!(
+        target: "victory_gpu::watch",
+        "written_epochs {}: the write journal's notes of {pages} pages are now in {} ({} ms)",
+        u8::from(!on),
+        if on { "the map behind its lock" } else { "the table, read and noted without the lock" },
+        began.elapsed().as_millis()
+    );
+}
+
+/// A fresh asking's number and what the journal holds of `[first, last)`
+/// (every note under a lower number), with nothing asked: [`writes`] for
+/// memory whose writes are all noted.
+fn journal_now(first: usize, last: usize) -> (u64, Vec<(usize, u64)>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let at = EPOCHS_GEN.load(SeqCst);
+    if at & 1 == 1 {
+        let now = next_asking();
+        // Still in the table: a note in the map alone came after a change
+        // that this would see, and has a higher number.
+        if EPOCHS_GEN.load(SeqCst) == at {
+            epoch_stat(0, 1);
+            return (now, epochs_list(first, last));
+        }
+    }
+    let j = journal();
+    let now = next_asking();
+    if on_locked(&j) {
+        drop(j);
+        return (now, epochs_list(first, last));
+    }
+    (now, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect())
+}
+
+/// [`writes`] from a submission's asking that stands, if it holds `[first,
+/// last)` (and the caller takes that: `standing`): its number and the pages.
+fn answer_ahead(standing: bool, first: usize, last: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let j = journal();
+    if !(standing && covers(&j.ahead, first, last)) {
+        return None;
+    }
+    if on_locked(&j) {
+        let at = j.ahead_asked;
+        drop(j);
+        epoch_stat(0, 1);
+        return Some((at, epochs_list(first, last)));
+    }
+    Some((j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+}
+
+/// Notes `pages` (page, parts) found written by a fresh asking, and gives its
+/// number and what the journal then holds of `[first, last)`.
+fn note_found(pages: &[(usize, u16)], first: usize, last: usize) -> (u64, Vec<(usize, u64)>) {
+    if let Some(noting) = epochs_noting_free(pages.iter().map(|p| p.0)) {
+        let now = next_asking();
+        for &(page, parts) in pages {
+            EPOCHS.note(page, epochs_parts(parts), now);
+        }
+        drop(noting);
+        epoch_stat(1, 1);
+        return (now, epochs_list(first, last));
+    }
+    let mut j = journal_mut();
+    if on_locked(&j) {
+        let noting = EPOCHS.noting(pages.iter().map(|p| p.0));
+        let now = next_asking();
+        for &(page, parts) in pages {
+            EPOCHS.note(page, epochs_parts(parts), now);
+        }
+        drop(noting);
+        drop(j);
+        return (now, epochs_list(first, last));
+    }
+    let now = next_asking();
+    for &(page, parts) in pages {
+        j.note(page, parts, now);
+    }
+    (now, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect())
+}
+
+/// The last note of `page` where the journal keeps it now (tests).
+#[cfg(test)]
+fn noted_at(page: usize) -> Option<u64> {
+    let j = journal();
+    if on_locked(&j) {
+        return Some(EPOCHS.last(page)).filter(|&at| at != 0);
+    }
+    j.written.get(&page).copied()
 }
 
 /// Page ranges `(first, last)` of memory of ours that only its owner writes,
@@ -157,7 +422,9 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
     if !owned(first, last) {
         return wrote(at, len);
     }
+    epochs_start();
     let mut j = journal_mut();
+    let _noting = epochs_noting(&j, first..last);
     let now = next_asking();
     // As in `wrote`: what is copied from now on is copied after this write.
     if j.kept {
@@ -167,7 +434,7 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
         let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
         let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
         let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
-        j.note(page, parts, now);
+        j.note_any(page, parts, now);
     }
 }
 
@@ -266,7 +533,21 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         let [n, ns] = [0, 1].map(|i| WAITS[what][i].swap(0, std::sync::atomic::Ordering::Relaxed));
         format!("{:.0} {:.2} ms", n as f64 / frames, ns as f64 / 1e6 / frames)
     };
-    format!("ranges held {}, journal read {}, journal noted in {}, guards {}", of(0), of(1), of(2), of(3))
+    let [answers, notes, waited, ns, gave_up, changes] = std::array::from_fn(|i| EPOCH_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let per = |n: u64| n as f64 / frames;
+    format!(
+        "ranges held {}, journal read {}, journal noted in {}, guards {}; written_epochs {}: {:.0} answers and {:.0} notes without the journal's lock, {:.0} waits for notes under way {:.2} ms, {:.0} quick answers given up, {changes} changes",
+        of(0),
+        of(1),
+        of(2),
+        of(3),
+        u8::from(EPOCHS_GEN.load(std::sync::atomic::Ordering::Relaxed) & 1 == 1),
+        per(answers),
+        per(notes),
+        per(waited),
+        per(ns) / 1e6,
+        per(gave_up),
+    )
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -533,12 +814,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(&pieces[i..k], &mut asked, &mut written);
     }
     note_hot(&written);
+    epochs_start();
     let mut j = journal_mut();
+    let _noting = epochs_noting(&j, written.iter().map(|w| w.0));
     j.ahead_asked = next_asking();
     j.ahead = disjoint(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
-        j.note(page, parts, now);
+        j.note_any(page, parts, now);
     }
 }
 
@@ -703,6 +986,8 @@ pub(crate) fn ask_ahead_done() {
     if !j.kept {
         j.ahead.clear();
     }
+    // (`written_epochs` changes between submissions.)
+    epochs_follow(&mut j);
 }
 
 /// Whether a submission asks the kernel once, before its first refresh,
@@ -779,7 +1064,9 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         }
     }
     note_hot(&written);
+    epochs_start();
     let mut j = journal_mut();
+    let _noting = epochs_noting(&j, written.iter().map(|w| w.0));
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
     // second, copied it, and the title written it since. Under the first
@@ -787,7 +1074,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
-        j.note(page, parts, now);
+        j.note_any(page, parts, now);
     }
     j.kept = !ahead.is_empty();
     j.ahead = ahead;
@@ -952,15 +1239,21 @@ pub(crate) fn ask_once_end() {
         j.kept = false;
         j.ahead.clear();
     }
+    // (`written_epochs` changes between submissions.)
+    epochs_follow(&mut j);
 }
 
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    epochs_start();
     let mut j = journal_mut();
     if !j.kept || len == 0 {
         return;
+    }
+    if on_locked(&j) {
+        return wrote_epochs(j, at, len);
     }
     let now = next_asking();
     // What is copied from now on counts as copied after these writes (fork
@@ -982,6 +1275,29 @@ pub(crate) fn wrote(at: usize, len: usize) {
             j.note(other / PAGE, parts, now);
         }
     }
+}
+
+/// [`wrote`] with the notes in [`EPOCHS`] (the journal held, a submission's
+/// asking standing).
+fn wrote_epochs(mut j: std::sync::RwLockWriteGuard<'static, Journal>, at: usize, len: usize) {
+    let others = elsewhere(at, len);
+    let pages = at / PAGE..at.saturating_add(len).div_ceil(PAGE);
+    let noting = EPOCHS.noting(pages.clone().chain(others.iter().flat_map(|(_, o)| o.iter().map(|&o| o / PAGE))));
+    let now = next_asking();
+    j.ahead_asked = now;
+    let by_parts = crate::perf::wrote_parts();
+    let parts = |page: usize| if by_parts { parts_met(page, at, len) } else { WHOLE };
+    for page in pages {
+        EPOCHS.note(page, epochs_parts(parts(page)), now);
+    }
+    for (page, others) in others {
+        let parts = parts(page / PAGE);
+        for other in others {
+            EPOCHS.note(other / PAGE, epochs_parts(parts), now);
+        }
+    }
+    drop(noting);
+    drop(j);
 }
 
 /// The 4 KiB parts of page `page` (a number of [`PAGE`]s) that
@@ -1063,7 +1379,18 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    epochs_start();
     let j = journal();
+    if on_locked(&j) {
+        if covers(&j.ahead, first, last) {
+            let at = j.ahead_asked;
+            drop(j);
+            epoch_stat(0, 1);
+            return Some((at, epochs_list(first, last)));
+        }
+        drop(j);
+        return owned(first, last).then(|| journal_now(first, last));
+    }
     let of = |j: &Journal| j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
     if covers(&j.ahead, first, last) {
         return Some((j.ahead_asked, of(&j)));
@@ -1086,16 +1413,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// is asked, or the guards' bits looked at, as for a range none holds).
 fn writes_with(start: usize, end: usize, guarded: bool, standing: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    epochs_start();
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| (standing && covers(&j.ahead, first, last)).then(|| (j.ahead_asked, of(j)));
-    if let Some(known) = ahead(&journal()) {
+    if let Some(known) = answer_ahead(standing, first, last) {
         return Some(known);
     }
     // Memory of ours whose owner tells its writes: the journal has them.
     if owned(first, last) {
-        let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some(journal_now(first, last));
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -1104,13 +1429,12 @@ fn writes_with(start: usize, end: usize, guarded: bool, standing: bool) -> Optio
             tally(2, 1);
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
-        let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some(journal_now(first, last));
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal()) {
+    if let Some(known) = answer_ahead(standing, first, last) {
         return Some(known);
     }
     let mut guards_asked = false;
@@ -1154,17 +1478,9 @@ fn writes_with(start: usize, end: usize, guarded: bool, standing: bool) -> Optio
     };
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
-        let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some(journal_now(first, last));
     }
-    let answer = {
-        let mut j = journal_mut();
-        let now = next_asking();
-        for &(page, parts) in &pages {
-            j.note(page, parts, now);
-        }
-        (now, of(&j))
-    };
+    let answer = note_found(&pages, first, last);
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)
@@ -1189,6 +1505,13 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let known = known || owned(first, last);
+    // Known without the journal's `ahead`: nothing of the journal is held.
+    if known && epochs_on() {
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        return epochs_holds(first, last, taken, ranged);
+    }
     let j = journal();
     if !known && !covers(&j.ahead, first, last) {
         return false;
@@ -1196,6 +1519,10 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    if on_locked(&j) {
+        drop(j);
+        return epochs_holds(first, last, taken, ranged);
+    }
     taken_holds(first, taken, ranged, j.written.range(first..last).map(|(&page, &write)| (page, write)))
 }
 
@@ -1218,6 +1545,7 @@ pub(crate) fn journal_batch() -> bool {
 pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
 
 pub(crate) fn journal_read() -> JournalRead {
+    epochs_start();
     JournalRead(journal())
 }
 
@@ -1240,6 +1568,13 @@ impl JournalRead {
         let j = &*self.0;
         if !known && !covers(&j.ahead, first, last) {
             return false;
+        }
+        if on_locked(j) {
+            // (No wait under the lock: a note under way means "ask".)
+            let mut waits = crate::epochs::Waits::default();
+            let held = EPOCHS.scan(first, last, crate::epochs::Under::GiveUp, &mut waits, |_, write| write <= min_taken);
+            epoch_waits(waits);
+            return held == Some(true);
         }
         j.written.range(first..last).all(|(_, &write)| write <= min_taken)
     }
@@ -2989,8 +3324,6 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
-    let mut before = Vec::with_capacity(spans.len());
-    let noted;
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
     let elsewhere: Vec<(usize, Vec<usize>)> = spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect();
@@ -3006,27 +3339,16 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
     }
-    {
-        let mut j = journal_mut();
-        let now = next_asking();
-        noted = now;
-        let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
-        for &page in pages {
-            let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
-            match blocks.last_mut() {
-                Some((last, parts)) if *last == block => *parts |= part,
-                _ => blocks.push((block, part)),
-            }
-        }
-        for (block, parts) in blocks {
-            before.push((block, j.note(block, parts, now)));
-        }
-        for (_, others) in &elsewhere {
-            for other in others {
-                j.note(other / PAGE, WHOLE, now);
-            }
+    let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
+    for &page in pages {
+        let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
+        match blocks.last_mut() {
+            Some((last, parts)) if *last == block => *parts |= part,
+            _ => blocks.push((block, part)),
         }
     }
+    let others: Vec<usize> = elsewhere.iter().flat_map(|(_, others)| others.iter().map(|&other| other / PAGE)).collect();
+    let (noted, before) = note_landed(&blocks, &others);
     for &(at, len) in spans {
         // A placed texture there changes with no descriptor written.
         crate::descriptor::host::remapped(at, len);
@@ -3035,6 +3357,60 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         crate::descriptor::host::remapped(other, BLOCK);
     }
     (noted, before)
+}
+
+/// [`landed_beside`]'s notes: the blocks `blocks` (64 KiB page, parts) and
+/// the pages `others` that show them elsewhere (whole). The note's number,
+/// and for each block the number of its last note before.
+fn note_landed(blocks: &[(usize, u16)], others: &[usize]) -> (u64, Vec<(usize, u64)>) {
+    epochs_start();
+    let mut before = Vec::with_capacity(blocks.len());
+    let pages = || blocks.iter().map(|b| b.0).chain(others.iter().copied());
+    if let Some(noting) = epochs_noting_free(pages()) {
+        let now = landed_epochs(&noting, blocks, others, &mut before);
+        drop(noting);
+        epoch_stat(1, 1);
+        return (now, before);
+    }
+    let mut j = journal_mut();
+    if let Some(noting) = epochs_noting(&j, pages()) {
+        let now = landed_epochs(&noting, blocks, others, &mut before);
+        drop(noting);
+        return (now, before);
+    }
+    let now = next_asking();
+    for &(block, parts) in blocks {
+        before.push((block, j.note(block, parts, now)));
+    }
+    for &other in others {
+        j.note(other, WHOLE, now);
+    }
+    (now, before)
+}
+
+/// [`landed_beside`]'s notes in [`EPOCHS`], counted in (`noting`): its
+/// number. A block's last note before is known only where no other note
+/// is under way into its leaf once this number is taken (one under a lower
+/// number may not be in yet): else it is given as `u64::MAX`, which no copy
+/// holds, and the copy takes the block again.
+fn landed_epochs(
+    noting: &crate::epochs::Noting<'_>,
+    blocks: &[(usize, u16)],
+    others: &[usize],
+    before: &mut Vec<(usize, u64)>,
+) -> u64 {
+    let now = next_asking();
+    // Looked at before the notes: what was noted under a lower number is
+    // in by then where none is under way.
+    let unknown: Vec<bool> = blocks.iter().map(|&(block, _)| noting.others_under_way(block)).collect();
+    for (&(block, parts), unknown) in blocks.iter().zip(unknown) {
+        let was = EPOCHS.note(block, epochs_parts(parts), now);
+        before.push((block, if unknown { u64::MAX } else { was }));
+    }
+    for &other in others {
+        EPOCHS.note(other, WHOLE, now);
+    }
+    now
 }
 
 /// Whether every write of the title's to 64 KiB block `block` so far is in
@@ -7352,8 +7728,7 @@ mod tests {
             complete(first, second);
             let both = asked(first.0, first.1).zip(asked(second.0, second.1));
             ask_once_end();
-            let j = journal();
-            let noted = |page: usize| j.written.get(&page).is_some_and(|&at| at > before);
+            let noted = |page: usize| noted_at(page).is_some_and(|at| at > before);
             assert!(noted(p / PAGE), "the write beside was not found");
             if p_known && both.is_some() {
                 assert!(noted(q / PAGE + 1), "the write asked after was not found");
@@ -7388,7 +7763,7 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_rest(&ranges);
-        let last = journal().written.get(&(p / PAGE + 1)).copied();
+        let last = noted_at(p / PAGE + 1);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
@@ -10778,5 +11153,466 @@ mod journal_read_tests {
         assert!(!journal_read().nothing_new_min(start, start + len, first) || exact);
         assert!(!exact);
         disown(start);
+    }
+}
+
+/// `written_epochs` (MAX-EPOCHS-1, after trustno1-coder/VIctory-NVIDIA
+/// #3756): the journal's notes without its lock lose none, answer as the
+/// map did, and move with the switch. Run alone (`--exact`,
+/// `--test-threads=1`): they change the switch for the process.
+#[cfg(test)]
+mod epochs_tests {
+    use super::*;
+    use crate::epochs::LEAF;
+    use std::collections::BTreeMap;
+
+    /// Sets `written_epochs` and moves the notes, as a submission's end does.
+    fn set_epochs(on: bool) {
+        crate::perf::WRITTEN_EPOCHS.set(if on { "1" } else { "0" }).expect("a choice");
+        epochs_follow(&mut journal_mut());
+    }
+
+    /// Puts `written_epochs` back as it was, when dropped.
+    struct Back(bool);
+
+    impl Back {
+        fn new() -> Self {
+            epochs_start();
+            Self(crate::perf::written_epochs())
+        }
+    }
+
+    impl Drop for Back {
+        fn drop(&mut self) {
+            set_epochs(self.0);
+        }
+    }
+
+    fn rng(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        }
+    }
+
+    /// Pages far from any memory of the process's: only the journal knows
+    /// them. Across the line between two leaves.
+    const SPAN: usize = 24;
+    fn base() -> usize {
+        (1 << 30) + 5 * LEAF - SPAN / 2
+    }
+
+    /// Some distinct pages of the span, in order, each with parts.
+    fn some_pages(next: &mut dyn FnMut() -> u64, most: u64) -> Vec<(usize, u16)> {
+        let mut pages: Vec<(usize, u16)> = (0..1 + next() % most)
+            .map(|_| {
+                let parts = if next() % 3 == 0 { WHOLE } else { (next() as u16).max(1) };
+                (base() + next() as usize % SPAN, parts)
+            })
+            .collect();
+        pages.sort_unstable_by_key(|p| p.0);
+        pages.dedup_by_key(|p| p.0);
+        pages
+    }
+
+    /// An answer: its number, the range, what it said, and for pages it said
+    /// were written after `taken` the parts said to be.
+    struct Answer {
+        n: u64,
+        first: usize,
+        last: usize,
+        list: Vec<(usize, u64)>,
+        taken: u64,
+        parts: Vec<(usize, u16)>,
+    }
+
+    impl Answer {
+        fn new(n: u64, first: usize, last: usize, list: Vec<(usize, u64)>, taken: u64) -> Self {
+            let stale: Vec<(usize, u64)> = list.iter().filter(|w| w.1 > taken).map(|w| (w.0, taken)).collect();
+            let bits = parts_written(&stale);
+            Answer { n, first, last, list, taken, parts: stale.iter().map(|s| s.0).zip(bits).collect() }
+        }
+    }
+
+    /// What one round saw.
+    #[derive(Default)]
+    struct Seen {
+        notes: Vec<(usize, u16, u64)>,
+        answers: Vec<Answer>,
+        landings: Vec<(u64, Vec<(usize, u64)>)>,
+        flips: usize,
+    }
+
+    /// Every note under a lower number than an answer's is in it (the
+    /// page's number at least the note's), with its parts named where the
+    /// note came after `taken`; every landing's "before" holds every note
+    /// under a lower number on its block (or is unknown: `u64::MAX`).
+    fn check(seen: &Seen) -> Result<(), String> {
+        let mut by_page: BTreeMap<usize, Vec<(u64, u16)>> = BTreeMap::new();
+        for &(page, parts, at) in &seen.notes {
+            by_page.entry(page).or_default().push((at, parts));
+        }
+        for notes in by_page.values_mut() {
+            notes.sort_unstable();
+        }
+        let below = |page: usize, n: u64| by_page.get(&page).map(|v| &v[..v.partition_point(|w| w.0 < n)]).unwrap_or(&[]);
+        for a in &seen.answers {
+            for page in a.first..a.last {
+                let Some(&(last, _)) = below(page, a.n).last() else {
+                    continue;
+                };
+                let said = a.list.iter().find(|w| w.0 == page).map_or(0, |w| w.1);
+                if said < last {
+                    return Err(format!("lost: page {page:#x} noted at {last}, answer {} said {said}", a.n));
+                }
+                if last > a.taken {
+                    let bits = a.parts.iter().find(|p| p.0 == page).map(|p| p.1);
+                    let due = below(page, a.n).iter().filter(|w| w.0 > a.taken).fold(0u16, |m, w| m | w.1);
+                    if bits.is_none_or(|bits| bits & due != due) {
+                        return Err(format!("parts lost: page {page:#x} due {due:#06x} after {}, answer {} said {bits:?}", a.taken, a.n));
+                    }
+                }
+            }
+        }
+        for (at, before) in &seen.landings {
+            for &(block, was) in before {
+                let last = below(block, *at).last().map_or(0, |w| w.0);
+                if was != u64::MAX && was < last {
+                    return Err(format!("landing {at}: block {block:#x} said last noted {was}, was {last}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One round: three writers that note what an asking found (without the
+    /// lock where the notes are in the table), one under the journal's lock
+    /// (as the owner's and our own writes are), one landing, three readers;
+    /// with `flip`, a thread moving the notes between map and table.
+    fn round(seed: u64, flip: bool) -> Seen {
+        const WRITES: usize = 40;
+        const READS: usize = 60;
+        let notes = Mutex::new(Vec::new());
+        let answers = Mutex::new(Vec::new());
+        let landings = Mutex::new(Vec::new());
+        let flips = std::sync::atomic::AtomicUsize::new(0);
+        let running = std::sync::atomic::AtomicUsize::new(8);
+        std::thread::scope(|s| {
+            for w in 0..3u64 {
+                let (notes, answers, running) = (&notes, &answers, &running);
+                s.spawn(move || {
+                    let mut next = rng(seed ^ (w + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                    for _ in 0..WRITES {
+                        let pages = some_pages(&mut next, 3);
+                        let (first, last) = (pages[0].0, pages[pages.len() - 1].0 + 1);
+                        let (now, list) = note_found(&pages, first, last);
+                        notes.lock().unwrap().extend(pages.iter().map(|&(p, parts)| (p, parts, now)));
+                        // Its answer is an answer too.
+                        let taken = now.saturating_sub(1 + next() % 200);
+                        answers.lock().unwrap().push(Answer::new(now, first, last, list, taken));
+                    }
+                    running.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            {
+                let (notes, running) = (&notes, &running);
+                s.spawn(move || {
+                    let mut next = rng(seed ^ 0x51);
+                    for _ in 0..WRITES {
+                        let pages = some_pages(&mut next, 3);
+                        let mut j = journal_mut();
+                        let noting = epochs_noting(&j, pages.iter().map(|p| p.0));
+                        let now = next_asking();
+                        for &(page, parts) in &pages {
+                            j.note_any(page, parts, now);
+                        }
+                        drop(noting);
+                        drop(j);
+                        notes.lock().unwrap().extend(pages.iter().map(|&(p, parts)| (p, parts, now)));
+                    }
+                    running.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            {
+                let (notes, landings, running) = (&notes, &landings, &running);
+                s.spawn(move || {
+                    let mut next = rng(seed ^ 0x77);
+                    for _ in 0..WRITES {
+                        let blocks = some_pages(&mut next, 2);
+                        let others: Vec<usize> = if next() % 3 == 0 { vec![base() + next() as usize % SPAN] } else { Vec::new() };
+                        let others: Vec<usize> = others.into_iter().filter(|o| blocks.iter().all(|b| b.0 != *o)).collect();
+                        let (now, before) = note_landed(&blocks, &others);
+                        let mut n = notes.lock().unwrap();
+                        n.extend(blocks.iter().map(|&(p, parts)| (p, parts, now)));
+                        n.extend(others.iter().map(|&p| (p, WHOLE, now)));
+                        drop(n);
+                        landings.lock().unwrap().push((now, before));
+                    }
+                    running.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            for r in 0..3u64 {
+                let (answers, running) = (&answers, &running);
+                s.spawn(move || {
+                    let mut next = rng(seed ^ (r + 11).wrapping_mul(0xd1b5_4a32_d192_ed03));
+                    for _ in 0..READS {
+                        let a = base() + next() as usize % SPAN;
+                        let b = a + 1 + next() as usize % (base() + SPAN - a);
+                        let (n, list) = journal_now(a, b);
+                        let taken = n.saturating_sub(1 + next() % 200);
+                        answers.lock().unwrap().push(Answer::new(n, a, b, list, taken));
+                    }
+                    running.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            if flip {
+                let (flips, running) = (&flips, &running);
+                s.spawn(move || {
+                    let mut next = rng(seed ^ 0xf1);
+                    while running.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(next() % 300));
+                        let was = EPOCHS_GEN.load(std::sync::atomic::Ordering::SeqCst);
+                        set_epochs(next() % 2 == 0);
+                        if EPOCHS_GEN.load(std::sync::atomic::Ordering::SeqCst) != was {
+                            flips.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        Seen {
+            notes: notes.into_inner().unwrap(),
+            answers: answers.into_inner().unwrap(),
+            landings: landings.into_inner().unwrap(),
+            flips: flips.into_inner(),
+        }
+    }
+
+    /// No answer misses a note under a lower number, whoever noted it and
+    /// wherever the notes were kept: 500 randomized rounds of concurrent
+    /// writers and readers, in the table, in the map, and moving between
+    /// them while they run. (Run alone: `--exact`.)
+    #[test]
+    fn no_note_is_lost_under_concurrent_writers_and_readers() {
+        let _back = Back::new();
+        let waited_before = crate::epochs::WAITED_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed);
+        let (mut answers, mut notes, mut flips) = (0, 0, 0);
+        for round_no in 0..500u64 {
+            // A fifth in the map alone (as before), two fifths in the table
+            // alone, two fifths moving between them.
+            let (on, flip) = match round_no % 5 {
+                0 => (false, false),
+                1 | 2 => (true, false),
+                _ => (round_no % 2 == 0, true),
+            };
+            set_epochs(on);
+            let seen = round(0x2545_f491_4f6c_dd1d ^ round_no.wrapping_mul(0x9e37_79b9), flip);
+            if let Err(why) = check(&seen) {
+                panic!("round {round_no} (table {on}, moving {flip}): {why}");
+            }
+            answers += seen.answers.len();
+            notes += seen.notes.len();
+            flips += seen.flips;
+        }
+        let waited = crate::epochs::WAITED_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) - waited_before;
+        println!("500 rounds: {answers} answers, {notes} page notes, {flips} moves, {waited} waits for notes under way");
+        assert!(waited > 0, "no reader ever met a note under way: the rounds did not test the race");
+    }
+
+    /// The launch value is taken up at the first use of the journal (the
+    /// suite runs with `VICTORY_WRITTEN_EPOCHS=1` and without).
+    #[test]
+    fn the_launch_value_is_taken_up() {
+        epochs_start();
+        let j = journal();
+        assert_eq!(on_locked(&j), crate::perf::written_epochs());
+    }
+
+    /// The interleaving that loses a note in the order upstream used (an
+    /// answer reads, then takes its number; a writer takes its number, then
+    /// notes), played step by step: there the answer's number is above the
+    /// note's and the page is missing from it; here the answer waits for the
+    /// note under way and has it.
+    #[test]
+    fn an_answer_after_a_writer_s_number_has_its_note() {
+        let _back = Back::new();
+        set_epochs(true);
+        // (Pages none of the other tests note.)
+        let (page, other) = (base() + SPAN + 3, base() + SPAN + 4);
+        // Ours: the writer is counted in, has its number, and has not noted.
+        let (number, took) = std::sync::mpsc::channel();
+        let (go, went) = std::sync::mpsc::channel::<()>();
+        let (n, list, m) = std::thread::scope(|s| {
+            s.spawn(move || {
+                let noting = epochs_noting_free([page].into_iter()).expect("in the table");
+                let m = next_asking();
+                number.send(m).unwrap();
+                went.recv().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                EPOCHS.note(page, WHOLE, m);
+                drop(noting);
+            });
+            let m = took.recv().unwrap();
+            let n = next_asking();
+            go.send(()).unwrap();
+            let list = epochs_list(page, page + 1);
+            (n, list, m)
+        });
+        assert!(m < n);
+        assert_eq!(list, [(page, m)], "the answer under {n} lacks the note under {m}");
+        // Upstream's order, same steps: lost.
+        let (number, took) = std::sync::mpsc::channel();
+        let (go, went) = std::sync::mpsc::channel::<()>();
+        let (n, list, m) = std::thread::scope(|s| {
+            s.spawn(move || {
+                let m = next_asking();
+                number.send(m).unwrap();
+                went.recv().unwrap();
+                EPOCHS.note(other, WHOLE, m);
+            });
+            let m = took.recv().unwrap();
+            let mut waits = crate::epochs::Waits::default();
+            let list = EPOCHS.list(other, other + 1, &mut waits);
+            let n = next_asking();
+            go.send(()).unwrap();
+            (n, list, m)
+        });
+        assert!(m < n && list.iter().all(|w| w.0 != other), "upstream's order kept the note here");
+        // (A copy taken under that answer holds the page as of `n`, after
+        // the write noted under `m`, which it never copied.)
+        assert_eq!(EPOCHS.last(other), m);
+    }
+
+    /// A move of the notes to the map waits for a writer counted in on the
+    /// table: its note is in the map after; a writer after the move goes to
+    /// the map.
+    #[test]
+    fn a_move_to_the_map_waits_for_a_note_under_way() {
+        let _back = Back::new();
+        set_epochs(true);
+        let page = base() + SPAN + 8;
+        let noting = epochs_noting_free([page].into_iter()).expect("in the table");
+        let m = next_asking();
+        std::thread::scope(|s| {
+            let mover = s.spawn(|| set_epochs(false));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            EPOCHS.note(page, WHOLE, m);
+            drop(noting);
+            mover.join().unwrap();
+        });
+        assert_eq!(noted_at(page), Some(m), "the note under way is not in the map");
+        assert!(epochs_noting_free([page].into_iter()).is_none());
+    }
+
+    /// A quick answer (`nothing_new`) gives up where a note is under way
+    /// (the exact refresh then asks), and says "nothing new" once it is in
+    /// only if it is not newer.
+    #[test]
+    fn a_quick_answer_gives_up_on_a_note_under_way() {
+        let _back = Back::new();
+        set_epochs(true);
+        let page = base() + SPAN + 6;
+        let taken = next_asking();
+        assert!(epochs_holds(page, page + 1, &[taken], 0));
+        let noting = epochs_noting_free([page].into_iter()).expect("in the table");
+        assert!(!epochs_holds(page, page + 1, &[taken], 0), "a note under way, and nothing new said");
+        let now = next_asking();
+        EPOCHS.note(page, WHOLE, now);
+        drop(noting);
+        assert!(!epochs_holds(page, page + 1, &[taken], 0));
+        assert!(epochs_holds(page, page + 1, &[now], 0));
+        assert!(epochs_holds(page, page + 1, &[0], now));
+        assert!(!epochs_holds(page, page + 1, &[0], 0));
+    }
+
+    /// The map (as before) and the table, given the same notes in the same
+    /// order, answer alike: pages and numbers of a range, a page's last note
+    /// before, the parts written after any number.
+    #[test]
+    fn the_table_answers_as_the_map_did() {
+        for seed in 1..=40u64 {
+            let mut next = rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut j = Journal {
+                written: BTreeMap::new(),
+                parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+                ahead: Vec::new(),
+                ahead_asked: 0,
+                kept: false,
+            };
+            let t = Box::new(crate::epochs::Table::new());
+            let base = 3 * LEAF - 20;
+            let mut now = 0;
+            for _ in 0..600 {
+                now += 1 + next() % 3;
+                let page = base + next() as usize % 40;
+                let parts = match next() % 4 {
+                    0 => WHOLE,
+                    1 => 0,
+                    _ => next() as u16,
+                };
+                assert_eq!(t.note(page, epochs_parts(parts), now), j.note(page, parts, now), "seed {seed}: the last note before");
+                if next() % 4 == 0 {
+                    let a = base + next() as usize % 40;
+                    let b = a + next() as usize % (base + 41 - a);
+                    let mut w = crate::epochs::Waits::default();
+                    let map: Vec<(usize, u64)> = j.written.range(a..b).map(|(&p, &w)| (p, w)).collect();
+                    assert_eq!(t.list(a, b, &mut w), map, "seed {seed}");
+                    let taken = now.saturating_sub(next() % 30);
+                    for &(page, write) in &map {
+                        if write > taken {
+                            assert_eq!(t.parts_since(page, taken), j.parts_since(page, taken), "seed {seed} page {page} after {taken}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes made in the map are in the table when the switch goes on, and
+    /// those made in the table are in the map when it goes off: the same
+    /// answers before and after each move.
+    #[test]
+    fn the_notes_move_with_the_switch_and_answer_alike() {
+        let _back = Back::new();
+        set_epochs(false);
+        let mut next = rng(0x1234_5678);
+        let (first, last) = (base(), base() + SPAN);
+        let answer = |taken: u64| {
+            let (_, list) = journal_now(first, last);
+            let stale: Vec<(usize, u64)> = list.iter().filter(|w| w.1 > taken).map(|w| (w.0, taken)).collect();
+            let parts = parts_written(&stale);
+            (list, parts)
+        };
+        let note_some = |next: &mut dyn FnMut() -> u64| -> u64 {
+            let mut taken = 0;
+            for i in 0..60 {
+                let pages = some_pages(next, 4);
+                let (now, _) = if i % 3 == 0 { note_landed(&pages, &[]) } else { note_found(&pages, pages[0].0, pages[pages.len() - 1].0 + 1) };
+                if i == 30 {
+                    taken = now;
+                }
+            }
+            taken
+        };
+        let taken = note_some(&mut next);
+        let in_map = answer(taken);
+        set_epochs(true);
+        assert_eq!(answer(taken), in_map, "map to table");
+        let taken = note_some(&mut next);
+        let in_table = answer(taken);
+        set_epochs(false);
+        assert_eq!(answer(taken), in_table, "table to map");
+        set_epochs(true);
+        assert_eq!(answer(taken), in_table, "map to table again");
+        // And a landing's "before" is the last note either way.
+        let blocks = [(base() + 2, 0b1u16)];
+        let (noted, _) = note_found(&blocks, base() + 2, base() + 3);
+        let (at_table, before_table) = note_landed(&blocks, &[]);
+        assert_eq!(before_table, [(base() + 2, noted)]);
+        set_epochs(false);
+        let (_, before_map) = note_landed(&blocks, &[]);
+        assert_eq!(before_map, [(base() + 2, at_table)]);
     }
 }

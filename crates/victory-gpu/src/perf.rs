@@ -1355,6 +1355,25 @@ pub(crate) fn wrote_parts() -> bool {
     WROTE_PARTS.now_text() == "1"
 }
 
+/// MAX-EPOCHS-1: the write journal's page notes (`crate::watch`) are kept in
+/// a table of atomics and read and noted without the journal's lock
+/// (`VICTORY_WRITTEN_EPOCHS`, default 0: the map behind the lock, as
+/// before; `crate::epochs`). The notes move between the two when it is
+/// changed, at the next submission's end. After
+/// trustno1-coder/VIctory-NVIDIA #3756 (ScymicX), with a count of notes
+/// under way so that no answer misses a note under a lower number.
+pub(crate) static WRITTEN_EPOCHS: Live = Live::new(
+    "written_epochs",
+    "VICTORY_WRITTEN_EPOCHS",
+    ON_OFF_ALT,
+    "Write journal notes in a lock-free table, not the locked map (VICTORY_WRITTEN_EPOCHS)",
+);
+
+/// [`WRITTEN_EPOCHS`] in effect now.
+pub(crate) fn written_epochs() -> bool {
+    WRITTEN_EPOCHS.now_text() == "1"
+}
+
 /// [`MESH_YZ_OLD`] in effect now.
 pub(crate) fn mesh_yz_old() -> bool {
     MESH_YZ_OLD.now_text() == "1"
@@ -1520,7 +1539,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 75] = [
+pub(crate) static ALL: [&Live; 76] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1596,6 +1615,7 @@ pub(crate) static ALL: [&Live; 75] = [
     &RANGE_MEMO,
     &PARALLEL_COPY_BACK,
     &PORT_GUARD,
+    &WRITTEN_EPOCHS,
 ];
 
 /// The switch named `name`.
@@ -1832,6 +1852,7 @@ mod tests {
         assert_eq!(RANGE_MEMO.choices[0], "0", "off by default here, though upstream has it on");
         assert_eq!(PARALLEL_COPY_BACK.choices[0], "0", "the landing pool's launch count, as before");
         assert_eq!(PORT_GUARD.choices[0], "0", "askings wait for armings and for the lock, as before");
+        assert_eq!(WRITTEN_EPOCHS.choices[0], "0", "the journal's map behind its lock, as before");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
