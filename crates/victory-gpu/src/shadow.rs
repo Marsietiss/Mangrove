@@ -145,6 +145,12 @@ struct Card {
     /// The copy itself, for [`CHANGED`]: set once it is shared
     /// ([`note_carded`]).
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// `VICTORY_FLIGHT_CAPTURE` (`crate::host::flight`): until when
+    /// ([`crate::host::coarse_ms`]) the copy is in the class whose flagged
+    /// pieces the compare captures at each flight's end. Set by title bytes
+    /// put in under ranges several flights declared, and by a fetch found
+    /// not to be what its flight ended with. 0: never.
+    capture_until: AtomicU64,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -1208,6 +1214,23 @@ impl Flights {
         free.sort_unstable();
         free
     }
+
+    /// Whether more than one submission not landed yet declared ranges that
+    /// meet `[from, to)`: one range counted twice, or two ranges declared
+    /// by different submissions (`VICTORY_FLIGHT_CAPTURE`'s class).
+    fn shared(&self, from: usize, to: usize) -> bool {
+        let mut last = None;
+        for (&(a, b), &(count, number)) in &self.0 {
+            if a >= to || b <= from || count == 0 {
+                continue;
+            }
+            if count > 1 || last.is_some_and(|l| l != number) {
+                return true;
+            }
+            last = Some(number);
+        }
+        false
+    }
 }
 
 /// The relay's merge of a stretch of a copy ([`relay`]). `now` is what the
@@ -1312,6 +1335,28 @@ mod relay_tests {
         assert_eq!(flights.done(&[a]), vec![a]);
         // A range never counted is free at once.
         assert_eq!(flights.done(&[b]), vec![b]);
+    }
+
+    /// `VICTORY_FLIGHT_CAPTURE`'s class: a range counted twice, or ranges
+    /// of two submissions that meet, are shared by more than one flight; a
+    /// range one submission declared many times, or ranges that do not
+    /// meet, are not.
+    #[test]
+    fn ranges_of_more_than_one_flight_in_the_air_are_shared() {
+        let mut flights = Flights::default();
+        for _ in 0..4 {
+            flights.declare((0x1000, 0x2000), 7);
+        }
+        assert!(!flights.shared(0x1000, 0x2000), "one submission, many times");
+        flights.declare((0x3000, 0x4000), 8);
+        assert!(!flights.shared(0x1800, 0x2800), "a range of 7 only");
+        assert!(flights.shared(0x1800, 0x3800), "7's and 8's");
+        flights.declare((0x1000, 0x2000), 9);
+        assert!(flights.shared(0x1f00, 0x2000), "counted twice");
+        assert!(!flights.shared(0x2000, 0x3000), "between them");
+        let _ = flights.done(&[(0x1000, 0x2000)]);
+        let _ = flights.done(&[(0x1000, 0x2000)]);
+        assert!(!flights.shared(0x1000, 0x2000), "both landed");
     }
 
     /// The merge moves exactly the bytes the card changed, into title
@@ -1780,6 +1825,10 @@ mod difference_tests {
 
 /// The unit shader writes are looked for and put back in.
 const PIECE: usize = 64 << 10;
+
+/// How long a copy stays in `VICTORY_FLIGHT_CAPTURE`'s class after what put
+/// it there ([`Shadow::capture_mark`]).
+pub(crate) const CAPTURE_HOLD_MS: u64 = 1000;
 
 /// Calls `f` with `[from, to)` cut at multiples of [`PIECE`].
 fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
@@ -4797,6 +4846,12 @@ impl Shadow {
             }
             drop(before);
             drop(merging);
+            // Title bytes went in under a range more than one flight in the
+            // air declared: the class whose pieces are captured at each
+            // flight's end (`VICTORY_FLIGHT_CAPTURE`).
+            if total_runs > 0 && self.card.is_some() && crate::host::flight_capture_on() && self.flights_share(a, e) {
+                self.capture_mark(crate::host::coarse_ms());
+            }
             let mut pages_read = 0u64;
             let mut total_bytes = 0u64;
             {
@@ -5600,6 +5655,28 @@ impl Shadow {
         self.pieces(at, at + 1).start as u32
     }
 
+    /// `VICTORY_FLIGHT_CAPTURE`: the copy's flagged pieces are captured at
+    /// each flight's end for [`CAPTURE_HOLD_MS`] from `now` on
+    /// ([`crate::host::coarse_ms`]). A copy in the PC's memory has no card
+    /// side to capture: never.
+    pub(crate) fn capture_mark(&self, now: u64) {
+        if let Some(card) = &self.card {
+            card.capture_until.fetch_max(now + CAPTURE_HOLD_MS, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the copy is in the captured class at `now` ([`Shadow::capture_mark`]).
+    pub(crate) fn capture_wanted(&self, now: u64) -> bool {
+        self.card.as_ref().is_some_and(|card| card.capture_until.load(Ordering::Relaxed) > now)
+    }
+
+    /// Whether more than one flight in the air declared ranges that meet
+    /// title addresses `[from, to)`.
+    fn flights_share(&self, from: usize, to: usize) -> bool {
+        let _pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.flights.lock().unwrap_or_else(|e| e.into_inner()).shared(from, to)
+    }
+
     /// The offsets the compare on the card hashes of a piece: what lies of
     /// it in the card's buffer (which may be longer than the copy), widened
     /// to 16 bytes.
@@ -5811,6 +5888,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                capture_until: AtomicU64::new(0),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -6135,6 +6213,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                capture_until: std::sync::atomic::AtomicU64::new(0),
             size: len as u64,
         });
         Some(shadow)
@@ -6442,6 +6521,88 @@ mod land_tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         (*seed >> 8) as usize
+    }
+
+    /// `VICTORY_FLIGHT_CAPTURE`: a copy goes into the class for a second
+    /// from what put it there, again from each later mark; a copy in the
+    /// PC's memory never does.
+    #[test]
+    fn the_class_holds_a_second_from_each_mark_and_never_a_pc_copy() {
+        let (a, b) = (memory(PIECE, false), memory(PIECE, false));
+        let card = Shadow::unbacked(a as u64, memory(PIECE, false) as *mut u8, PIECE as u64, true);
+        let plain = Shadow::unbacked(b as u64, memory(PIECE, false) as *mut u8, PIECE as u64, false);
+        assert!(!card.capture_wanted(0), "never marked");
+        card.capture_mark(5_000);
+        plain.capture_mark(5_000);
+        assert!(card.capture_wanted(5_000) && card.capture_wanted(5_999));
+        assert!(!card.capture_wanted(5_000 + super::CAPTURE_HOLD_MS), "a second on");
+        assert!(!plain.capture_wanted(5_500), "no card side");
+        // A later mark holds it longer; an earlier one never shortens it.
+        card.capture_mark(5_800);
+        card.capture_mark(4_000);
+        assert!(card.capture_wanted(6_700) && !card.capture_wanted(6_800));
+    }
+
+    /// `VICTORY_FLIGHT_CAPTURE` (MAX-FENCE-1 s3 (d)): merged from what flight
+    /// N left (its capture), behind N's sends, title memory takes exactly the
+    /// bytes N's shaders wrote, whatever went up later (title bytes sent for
+    /// the next flight, already in the CPU's side) and whatever the next
+    /// flight's shaders write meanwhile. The live side, read while the next
+    /// flight is at it, gives title memory what that flight is writing.
+    #[test]
+    fn a_capture_merged_behind_its_sends_changes_only_what_its_flight_wrote() {
+        assert!(crate::safecopy::on());
+        const LEN: usize = 2 * PIECE;
+        let mut seed = 0x51ed_270b_9e37u64;
+        for round in 0..20u32 {
+            let base: Vec<u8> = (0..LEN).map(|_| random(&mut seed) as u8).collect();
+            // N's shaders, the title bytes sent behind N, the next flight's
+            // shaders (a part it cleared and has not filled again).
+            let span = |seed: &mut u64| {
+                let at = random(seed) % (LEN - 1024) / 16 * 16;
+                (at, at + 16 + random(seed) % 900 / 16 * 16)
+            };
+            let (wrote, sent, next) = (span(&mut seed), span(&mut seed), span(&mut seed));
+            let mut end = base.clone();
+            end[wrote.0..wrote.1].iter_mut().for_each(|b| *b = !*b);
+            // The CPU's side and title memory: as before N, with the title's
+            // bytes put in under the flights' writes and sent.
+            let mut before = base.clone();
+            before[sent.0..sent.1].iter_mut().for_each(|b| *b ^= 0x5a);
+            let mut live = end.clone();
+            live[sent.0..sent.1].copy_from_slice(&before[sent.0..sent.1]);
+            live[next.0..next.1].fill(0);
+            for (fetched, exact) in [(&end, true), (&live, false)] {
+                let (title, data) = (memory(LEN, false), memory(LEN, false));
+                // SAFETY: the test's own memory.
+                let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+                crate::watch::writing(title, LEN);
+                bytes(title).copy_from_slice(&before);
+                bytes(data).copy_from_slice(&before);
+                let copy = Shadow::unbacked(title as u64, data as *mut u8, LEN as u64, true);
+                // Sent with 11, behind N's 10.
+                copy.card.as_ref().unwrap().dirty.lock().unwrap().push(sent);
+                copy.send_up(11, 0);
+                let mut scratch = Vec::new();
+                for p in 0..2 {
+                    let (lo, hi) = (p * PIECE, (p + 1) * PIECE);
+                    copy.card_merge_relay(lo, &fetched[lo..hi], 10, &mut scratch);
+                }
+                let mut want = before.clone();
+                want[wrote.0..wrote.1].copy_from_slice(&end[wrote.0..wrote.1]);
+                // (Bytes N wrote and the title sent later stay the title's.)
+                want[sent.0..sent.1].copy_from_slice(&before[sent.0..sent.1]);
+                let changed_outside =
+                    (0..LEN).filter(|&i| bytes(title)[i] != before[i] && !(wrote.0..wrote.1).contains(&i)).count();
+                if exact {
+                    assert!(bytes(title) == &want[..], "round {round}: title memory");
+                    assert!(bytes(data) == &want[..], "round {round}: the CPU's side");
+                    assert_eq!(changed_outside, 0, "round {round}");
+                } else if (next.0..next.1).any(|i| !(sent.0..sent.1).contains(&i) && !(wrote.0..wrote.1).contains(&i) && before[i] != 0) {
+                    assert!(changed_outside > 0, "round {round}: the live side brings the next flight's bytes");
+                }
+            }
+        }
     }
 
     /// [`Shadow::land_card`] leaves title memory and the CPU's side as
@@ -7264,6 +7425,7 @@ fn copied_buffer(start: u64, len: u64, size: u64, buffer: ID3D12Resource, data: 
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                capture_until: AtomicU64::new(0),
                 size,
             };
             (on_card, Some(card))
@@ -7497,6 +7659,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
+        capture_until: AtomicU64::new(0),
         size: len,
     });
     let shadow = Arc::new(shadow);
@@ -7785,6 +7948,7 @@ fn new_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                capture_until: AtomicU64::new(0),
                 size: len,
             };
             (on_card, Some(card))

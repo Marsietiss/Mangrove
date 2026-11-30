@@ -1811,6 +1811,137 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// `VICTORY_FLIGHT_CAPTURE` (MAX-FLIGHT-1): the compare that captures,
+    /// narrow and WIDE, on the software adapter. It flags and hashes as the
+    /// compare does; a flagged piece takes the next of the plan's slots
+    /// while there is one and its hashed bytes (widened to 16 at both ends)
+    /// are copied there, slot + 1 in its capture dword; a piece not flagged,
+    /// or flagged with the plan's slots taken, gets 0. Mode 3 clears the
+    /// plan's counter.
+    #[test]
+    fn warp_card_compare_captures_what_it_flags_into_the_plans_slots() {
+        let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("SKIPPED warp_card_compare_captures_what_it_flags_into_the_plans_slots: no WARP adapter");
+            return;
+        };
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 4;
+        // The arena's layout as the shader has it (`host::flight`).
+        const HEADER: usize = 64 << 10;
+        const SLOT: usize = (64 << 10) + 256;
+        const SLOTS: usize = 4;
+        // The last piece cut short.
+        let size = PIECE * PIECES as usize - 20_000;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer((PIECE * PIECES as usize) as u64);
+        let (_hashes, hashes_ptr, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_captured, captured_ptr, captured_gpu) = warp.shared_buffer(64);
+        let (_arena, arena_ptr, arena_gpu) = warp.shared_buffer((HEADER + SLOTS * SLOT) as u64);
+        let content: Vec<u8> = (0..PIECE * PIECES as usize).map(|i| (i * 31 + i / 251) as u8).collect();
+        // The bytes the compare hashes of a piece. Skew 8 (pieces widened
+        // past 64 KiB) narrow only: the WIDE loop, as `CARD_COMPARE`'s, walks
+        // 64 KiB from the widened start, and `torn::hash_wide` takes the last
+        // 16 bytes too (an older difference of the WIDE compare, MAX-FLIGHT-1).
+        let hashed_at = |piece: usize, skew: u32| {
+            let lo = (piece * PIECE).saturating_sub(skew as usize) & !15;
+            let hi = ((piece + 1) * PIECE - skew as usize).min(size).next_multiple_of(16);
+            (lo, hi)
+        };
+        for wide in [false, true] {
+            let skew = if wide { 16u32 } else { 8 };
+            let hashed = |piece: usize| hashed_at(piece, skew);
+            let source = format!("#define WIDE {}\n{}", u8::from(wide), crate::host::CARD_COMPARE_CAPTURE);
+            let capture = compile_cs(&warp.device, &source).expect("the capturing compare must compile on WARP");
+            // SAFETY (all): the mappings hold what is read and written.
+            unsafe {
+                std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, content.len());
+                hashes_ptr.write_bytes(0, 16 * PIECES as usize);
+                arena_ptr.write_bytes(0xEE, HEADER + SLOTS * SLOT);
+            }
+            // One plan: its counter cleared, the barrier, a pass over the pieces.
+            let run = |warp: &mut WarpHarness, counter: u32, base: u32, cap: u32| -> ([u32; 4], [u32; 4]) {
+                // SAFETY: our open list, live buffers, the shader's own root
+                // signature; the mappings hold what is read and written.
+                unsafe {
+                    differs_ptr.write_bytes(0x77, 16);
+                    captured_ptr.write_bytes(0x77, 16);
+                    warp.list.SetComputeRootSignature(&capture.root);
+                    warp.list.SetPipelineState(&capture.pso);
+                    warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(4, captured_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(5, arena_gpu);
+                    let clear = [0u32, 0, 0, 0, 0, 3, counter, 0, 0];
+                    warp.list.SetComputeRoot32BitConstants(0, 9, clear.as_ptr().cast(), 0);
+                    warp.list.Dispatch(1, 1, 1);
+                    warp.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(None),
+                            }),
+                        },
+                        ..Default::default()
+                    }]);
+                    let constants = [0u32, skew, size as u32, PIECES, 0, 2, counter, base, cap];
+                    warp.list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
+                    warp.list.Dispatch(PIECES, 1, 1);
+                }
+                warp.submit_and_wait();
+                // SAFETY: as above.
+                unsafe {
+                    (
+                        [0, 1, 2, 3].map(|p| differs_ptr.cast::<u32>().add(p).read_volatile()),
+                        [0, 1, 2, 3].map(|p| captured_ptr.cast::<u32>().add(p).read_volatile()),
+                    )
+                }
+            };
+            let check = |differs: [u32; 4], captured: [u32; 4]| {
+                for piece in 0..PIECES as usize {
+                    let (lo, hi) = hashed(piece);
+                    // SAFETY: inside the mapping, which the card has read.
+                    let bytes = unsafe { std::slice::from_raw_parts(now_ptr.add(lo).cast_const(), hi - lo) };
+                    let hash = if wide { crate::host::piece_hash_wide(bytes) } else { crate::host::piece_hash(bytes) };
+                    assert_eq!(differs[piece] >> 1, hash, "wide {wide}: the hash of piece {piece}, as the compare makes it");
+                    if captured[piece] != 0 {
+                        assert_eq!(differs[piece] & 1, 1, "wide {wide}: only a flagged piece is captured");
+                        let slot = captured[piece] as usize - 1;
+                        assert!(hi - lo <= SLOT);
+                        // SAFETY: inside the arena mapping.
+                        let kept = unsafe { std::slice::from_raw_parts(arena_ptr.add(HEADER + slot * SLOT).cast_const(), hi - lo) };
+                        assert!(kept == bytes, "wide {wide}: piece {piece} in slot {slot} is the piece");
+                    }
+                }
+            };
+            // All four differ from the zero hashes; the plan has two slots.
+            let (differs, captured) = run(&mut warp, 7, 1, 2);
+            check(differs, captured);
+            assert_eq!(differs.map(|d| d & 1), [1, 1, 1, 1]);
+            let mut slots: Vec<u32> = captured.iter().copied().filter(|&c| c != 0).collect();
+            slots.sort_unstable();
+            assert_eq!(slots, [2, 3], "wide {wide}: slots 1 and 2, each once; two pieces with none");
+            // SAFETY: the counter, in the header.
+            assert_eq!(unsafe { arena_ptr.cast::<u32>().add(7).read_volatile() }, 4, "every flagged piece counted");
+            // Nothing changed: nothing flagged, nothing captured.
+            let (differs, captured) = run(&mut warp, 7, 0, 4);
+            check(differs, captured);
+            assert_eq!((differs.map(|d| d & 1), captured), ([0; 4], [0; 4]));
+            // One byte of piece 2 (the counter cleared first: slot 0 is its first).
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(2 * PIECE + 77).write_volatile(content[2 * PIECE + 77] ^ 0x10) };
+            let (differs, captured) = run(&mut warp, 7, 0, 4);
+            check(differs, captured);
+            assert_eq!((differs.map(|d| d & 1), captured), ([0, 0, 1, 0], [0, 0, 1, 0]));
+            // A plan with no slot left: flagged, not captured.
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(3 * PIECE + 5).write_volatile(content[3 * PIECE + 5] ^ 0x10) };
+            let (differs, captured) = run(&mut warp, 9, 0, 0);
+            check(differs, captured);
+            assert_eq!((differs.map(|d| d & 1), captured), ([0, 0, 0, 1], [0; 4]));
+        }
+    }
+
     #[test]
     fn warp_batched_card_passes_match_separate_passes() {
         let Some(mut warp) = WarpHarness::new() else {

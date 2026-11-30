@@ -1008,6 +1008,21 @@ pub(crate) static GATE_ALWAYS: Live = Live::new(
     "Draws that would leave a hole wait for their pipeline at every scene (VICTORY_GATE_ALWAYS)",
 );
 
+/// MAX-FLIGHT-1 (MAX-FENCE-1 s3): with the relay's fetches on the copy
+/// queue (`VICTORY_RELAY_COPY=1`), the compare after each flight's lists
+/// also copies the pieces it flags, of copies in the card's memory that
+/// several flights in the air write, into an arena of ours in the card's
+/// memory; the landing fetches them from there, as the flight left them,
+/// not from the live side later flights are changing
+/// (`VICTORY_FLIGHT_CAPTURE`, default 0: as before; arena
+/// `VICTORY_FLIGHT_CAPTURE_MB`, 64). `crate::host::flight`.
+pub(crate) static FLIGHT_CAPTURE: Live = Live::new(
+    "flight_capture",
+    "VICTORY_FLIGHT_CAPTURE",
+    ON_OFF_ALT,
+    "Landings read card copies as their flight left them (VICTORY_FLIGHT_CAPTURE)",
+);
+
 /// [`GATE_ALWAYS`] in effect now (0: off).
 pub(crate) fn gate_always() -> u8 {
     GATE_ALWAYS.now() as u8
@@ -1071,7 +1086,7 @@ pub(crate) fn let_go_stamp_kept() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 50] = [
+pub(crate) static ALL: [&Live; 51] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1122,6 +1137,7 @@ pub(crate) static ALL: [&Live; 50] = [
     &GATE_ALWAYS,
     &FENCE_NARROW,
     &WROTE_PARTS,
+    &FLIGHT_CAPTURE,
 ];
 
 /// The switch named `name`.
@@ -1313,6 +1329,7 @@ mod tests {
         assert_eq!(GATE_ALWAYS.choices[0], "0");
         assert_eq!(FENCE_NARROW.choices[0], "0");
         assert_eq!(WROTE_PARTS.choices[0], "0");
+        assert_eq!(FLIGHT_CAPTURE.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
