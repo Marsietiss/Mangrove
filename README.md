@@ -72,6 +72,15 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   only where Windows' own is older (Windows 11 23H2 and older, Windows 10);
   it brings GPU upload heaps there. Microsoft's licence for it is in
   `LICENSE-D3D12Core.txt`. The bundled `D3D12Core.dll` is Microsoft's, is covered by the terms in `LICENSE-D3D12Core.txt`, and by using this package you accept those terms for that file.
+  New: a launcher window, `Mangrove.exe` (release zip, beside
+  `play-coolfox\`): console mode, ray-traced lighting, 30 fps cap, frame
+  generation and Fast copy (off by default; faster, known to stretch
+  faces), hardware presets in `play-coolfox\presets\` ("8 GB card" and
+  "16 GB RAM" untested), your own settings lines, and **Warm up first**
+  when the chosen lighting has made no pipelines with this cache yet. Also
+  new, off by default or counting only: `VICTORY_LATE_WAIT_LISTS` unset
+  means 32; `VICTORY_DROP_REASONS=1` prints why draws were dropped; live
+  switch `tabled_keep`.
 
 ## Known issues
 
@@ -84,6 +93,14 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   `fastcopy` it is off.
 - People and cars stretch with more than 32 lists in the air when copy-back
   by memory class is off; the launchers keep 32 (`rt` forces it).
+- Trees can flash white for a moment.
+- Shadows can show stair-step edges at the start of a scene.
+- The first start with ray-traced lighting (`rt`) on a cache filled without
+  it makes those pipelines then and stutters for some minutes; the launcher
+  window's **Warm up first** makes them beforehand (whether that shortens
+  the start was not measured yet).
+- In X mode with ray-traced lighting the frame rate is low: about 10 fps on
+  a 16 GB high-end card (our RTX 5080).
 - One car model's rear hatch is not drawn.
 - Some textures can still take seconds to refresh after loading.
 - Hair colour can be wrong; haze in some interiors.
@@ -113,9 +130,16 @@ cargo build --locked --release -p victory
 ```
 
 Release zips are built this way (lean). `--features diagnostics` adds frame
-capture and more timing lines, at about 2 ms a frame.
+capture and more timing lines, at about 2 ms a frame. The launcher window is
+`cargo build --locked --release -p mangrove` (release zips build it with
+`RUSTFLAGS=-C target-feature=+crt-static`, so it needs no C++ runtime, and
+ship it as `Mangrove.exe`).
 
 ## Run
+
+From a release zip: unzip it, put your own copy of the title in `game\`
+beside `play-coolfox\` (or choose its folder in the window), and start
+`Mangrove.exe`. The `.cmd` launchers below still work by hand.
 
 Point the launcher at your own dump (`VICTORY_GAME_DIR`, or `CF_GAME_DIR` for
 the scripts in `scripts/coolfox-play`). The ready-made launchers are in

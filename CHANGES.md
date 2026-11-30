@@ -5,6 +5,34 @@
 Development pre-release, a fix of 0.4.5-dev.1. Numbers are from our own runs on
 one PC (RTX 5080 16 GB, Series S mode, 1080p output): treat them as rough.
 
+### Start it: the launcher window, Mangrove.exe
+
+- New: `Mangrove.exe` at the top of the release folder, beside
+  `play-coolfox\`. Unzip, put your own copy of the title in `game\` beside
+  `play-coolfox\` (or choose its folder in the window), and start
+  `Mangrove.exe`. It picks the Play launcher and its words (console mode S
+  or X, ray-traced lighting, 30 fps cap, frame generation, Fast copy) and
+  starts that launcher hidden; the game window opens as before. The `.cmd`
+  launchers still work by hand, as in 0.4.5-dev.1. The window needs no
+  Visual C++ runtime. It is not signed, so Windows may warn once before it
+  starts.
+- **Fast copy** (the word `fastcopy`) is off by default. It is faster but
+  known to stretch faces and people (see "Changed default: the safe pair"
+  below); ray-traced lighting turns it off.
+- Hardware presets in `play-coolfox\presets\`: "16 GB card (default)"
+  (the launchers' own defaults, as tested on our PC; it sets nothing),
+  "8 GB card" and "16 GB RAM" (both untested; each names its launcher and
+  a few settings, explained in the file). Automatic picks them from this
+  PC's card memory and RAM. The window also sets the helper thread counts
+  from this PC's CPU by the launchers' own rule (tested on 32 threads
+  only). Your own lines go in `play-coolfox\my-settings.txt` ("Edit
+  settings"). At PLAY the window writes the list it shows to
+  `bvh-runs\launcher-applied-settings.txt`, and the launcher applies its
+  `VICTORY_NAME=value` lines after its own defaults (plain values only;
+  other lines are skipped and counted). A launcher started by hand reads no
+  such file.
+- **Warm up first**: see "Starting in X, or with ray-traced lighting" below.
+
 ### Fixed
 
 - **Dark patch over faces and blocky shadows in close-ups, from the second
@@ -117,6 +145,36 @@ As 0.4.5-dev.1: `table_same`, `written_at`,
 `wrote_parts`, `fence_narrow`, `alias_protect_unlocked`,
 `VICTORY_OWN_CPUS=auto`. The known risks and known issues of 0.4.5-dev.1 below
 still apply. The cache folder is still `bvh-runs\cache-0.4.5`.
+
+### Also in the code (off by default, or counting only)
+
+- `VICTORY_LATE_WAIT_LISTS` unset now means 32 lists in the air (it meant
+  256), so `victory.exe` started without a launcher gets the safe pair too.
+- Drops by reason, counting only: every draw, mesh dispatch and dispatch
+  the frame line counts as dropped is also counted by kind and reason
+  (pipeline not set, left out, refused, still pending after the wait, wrong
+  kind, binding failed, and more). `VICTORY_DROP_REASONS=1` (read at
+  launch, off by default) prints one line of them after each frame line and
+  a few samples. Nothing the title sees changes.
+- Live switch `tabled_keep` (off by default): a texture slot that a
+  descriptor table read lately and that remapped or streamed memory made
+  due is queued for a few frames instead of being left out for good. Not
+  judged yet.
+
+### Known issues of 0.4.5-dev.2
+
+- Trees can flash white for a moment.
+- Shadows can show stair-step edges at the start of a scene.
+- Fast copy (`fastcopy`, opt-in) stretches faces and people, and switching
+  it off live in the F8 menu does not heal it. Leave it off unless you are
+  measuring speed.
+- The first start with ray-traced lighting (`rt`) on a cache filled
+  without it makes those pipelines then: it stutters and holds frames for
+  some minutes. In the launcher window use **Warm up first** (whether it
+  shortens that start was not measured yet).
+- In X mode with ray-traced lighting the frame rate is low: about 10 fps on
+  a 16 GB high-end card (our RTX 5080).
+- The known risks and known issues of 0.4.5-dev.1 below still apply.
 
 ## 0.4.5-dev.1 (since 0.4.0-dev.1)
 
