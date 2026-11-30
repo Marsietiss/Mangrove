@@ -66,9 +66,8 @@ impl Launch {
 
 /// What 0.4.5-dev.2 starts with: 256 lists in the air; copy-back by memory
 /// class with whole-page sends (the set judged in the batch 11 run); the
-/// baseline's launch set (own CPUs, written_at, wrote_parts, fence_narrow,
-/// alias_protect_unlocked) with table_same off (it broke faces and shadows
-/// in close-ups); show_new_only off.
+/// baseline's launch set (own CPUs, table_same, written_at, wrote_parts,
+/// fence_narrow, alias_protect_unlocked); show_new_only off.
 const RELEASE: [(&str, &str); 13] = [
     ("VICTORY_LATE_WAIT_LISTS", "256"),
     ("VICTORY_UNIFIED_BACK", "1"),
@@ -77,7 +76,7 @@ const RELEASE: [(&str, &str); 13] = [
     ("VICTORY_WC_PIECES", "2"),
     ("VICTORY_UNIFIED_ALIAS", "1"),
     ("VICTORY_OWN_CPUS", "auto"),
-    ("VICTORY_TABLE_SAME", "0"),
+    ("VICTORY_TABLE_SAME", "1"),
     ("VICTORY_WRITTEN_AT", "1"),
     ("VICTORY_WROTE_PARTS", "1"),
     ("VICTORY_FENCE_NARROW", "1"),

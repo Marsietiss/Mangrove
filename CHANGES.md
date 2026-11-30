@@ -7,25 +7,43 @@ one PC (RTX 5080 16 GB, Series S mode, 1080p output): treat them as rough.
 
 ### Fixed
 
-- **Broken faces and blocky shadows in close-up scenes.** In 0.4.5-dev.1 the
-  launchers started with `table_same` on (descriptor table entries a list
-  already brought up to date are left as they are; after trustno1-coder
-  426f5764a, 101Leafy). With it on, faces of characters came out broken and
-  shadows blocky in close-ups. Compared by eye in runs with it on and off, the
-  picture is fine with it off. The launchers now start with `table_same` off
-  (`VICTORY_TABLE_SAME=0`; the code's own default was already off). It was
-  worth about 1.7% of frame time. It can still be switched on in the F8 menu
-  (live switch `table_same`) for testing.
-- The fix is in the four launchers (`Play-mangrove.cmd`, `-16gb`, `-sweep`,
-  `Warm-mangrove.cmd`) and the test that reads their defaults.
+- **Dark patch over faces and blocky shadows in close-ups, from the second
+  launch on.** Cause: the pipeline library stored by a first launch with the
+  frame generation plugin loaded (it is loaded whenever frame generation is
+  ready, also when it is switched off). The plugin makes objects of its own on
+  the graphics device before the title's samplers, so the pipelines stored in
+  that launch name the samplers by other numbers than a later launch gives
+  them. In our runs every bad launch loaded a library stored with the plugin
+  loaded, and every fine one a library stored without it. `table_same` is not
+  the cause (the fault showed with it off), so it stays on as in 0.4.5-dev.1.
+- The fix: a fixed set of 26 static samplers is made first in every launch,
+  before the plugin gets the device (after lxcky77's canonical seed), then the
+  cache's list. A pipeline with a static sampler first made after the plugin
+  got the device is not stored; the next launch makes that sampler first and
+  stores it. Root signatures carry the sampler slot tag by default
+  (`VICTORY_SAMPLER_SLOT_TAG=0` turns it off). `VICTORY_SAMPLER_SEED=0` gives
+  the order of 0.4.5-dev.1, for comparison only: as the first launch of this
+  version it would keep an old, possibly bad library.
+
+### The first launch rebuilds
+
+- Old caches are rebuilt once. The first launch of 0.4.5-dev.2 lets the stored
+  pipeline library go and makes every pipeline again, so it starts like a new
+  install: longer waits and more missing draws at world entry. Nothing in an
+  old cache says whether the plugin was loaded when it was stored, so fine
+  caches are rebuilt too. The translated shaders and the early list are kept.
+- Known risk of that cold launch: in two of our cold launches at the defaults
+  (256 lists in the air, copy-back by memory class) faces in close-ups
+  stretched, and stayed so. One cold launch with `copyall` showed clean faces.
+  Warm launches at the defaults were fine.
 
 ### What stays on
 
-As 0.4.5-dev.1: 256 lists in the air, copy-back by memory class (held off with
-ray-traced lighting, `copyall` turns it off), `written_at`, `wrote_parts`,
-`fence_narrow`, `alias_protect_unlocked`, `VICTORY_OWN_CPUS=auto`. The known
-risks and known issues of 0.4.5-dev.1 below still apply. The cache folder is
-still `bvh-runs\cache-0.4.5`.
+As 0.4.5-dev.1: `table_same`, 256 lists in the air, copy-back by memory class
+(held off with ray-traced lighting, `copyall` turns it off), `written_at`,
+`wrote_parts`, `fence_narrow`, `alias_protect_unlocked`,
+`VICTORY_OWN_CPUS=auto`. The known risks and known issues of 0.4.5-dev.1 below
+still apply. The cache folder is still `bvh-runs\cache-0.4.5`.
 
 ## 0.4.5-dev.1 (since 0.4.0-dev.1)
 

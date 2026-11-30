@@ -58,10 +58,12 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   `alias_protect_unlocked`, own CPUs, `table_same`). `copyall` (and `rt`)
   turn copy-back by memory class off with 32 lists in the air. See the known
   risks in [CHANGES.md](CHANGES.md).
-- **0.4.5-dev.2** (development pre-release): as 0.4.5-dev.1, with `table_same`
-  off in the launchers (it broke faces and shadows in close-ups). Everything
-  else of 0.4.5-dev.1 stays on, including 256 lists in the air and copy-back by
-  memory class.
+- **0.4.5-dev.2** (development pre-release): fixes the dark patch over faces
+  and blocky shadows in close-ups from the second launch on. Cause: a pipeline
+  library stored by a first launch with the frame generation plugin loaded.
+  The samplers are now made in a fixed order before the plugin gets the
+  device. Old caches are rebuilt once: the first launch is slow, like a new
+  install. Everything else of 0.4.5-dev.1 stays on, `table_same` included.
 
 ## Known issues
 

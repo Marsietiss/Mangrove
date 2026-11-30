@@ -1421,6 +1421,13 @@ pub(crate) unsafe fn create_sampler(
 pub(crate) fn device_made(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     samplers::device_made(device);
 }
+
+/// Streamline is about to get the host's device: a static sampler new from
+/// now on is not stored in the library (`samplers::plugin_handed_device`).
+#[cfg(windows)]
+pub(crate) fn plugin_handed_device() {
+    samplers::plugin_handed_device();
+}
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]

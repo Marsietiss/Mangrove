@@ -82,7 +82,7 @@ upstream repositories linked below.
   figures of its testers ColorC, Kassadd and NebulaeTUT; #3760 (ScymicX;
   `alias_protect_unlocked`, on); #3524 (Maverick0351a; `written_at` from
   commit a8ef506, on, the texture keep under it from fc05a1b5, and the texture
-  read-back parts from 4ff3f85d); 426f5764a (101Leafy; `table_same`, off since 0.4.5-dev.2);
+  read-back parts from 4ff3f85d); 426f5764a (101Leafy; `table_same`, on);
   #1418 (Biskwit, yeedgrthfgv), #3103 (qlfu, ghptc) and #3809 (KruIN689)
   (`submit_split`, off); #1358 (qlfu; test notes by upipibi and elsi06) and
   #3476 (nyxctura) (`bury_aside`, off); #3951 (Colej1921; `sweep_aside`,
@@ -99,8 +99,9 @@ upstream repositories linked below.
 - **fever308**: Mangrove PR #7 (the NPC stretch findings) and the 64-list test
   that showed where the stretch comes from.
 - **lxcky77**: shared-memory and lock-wait counters, window and write-tracking
-  audits, window idle cap and budget, staging trim, card and title buffer heaps,
-  root-signature sampler slot tags (all default off).
+  audits, window idle cap and budget, staging trim, card and title buffer heaps
+  (all default off); the canonical static-sampler seed and root-signature
+  sampler slot tags (re-implemented, both on since 0.4.5-dev.2).
 - The F8 mod menu and its PRs (#17-#19) came from Codex-assisted work.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only): read for behaviour
   only; no code copied.

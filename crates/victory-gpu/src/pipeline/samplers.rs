@@ -65,8 +65,35 @@
 //!
 //! `VICTORY_SAMPLER_ORDER=0`: nothing of this (as before).
 //!
-//! `VICTORY_SAMPLER_SLOT_TAG=1` (default off; only with
-//! `VICTORY_SAMPLER_FIRST` on): the kept order holds within one cache folder,
+//! `VICTORY_SAMPLER_SEED` (default on; with `VICTORY_SAMPLER_FIRST` on): the
+//! list was not enough in 0.4.5-dev.1. A first launch on an empty cache with
+//! the frame generation plugin loaded made the title's samplers after the
+//! plugin had the device (it makes objects of its own on it that never go
+//! through the list); a warm launch makes the listed ones before the plugin.
+//! The library stored by the first launch then held pipelines compiled under
+//! other numbers than the warm launch gives, and the list's mark could not
+//! tell (MEASURED: launches 193320 -> 193750). So:
+//! - A fixed seed of 26 static samplers ([`SEED`], sorted; the measured set,
+//!   and lxcky77's canonical seed, 2253923cd) is made first in every launch
+//!   with a cache folder, then the cache's list without them, in its order.
+//!   The file is rewritten in that order.
+//! - Streamline gets the device later ([`plugin_handed_device`]): a static
+//!   sampler new after that is late (as strict), so pipelines with it are not
+//!   stored; the next launch lists it before the plugin.
+//! - The marks are of `samplers-v5-seed` (`-slots`, `-strict`): a library of
+//!   0.4.5-dev.1 is let go once, as nothing in it says whether the plugin was
+//!   there when it was stored.
+//! - `=0`: as 0.4.5-dev.1 (marks `samplers-v3`/`-v4-slots`; with
+//!   `VICTORY_SAMPLER_SLOT_TAG=0` too, exactly 0.4.5-dev.1). Never in a
+//!   launcher: as the first launch of this build it keeps a bad library.
+//!
+//! With no cache folder when the device is made the order still waits for
+//! the first sampler (an order started without the folder could never take
+//! it). Samplers made on the device by anything else than the layer and
+//! Streamline (overlays, capture tools) are not seen.
+//!
+//! `VICTORY_SAMPLER_SLOT_TAG` (default on since 0.4.5-dev.2, `=0` off; only
+//! with `VICTORY_SAMPLER_FIRST` on): the kept order holds within one cache folder,
 //! but the driver keeps compiled pipelines of its own, by executable, and
 //! finds one by the shader and the serialized root signature alone. Another
 //! cache folder (a judge run's own `VICTORY_CACHE_DIR`), or a list made
@@ -124,6 +151,54 @@ const MOST: usize = 1_900;
 /// Slots of each sampler heap of ours for the listed heap samplers.
 const HEAP_CHUNK: u32 = 128;
 
+/// The static samplers made first in every launch (`VICTORY_SAMPLER_SEED`),
+/// sorted: the 26 of the title and the layer on the Series S profile, as
+/// measured in the 30 Nov lists (`host-samplers.txt` of the good and the bad
+/// cache: the same 26), and as lxcky77's canonical seed (2253923cd).
+const SEED: [Key; 26] = [
+    [0x00, 0x1, 0x1, 0x1, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x00, 0x3, 0x3, 0x3, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x00, 0x4, 0x4, 0x1, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x00, 0x4, 0x4, 0x4, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x14, 0x1, 0x1, 0x1, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x14, 0x1, 0x1, 0x4, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x14, 0x3, 0x3, 0x3, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x14, 0x4, 0x4, 0x4, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x15, 0x1, 0x1, 0x1, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x15, 0x1, 0x1, 0x1, 0xbf00_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x15, 0x3, 0x1, 0x1, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x15, 0x3, 0x3, 0x1, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x15, 0x3, 0x3, 0x1, 0x0000_0000, 0x10, 0x4, 0x2, 0x0, 0x7f7f_ffff],
+    [0x15, 0x3, 0x3, 0x3, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x15, 0x3, 0x4, 0x1, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x15, 0x4, 0x4, 0x1, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x15, 0x4, 0x4, 0x3, 0x0000_0000, 0x01, 0x1, 0x2, 0x0, 0x4140_0000],
+    [0x15, 0x4, 0x4, 0x4, 0x0000_0000, 0x01, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x15, 0x4, 0x4, 0x4, 0x0000_0000, 0x01, 0x1, 0x2, 0x0, 0x4140_0000],
+    [0x55, 0x1, 0x1, 0x1, 0x0000_0000, 0x04, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x55, 0x1, 0x1, 0x1, 0xbfc0_0000, 0x02, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x55, 0x3, 0x3, 0x3, 0x0000_0000, 0x04, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x55, 0x3, 0x3, 0x3, 0x0000_0000, 0x08, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x55, 0x4, 0x4, 0x4, 0x0000_0000, 0x04, 0x1, 0x0, 0x0, 0x4140_0000],
+    [0x95, 0x3, 0x3, 0x3, 0x0000_0000, 0x01, 0x4, 0x0, 0x0, 0x4140_0000],
+    [0x95, 0x4, 0x4, 0x3, 0x0000_0000, 0x01, 0x4, 0x2, 0x0, 0x4140_0000],
+];
+
+/// The seed's samplers first, then `entries` without them, in their order
+/// (`VICTORY_SAMPLER_SEED`): a list of 0.4.5-dev.1 becomes seed-first.
+fn seed_first(entries: Vec<Entry>) -> Vec<Entry> {
+    let seed: Vec<Entry> = SEED.iter().copied().map(Entry::Static).collect();
+    let rest = entries.into_iter().filter(|e| !seed.contains(e));
+    let mut all = seed.clone();
+    all.extend(rest);
+    all
+}
+
+/// Set when Streamline is about to get the host's device
+/// ([`plugin_handed_device`]). Outside [`Order`]: the order may start after
+/// it (`VICTORY_SAMPLER_FIRST=0`, or no cache folder at the device).
+static FOREIGN: AtomicBool = AtomicBool::new(false);
+
 /// Whether the order is kept (`VICTORY_SAMPLER_ORDER=0`: not).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -146,10 +221,22 @@ fn first_of(value: Option<&str>) -> u8 {
     }
 }
 
-/// `VICTORY_SAMPLER_SLOT_TAG=1`: root signatures of title pipelines with
-/// static samplers carry a tag of their samplers' places in the list (see
-/// the module's notes). Only with the order kept and `VICTORY_SAMPLER_FIRST`
-/// on; off by default.
+/// `VICTORY_SAMPLER_SEED` (on unless 0): the fixed seed is made first
+/// ([`SEED`]), and a static sampler new after Streamline got the device is
+/// late ([`plugin_handed_device`]). See the module's notes.
+pub(crate) fn seed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| seed_of(std::env::var("VICTORY_SAMPLER_SEED").ok().as_deref()))
+}
+
+fn seed_of(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `VICTORY_SAMPLER_SLOT_TAG` (on unless 0, since 0.4.5-dev.2): root
+/// signatures of title pipelines with static samplers carry a tag of their
+/// samplers' places in the list (see the module's notes). Only with the
+/// order kept and `VICTORY_SAMPLER_FIRST` on.
 pub(crate) fn slot_tag_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -163,7 +250,7 @@ pub(crate) fn slot_tag_on() -> bool {
 }
 
 fn slot_tag_of(order_on: bool, first: u8, value: Option<&str>) -> bool {
-    order_on && first > 0 && value.map(str::trim) == Some("1")
+    order_on && first > 0 && value.map(str::trim) != Some("0")
 }
 
 /// The name of this launch's list file.
@@ -172,15 +259,21 @@ pub(crate) fn list_file() -> &'static str {
 }
 
 /// The version of the marks of a list kept as `first` says, with root
-/// signatures tagged ([`slot_tag_on`]) or not; a mark of another version
-/// does not fit. Each form has a version of its own.
-fn version_of(first: u8, slots: bool) -> &'static str {
-    match (first, slots) {
-        (0, _) => "samplers-v2",
-        (2, false) => "samplers-v3-strict",
-        (_, false) => "samplers-v3",
-        (2, true) => "samplers-v4-slots-strict",
-        (_, true) => "samplers-v4-slots",
+/// signatures tagged ([`slot_tag_on`]) or not, and the seed made first
+/// ([`seed_on`]) or not; a mark of another version does not fit. Each form
+/// has a version of its own. `samplers-v5-seed*` is new in 0.4.5-dev.2: every
+/// library of 0.4.5-dev.1 (`v3`, `v4`) is let go once.
+fn version_of(first: u8, slots: bool, seed: bool) -> &'static str {
+    match (first, slots, seed) {
+        (0, _, _) => "samplers-v2",
+        (2, false, true) => "samplers-v5-seed-strict",
+        (_, false, true) => "samplers-v5-seed",
+        (2, true, true) => "samplers-v5-seed-slots-strict",
+        (_, true, true) => "samplers-v5-seed-slots",
+        (2, false, false) => "samplers-v3-strict",
+        (_, false, false) => "samplers-v3",
+        (2, true, false) => "samplers-v4-slots-strict",
+        (_, true, false) => "samplers-v4-slots",
     }
 }
 
@@ -365,9 +458,13 @@ struct Order {
     /// `VICTORY_SAMPLER_FIRST=2`.
     strict: bool,
     /// Static samplers added in this launch whose number may be another one
-    /// in the next: every one added when strict, and those added after a
-    /// sampler was made unlisted.
+    /// in the next: every one added when strict, those added after a
+    /// sampler was made unlisted, and those added after Streamline got the
+    /// device ([`Order::foreign`]).
     late: HashSet<Key>,
+    /// Set when Streamline got the device ([`FOREIGN`]; `None`: not counted,
+    /// `VICTORY_SAMPLER_SEED=0`).
+    plugin: Option<&'static AtomicBool>,
     /// A heap sampler was made unlisted (the list is full).
     unlisted: bool,
     /// Each listed sampler's place in the list.
@@ -381,13 +478,17 @@ unsafe impl Send for Order {}
 
 impl Order {
     /// Makes the samplers the list in `dir` names, in its order; `first`
-    /// as [`first`] says (0: the list of static samplers alone).
-    fn start(device: &ID3D12Device, dir: Option<&Path>, first: u8) -> Order {
+    /// as [`first`] says (0: the list of static samplers alone); `seed` as
+    /// [`seed_on`] says (with `first` on: the seed first, then the list
+    /// without it).
+    fn start(device: &ID3D12Device, dir: Option<&Path>, first: u8, seed: bool) -> Order {
         let tagged = first > 0;
         let file = dir.map(|d| d.join(if tagged { FIRST_FILE } else { LIST_FILE }));
         let entries = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| parse_entries(&t)).unwrap_or_default();
         // (A list of static samplers alone has no heap ones.)
         let entries: Vec<Entry> = if tagged { entries } else { entries.into_iter().filter(|e| matches!(e, Entry::Static(_))).collect() };
+        let seeded = seed && tagged;
+        let entries = if seeded { seed_first(entries) } else { entries };
         let mut order = Order {
             seen: HashSet::new(),
             listed: 0,
@@ -399,20 +500,32 @@ impl Order {
             tagged,
             strict: first == 2,
             late: HashSet::new(),
+            plugin: seed.then_some(&FOREIGN),
             unlisted: false,
             at: HashMap::new(),
             prefix: Vec::new(),
         };
+        if order.foreign() {
+            tracing::warn!("the sampler order starts after Streamline got the device: listed samplers may take other numbers than in a launch that made them first (VICTORY_SAMPLER_SEED)");
+        }
         for e in &entries {
             order.make(device, e);
         }
         order.listed = order.seen.len();
         // The file as it is read from now on: whole lines, each sampler
-        // once (and a file where there was none: the library beside it is
-        // filled with this order).
+        // once, the seed first (and a file where there was none: the
+        // library beside it is filled with this order).
         order.save(&entries);
         let heap = entries.iter().filter(|e| matches!(e, Entry::Heap(_))).count();
-        if tagged {
+        if seeded {
+            tracing::info!(
+                seed = SEED.len(),
+                samplers = entries.len() - heap,
+                heap_samplers = heap,
+                strict = order.strict,
+                "host samplers made first: the fixed seed, then this cache's list (VICTORY_SAMPLER_SEED)"
+            );
+        } else if tagged {
             tracing::info!(
                 samplers = entries.len() - heap,
                 heap_samplers = heap,
@@ -473,10 +586,11 @@ impl Order {
             h.update(&at.to_le_bytes());
         }
         h.update(&self.prefix.get(last)?.to_le_bytes());
-        // After heap samplers made unlisted (a full list) a new static
-        // sampler's number depends on this launch alone: a tag of this
-        // launch's own, so that no other launch's pipeline matches.
-        if self.unlisted && samplers.iter().any(|s| self.late.contains(&key(s))) {
+        // After heap samplers made unlisted (a full list), or after
+        // Streamline got the device, a new static sampler's number depends
+        // on this launch alone: a tag of this launch's own, so that no other
+        // launch's pipeline matches.
+        if (self.unlisted || self.foreign()) && samplers.iter().any(|s| self.late.contains(&key(s))) {
             h.update(&launch_salt().to_le_bytes());
         }
         let digest = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().ok()?);
@@ -528,11 +642,17 @@ impl Order {
         }
     }
 
-    /// One more sampler at the list's end, made now (nothing if it is
-    /// listed already).
-    fn add(&mut self, device: &ID3D12Device, e: Entry) {
-        if self.seen.contains(&e) {
-            return;
+    /// Whether Streamline got the device already ([`plugin_handed_device`]).
+    fn foreign(&self) -> bool {
+        self.plugin.is_some_and(|f| f.load(Ordering::SeqCst))
+    }
+
+    /// Whether `e` is to be listed now: not seen yet, and room for it (a
+    /// heap sampler past a full list is made unlisted). A static one that may
+    /// have another number in the next launch is noted late.
+    fn admit(&mut self, e: &Entry) -> bool {
+        if self.seen.contains(e) {
+            return false;
         }
         if matches!(e, Entry::Heap(_)) && self.listed >= self.most {
             if !self.unlisted {
@@ -542,12 +662,21 @@ impl Order {
                 );
             }
             self.unlisted = true;
-            return;
+            return false;
         }
         if let Entry::Static(k) = e
-            && (self.strict || self.unlisted)
+            && (self.strict || self.unlisted || self.foreign())
         {
-            self.late.insert(k);
+            self.late.insert(*k);
+        }
+        true
+    }
+
+    /// One more sampler at the list's end, made now (nothing if it is
+    /// listed already).
+    fn add(&mut self, device: &ID3D12Device, e: Entry) {
+        if !self.admit(&e) {
+            return;
         }
         self.make(device, &e);
         self.listed += 1;
@@ -599,7 +728,7 @@ fn with_order<R>(device: &ID3D12Device, dir: Option<&Path>, f: impl FnOnce(&mut 
     }
     let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let started = order.is_none();
-    let order = order.get_or_insert_with(|| Order::start(device, dir, first()));
+    let order = order.get_or_insert_with(|| Order::start(device, dir, first(), seed_on()));
     #[cfg(feature = "diagnostics")]
     if started {
         extra(device, Some(order));
@@ -610,8 +739,12 @@ fn with_order<R>(device: &ID3D12Device, dir: Option<&Path>, f: impl FnOnce(&mut 
 }
 
 /// Called right after the host's device is made, before anything is made
-/// with it: with `VICTORY_SAMPLER_FIRST` on, the list's samplers are its
-/// first (static and heap ones, in the list's order).
+/// with it: with `VICTORY_SAMPLER_FIRST` on, the seed's samplers and then
+/// the list's are its first (static and heap ones, in the list's order).
+/// With no cache folder yet the order waits for the first sampler: an order
+/// started without the folder would never take it (its list is not read or
+/// written, while the library opened later from the folder still fits the
+/// old list).
 pub(crate) fn device_made(device: &ID3D12Device) {
     if !on() || first() == 0 {
         return;
@@ -620,6 +753,21 @@ pub(crate) fn device_made(device: &ID3D12Device) {
         Some(dir) => with_order(device, Some(dir), |_| ()),
         None => tracing::info!("no cache folder when the device was made: the sampler list is made at the first sampler"),
     }
+}
+
+/// Called right before Streamline is given the host's device
+/// (`crate::streamline::device_made`): its plugins make objects of their own
+/// on it that never go through the list, now or later. A static sampler
+/// new from now on is late ([`Order::admit`]): pipelines with it are not
+/// stored, and the next launch lists it before Streamline. Said once.
+pub(crate) fn plugin_handed_device() {
+    if !on() || !seed_on() || FOREIGN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let listed = ORDER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |o| o.listed);
+    tracing::info!(
+        "Streamline gets the host device after {listed} listed samplers: a static sampler new from now on is not stored in the library (VICTORY_SAMPLER_SEED)"
+    );
 }
 
 /// Called before a root signature with `samplers` is made on `device`
@@ -703,7 +851,7 @@ pub(crate) fn is_late_root(bytes: &[u8]) -> bool {
 /// list as long as its first `n` are the same ([`fits`]).
 pub(crate) fn mark(dir: &Path) -> Option<String> {
     let entries = parse_entries(&std::fs::read_to_string(dir.join(list_file())).ok()?);
-    Some(mark_of(version_of(first(), slot_tag_on()), first() > 0, &entries))
+    Some(mark_of(version_of(first(), slot_tag_on(), seed_on()), first() > 0, &entries))
 }
 
 /// The library's mark for `entries` ([`mark`]).
@@ -756,7 +904,7 @@ fn hash_add(h: &mut u64, e: &Entry, tagged: bool) {
 /// the list's first ones in the same order. `Err`: why not.
 pub(crate) fn fits(dir: &Path, text: &str) -> Result<(), String> {
     let entries = std::fs::read_to_string(dir.join(list_file())).map(|t| parse_entries(&t)).unwrap_or_default();
-    fits_keys(version_of(first(), slot_tag_on()), first() > 0, &entries, text)
+    fits_keys(version_of(first(), slot_tag_on(), seed_on()), first() > 0, &entries, text)
 }
 
 fn fits_keys(version: &str, tagged: bool, entries: &[Entry], text: &str) -> Result<(), String> {
@@ -972,26 +1120,46 @@ mod tests {
         assert_eq!([first_of(None), first_of(Some("1")), first_of(Some("")), first_of(Some("yes"))], [1; 4]);
         assert_eq!((first_of(Some("0")), first_of(Some(" 0 ")), first_of(Some("2"))), (0, 0, 2));
         assert_eq!(
-            (version_of(0, false), version_of(1, false), version_of(2, false)),
+            (version_of(0, false, false), version_of(1, false, false), version_of(2, false, false)),
             ("samplers-v2", "samplers-v3", "samplers-v3-strict")
+        );
+        assert_eq!(
+            (version_of(0, false, true), version_of(1, false, true), version_of(2, false, true)),
+            ("samplers-v2", "samplers-v5-seed", "samplers-v5-seed-strict")
         );
     }
 
-    /// `VICTORY_SAMPLER_SLOT_TAG`: on only with 1, the order kept and
-    /// `VICTORY_SAMPLER_FIRST` on; each form's marks have a version of their
-    /// own, so no library is shared between tagged and untagged root
-    /// signatures, nor with another order's.
+    /// `VICTORY_SAMPLER_SEED`: on unless 0.
+    #[test]
+    fn the_seed_switch_reads_its_values() {
+        assert!(seed_of(None) && seed_of(Some("1")) && seed_of(Some("")) && seed_of(Some("yes")));
+        assert!(!seed_of(Some("0")) && !seed_of(Some(" 0 ")));
+    }
+
+    /// `VICTORY_SAMPLER_SLOT_TAG`: on unless 0 (since 0.4.5-dev.2), with the
+    /// order kept and `VICTORY_SAMPLER_FIRST` on; each form's marks have a
+    /// version of their own, so no library is shared between tagged and
+    /// untagged root signatures, nor with another order's, nor with one made
+    /// without the seed.
     #[test]
     fn the_slot_tag_has_marks_of_its_own() {
         assert!(slot_tag_of(true, 1, Some("1")) && slot_tag_of(true, 2, Some(" 1 ")));
-        assert!(!slot_tag_of(true, 1, None) && !slot_tag_of(true, 1, Some("0")) && !slot_tag_of(true, 1, Some("yes")));
-        assert!(!slot_tag_of(true, 0, Some("1")) && !slot_tag_of(false, 1, Some("1")));
-        assert_eq!((version_of(1, true), version_of(2, true)), ("samplers-v4-slots", "samplers-v4-slots-strict"));
+        assert!(slot_tag_of(true, 1, None) && slot_tag_of(true, 1, Some("yes")), "on by default");
+        assert!(!slot_tag_of(true, 1, Some("0")) && !slot_tag_of(true, 2, Some(" 0 ")));
+        assert!(!slot_tag_of(true, 0, Some("1")) && !slot_tag_of(false, 1, Some("1")) && !slot_tag_of(true, 0, None));
+        assert_eq!((version_of(1, true, false), version_of(2, true, false)), ("samplers-v4-slots", "samplers-v4-slots-strict"));
+        assert_eq!((version_of(1, true, true), version_of(2, true, true)), ("samplers-v5-seed-slots", "samplers-v5-seed-slots-strict"));
         // With VICTORY_SAMPLER_FIRST=0 the tag is never on: its version stays.
-        assert_eq!(version_of(0, true), "samplers-v2");
-        let all = [version_of(0, false), version_of(1, false), version_of(2, false), version_of(1, true), version_of(2, true)];
+        assert_eq!((version_of(0, true, false), version_of(0, true, true)), ("samplers-v2", "samplers-v2"));
+        let mut all = vec![version_of(0, false, false)];
+        for seed in [false, true] {
+            for slots in [false, true] {
+                all.extend([version_of(1, slots, seed), version_of(2, slots, seed)]);
+            }
+        }
         let distinct: HashSet<&str> = all.iter().copied().collect();
-        assert_eq!(distinct.len(), all.len(), "every form has its own mark version");
+        assert_eq!(distinct.len(), 9, "every form has its own mark version");
+        assert_eq!(all.len(), 9);
         let (a, b) = (Entry::Static(key(&some(0x15, 12.0))), Entry::Static(key(&some(0x14, 12.0))));
         for (i, x) in all.iter().enumerate() {
             for (j, y) in all.iter().enumerate() {
@@ -999,6 +1167,84 @@ mod tests {
                 let mark = mark_of(x, tagged, &[a, b]);
                 assert_eq!(fits_keys(y, tagged, &[a, b], &mark).is_ok(), i == j, "{x} fits {y}");
             }
+        }
+    }
+
+    /// The 26 static samplers of the 30 Nov lists (`cache-batch3-fresh`), in
+    /// the order those launches made them.
+    const LIST_30NOV: &str = "\
+00000014 00000003 00000003 00000003 00000000 00000001 00000001 00000000 00000000 41400000
+00000015 00000003 00000003 00000001 00000000 00000010 00000004 00000002 00000000 7f7fffff
+00000000 00000003 00000003 00000003 00000000 00000001 00000001 00000000 00000000 41400000
+00000015 00000003 00000003 00000003 00000000 00000001 00000001 00000000 00000000 41400000
+00000000 00000004 00000004 00000001 00000000 00000001 00000001 00000000 00000000 41400000
+00000015 00000004 00000004 00000004 00000000 00000001 00000001 00000000 00000000 41400000
+00000014 00000001 00000001 00000001 00000000 00000001 00000001 00000000 00000000 41400000
+00000015 00000001 00000001 00000001 00000000 00000001 00000001 00000000 00000000 41400000
+00000000 00000004 00000004 00000004 00000000 00000001 00000001 00000000 00000000 41400000
+00000095 00000003 00000003 00000003 00000000 00000001 00000004 00000000 00000000 41400000
+00000000 00000001 00000001 00000001 00000000 00000001 00000001 00000000 00000000 41400000
+00000014 00000001 00000001 00000004 00000000 00000001 00000001 00000000 00000000 41400000
+00000015 00000003 00000001 00000001 00000000 00000001 00000001 00000000 00000000 41400000
+00000095 00000004 00000004 00000003 00000000 00000001 00000004 00000002 00000000 41400000
+00000015 00000004 00000004 00000003 00000000 00000001 00000001 00000002 00000000 41400000
+00000014 00000004 00000004 00000004 00000000 00000001 00000001 00000000 00000000 41400000
+00000055 00000004 00000004 00000004 00000000 00000004 00000001 00000000 00000000 41400000
+00000055 00000001 00000001 00000001 00000000 00000004 00000001 00000000 00000000 41400000
+00000015 00000001 00000001 00000001 bf000000 00000001 00000001 00000000 00000000 41400000
+00000055 00000003 00000003 00000003 00000000 00000004 00000001 00000000 00000000 41400000
+00000055 00000003 00000003 00000003 00000000 00000008 00000001 00000000 00000000 41400000
+00000015 00000003 00000004 00000001 00000000 00000001 00000001 00000000 00000000 41400000
+00000015 00000003 00000003 00000001 00000000 00000001 00000001 00000000 00000000 41400000
+00000015 00000004 00000004 00000001 00000000 00000001 00000001 00000000 00000000 41400000
+00000015 00000004 00000004 00000004 00000000 00000001 00000001 00000002 00000000 41400000
+00000055 00000001 00000001 00000001 bfc00000 00000002 00000001 00000000 00000000 41400000
+";
+
+    /// The seed is the measured set of 26, sorted, each once.
+    #[test]
+    fn the_seed_is_the_measured_26_sorted() {
+        assert!(SEED.windows(2).all(|w| w[0] < w[1]), "sorted, each once");
+        let measured: HashSet<Key> = parse(LIST_30NOV).into_iter().collect();
+        assert_eq!(measured.len(), 26);
+        assert_eq!(SEED.iter().copied().collect::<HashSet<Key>>(), measured);
+    }
+
+    /// The seed comes first, for an empty list and for a list of 0.4.5-dev.1
+    /// (heap samplers and the seed's own mixed); the rest keeps its order;
+    /// doing it again changes nothing.
+    #[test]
+    fn the_seed_comes_first() {
+        let seed: Vec<Entry> = SEED.iter().copied().map(Entry::Static).collect();
+        assert_eq!(seed_first(Vec::new()), seed);
+        let (h1, h2) = (Entry::Heap(heap_key(&some_heap(0, 0.0))), Entry::Heap(heap_key(&some_heap(0x15, -1.0))));
+        let new = Entry::Static(key(&some(0x15, 12.0)));
+        assert!(!seed.contains(&new));
+        let dev1 = vec![h1, seed[5], new, seed[0], h2, seed[25]];
+        let first = seed_first(dev1);
+        assert_eq!(&first[..26], &seed[..]);
+        assert_eq!(&first[26..], &[h1, new, h2]);
+        assert_eq!(seed_first(first.clone()), first);
+        // The 30 Nov list: all its static samplers are the seed's.
+        assert_eq!(seed_first(parse_entries(LIST_30NOV)), seed);
+    }
+
+    /// A mark of 0.4.5-dev.1 (`samplers-v3`, `-v4-slots`) does not fit a
+    /// seeded list: its version is not the seed's, and the seed-first list
+    /// is not its order either.
+    #[test]
+    fn a_mark_of_before_the_seed_does_not_fit() {
+        let h = Entry::Heap(heap_key(&some_heap(0, 0.0)));
+        let dev1: Vec<Entry> = [h].into_iter().chain(parse_entries(LIST_30NOV)).collect();
+        let now = seed_first(dev1.clone());
+        for slots in [false, true] {
+            let old = mark_of(version_of(1, slots, false), true, &dev1);
+            assert_eq!(fits_keys(version_of(1, slots, false), true, &dev1, &old), Ok(()));
+            let why = fits_keys(version_of(1, slots, true), true, &now, &old).expect_err("not of the seed's version");
+            assert!(why.contains("samplers-v5-seed"), "{why}");
+            assert!(fits_keys(version_of(1, slots, false), true, &now, &old).is_err(), "nor of its order");
+            let new = mark_of(version_of(1, slots, true), true, &now);
+            assert_eq!(fits_keys(version_of(1, slots, true), true, &now, &new), Ok(()));
         }
     }
 
@@ -1015,6 +1261,7 @@ mod tests {
             tagged: true,
             strict,
             late: HashSet::new(),
+            plugin: None,
             unlisted: false,
             at: HashMap::new(),
             prefix: Vec::new(),
@@ -1023,7 +1270,63 @@ mod tests {
             assert!(order.seen.insert(*e));
             order.place(e);
         }
+        order.listed = order.seen.len();
         order
+    }
+
+    /// A flag of the test's own for [`Order::plugin`] (never [`FOREIGN`]:
+    /// tests share the process).
+    fn plugin_flag(set: bool) -> &'static AtomicBool {
+        Box::leak(Box::new(AtomicBool::new(set)))
+    }
+
+    /// After Streamline got the device, a static sampler new in this launch
+    /// is late and its tag is this launch's own; the seed's samplers and the
+    /// listed ones are not; a heap sampler is never late. Before it, and
+    /// with the seed off (no flag), nothing is late.
+    #[test]
+    fn a_static_sampler_new_after_the_plugin_is_late() {
+        let seed: Vec<Entry> = SEED.iter().copied().map(Entry::Static).collect();
+        let h1 = Entry::Heap(heap_key(&some_heap(0, 0.0)));
+        let entries: Vec<Entry> = seed.iter().copied().chain([h1]).collect();
+        let (sa, sb) = (some(0x15, 12.0), some(0x14, 12.0));
+        let (a, b) = (Entry::Static(key(&sa)), Entry::Static(key(&sb)));
+        let flag = plugin_flag(false);
+        let mut order = listed(&entries, false);
+        order.plugin = Some(flag);
+        // Before the plugin: listed, not late.
+        assert!(order.admit(&a));
+        assert!(order.late.is_empty());
+        order.seen.insert(a);
+        order.place(&a);
+        let plain = order.tag(&[sa]);
+        flag.store(true, Ordering::SeqCst);
+        // After it: the seed's and a listed one are not admitted again.
+        assert!(!order.admit(&seed[0]) && !order.admit(&seed[25]) && !order.admit(&a));
+        assert!(order.late.is_empty(), "the seed's samplers are never late");
+        // A new heap sampler is listed, not late.
+        assert!(order.admit(&Entry::Heap(heap_key(&some_heap(0x15, -1.0)))));
+        assert!(order.late.is_empty());
+        // A new static one is late.
+        assert!(order.admit(&b));
+        assert_eq!(order.late, HashSet::from([key(&sb)]));
+        order.seen.insert(b);
+        order.place(&b);
+        // Its tag is salted; one of samplers listed before is not.
+        assert_eq!(order.tag(&[sa]), plain, "not for samplers listed before");
+        let mut unsalted = listed(&order_entries(&order), false);
+        unsalted.late = order.late.clone();
+        assert_ne!(order.tag(&[sa, sb]), unsalted.tag(&[sa, sb]), "salted after the plugin");
+        // Seed off (no flag): never late from the plugin.
+        let mut off = listed(&entries, false);
+        assert!(off.admit(&b) && off.late.is_empty());
+    }
+
+    /// The entries of `order` in its list's order.
+    fn order_entries(order: &Order) -> Vec<Entry> {
+        let mut all: Vec<(u32, Entry)> = order.at.iter().map(|(e, at)| (*at, *e)).collect();
+        all.sort_by_key(|(at, _)| *at);
+        all.into_iter().map(|(_, e)| e).collect()
     }
 
     /// The tag of a root signature names its samplers, their places in the
@@ -1098,39 +1401,11 @@ mod tests {
     /// still has the mark those launches wrote beside their library.
     #[test]
     fn a_list_of_static_samplers_alone_keeps_its_old_mark() {
-        const LIST: &str = "\
-00000014 00000003 00000003 00000003 00000000 00000001 00000001 00000000 00000000 41400000
-00000015 00000003 00000003 00000001 00000000 00000010 00000004 00000002 00000000 7f7fffff
-00000000 00000003 00000003 00000003 00000000 00000001 00000001 00000000 00000000 41400000
-00000015 00000003 00000003 00000003 00000000 00000001 00000001 00000000 00000000 41400000
-00000000 00000004 00000004 00000001 00000000 00000001 00000001 00000000 00000000 41400000
-00000015 00000004 00000004 00000004 00000000 00000001 00000001 00000000 00000000 41400000
-00000014 00000001 00000001 00000001 00000000 00000001 00000001 00000000 00000000 41400000
-00000015 00000001 00000001 00000001 00000000 00000001 00000001 00000000 00000000 41400000
-00000000 00000004 00000004 00000004 00000000 00000001 00000001 00000000 00000000 41400000
-00000095 00000003 00000003 00000003 00000000 00000001 00000004 00000000 00000000 41400000
-00000000 00000001 00000001 00000001 00000000 00000001 00000001 00000000 00000000 41400000
-00000014 00000001 00000001 00000004 00000000 00000001 00000001 00000000 00000000 41400000
-00000015 00000003 00000001 00000001 00000000 00000001 00000001 00000000 00000000 41400000
-00000095 00000004 00000004 00000003 00000000 00000001 00000004 00000002 00000000 41400000
-00000015 00000004 00000004 00000003 00000000 00000001 00000001 00000002 00000000 41400000
-00000014 00000004 00000004 00000004 00000000 00000001 00000001 00000000 00000000 41400000
-00000055 00000004 00000004 00000004 00000000 00000004 00000001 00000000 00000000 41400000
-00000055 00000001 00000001 00000001 00000000 00000004 00000001 00000000 00000000 41400000
-00000015 00000001 00000001 00000001 bf000000 00000001 00000001 00000000 00000000 41400000
-00000055 00000003 00000003 00000003 00000000 00000004 00000001 00000000 00000000 41400000
-00000055 00000003 00000003 00000003 00000000 00000008 00000001 00000000 00000000 41400000
-00000015 00000003 00000004 00000001 00000000 00000001 00000001 00000000 00000000 41400000
-00000015 00000003 00000003 00000001 00000000 00000001 00000001 00000000 00000000 41400000
-00000015 00000004 00000004 00000001 00000000 00000001 00000001 00000000 00000000 41400000
-00000015 00000004 00000004 00000004 00000000 00000001 00000001 00000002 00000000 41400000
-00000055 00000001 00000001 00000001 bfc00000 00000002 00000001 00000000 00000000 41400000
-";
-        let entries = parse_entries(LIST);
+        let entries = parse_entries(LIST_30NOV);
         assert_eq!(entries.len(), 26);
-        assert_eq!(mark_of(version_of(0, false), false, &entries), "samplers-v2 26 30efa43b5391af40");
+        assert_eq!(mark_of(version_of(0, false, false), false, &entries), "samplers-v2 26 30efa43b5391af40");
         // That mark does not fit a list of both kinds, even of the same samplers.
-        assert!(fits_keys(version_of(1, false), true, &entries, "samplers-v2 26 30efa43b5391af40").is_err());
+        assert!(fits_keys(version_of(1, false, false), true, &entries, "samplers-v2 26 30efa43b5391af40").is_err());
     }
 
     /// A library's mark fits its own list and the list grown at its end;
@@ -1141,7 +1416,7 @@ mod tests {
     fn a_mark_fits_only_the_same_first_samplers() {
         let (a, b, c) = (key(&some(0x15, 12.0)), key(&some(0x14, 12.0)), key(&some(0x15, f32::MAX)));
         let (a, b, c) = (Entry::Static(a), Entry::Static(b), Entry::Static(c));
-        let v2 = version_of(0, false);
+        let v2 = version_of(0, false, false);
         let mark = mark_of(v2, false, &[a, b]);
         assert_eq!(fits_keys(v2, false, &[a, b], &mark), Ok(()));
         assert_eq!(fits_keys(v2, false, &[a, b, c], &mark), Ok(()));
@@ -1150,12 +1425,12 @@ mod tests {
         assert!(fits_keys(v2, false, &[a, b], &mark.replace(v2, "samplers-v1")).is_err());
         assert!(fits_keys(v2, false, &[a, b], "").is_err());
         assert_eq!(fits_keys(v2, false, &[], &mark_of(v2, false, &[])), Ok(()));
-        let (v3, h) = (version_of(1, false), Entry::Heap(heap_key(&some_heap(0, 0.0))));
+        let (v3, h) = (version_of(1, false, false), Entry::Heap(heap_key(&some_heap(0, 0.0))));
         let mark = mark_of(v3, true, &[a, h, b]);
         assert_eq!(fits_keys(v3, true, &[a, h, b, c], &mark), Ok(()));
         assert!(fits_keys(v3, true, &[h, a, b], &mark).is_err());
         assert!(fits_keys(v3, true, &[a, b, h], &mark).is_err());
-        assert!(fits_keys(version_of(2, false), true, &[a, h, b], &mark).is_err());
+        assert!(fits_keys(version_of(2, false, false), true, &[a, h, b], &mark).is_err());
         assert!(fits_keys(v2, false, &[a, h, b], &mark).is_err());
     }
 
@@ -1171,7 +1446,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("a folder for the test");
         let (a, b, c) = (some(0x15, 12.0), some(0x14, 12.0), some(0x15, f32::MAX));
         std::fs::write(dir.join(LIST_FILE), format!("{}\n{}\n", line(&key(&a)), line(&key(&b)))).expect("a list");
-        let mut order = Order::start(&host.device, Some(&dir), 0);
+        let mut order = Order::start(&host.device, Some(&dir), 0, false);
         assert_eq!(order.kept.len(), 2);
         let has = |o: &Order, s: &D3D12_STATIC_SAMPLER_DESC| o.seen.contains(&Entry::Static(key(s)));
         assert!(has(&order, &a) && has(&order, &b) && !has(&order, &c));
@@ -1181,7 +1456,7 @@ mod tests {
         assert_eq!(order.kept.len(), 3);
         let text = std::fs::read_to_string(dir.join(LIST_FILE)).expect("the list");
         assert_eq!(parse(&text), vec![key(&a), key(&b), key(&c)]);
-        let again = Order::start(&host.device, Some(&dir), 0);
+        let again = Order::start(&host.device, Some(&dir), 0, false);
         assert_eq!(again.kept.len(), 3);
         assert!(again.late.is_empty() && again.heaps.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1209,6 +1484,7 @@ mod tests {
             tagged: true,
             strict: false,
             late: HashSet::new(),
+            plugin: None,
             unlisted: false,
             at: HashMap::new(),
             prefix: Vec::new(),
@@ -1222,7 +1498,7 @@ mod tests {
         let device = &host.device;
         // On a device, as a new install starts: no folder, no list.
         let dir = root.path().join("new").join("pipelines");
-        let mut first = Order::start(device, Some(&dir), 1);
+        let mut first = Order::start(device, Some(&dir), 1, false);
         assert!(dir.join(FIRST_FILE).exists(), "the empty list is written at the start");
         for e in [h1, s1, s2] {
             first.add(device, e);
@@ -1230,17 +1506,17 @@ mod tests {
         let text = std::fs::read_to_string(dir.join(FIRST_FILE)).expect("the list");
         assert_eq!(parse_entries(&text), vec![h1, s1, s2]);
         // The next launch makes the same samplers in the same order.
-        let again = Order::start(device, Some(&dir), 1);
+        let again = Order::start(device, Some(&dir), 1, false);
         assert_eq!((again.listed, again.kept.len(), again.heaps.len(), again.slot), (3, 2, 1, 1));
         assert!(again.late.is_empty());
         let text = std::fs::read_to_string(dir.join(FIRST_FILE)).expect("the list");
         assert_eq!(parse_entries(&text), vec![h1, s1, s2]);
         // Without the tag (VICTORY_SAMPLER_FIRST=0) the same holds.
         let dir = root.path().join("old").join("pipelines");
-        let mut first = Order::start(device, Some(&dir), 0);
+        let mut first = Order::start(device, Some(&dir), 0, false);
         first.add(device, s2);
         first.add(device, s1);
-        let again = Order::start(device, Some(&dir), 0);
+        let again = Order::start(device, Some(&dir), 0, false);
         assert_eq!(again.kept.len(), 2);
         let text = std::fs::read_to_string(dir.join(LIST_FILE)).expect("the list");
         assert_eq!(parse(&text), vec![key(&some(0x14, 12.0)), key(&some(0x95, 12.0))]);
@@ -1260,7 +1536,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a folder");
         let (s1, s2) = (Entry::Static(key(&some(0x95, 12.0))), Entry::Static(key(&some(0x14, 12.0))));
         let (h1, h2) = (Entry::Heap(heap_key(&some_heap(0, 0.0))), Entry::Heap(heap_key(&some_heap(0, 1.0))));
-        let mut order = Order::start(device, Some(dir.path()), 1);
+        let mut order = Order::start(device, Some(dir.path()), 1, false);
         assert_eq!(order.listed, 0);
         for e in [h1, s1, h1, h2, s2, s1] {
             order.add(device, e);
@@ -1270,21 +1546,21 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join(FIRST_FILE)).expect("the list");
         assert_eq!(parse_entries(&text), vec![h1, s1, h2, s2]);
         assert!(!dir.path().join(LIST_FILE).exists());
-        let again = Order::start(device, Some(dir.path()), 1);
+        let again = Order::start(device, Some(dir.path()), 1, false);
         assert_eq!((again.listed, again.kept.len(), again.heaps.len(), again.slot), (4, 2, 1, 2));
         // A list of static samplers alone (the switch at 0) takes none of the heap ones.
-        let old = Order::start(device, Some(dir.path()), 0);
+        let old = Order::start(device, Some(dir.path()), 0, false);
         assert_eq!((old.listed, old.heaps.len()), (0, 0));
         // Strict: a static sampler new in this launch is late.
         let strict_dir = tempfile::tempdir().expect("a folder");
-        let mut strict = Order::start(device, Some(strict_dir.path()), 2);
+        let mut strict = Order::start(device, Some(strict_dir.path()), 2, false);
         strict.add(device, h1);
         strict.add(device, s1);
         assert_eq!(strict.late, HashSet::from([key(&some(0x95, 12.0))]));
         // Full: the heap sampler past the end is not listed, and the static
         // one after it is listed but late.
         let full_dir = tempfile::tempdir().expect("a folder");
-        let mut full = Order::start(device, Some(full_dir.path()), 1);
+        let mut full = Order::start(device, Some(full_dir.path()), 1, false);
         full.most = 2;
         for e in [s1, h1, h2, s2] {
             full.add(device, e);
@@ -1294,6 +1570,47 @@ mod tests {
         assert_eq!(full.late, HashSet::from([key(&some(0x14, 12.0))]));
         let text = std::fs::read_to_string(full_dir.path().join(FIRST_FILE)).expect("the list");
         assert_eq!(parse_entries(&text), vec![s1, h1, s2]);
+    }
+
+    /// On a device, with the seed: a new cache's list starts with the seed's
+    /// 26; a list of 0.4.5-dev.1 is rewritten seed-first, the rest in its
+    /// order; the next start reads the same list back.
+    #[test]
+    fn a_seeded_start_makes_the_seed_first() {
+        let Some(host) = crate::host::host() else {
+            return; // no host device
+        };
+        let device = &host.device;
+        let seed: Vec<Entry> = SEED.iter().copied().map(Entry::Static).collect();
+        let new_dir = tempfile::tempdir().expect("a folder");
+        let fresh = Order::start(device, Some(new_dir.path()), 1, true);
+        assert_eq!((fresh.listed, fresh.kept.len(), fresh.heaps.len()), (26, 26, 0));
+        assert!(fresh.late.is_empty());
+        let text = std::fs::read_to_string(new_dir.path().join(FIRST_FILE)).expect("the list");
+        assert_eq!(parse_entries(&text), seed);
+        assert!(text.lines().take(26).all(|l| l.starts_with("s ")));
+        let (h1, h2) = (Entry::Heap(heap_key(&some_heap(0, 0.0))), Entry::Heap(heap_key(&some_heap(0x15, -1.0))));
+        let new = Entry::Static(key(&some(0x15, 12.0)));
+        let dev1 = [h1, seed[3], new, seed[0], h2];
+        let old_dir = tempfile::tempdir().expect("a folder");
+        let text: String = dev1.iter().map(|e| entry_line(e, true) + "\n").collect();
+        std::fs::write(old_dir.path().join(FIRST_FILE), text).expect("a list of 0.4.5-dev.1");
+        let healed = Order::start(device, Some(old_dir.path()), 1, true);
+        assert_eq!((healed.listed, healed.kept.len(), healed.heaps.len(), healed.slot), (29, 27, 1, 2));
+        let text = std::fs::read_to_string(old_dir.path().join(FIRST_FILE)).expect("the list");
+        let want: Vec<Entry> = seed.iter().copied().chain([h1, new, h2]).collect();
+        assert_eq!(parse_entries(&text), want);
+        assert_eq!(healed.at.get(&seed[0]), Some(&0));
+        assert_eq!(healed.at.get(&h1), Some(&26));
+        let again = Order::start(device, Some(old_dir.path()), 1, true);
+        assert_eq!(again.listed, 29);
+        let text = std::fs::read_to_string(old_dir.path().join(FIRST_FILE)).expect("the list");
+        assert_eq!(parse_entries(&text), want);
+        // Seed off: the list as it is, no seed.
+        let plain_dir = tempfile::tempdir().expect("a folder");
+        let plain = Order::start(device, Some(plain_dir.path()), 1, false);
+        assert_eq!(plain.listed, 0);
+        assert!(plain.plugin.is_none());
     }
 
     /// A late root signature is known by its bytes.
@@ -1980,7 +2297,7 @@ float ps(float4 at : SV_Position) : SV_Target {
             let device = device().expect("a device");
             let kept = scheme == "kept";
             // (Lives to the end: what keeps the list's samplers made.)
-            let mut order = kept.then(|| Order::start(&device, Some(&dir), 1));
+            let mut order = kept.then(|| Order::start(&device, Some(&dir), 1, false));
             let title_heap = sampler_heap(&device, 64);
             let mut held: (Option<ID3D12DescriptorHeap>, Vec<ID3D12RootSignature>) = (None, Vec::new());
             if phase == "store" {
