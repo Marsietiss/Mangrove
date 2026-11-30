@@ -20,6 +20,8 @@ pub(crate) struct Rig {
     fence: ID3D12Fence,
     done: u64,
     event: HANDLE,
+    /// Allocators and lists of [`Rig::run_lists_timed`], made as needed.
+    more: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     _turn: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -63,7 +65,7 @@ impl Rig {
             list.Close().ok()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
-            Some(Rig { device, name, queue, allocator, list, fence, done: 0, event, _turn: turn })
+            Some(Rig { device, name, queue, allocator, list, fence, done: 0, event, more: Vec::new(), _turn: turn })
         }
     }
 
@@ -105,6 +107,56 @@ impl Rig {
             self.fence.SetEventOnCompletion(self.done, self.event).unwrap();
             assert_eq!(WaitForSingleObject(self.event, 30_000).0, 0, "the run ended");
             self.device.GetDeviceRemovedReason().unwrap();
+        }
+    }
+
+    /// Records `n` lists with `record(i, list)` and runs them with one
+    /// ExecuteCommandLists each, back to back (with `fenced`, the fence is
+    /// signalled after each); then waits for the fence in a spin. The
+    /// milliseconds spent recording, and from the first submit to the fence.
+    pub(crate) fn run_lists_timed(&mut self, n: usize, fenced: bool, mut record: impl FnMut(usize, &ID3D12GraphicsCommandList)) -> (f64, f64) {
+        // SAFETY: our own lists and queue, one run at a time.
+        unsafe {
+            while self.more.len() < n {
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                list.Close().unwrap();
+                self.more.push((allocator, list));
+            }
+            let began = std::time::Instant::now();
+            for (i, (allocator, list)) in self.more[..n].iter().enumerate() {
+                allocator.Reset().unwrap();
+                list.Reset(allocator, None).unwrap();
+                record(i, list);
+                list.Close().unwrap();
+            }
+            let recorded = began.elapsed().as_secs_f64() * 1e3;
+            let began = std::time::Instant::now();
+            for (_, list) in &self.more[..n] {
+                self.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                if fenced {
+                    self.done += 1;
+                    self.queue.Signal(&self.fence, self.done).unwrap();
+                }
+            }
+            self.done += 1;
+            self.queue.Signal(&self.fence, self.done).unwrap();
+            while self.fence.GetCompletedValue() < self.done {
+                assert!(began.elapsed().as_secs() < 60, "the run ended");
+                std::hint::spin_loop();
+            }
+            let ms = began.elapsed().as_secs_f64() * 1e3;
+            self.device.GetDeviceRemovedReason().unwrap();
+            (recorded, ms)
+        }
+    }
+
+    /// [`Rig::run_lists_timed`]; one list unfenced runs as [`Rig::run`].
+    pub(crate) fn run_lists(&mut self, n: usize, fenced: bool, mut record: impl FnMut(usize, &ID3D12GraphicsCommandList)) {
+        if n == 1 && !fenced {
+            self.run(|list| record(0, list));
+        } else {
+            self.run_lists_timed(n, fenced, record);
         }
     }
 

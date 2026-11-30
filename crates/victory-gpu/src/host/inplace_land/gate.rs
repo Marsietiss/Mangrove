@@ -31,7 +31,7 @@ use super::rig::{Rig, card, shared};
 use super::{COUNT_PASS, PIECE, RECORD_BYTES, pipeline};
 use crate::host::transition;
 
-const PIECE_DWORDS: u32 = (PIECE / 4) as u32;
+pub(super) const PIECE_DWORDS: u32 = (PIECE / 4) as u32;
 
 /// [`COUNT_PASS`] with the store: its fourth constant (unused there) is where
 /// the piece begins in title memory (`u2`). Nothing reads title memory.
@@ -61,6 +61,7 @@ cbuffer Fill : register(b0) {
 };
 RWByteAddressBuffer outbuf : register(u0);
 uint mask_of(uint d) {
+    if (kind >= 0x10000u) return ((kind >> (d & 15u)) & 1u) != 0u ? 0xFFFFFFFFu : 0u;
     if (kind == 1u) return 0xFFFFFFFFu;
     if (kind == 2u) return (d & 15u) == 0u ? 0xFFFFFFFFu : 0u;
     if (kind == 3u) return (d & 15u) < 8u ? 0xFFFFFFFFu : 0u;
@@ -87,19 +88,29 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
 /// mixed (dwords 0 and 2 of every 4 the pass's, 1 the CPU's, 3 changed in
 /// part: the pass leaves it and the CPU stores its bytes), line 2 the pass's
 /// whole, line 3 the CPU's whole.
-const RACE: u32 = 0;
+pub(super) const RACE: u32 = 0;
 /// Every dword changes all four bytes each landing.
-const DENSE: u32 = 1;
+pub(super) const DENSE: u32 = 1;
 /// One dword in 16 does; the others never change.
-const SPARSE: u32 = 2;
+pub(super) const SPARSE: u32 = 2;
 /// The first 32 bytes of every 64-byte line do (no gap inside a run).
-const HALF_LINES: u32 = 3;
+pub(super) const HALF_LINES: u32 = 3;
 /// Every other dword does (a gap after each).
-const ALTERNATE: u32 = 4;
+pub(super) const ALTERNATE: u32 = 4;
+/// `LINE | m`: the dwords of every 64-byte line whose bit is set in the
+/// 16-bit `m` (bit `i`, dword `i` of the line) change; the others never do.
+pub(super) const LINE: u32 = 0x1_0000;
 
 /// The bytes of dword `d` that change from one landing to the next.
-fn mask(kind: u32, d: u32) -> u32 {
+pub(super) fn mask(kind: u32, d: u32) -> u32 {
     match kind {
+        k if k >= LINE => {
+            if (k >> (d % 16)) & 1 != 0 {
+                u32::MAX
+            } else {
+                0
+            }
+        }
         DENSE => u32::MAX,
         SPARSE if d % 16 == 0 => u32::MAX,
         SPARSE => 0,
@@ -128,60 +139,92 @@ fn splat(landing: u32) -> u32 {
 }
 
 /// Dword `d` of the card side at landing `landing` ([`FILL`]).
-fn value(kind: u32, landing: u32, d: u32) -> u32 {
+pub(super) fn value(kind: u32, landing: u32, d: u32) -> u32 {
     key(d) ^ (splat(landing) & mask(kind, d))
 }
 
 /// The store pass, its command signature (the count's records), the fill.
-struct Gate {
+pub(super) struct Gate {
     root: ID3D12RootSignature,
     pass: ID3D12PipelineState,
     signature: ID3D12CommandSignature,
     fill_root: ID3D12RootSignature,
     fill: ID3D12PipelineState,
     /// The count's results, in the card's memory: 16 bytes a piece.
-    results: ID3D12Resource,
+    pub(super) results: ID3D12Resource,
+}
+
+/// The count's command signature (`Kit::new`'s) on `root`: the constants,
+/// the card side, the twin, the dispatch.
+pub(super) fn count_signature(device: &ID3D12Device, root: &ID3D12RootSignature) -> ID3D12CommandSignature {
+    let described = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 0, DestOffsetIn32BitValues: 0, Num32BitValuesToSet: 4 },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 1 } },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: 2 } },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: RECORD_BYTES as u32,
+        NumArgumentDescs: described.len() as u32,
+        pArgumentDescs: described.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of ours, the root signature it changes.
+    unsafe { device.CreateCommandSignature(&desc, root, &mut signature).expect("the command signature") };
+    signature.unwrap()
+}
+
+/// How a landing's store reaches title memory: the gate's store pass, or a
+/// variant of it (`gap.rs`), for the race and the bus.
+pub(super) trait Landing {
+    /// The command lists a landing takes, and whether the fence is signalled
+    /// between them.
+    fn lists(&self) -> (usize, bool) {
+        (1, false)
+    }
+
+    /// Records list `i` of the landing: the store over the first `pieces`
+    /// records of `args` (in the common state) into title memory at `title`;
+    /// timestamp 0 of `stamps` before the first dispatch, 1 after the last.
+    ///
+    /// # Safety
+    /// An open list of ours; the buffers live until it has run.
+    unsafe fn record(&self, i: usize, list: &ID3D12GraphicsCommandList, args: &ID3D12Resource, pieces: u32, title: u64, stamps: Option<&ID3D12QueryHeap>);
+}
+
+impl Landing for Gate {
+    unsafe fn record(&self, _: usize, list: &ID3D12GraphicsCommandList, args: &ID3D12Resource, pieces: u32, title: u64, stamps: Option<&ID3D12QueryHeap>) {
+        // SAFETY: the caller's.
+        unsafe { self.record_pass(list, args, pieces, title, stamps) }
+    }
 }
 
 impl Gate {
-    fn new(device: &ID3D12Device, pieces: u32) -> Gate {
+    pub(super) fn new(device: &ID3D12Device, pieces: u32) -> Gate {
         let (root, pass) = pipeline(device, &store_pass(), s!("main"), "inplace_land gate store").expect("the store pass compiles (FXC cs_5_1)");
         let (fill_root, fill) = pipeline(device, FILL, s!("main"), "inplace_land gate fill").expect("the fill compiles");
         // As `Kit::new`: the constants, the card side, the twin, the dispatch.
-        let described = [
-            D3D12_INDIRECT_ARGUMENT_DESC {
-                Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                    Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 0, DestOffsetIn32BitValues: 0, Num32BitValuesToSet: 4 },
-                },
-            },
-            D3D12_INDIRECT_ARGUMENT_DESC {
-                Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
-                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 1 } },
-            },
-            D3D12_INDIRECT_ARGUMENT_DESC {
-                Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
-                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: 2 } },
-            },
-            D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
-        ];
-        let desc = D3D12_COMMAND_SIGNATURE_DESC {
-            ByteStride: RECORD_BYTES as u32,
-            NumArgumentDescs: described.len() as u32,
-            pArgumentDescs: described.as_ptr(),
-            NodeMask: 0,
-        };
-        let mut signature: Option<ID3D12CommandSignature> = None;
-        // SAFETY: a description of ours, the root signature it changes.
-        unsafe { device.CreateCommandSignature(&desc, &root, &mut signature).expect("the command signature") };
-        Gate { root, pass, signature: signature.unwrap(), fill_root, fill, results: card(device, u64::from(pieces) * 16) }
+        let signature = count_signature(device, &root);
+        Gate { root, pass, signature, fill_root, fill, results: card(device, u64::from(pieces) * 16) }
     }
 
     /// Fills `dwords` dwords at `at` for `landing`.
     ///
     /// # Safety
     /// An open list of ours; the buffer lives until it has run.
-    unsafe fn record_fill(&self, list: &ID3D12GraphicsCommandList, at: u64, dwords: u32, kind: u32, landing: u32) {
+    pub(super) unsafe fn record_fill(&self, list: &ID3D12GraphicsCommandList, at: u64, dwords: u32, kind: u32, landing: u32) {
         let constants = [landing, dwords, kind, 0];
         let groups = dwords.div_ceil(64);
         // SAFETY: the caller's.
@@ -222,7 +265,7 @@ impl Gate {
 /// The count's records for `pieces` pieces from offset 0, in the card's
 /// memory: card side `card_at`, twin `twin_at`, title memory at the same
 /// offsets.
-fn records(rig: &mut Rig, card_at: u64, twin_at: u64, pieces: u32) -> ID3D12Resource {
+pub(super) fn records(rig: &mut Rig, card_at: u64, twin_at: u64, pieces: u32) -> ID3D12Resource {
     let bytes = u64::from(pieces) * RECORD_BYTES;
     let (staging, at) = shared(&rig.device, bytes);
     for k in 0..pieces {
@@ -238,15 +281,15 @@ fn records(rig: &mut Rig, card_at: u64, twin_at: u64, pieces: u32) -> ID3D12Reso
 }
 
 /// Two timestamps and where they are read.
-struct Stamps {
-    heap: ID3D12QueryHeap,
+pub(super) struct Stamps {
+    pub(super) heap: ID3D12QueryHeap,
     back: ID3D12Resource,
     at: *mut u8,
     frequency: u64,
 }
 
 impl Stamps {
-    fn new(rig: &Rig) -> Stamps {
+    pub(super) fn new(rig: &Rig) -> Stamps {
         let mut heap: Option<ID3D12QueryHeap> = None;
         let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 };
         // SAFETY: plain creation.
@@ -257,13 +300,13 @@ impl Stamps {
 
     /// # Safety
     /// An open list of ours, after the two timestamps.
-    unsafe fn resolve(&self, list: &ID3D12GraphicsCommandList) {
+    pub(super) unsafe fn resolve(&self, list: &ID3D12GraphicsCommandList) {
         // SAFETY: the caller's.
         unsafe { list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.back, 0) };
     }
 
     /// Milliseconds between the two, once their list has run.
-    fn ms(&self) -> f64 {
+    pub(super) fn ms(&self) -> f64 {
         // SAFETY: the mapping's 16 bytes; the list that wrote them has run.
         let [t0, t1] = unsafe { std::ptr::read_volatile(self.at.cast::<[u64; 2]>()) };
         t1.saturating_sub(t0) as f64 * 1e3 / self.frequency as f64
@@ -273,7 +316,7 @@ impl Stamps {
 /// A committed section with the title's view and ours, a part of it opened
 /// as a heap on our view and a buffer placed over the part, as `inplace_land`
 /// opens title memory.
-struct HostMem {
+pub(super) struct HostMem {
     handle: windows_sys::Win32::Foundation::HANDLE,
     title: *mut u8,
     ours: *mut u8,
@@ -282,7 +325,7 @@ struct HostMem {
 }
 
 impl HostMem {
-    fn new(device: &ID3D12Device, section: usize, part_at: usize, part: usize) -> HostMem {
+    pub(super) fn new(device: &ID3D12Device, section: usize, part_at: usize, part: usize) -> HostMem {
         let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         // SAFETY: a section and views of the test's own.
         unsafe {
@@ -306,13 +349,18 @@ impl HostMem {
     }
 
     /// The placed buffer's GPU address.
-    fn gpu(&self) -> u64 {
+    pub(super) fn gpu(&self) -> u64 {
         // SAFETY: a live buffer.
         unsafe { self.placed.as_ref().unwrap().0.GetGPUVirtualAddress() }
     }
 
+    /// The buffer placed over the part.
+    pub(super) fn buffer(&self) -> &ID3D12Resource {
+        &self.placed.as_ref().unwrap().0
+    }
+
     /// The part's first byte, through the title's view.
-    fn title_part(&self) -> *mut u8 {
+    pub(super) fn title_part(&self) -> *mut u8 {
         // SAFETY: inside the title's view.
         unsafe { self.title.add(self.part_at) }
     }
@@ -335,7 +383,7 @@ impl Drop for HostMem {
 }
 
 /// Whether the game runs now (it would share the card), as `tasklist` says.
-fn game_running() -> String {
+pub(super) fn game_running() -> String {
     match std::process::Command::new("tasklist").args(["/FI", "IMAGENAME eq victory.exe", "/NH"]).output() {
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -392,28 +440,33 @@ fn store_bytes(bytes: &[AtomicU8], mine: &[u32], stop: &AtomicBool) -> (u64, u64
 
 /// One run of the race.
 #[derive(Default, Debug)]
-struct Raced {
-    landings: u32,
+pub(super) struct Raced {
+    pub(super) landings: u32,
     /// CPU stores made and found undone, by kind: dwords beside the pass's in
     /// its lines, dwords in lines of their own (same pages), bytes of dwords
     /// the pass leaves (changed in part on the card).
-    stores: [u64; 3],
-    undone: [u64; 3],
+    pub(super) stores: [u64; 3],
+    pub(super) undone: [u64; 3],
     /// Dwords the pass was to store not at its value after their landing.
-    missing: u64,
+    pub(super) missing: u64,
     /// The count's classes over all landings (whole, half, lone), and what
     /// the layout makes them.
-    counted: [u64; 3],
-    expected: [u64; 3],
-    secs: f64,
+    pub(super) counted: [u64; 3],
+    pub(super) expected: [u64; 3],
+    pub(super) secs: f64,
     /// GPU time of the passes, by timestamps.
-    pass_ms: f64,
+    pub(super) pass_ms: f64,
 }
 
 /// Pieces of 64 KiB the race lands each time: 1 MiB of a 2 MiB part.
-const RACE_PIECES: u32 = 16;
+pub(super) const RACE_PIECES: u32 = 16;
 
 fn race_once(rig: &mut Rig, gate: &Gate, landings: u32) -> Raced {
+    race_with(rig, gate, gate, landings)
+}
+
+/// One run of the race, the store made by `way` (the gate's pass: [`race_once`]).
+pub(super) fn race_with(rig: &mut Rig, gate: &Gate, way: &dyn Landing, landings: u32) -> Raced {
     const SECTION: usize = 4 << 20;
     const PART_AT: usize = 2 << 20;
     const PART: usize = 2 << 20;
@@ -477,13 +530,18 @@ fn race_once(rig: &mut Rig, gate: &Gate, landings: u32) -> Raced {
         let ending = Stop(&stop);
         // (The writers under way first.)
         std::thread::sleep(Duration::from_millis(20));
+        let (lists, fenced) = way.lists();
         for landing in 1..=landings {
-            // SAFETY: our list; live buffers; `args` decays to common after each run.
-            rig.run(|list| unsafe {
-                gate.record_fill(list, card_at, dwords, RACE, landing);
-                list.ResourceBarrier(&[transition(&card_side, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
-                gate.record_pass(list, &args, RACE_PIECES, host.gpu(), Some(&stamps.heap));
-                stamps.resolve(list);
+            // SAFETY: our lists; live buffers; `args` decays to common after each run.
+            rig.run_lists(lists, fenced, |i, list| unsafe {
+                if i == 0 {
+                    gate.record_fill(list, card_at, dwords, RACE, landing);
+                    list.ResourceBarrier(&[transition(&card_side, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                }
+                way.record(i, list, &args, RACE_PIECES, host.gpu(), Some(&stamps.heap));
+                if i + 1 == lists {
+                    stamps.resolve(list);
+                }
             });
             out.pass_ms += stamps.ms();
             let want = splat(landing);
@@ -583,7 +641,7 @@ fn the_store_variant_compiles_and_the_race_layout_is_as_said() {
     assert_eq!(count(&|_, m| m == 0x0000_FF00 || m == 0x00FF_00FF), 4, "lone");
     // From one landing to the next exactly the mask's bytes change.
     let changed = |x: u32| (0..4).fold(0u32, |m, i| if x >> (8 * i) & 0xFF != 0 { m | 0xFF << (8 * i) } else { m });
-    for kind in [RACE, DENSE, SPARSE, HALF_LINES, ALTERNATE] {
+    for kind in [RACE, DENSE, SPARSE, HALF_LINES, ALTERNATE, LINE | 0x0F0F, LINE | 0xFFFB, LINE | 0x5555] {
         for landing in [0u32, 7, 255, 256] {
             for d in 0..64 {
                 assert_eq!(changed(value(kind, landing, d) ^ value(kind, landing + 1, d)), mask(kind, d), "kind {kind}, landing {landing}, dword {d}");
@@ -592,7 +650,7 @@ fn the_store_variant_compiles_and_the_race_layout_is_as_said() {
     }
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
+pub(super) fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     let n = v.len();
     if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }

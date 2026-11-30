@@ -1522,6 +1522,8 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 }
 
 #[cfg(test)]
+mod gap;
+#[cfg(test)]
 mod gate;
 #[cfg(test)]
 mod rig;
