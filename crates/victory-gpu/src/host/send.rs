@@ -123,6 +123,12 @@ fn kept() -> u64 {
     if on_card() { 256 << 20 } else { 768 << 20 }
 }
 
+/// (buffers, bytes) kept now.
+pub(super) fn spare_held() -> [u64; 2] {
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    [spare.len() as u64, spare.iter().map(|m| m.size).sum()]
+}
+
 /// Whether the memory lies in the card's memory, written by the CPU through
 /// the bus (`VICTORY_SEND_BAR=1`): the copies on the card's drawing queue, which
 /// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of

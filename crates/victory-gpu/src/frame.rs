@@ -342,6 +342,13 @@ pub(crate) extern "system" fn wait(
 ) -> HRESULT {
     let origin = kind == ORIGIN;
     loading_gate(kind);
+    // `VICTORY_FRAME_THROTTLE` (`crate::throttle`; 0: nothing): the origin
+    // that hands out the next token, or the flip, held until the card has
+    // landed the frame it waits for; then the clock as before.
+    #[cfg(windows)]
+    if kind == ORIGIN || kind == FLIP {
+        crate::throttle::frame_wait(kind == ORIGIN, FRAME.load(Ordering::Relaxed) + 1);
+    }
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
@@ -383,6 +390,11 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        #[cfg(windows)]
+        {
+            crate::winaudit::frame_begun();
+            crate::wtaudit::frame_begun();
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

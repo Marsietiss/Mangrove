@@ -1426,6 +1426,14 @@ mod library;
 #[cfg(windows)]
 mod make;
 
+/// Whether draws are held for pipelines now (`VICTORY_GATE_ALWAYS=3`'s load
+/// hold), the world was not entered yet, or a loading screen shows: a wait of
+/// the title's held on the card then counts apart (`crate::throttle`).
+#[cfg(windows)]
+pub(crate) fn held_or_loading() -> bool {
+    make::held_or_loading()
+}
+
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`), and saves the library when a
 /// save is due (`library::save_if_due`); called by the host's sweep.

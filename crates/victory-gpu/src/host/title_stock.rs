@@ -175,7 +175,12 @@ impl Host {
         super::mapped(&self.device)?;
         buffers
             .into_iter()
-            .map(|b| self.map_shared_buffer(b).map(|(b, p)| Fresh(b, p)))
+            .map(|b| {
+                self.map_shared_buffer(b).map(|(b, p)| {
+                    crate::othercount::made_as(&self.device, &b, crate::othercount::Class::TitleBuffers, BYTES);
+                    Fresh(b, p)
+                })
+            })
             .collect()
     }
 
@@ -286,7 +291,31 @@ impl Host {
         }
         self.ensure_shared_room(size, None);
         crate::shared::note(crate::shared::Site::Stock, size);
-        self.shared_buffer(size)
+        self.placed_title_buffer(size).or_else(|| self.shared_buffer(size))
+    }
+
+    /// With `VICTORY_TITLE_BUFFER_HEAPS` (`crate::bufferheaps`): a title
+    /// buffer's copy in a heap of ours, mapped. `None`: off, too big, or it
+    /// did not work.
+    fn placed_title_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        use crate::bufferheaps::{Kind, on};
+        if !on(Kind::Title) {
+            return None;
+        }
+        let _timed = crate::winaudit::creating();
+        // SAFETY: a buffer's description.
+        let placed = unsafe { crate::bufferheaps::buffer(&self.device, Kind::Title, &super::uav_desc(size)) }?;
+        let (buffer, data) = self.map_shared_buffer(placed.resource).ok()?;
+        if placed.stale {
+            // A committed buffer is zeros, and so a copy starts: what is not
+            // refreshed is zeros on both its sides.
+            // SAFETY: the buffer's own mapped bytes, handed to no one yet.
+            unsafe { std::ptr::write_bytes(data, 0, size.max(1) as usize) };
+        }
+        super::MADE[2].fetch_add(1, Relaxed);
+        super::MADE[3].fetch_add(size, Relaxed);
+        // (The shared memory is the heap's, counted whole as the heap is made.)
+        Some((buffer, data))
     }
 
     pub(super) fn trim_title_stock(&self, memory: Option<[u64; 4]>) {

@@ -364,6 +364,18 @@ pub(super) struct Writer {
     copy: bool,
 }
 
+impl Writer {
+    /// The title memory it writes (from, to).
+    pub(super) fn span(&self) -> (usize, usize) {
+        (self.from, self.to)
+    }
+
+    /// The number of the host copy it writes through (0: texels, none).
+    pub(super) fn copy_id(&self) -> u64 {
+        self.shadow.as_ref().map_or(0, |s| s.id())
+    }
+}
+
 /// What `items` of the line write.
 pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     let mut out = Vec::new();
@@ -1440,6 +1452,11 @@ impl Taken {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
     }
 
+    /// Whether it copies anything into title memory on the card.
+    pub(super) fn copies_any(&self) -> bool {
+        !self.copied.is_empty()
+    }
+
     fn copied(&self) -> impl Iterator<Item = Writer> {
         self.copied.iter().map(|(shadow, from, to)| Writer {
             shadow: Some(shadow.clone()),
@@ -1783,6 +1800,18 @@ impl Host {
                 }
             }
         });
+        // MAX-STRETCHROUTE-1 L: what the card reads out of a host copy for
+        // them (served if that copy is the one that lands there).
+        if crate::stretchroute::on() {
+            for op in &ops {
+                let reader = match &op.to {
+                    To::Copy(to, _) => to.id(),
+                    _ => 0,
+                };
+                let (from, at) = (&op.from.0, op.from.1);
+                crate::stretchroute::gave(crate::stretchroute::FILL, reader, at, at + op.len, from.id(), crate::stretchroute::Src::Card);
+            }
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);

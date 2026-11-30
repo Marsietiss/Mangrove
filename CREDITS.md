@@ -79,6 +79,9 @@ upstream repositories linked below.
   fix). Vice-Tay #178/#397 (title host copies made during loading in batches).
 - **fever308**: Mangrove PR #7 (the NPC stretch findings) and the 64-list test
   that showed where the stretch comes from.
+- **lxcky77**: shared-memory and lock-wait counters, window and write-tracking
+  audits, window idle cap and budget, staging trim, card and title buffer heaps,
+  root-signature sampler slot tags (all default off).
 - The F8 mod menu and its PRs (#17-#19) came from Codex-assisted work.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only): read for behaviour
   only; no code copied.

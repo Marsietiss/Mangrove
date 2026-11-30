@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 pub mod allocclass;
+#[cfg(windows)]
+mod background;
 mod bufpool;
 #[cfg(windows)]
 mod probe;
@@ -38,8 +40,14 @@ mod copystat;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+/// `VICTORY_OWN_CPUS` (launch only; unset: nothing): our threads' processors
+/// apart from the title's, given before any title thread runs.
+#[cfg(windows)]
+pub use cores::own_cpus_at_launch;
 #[cfg(windows)]
 mod oomrec;
+#[cfg(windows)]
+mod othercount;
 pub mod descriptor;
 pub mod device;
 mod deser;
@@ -69,6 +77,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
+mod passframe;
+#[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
@@ -79,9 +89,13 @@ pub mod queue;
 #[cfg(windows)]
 mod perf;
 #[cfg(windows)]
+mod prepsplit;
+#[cfg(windows)]
 mod reflection;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
+#[cfg(windows)]
+mod autotrim;
 #[cfg(windows)]
 mod residency;
 #[cfg(windows)]
@@ -107,6 +121,8 @@ mod tile_lists;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+#[cfg(windows)]
+mod picture;
 /// `VICTORY_STREAM_TRACE=1`: request -> refresh -> present times (log-only).
 pub mod stream_trace;
 #[cfg(windows)]
@@ -124,11 +140,29 @@ pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+mod epochs;
+#[cfg(windows)]
 mod watch;
+#[cfg(windows)]
+mod wcnoback;
+#[cfg(windows)]
+mod memclass;
 #[cfg(windows)]
 mod texback;
 #[cfg(windows)]
 mod title_raise;
+#[cfg(windows)]
+mod bufferheaps;
+#[cfg(windows)]
+mod neutral;
+#[cfg(windows)]
+mod winaudit;
+#[cfg(windows)]
+mod wtaudit;
+#[cfg(windows)]
+mod throttle;
+#[cfg(windows)]
+mod stretchroute;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -168,6 +202,10 @@ pub fn frames_begun() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use lazy::title_memory_private;
+#[cfg(windows)]
+pub use wcnoback::{title_memory_write_combined, title_memory_write_combined_released};
+#[cfg(windows)]
+pub use memclass::{title_memory_protection, title_memory_protection_freed, title_memory_protection_unknown};
 #[cfg(windows)]
 pub use watch::{
     MappingRanges, kernel_writing, mapping_stripes, title_memory_remapping_in, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

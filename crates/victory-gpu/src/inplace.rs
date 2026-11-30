@@ -229,8 +229,103 @@ pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<I
         match from {
             From::Region(at) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(at as *const c_void),
             From::Part(at, bytes) => device.cast::<ID3D12Device13>()?.OpenExistingHeapFromAddress1(at as *const c_void, bytes),
-            From::Section(handle) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromFileMapping(HANDLE(handle as *mut c_void)),
+            From::Section(handle) => open_section(device, handle, section_by_view()),
         }
+    }
+}
+
+/// Whether a heap on a section is opened on a view of the whole section
+/// (`OpenExistingHeapFromAddress`) instead of on the section itself
+/// (`OpenExistingHeapFromFileMapping`); `VICTORY_SECTION_BY_VIEW=0` goes
+/// back to the section itself. Launch only.
+///
+/// After trustno1-coder/VIctory-NVIDIA pull request #3650 (part 1, the
+/// section heap): measured there on an RTX 3080 (driver 617.42), a heap
+/// opened on the section itself kept the section's whole commit charge
+/// after the process ended, whether the heap and section were closed or
+/// not; a heap opened on a view of the same section kept none. The heap
+/// and the title's views show the same pages either way. Here (RTX 5080,
+/// driver 616.56, `section_heap_commit_after_the_process_ends`): a 256 MiB
+/// section's heap on the section itself left 239 MB of system commit after
+/// its process ended, one on a view none (-19 MB, noise).
+///
+/// Here only the in-place probe (`VICTORY_INPLACE_PROBE`) opens a heap on
+/// a section: the page pool is made reserved on Windows (`xmem`), which no
+/// heap takes.
+pub(crate) fn section_by_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_BY_VIEW").is_none_or(|v| v != "0"))
+}
+
+/// The views [`open_section`] made for heaps: section, view base.
+static SECTION_VIEWS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Heaps opened on sections since the start, and their bytes: on a view,
+/// on the section itself ([`section_by_view`]). The probe says them.
+static SECTION_HEAPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A heap on the whole of `section`: on a view of it of ours, kept mapped
+/// until the section goes ([`section_view_gone`]), if `by_view`; else on
+/// the section itself.
+///
+/// # Safety
+/// `section` is a live section handle.
+pub(crate) unsafe fn open_section(device: &ID3D12Device, section: usize, by_view: bool) -> windows::core::Result<ID3D12Heap> {
+    let device3 = device.cast::<ID3D12Device3>()?;
+    // SAFETY: the caller's handle; the view is ours and lives until
+    // `section_view_gone`, after the heap.
+    unsafe {
+        if !by_view {
+            let heap: ID3D12Heap = device3.OpenExistingHeapFromFileMapping(HANDLE(section as *mut c_void))?;
+            SECTION_HEAPS[2].fetch_add(1, Ordering::Relaxed);
+            SECTION_HEAPS[3].fetch_add(heap.GetDesc().SizeInBytes, Ordering::Relaxed);
+            return Ok(heap);
+        }
+        let view = mem::MapViewOfFile(section as _, mem::FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if view.Value.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        match device3.OpenExistingHeapFromAddress::<ID3D12Heap>(view.Value.cast_const()) {
+            Ok(heap) => {
+                SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).push((section, view.Value as usize));
+                SECTION_HEAPS[0].fetch_add(1, Ordering::Relaxed);
+                SECTION_HEAPS[1].fetch_add(heap.GetDesc().SizeInBytes, Ordering::Relaxed);
+                Ok(heap)
+            }
+            Err(e) => {
+                // Not on the section instead: that heap would keep its
+                // commit past the process. (A view above 4 GiB is refused,
+                // E_INVALIDARG, as are reserved pages.)
+                mem::UnmapViewOfFile(view);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// A view of a section made for a heap, unmapped when dropped.
+struct SectionView(usize);
+
+impl Drop for SectionView {
+    fn drop(&mut self) {
+        // SAFETY: a view `open_section` mapped; nothing else unmaps it.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 as *mut c_void }) };
+    }
+}
+
+/// `section` goes, and with it the heaps opened on it: the views made for
+/// them are unmapped once the submissions sent until now have run
+/// (`crate::host::retire`; at once when none runs). Call after the heaps
+/// are dropped.
+pub(crate) fn section_view_gone(section: usize) {
+    let gone: Vec<usize> = {
+        let mut views = SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = views.iter().filter(|(s, _)| *s == section).map(|&(_, v)| v).collect();
+        views.retain(|(s, _)| *s != section);
+        gone
+    };
+    for view in gone {
+        crate::host::retire(SectionView(view));
     }
 }
 
@@ -853,7 +948,7 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     // address used lies inside it.
     unsafe {
         private(&mut p, &mut rig);
-        section(&mut p, &mut rig);
+        section(&mut p, &mut rig, section_by_view());
         if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
         }
@@ -863,7 +958,20 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
          a reserved section is refused {} (the pool must be made committed to be opened)",
         p.part_reads, p.part_writes, p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused
     ));
+    let heaps = SECTION_HEAPS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    p.lines.push(format!(
+        "heaps on sections since the start: {} on a view of the section ({} MB), {} on the section itself ({} MB; their commit outlives the process, VICTORY_SECTION_BY_VIEW=0)",
+        heaps[0],
+        heaps[1] >> 20,
+        heaps[2],
+        heaps[3] >> 20
+    ));
     p
+}
+
+/// How a heap on a section is opened ([`open_section`]).
+fn how(by_view: bool) -> &'static str {
+    if by_view { "OpenExistingHeapFromAddress on a view of the whole section" } else { "OpenExistingHeapFromFileMapping" }
 }
 
 fn describe(heap: &ID3D12Heap) -> String {
@@ -948,8 +1056,9 @@ unsafe fn private(p: &mut Probe, rig: &mut Rig) {
 }
 
 /// A section and a view of it in a placeholder, as `xmem` maps physical
-/// pages: reserved (as it is made today) and committed.
-unsafe fn section(p: &mut Probe, rig: &mut Rig) {
+/// pages: reserved (as it is made today) and committed; the heap on the
+/// section opened on a view of it if `by_view` ([`open_section`]).
+unsafe fn section(p: &mut Probe, rig: &mut Rig, by_view: bool) {
     const SIZE: usize = 32 * K64;
     // SAFETY (the whole function): the sections, placeholder and views
     // made below.
@@ -958,10 +1067,11 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
         let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         let reserved = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, SIZE as u32, std::ptr::null());
         if !reserved.is_null() {
-            let opened = open(&rig.device, From::Section(reserved as usize));
+            let opened = open_section(&rig.device, reserved as usize, by_view);
             p.reserved_section_refused = opened.is_err();
-            p.lines.push(format!("a section made reserved, as the page pool is today (OpenExistingHeapFromFileMapping): {}", hr(&opened)));
+            p.lines.push(format!("a section made reserved, as the page pool is today ({}): {}", how(by_view), hr(&opened)));
             drop(opened);
+            section_view_gone(reserved as usize);
             windows_sys::Win32::Foundation::CloseHandle(reserved);
         }
         let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, SIZE as u32, std::ptr::null());
@@ -973,8 +1083,8 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
         // Pages 4..12 of the section at the placeholder's start.
         mem::VirtualFree(hole.cast(), 8 * K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
         let view = mem::MapViewOfFile3(handle, process, hole.cast(), (4 * K64) as u64, 8 * K64, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
-        let opened = open(&rig.device, From::Section(handle as usize));
-        p.lines.push(format!("a section made committed (OpenExistingHeapFromFileMapping): {}", hr(&opened)));
+        let opened = open_section(&rig.device, handle as usize, by_view);
+        p.lines.push(format!("a section made committed ({}): {}", how(by_view), hr(&opened)));
         let mut unmapped = false;
         if let (Ok(heap), false) = (&opened, view.Value.is_null()) {
             p.lines.push(format!("  {}", describe(heap)));
@@ -1009,6 +1119,7 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
             }
         }
         drop(opened);
+        section_view_gone(handle as usize);
         if !unmapped && !view.Value.is_null() {
             mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER);
         }
@@ -1065,6 +1176,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
                 ms(speed)
             ));
             drop((placed, opened));
+            section_view_gone(handle as usize);
             windows_sys::Win32::Foundation::CloseHandle(handle);
         }
         // Today's kind of host copy, for the comparison.
@@ -1413,6 +1525,114 @@ mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+    }
+
+    /// A heap on a committed section, opened on a view of ours
+    /// (`VICTORY_SECTION_BY_VIEW`, #3650 part 1) and on the section itself:
+    /// the same answers to every question the probe asks (the GPU reads
+    /// the title view's bytes, the CPU reads what the GPU wrote, a guard
+    /// does not stop the GPU, the heap outlives the title's view, a
+    /// reserved section is refused), and the view of ours is gone after.
+    #[test]
+    fn warp_a_section_heap_on_a_view_shows_what_one_on_the_section_shows() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let mut rig = Rig::new(&device).unwrap();
+        let mut answers = Vec::new();
+        for by_view in [false, true] {
+            let mut p = Probe::default();
+            // SAFETY: memory of the probe's own.
+            unsafe { section(&mut p, &mut rig, by_view) };
+            for line in &p.lines {
+                eprintln!("by view {by_view}: {line}");
+            }
+            answers.push([p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused]);
+        }
+        assert_eq!(answers[0], [true; 4], "on the section itself, as the probe found before");
+        assert_eq!(answers[1], answers[0], "on a view: the same");
+        assert!(SECTION_VIEWS.lock().unwrap().is_empty(), "the views of ours went with the sections");
+    }
+
+    /// The system's commit charge, in bytes: what the page file and memory
+    /// hold for every process (`GlobalMemoryStatusEx`).
+    fn system_commit() -> u64 {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: a structure of its size.
+        unsafe { GlobalMemoryStatusEx(&mut m) };
+        m.ullTotalPageFile - m.ullAvailPageFile
+    }
+
+    const CHILD: &str = "VICTORY_TEST_SECTION_HEAP_CHILD";
+    const CHILD_MB: usize = 256;
+
+    /// The child of [`section_heap_commit_after_the_process_ends`]: with
+    /// `VICTORY_TEST_SECTION_HEAP_CHILD` = `view` or `section`, opens a heap
+    /// of that kind on a committed section of 256 MiB on the PC's first
+    /// adapter (the card), places a buffer in it, lets everything go, and
+    /// returns. `none`: the same without the heap. Unset: nothing.
+    #[test]
+    #[ignore = "the child of section_heap_commit_after_the_process_ends"]
+    fn section_heap_commit_child() {
+        let Ok(kind) = std::env::var(CHILD) else { return };
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter, and memory of the
+        // test's own.
+        unsafe {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let bytes = CHILD_MB << 20;
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, bytes as u32, std::ptr::null());
+            assert!(!handle.is_null());
+            if kind != "none" {
+                let heap = open_section(&device, handle as usize, kind == "view").unwrap();
+                let placed = place(&device, &heap, 0, bytes as u64).unwrap();
+                drop((placed, heap));
+                section_view_gone(handle as usize);
+            }
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        }
+        println!("child {kind}: done");
+    }
+
+    /// The commit a heap on a section leaves behind once its process has
+    /// ended: run on the card with `--ignored --exact`, one child process
+    /// per kind, the system's commit charge before and after each. On a view
+    /// it must leave nothing (within the noise of other programs, a quarter
+    /// of the section); on the section itself the figure is printed (#3650:
+    /// all of it, on an RTX 3080, until the PC restarts).
+    #[test]
+    #[ignore = "opens the card in child processes; on the section itself it may leave 256 MB of commit until restart"]
+    fn section_heap_commit_after_the_process_ends() {
+        let exe = std::env::current_exe().unwrap();
+        let run = |kind: &str| -> i64 {
+            let before = system_commit();
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", "inplace::tests::section_heap_commit_child", "--ignored", "--nocapture", "--test-threads=1"])
+                .env(CHILD, kind)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("done"), "child {kind}: {text}{}", String::from_utf8_lossy(&out.stderr));
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let after = system_commit();
+            let delta = after as i64 - before as i64;
+            eprintln!("{kind}: system commit {} -> {} MB ({:+} MB) after the child ended", before >> 20, after >> 20, delta >> 20);
+            delta
+        };
+        let quarter = (CHILD_MB << 20) as i64 / 4;
+        let none = run("none");
+        let view = run("view");
+        let on_section = if std::env::var_os("VICTORY_TEST_SECTION_HEAP_OLD").is_some() { Some(run("section")) } else { None };
+        eprintln!(
+            "left behind: no heap {:+} MB, heap on a view {:+} MB, heap on the section {}",
+            none >> 20,
+            view >> 20,
+            on_section.map_or("not run (VICTORY_TEST_SECTION_HEAP_OLD=1 runs it)".to_owned(), |d| format!("{:+} MB", d >> 20))
+        );
+        assert!(view - none < quarter, "a heap on a view left {} MB of commit behind", (view - none) >> 20);
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that
