@@ -235,11 +235,10 @@ set "VICTORY_FLIGHT_CAPTURE=0"
 rem frame generation (DLSS FG): ready but off; the F8 menu (Graphics, Frame generation) switches it on, or start with the argument fg. The NVIDIA App's frame generation override, if set for victory.exe, wins over this.
 for %%a in (%*) do if /i "%%~a"=="fg" set "VICTORY_FRAMEGEN=1"
 rem fast (off by default): more GPU work in flight: 256 lists in the air instead of 32, our own writes of title memory mark only the 4 KiB parts they met (wrote_parts) and blocking fence waits wait for their own value (fence_narrow; both after trustno1 #3500, SackDipo).
-rem    About 20% faster per draw at our heavy test spot on an RTX 5080, but people and cars can briefly stretch into long spikes, rarely. With fast the F8 lists row also offers 64 and 512 (its next step from 256 is 512, which has crashed the title: leave that row alone).
+rem    About 20% faster per draw at our heavy test spot on an RTX 5080, but people and cars can briefly stretch into long spikes, rarely. The F8 lists row still offers only 16 and 32: stepping it leaves 256 until the next launch.
 set "FAST="
 for %%a in (%*) do if /i "%%~a"=="fast" set "FAST=1"
 if defined FAST set "VICTORY_LATE_WAIT_LISTS=256"
-if defined FAST set "VICTORY_LATE_WAIT_LISTS_UNLOCK=1"
 if defined FAST set "VICTORY_WROTE_PARTS=1"
 if defined FAST set "VICTORY_FENCE_NARROW=1"
 rem --- 16 GB RAM (as Mangrove 0.3.0-dev.1 Play-mangrove-16gb.cmd) ---

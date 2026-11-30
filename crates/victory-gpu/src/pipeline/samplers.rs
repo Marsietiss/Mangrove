@@ -436,7 +436,7 @@ impl Order {
     fn save(&self, entries: &[Entry]) {
         let Some(file) = &self.file else { return };
         let text: String = entries.iter().map(|e| entry_line(e, self.tagged) + "\n").collect();
-        if let Err(e) = std::fs::write(file, text) {
+        if let Err(e) = folder_for(file).and_then(|()| std::fs::write(file, text)) {
             tracing::warn!(error = %e, "the list of samplers was not written: the next launch may make them in another order");
         }
     }
@@ -466,14 +466,22 @@ impl Order {
         self.listed += 1;
         let Some(file) = &self.file else { return };
         use std::io::Write;
-        let written = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(file)
+        let written = folder_for(file)
+            .and_then(|()| std::fs::OpenOptions::new().append(true).create(true).open(file))
             .and_then(|mut f| f.write_all((entry_line(&e, self.tagged) + "\n").as_bytes()));
         if let Err(e) = written {
             tracing::warn!(error = %e, "the list of samplers was not added to: the next launch may make them in another order");
         }
+    }
+}
+
+/// Makes the folder `file` goes in. On a new cache the list is the first
+/// file written there: the samplers are made before anything else, when the
+/// folder does not exist yet.
+fn folder_for(file: &Path) -> std::io::Result<()> {
+    match file.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => std::fs::create_dir_all(dir),
+        _ => Ok(()),
     }
 }
 
@@ -952,6 +960,63 @@ mod tests {
         assert_eq!(again.kept.len(), 3);
         assert!(again.late.is_empty() && again.heaps.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new cache: its folder does not exist yet when the first samplers
+    /// are made. The list is written there all the same (the folder made
+    /// first), and the next launch makes them in the same order.
+    #[test]
+    fn the_list_is_written_into_a_folder_not_made_yet() {
+        let root = tempfile::tempdir().expect("a folder");
+        let (s1, s2) = (Entry::Static(key(&some(0x95, 12.0))), Entry::Static(key(&some(0x14, 12.0))));
+        let h1 = Entry::Heap(heap_key(&some_heap(0, 0.0)));
+        // Without a device: the whole list saved into a folder two levels
+        // down that is not there.
+        let dir = root.path().join("cache").join("pipelines");
+        let saved = Order {
+            seen: HashSet::new(),
+            listed: 0,
+            most: MOST,
+            kept: Vec::new(),
+            heaps: Vec::new(),
+            slot: 0,
+            file: Some(dir.join(FIRST_FILE)),
+            tagged: true,
+            strict: false,
+            late: HashSet::new(),
+            unlisted: false,
+        };
+        saved.save(&[s1, h1, s2]);
+        let text = std::fs::read_to_string(dir.join(FIRST_FILE)).expect("the list, in the folder made for it");
+        assert_eq!(parse_entries(&text), vec![s1, h1, s2]);
+        let Some(host) = crate::host::host() else {
+            return; // no host device
+        };
+        let device = &host.device;
+        // On a device, as a new install starts: no folder, no list.
+        let dir = root.path().join("new").join("pipelines");
+        let mut first = Order::start(device, Some(&dir), 1);
+        assert!(dir.join(FIRST_FILE).exists(), "the empty list is written at the start");
+        for e in [h1, s1, s2] {
+            first.add(device, e);
+        }
+        let text = std::fs::read_to_string(dir.join(FIRST_FILE)).expect("the list");
+        assert_eq!(parse_entries(&text), vec![h1, s1, s2]);
+        // The next launch makes the same samplers in the same order.
+        let again = Order::start(device, Some(&dir), 1);
+        assert_eq!((again.listed, again.kept.len(), again.heaps.len(), again.slot), (3, 2, 1, 1));
+        assert!(again.late.is_empty());
+        let text = std::fs::read_to_string(dir.join(FIRST_FILE)).expect("the list");
+        assert_eq!(parse_entries(&text), vec![h1, s1, s2]);
+        // Without the tag (VICTORY_SAMPLER_FIRST=0) the same holds.
+        let dir = root.path().join("old").join("pipelines");
+        let mut first = Order::start(device, Some(&dir), 0);
+        first.add(device, s2);
+        first.add(device, s1);
+        let again = Order::start(device, Some(&dir), 0);
+        assert_eq!(again.kept.len(), 2);
+        let text = std::fs::read_to_string(dir.join(LIST_FILE)).expect("the list");
+        assert_eq!(parse(&text), vec![key(&some(0x14, 12.0)), key(&some(0x95, 12.0))]);
     }
 
     /// On a device, `VICTORY_SAMPLER_FIRST` on: static and heap samplers

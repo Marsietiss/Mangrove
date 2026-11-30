@@ -35,7 +35,9 @@ while DLSS runs.
   with flat, mirror-like water and no clouds or waves for the whole session.
   Every sampler is now made in one fixed order right after the device
   (`VICTORY_SAMPLER_FIRST=1`, the default). Two warm launches came up right
-  after the change.
+  after the change. On a brand-new cache the order is now written at the first
+  start too (its folder did not exist yet), so the second start makes the
+  samplers in the same order.
 - **Loading hold**: after a loading screen, draws whose missing pipeline would
   leave a hole (missing heads, staircase shadows) wait for it instead of being
   dropped (`VICTORY_GATE_ALWAYS=3`, live switch `gate_always`). The run before
@@ -76,9 +78,9 @@ while DLSS runs.
   spot on an RTX 5080 (37-38 ms against 46-48 ms a frame at matched draws, one
   session). That session also had later changes that this exe does not have,
   so do not expect more than that. But people and cars can briefly stretch
-  into long spikes, rarely, so it stays off by default while we fix that. With
-  `fast` the F8 menu's lists row also offers 64 and 512; its next step from
-  256 is 512, which has crashed the title, so leave that row alone.
+  into long spikes, rarely, so it stays off by default while we fix that. The
+  F8 menu's lists row still offers only 16 and 32; stepping it leaves 256
+  until the next launch.
 - **Lean build**: the release exe is built without the `diagnostics` feature,
   about 2 ms a frame faster at the same spot (3-4% per draw). Frame capture and
   some timing lines are not in it.
