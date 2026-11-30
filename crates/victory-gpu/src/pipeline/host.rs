@@ -1202,8 +1202,11 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         // The host first sees different static samplers in the same order
-        // in every launch (`super::samplers`).
-        super::samplers::before(device, samplers, super::library::dir());
+        // in every launch (`super::samplers`); pipelines with one that may
+        // have another number in the next launch are not kept.
+        if super::samplers::before(device, samplers, super::library::dir()) {
+            super::samplers::late_root(bytes);
+        }
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
 }

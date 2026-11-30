@@ -2138,7 +2138,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         ..Default::default()
     };
     // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    unsafe { crate::pipeline::create_sampler(&host.device, &desc, at) };
 }
 
 impl HostHeap {
@@ -5030,13 +5030,13 @@ fn make_twinned(
                     .read_unaligned()
             };
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            unsafe { crate::pipeline::create_sampler(device, &desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            unsafe { crate::pipeline::create_sampler(device, &desc, at) };
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {

@@ -1267,6 +1267,29 @@ pub(crate) unsafe fn create_root_signature(
     // SAFETY: as the caller promises.
     unsafe { samplers::create_root(device, bytes, what) }
 }
+
+/// A heap sampler of the layer's (the title's, a null one): it takes its
+/// place in the list of samplers kept across launches first
+/// (`samplers::create_sampler`, `VICTORY_SAMPLER_FIRST`).
+///
+/// # Safety
+/// `at` must be a slot of a live sampler heap.
+#[cfg(windows)]
+pub(crate) unsafe fn create_sampler(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC,
+    at: windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    // SAFETY: as the caller promises.
+    unsafe { samplers::create_sampler(device, desc, at) }
+}
+
+/// The host's device was made: the listed samplers are made before
+/// anything else (`samplers::device_made`).
+#[cfg(windows)]
+pub(crate) fn device_made(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    samplers::device_made(device);
+}
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
