@@ -728,6 +728,33 @@ pub(crate) static TEXBACK_SAME: Live = Live::new(
     "Texture read-backs write only the differing bytes (VICTORY_TEXBACK_SAME)",
 );
 
+/// Whether a texture read-back that covers every byte of its title
+/// allocation (one mip, no padding, every slice: `Layout::mip0_fills_whole`)
+/// skips reading the title's bytes first (`VICTORY_TEXBACK_WHOLE`, default
+/// 0: read, as before). The same bytes land (texback tests). After
+/// trustno1-coder/VIctory-NVIDIA#3524 (4ff3f85d): `texback::land_with`.
+pub(crate) static TEXBACK_WHOLE: Live = Live::new(
+    "texback_whole",
+    "VICTORY_TEXBACK_WHOLE",
+    ON_OFF_ALT,
+    "Texture read-backs covering their whole allocation skip reading title memory (VICTORY_TEXBACK_WHOLE)",
+);
+
+/// Whether a texture read-back is dropped when a later one of the same
+/// allocation, layout and at least its subresources lands after it with no
+/// bottom-of-pipe write or fence the title could see in between (one
+/// flight; `VICTORY_TEXBACK_DEDUPE`, default 0: every one lands, as
+/// before). The same bytes at every point the title may look (texback
+/// tests). After trustno1-coder/VIctory-NVIDIA#3524 (4ff3f85d), which drops
+/// by range alone; here the later one must cover the earlier's
+/// subresources too.
+pub(crate) static TEXBACK_DEDUPE: Live = Live::new(
+    "texback_dedupe",
+    "VICTORY_TEXBACK_DEDUPE",
+    ON_OFF_ALT,
+    "Texture read-backs a later one in the same flight overwrites are dropped (VICTORY_TEXBACK_DEDUPE)",
+);
+
 /// Which memory the fetch back from the card leaves alone, by what the title
 /// said of it (`VICTORY_ATTR_SKIP`, default 0: all that differs is fetched, as
 /// before; 1: memory only the CPU writes and the GPU reads, `XMemAlloc` types
@@ -1081,6 +1108,14 @@ pub(crate) fn send_free_first() -> bool {
 
 pub(crate) fn texback_same() -> bool {
     TEXBACK_SAME.now_text() == "1"
+}
+
+pub(crate) fn texback_whole() -> bool {
+    TEXBACK_WHOLE.now_text() == "1"
+}
+
+pub(crate) fn texback_dedupe() -> bool {
+    TEXBACK_DEDUPE.now_text() == "1"
 }
 
 /// FLICKER-REGRESS-3 (leaf and power-line flicker since dev.22): live
@@ -1465,7 +1500,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 72] = [
+pub(crate) static ALL: [&Live; 74] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1496,6 +1531,8 @@ pub(crate) static ALL: [&Live; 72] = [
     &SETTLE_UNLOCKED,
     &SEND_FREE_FIRST,
     &TEXBACK_SAME,
+    &TEXBACK_WHOLE,
+    &TEXBACK_DEDUPE,
     &ATTR_SKIP,
     &PSO_DEMAND_FIRST,
     &PSO_EXTRA_WORKERS,
@@ -1743,6 +1780,8 @@ mod tests {
         assert_eq!(SETTLE_UNLOCKED.choices[0], "0");
         assert_eq!(SEND_FREE_FIRST.choices[0], "0");
         assert_eq!(TEXBACK_SAME.choices[0], "0");
+        assert_eq!(TEXBACK_WHOLE.choices[0], "0");
+        assert_eq!(TEXBACK_DEDUPE.choices[0], "0");
         assert_eq!(PSO_DEMAND_FIRST.choices[0], "0");
         assert_eq!(PSO_EXTRA_WORKERS.choices[0], "0");
         assert_eq!(PSO_BOOST.choices[0], "0");
