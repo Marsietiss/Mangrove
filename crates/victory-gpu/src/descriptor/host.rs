@@ -4139,6 +4139,12 @@ impl HostHeap {
         self.made.get(index).is_some_and(|key| key != 0)
     }
 
+    /// The record slot `index` was made from (0: none; tests).
+    #[cfg(test)]
+    pub(crate) fn made_key(&self, index: u32) -> u64 {
+        self.made.get(index).unwrap_or(0)
+    }
+
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
     /// resource (diagnostics: a buffer view's slot must show the host copy
     /// that is brought up to date for it).

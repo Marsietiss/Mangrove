@@ -216,6 +216,51 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+/// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
+/// what, the record, the depth target the draw only tests.
+type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
+
+/// Of [`SAME_ENTRIES`] for `epoch`: what is known of `key` (whether it read
+/// the tested depth target), the list of another epoch forgotten first.
+fn same_known(epoch: u64, key: &SameEntry) -> Option<bool> {
+    SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
+        if *at != epoch {
+            *at = epoch;
+            seen.clear();
+        }
+        seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
+    })
+}
+
+/// [`SAME_ENTRIES`]: `key` was brought up to date in the list of `epoch`
+/// (at most 256 a list).
+fn same_note(epoch: u64, key: SameEntry, depth: bool) {
+    SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
+        if *at != epoch {
+            *at = epoch;
+            seen.clear();
+        }
+        if seen.len() < 256 {
+            seen.push((key, depth));
+        }
+    });
+}
+
+/// Counts an entry for [`crate::perf::TABLE_SAME_COUNTS`] (`same`: left as
+/// it was), added in batches of 1024 so the recording threads do not share
+/// a counter's line at every entry.
+fn same_count(same: bool) {
+    let (n, s) = SAME_COUNTED.get();
+    let (n, s) = (n + 1, s + u64::from(same));
+    if n >= 1024 {
+        crate::perf::TABLE_SAME_COUNTS[0].fetch_add(n, Ordering::Relaxed);
+        crate::perf::TABLE_SAME_COUNTS[1].fetch_add(s, Ordering::Relaxed);
+        SAME_COUNTED.set((0, 0));
+    } else {
+        SAME_COUNTED.set((n, s));
+    }
+}
+
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
@@ -230,6 +275,14 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// With [`crate::perf::table_same`]: entries of tables not made afresh
+    /// that the list of this epoch ([`HostList::epoch`]) brought up to date,
+    /// and whether that read the tested depth target.
+    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+    /// [`crate::perf::TABLE_SAME_COUNTS`] not added yet: entries, and those
+    /// left as they were.
+    static SAME_COUNTED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -4766,6 +4819,29 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // `table_same`: the same entry brought up to date in this list for
+        // the same reader, with nothing changed in the list since: done
+        // already (after trustno1-coder/VIctory-NVIDIA 426f5764a). Not
+        // entries read as unordered access (they write).
+        let key: Option<SameEntry> = (crate::perf::table_same() && u.kind != ResourceType::Uav).then(|| {
+            // SAFETY: a descriptor slot in title memory.
+            let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+            (handle, std::ptr::from_ref(heap) as usize, u.kind, record, TESTED_DEPTH.get().0)
+        });
+        if let Some(key) = &key {
+            let known = same_known(list.epoch(), key);
+            same_count(known.is_some());
+            if let Some(depth) = known {
+                if depth {
+                    TESTED_DEPTH.set((key.4, true));
+                }
+                return;
+            }
+        }
+        let depth_before = TESTED_DEPTH.get();
+        if key.is_some() {
+            TESTED_DEPTH.set((depth_before.0, false));
+        }
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
@@ -4774,6 +4850,15 @@ impl State {
             } else {
                 host.slot_tabled(index);
             }
+            if let Some(key) = key {
+                let depth = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+                // (The epoch as it is now: what this entry changed itself it
+                // need not do again.)
+                same_note(list.epoch(), key, depth);
+            }
+        } else if key.is_some() {
+            TESTED_DEPTH.set(depth_before);
         }
     }
 
@@ -6420,6 +6505,101 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// `table_same` (MAX-SUBMITSPLIT-1): what the card reads is the same on
+    /// and off. A placed shader-visible heap of the test's, an entry read
+    /// through a table at six draws of one list: the host slot it is made
+    /// into (the record it shows) and the tested depth target's double read
+    /// come out the same both ways, also when the title writes another view
+    /// into the entry and when the list changes something between draws;
+    /// on, the draws that change nothing are left as they were.
+    #[cfg(windows)]
+    #[test]
+    fn table_same_leaves_what_the_card_reads_as_it_was() {
+        use super::{Root, State, TESTED_DEPTH};
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device: table_same not tested");
+            return;
+        };
+        const SLOTS: u32 = 16;
+        const ENTRY: u32 = 3;
+        let memory = vec![0u64; SLOTS as usize * 4];
+        let address = memory.as_ptr() as u64;
+        let title_heap = crate::descriptor::placed_view_heap_for_tests(address, SLOTS);
+        let heap = crate::descriptor::heap(title_heap);
+        let release = || crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(title_heap, 0x10)(title_heap);
+        let Some(host_heap) = heap.host() else {
+            release();
+            eprintln!("no host heap: table_same not tested");
+            return;
+        };
+        let handle = heap.handle(ENTRY).expect("the test's entry");
+        let index = heap.index(handle).expect("the entry's slot");
+        // Two title textures, placed in memory of the test's.
+        let texels = vec![0u8; 3 << 16];
+        let at = (texels.as_ptr() as u64).next_multiple_of(1 << 16);
+        let textures = [at, at + (1 << 16)].map(crate::resource::texture_for_tests);
+        let (first, second) = (textures[0] as usize, textures[1] as usize);
+        let null = std::ptr::null();
+        let mut state = State::default();
+        state.heaps[0] = title_heap as usize;
+        state.graphics = vec![Root::Table(address)];
+        let used = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: ENTRY * 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        };
+        let list = host.new_list().expect("a host list");
+        let live = &crate::perf::TABLE_SAME;
+        let launched = live.text();
+        let mut seen = Vec::new();
+        for on in [false, true] {
+            live.set(if on { "1" } else { "0" }).unwrap();
+            super::SAME_COUNTED.set((0, 0));
+            crate::descriptor::create_srv(null, first as crate::object::This, std::ptr::null(), handle);
+            // A list of its own for each pass: nothing known from before.
+            list.changed_something();
+            let mut what = Vec::new();
+            for draw in 0..6 {
+                if draw == 2 {
+                    // The title writes another view into the entry.
+                    crate::descriptor::create_srv(null, second as crate::object::This, std::ptr::null(), handle);
+                }
+                if draw == 4 {
+                    list.changed_something();
+                }
+                // The draw only tests the depth target the entry shows at
+                // first (and no longer once the title wrote the other).
+                TESTED_DEPTH.set((first, false));
+                state.table_entry(&list, &used, false);
+                what.push((draw, TESTED_DEPTH.get(), host_heap.made_key(index)));
+            }
+            let (entries, same) = super::SAME_COUNTED.get();
+            if on {
+                // Draws 1, 3 and 5 change nothing: left as they were.
+                assert_eq!((entries, same), (6, 3), "entries gone through and left");
+            } else {
+                assert_eq!((entries, same), (0, 0), "off: nothing counted, nothing left");
+            }
+            seen.push(what);
+        }
+        live.set(launched.split(' ').next().unwrap_or("0")).unwrap();
+        release();
+        list.close();
+        drop(list);
+        textures.into_iter().for_each(crate::resource::release_for_tests);
+        assert_eq!(seen[0], seen[1], "what the card reads, off and on");
+        for (draw, (tested, read), _) in &seen[1] {
+            assert_eq!(*read, *draw < 2, "draw {draw}: the tested depth target {tested:#x} read both ways only while shown");
+        }
+        assert_ne!(seen[1][1].2, seen[1][2].2, "the new view's record is made into the slot");
+    }
+
     /// Launch parameters last until the next compute pipeline (the kit's
     /// rule); a graphics pipeline leaves them.
     #[test]
