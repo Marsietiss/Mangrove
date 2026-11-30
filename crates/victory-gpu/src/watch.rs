@@ -1342,10 +1342,16 @@ impl Bits {
     }
 
     fn set(&self, block: usize) {
+        self.claim(block);
+    }
+
+    /// [`Bits::set`]; whether it was not set before (of threads setting it
+    /// at once, one alone gets `true`: one `fetch_or` decides).
+    fn claim(&self, block: usize) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
         let word = block / 64;
         let Some(place) = self.0.get(word / Bits::WORDS) else {
-            return;
+            return false;
         };
         if place.load(Acquire).is_null() {
             let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
@@ -1355,9 +1361,8 @@ impl Bits {
                 drop(unsafe { Box::from_raw(piece) });
             }
         }
-        if let Some(piece) = self.piece(word) {
-            piece[word % Bits::WORDS].fetch_or(1 << (block % 64), SeqCst);
-        }
+        let bit = 1u64 << (block % 64);
+        self.piece(word).is_some_and(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit == 0)
     }
 
     /// Sixty-four of them.
@@ -1566,7 +1571,41 @@ pub(crate) fn nothing_put(block: usize) -> bool {
 }
 
 /// The title is about to write block by block around `at`: as by a fault.
+///
+/// With [`open_unlocked_on`] (`VICTORY_OPEN_UNLOCKED`): a block guarded
+/// alone is opened with no take of the guards' lock ([`open_unlocked`]); one
+/// that is not (another view shows its pages, an asking is arming it, its
+/// last opening outside the lock is not settled) falls back to the lock, as
+/// before. Counted for the frame line ([`OPENS`]).
 pub(crate) fn opened_for_writing(at: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if open_unlocked_on() {
+        let block = at / BLOCK;
+        match open_unlocked(block) {
+            Unlocked::Opened => {
+                OPENS[0].fetch_add(1, Relaxed);
+                if tells_textures() {
+                    tell_textures(block);
+                }
+                return;
+            }
+            Unlocked::Open => {
+                OPENS[1].fetch_add(1, Relaxed);
+                return;
+            }
+            Unlocked::Another => {
+                // Writable once that is done (or guarded anew since: then
+                // the write faults, as any).
+                OPENS[1].fetch_add(1, Relaxed);
+                wait_opening(block, block + 1);
+                return;
+            }
+            Unlocked::Declined => {
+                OPENS[3].fetch_add(1, Relaxed);
+            }
+        }
+    }
+    OPENS[2].fetch_add(1, Relaxed);
     let mut g = guards();
     if open(&mut g, at, at + 1) != 0 {
         g.opened(at / BLOCK);
@@ -2094,6 +2133,13 @@ impl Guards {
         self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
     }
 
+    /// Whether an asking that found `block` written (and not guarded) makes
+    /// it read-only again: ours to guard, not left alone, not resting, and
+    /// not being opened outside the lock or unsettled since ([`busy`]).
+    fn rearmable(&self, block: usize, rest: std::time::Duration) -> bool {
+        !self.foreign.contains(&block) && !self.left_alone(block) && !self.rests(block, rest) && !busy(block)
+    }
+
     /// Whether `block` is left open for now: the title has just written it.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
         !rest.is_zero() && self.opened.get(&block).is_some_and(|at| at.elapsed() < rest)
@@ -2262,6 +2308,8 @@ thread_local! {
 thread_local! {
     /// Tests: how many takes of the guards' lock this thread holds.
     static IN_GUARDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Tests: how many takes of the guards' lock this thread made.
+    static TAKEN_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Tests: per walk of [`allocation_end`] on this thread, the takes of
     /// the guards' lock it held then.
     static WALKS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2609,9 +2657,16 @@ struct Held {
 type Since = (&'static std::panic::Location<'static>, std::time::Instant, u64, bool);
 
 impl Held {
-    fn new(g: std::sync::MutexGuard<'static, Guards>, since: Option<Since>) -> Self {
+    fn new(mut g: std::sync::MutexGuard<'static, Guards>, since: Option<Since>) -> Self {
         #[cfg(test)]
         IN_GUARDS.set(IN_GUARDS.get() + 1);
+        #[cfg(test)]
+        TAKEN_HERE.set(TAKEN_HERE.get() + 1);
+        // Openings outside the lock settled before anything is looked at
+        // (`open_unlocked`; none: one load).
+        if SETTLE_N.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            settle_unlocked(&mut g);
+        }
         Self { g: std::mem::ManuallyDrop::new(g), since, holder: (crate::holders::Token::none(), None), raised: Some(crate::title_raise::title_raise()) }
     }
 
@@ -3270,7 +3325,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&mut g, block, block + 1) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) && !opening(block) {
+        } else if g.rearmable(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             guard_run(&mut g, from, to, later, &mut arming);
@@ -3349,6 +3404,9 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here(g, from, to);
     cover(g, from, to);
+    // Read-only now, and what has no other view is guarded alone
+    // (`open_unlocked`).
+    note_sole(g, from, to);
 }
 
 /// [`protect`] of a run [`guard`] found written; with `later`
@@ -3469,6 +3527,7 @@ impl Arming {
             g.protected.remove(block);
             g.clean.remove(block);
             PUBLISHED.clear(block);
+            SOLE.clear(block);
             PROTECTED.clear(block);
             if block >= uncommitted_until {
                 uncommitted_until = uncommitted_end(block);
@@ -3497,6 +3556,8 @@ impl Arming {
                     }
                 }
             }
+            // Read-only now, those still guarded (`open_unlocked`).
+            note_sole(g, from, to);
         }
         drop(held);
         ARMED.notify_all();
@@ -3596,8 +3657,11 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         }
         #[cfg(feature = "diagnostics")]
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Not guarded alone from here on; one being opened outside the lock
+        // is writable at this view soon, so not covered.
+        let opened_outside = unsole(block);
         g.aliased.insert(block);
-        let mut covered = true;
+        let mut covered = !opened_outside;
         for other in others {
             covered &= protect_alias(g, other / BLOCK);
         }
@@ -3620,9 +3684,11 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     g.aliased.insert(block);
     if g.protected.contains(block) {
-        return true;
+        // (Unless it is being opened outside the lock, `open_unlocked`: its
+        // notes may not be settled yet.)
+        return !unsole(block);
     }
-    if g.left_alone(block) || g.rests(block, rest()) || opening(block) {
+    if g.left_alone(block) || g.rests(block, rest()) || busy(block) {
         return false;
     }
     // Ahead of the protection.
@@ -3850,6 +3916,10 @@ thread_local! {
 #[cfg(test)]
 static SLOW_OPEN_TEST: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 
+/// Tests: held by the test that sets [`SLOW_OPEN_TEST`].
+#[cfg(test)]
+static SLOW_OPEN_ONE: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 fn slow_open_in_test(block: usize) {
     use std::sync::atomic::Ordering::SeqCst;
@@ -3940,14 +4010,21 @@ fn open_alone_here(g: &Guards, block: usize) -> bool {
 }
 
 /// [`unguard`]'s notes for `block`, under the lock, and the block noted in
-/// [`OPENING`] before the lock is let go.
-fn open_alone_note(g: &mut Guards, block: usize) {
+/// [`OPENING`] before the lock is let go. Whether it was: not if an opening
+/// outside the lock ([`open_unlocked`]) claimed the bit meanwhile (it finds
+/// [`SOLE`] cleared here and lets it go; the caller opens under the lock).
+fn open_alone_note(g: &mut Guards, block: usize) -> bool {
     let _timed = under(OPEN);
+    OPENING_N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    SOLE.clear(block);
+    if !OPENING.claim(block) {
+        OPENING_N.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
     g.protected.remove(block);
     g.clean.remove(block);
     PUBLISHED.clear(block);
-    OPENING_N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    OPENING.set(block);
+    true
 }
 
 /// Whether a block whose mapping is smaller than the block opens the pages
@@ -4042,15 +4119,263 @@ fn open_alone_finish(block: usize) {
     SPLIT_STATS[SPLIT_OPENS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+// --- Opening for writing with no take of the guards' lock ----------------
+//
+// MAX-OPENUNLOCKED-1 (`open_unlocked`, `VICTORY_OPEN_UNLOCKED`, live, default
+// 0: as before). After trustno1-coder/VIctory-NVIDIA #3604 (mstrmoos): the
+// title's copies that open a guarded block before writing it
+// ([`opened_for_writing`]) waited 346 ms for the guards' lock over three
+// frames, for protection changes of 0.2 ms.
+//
+// The console's contract (GDKX 10.0.26100.9661, MAX-OPENUNLOCKED-1 section
+// 1): a store of the title's to memory the GPU reads never traps and never
+// waits for another thread; the GPU is owed it from the next point the
+// title orders it by (a submission, or a GPU wait on a value it wrote). So
+// an opening outside the lock must keep two things: the write is never
+// lost (every asking that begins after the write lands tells the block as
+// written, through this view and every other view of its pages), and no
+// asking takes the block for clean and leaves it writable.
+//
+// How (the argument, step by step):
+// 1. Only a block in [`SOLE`] is opened so: guarded by our hand, read-only,
+//    its notes settled, no other view of its pages known, not being armed.
+//    The bit is set under the lock and taken by one thread alone: an
+//    opener's take, or a clear under the lock by whatever changes one of
+//    those facts ([`unsole`]).
+// 2. The opener claims the block's [`OPENING`] bit (one owner, the faults'
+//    openings under the lock claim it too) before it takes [`SOLE`]. Under
+//    the lock, [`unsole`] clears [`SOLE`] before it looks at [`OPENING`] and
+//    [`UNSETTLED`] ([`busy`]). All four are sequentially consistent: either
+//    the lock's clear came first and the opener's take fails (it lets go of
+//    its claim and goes the locked way), or the opener's claim came first
+//    and the lock sees the block busy.
+// 3. Before the protection changes, the block is told as written where no
+//    lock is needed: [`UNSETTLED`] is set and queued ([`SETTLE`]), [`BESIDE`]
+//    is set and [`PUBLISHED`] cleared after it (as [`put_beside`] tells a
+//    write: an asking that is publishing the block finds the one or the
+//    other). Then the protection changes ([`open_alone_finish`]), and
+//    [`PROTECTED`] and [`OPENING`] are cleared.
+// 4. The next take of the lock, whoever's, settles the notes first
+//    ([`settle_unlocked`] in `Held::new`): `protected` and `clean` go, the
+//    block rests as after a fault. Only a holder that took the lock before
+//    the opener's step 3 sees the old notes: whatever it reads of the block
+//    meanwhile is a read that came before the write; whatever it tells clean
+//    is settled by the next take before anyone asks again; whatever it
+//    publishes after the step is cleared by the [`BESIDE`] rule. What it
+//    may not do is take the block for read-only for another view's sake:
+//    [`cover`] and [`protect_alias`] ask [`unsole`] first.
+// 5. A busy block is not guarded again ([`guard`], [`protect_alias`]): no
+//    arming comes between the opener's notes and its protection change, and
+//    the settling never lands on a block guarded anew (whose notes it would
+//    take away while it is read-only).
+// 6. A change of what is mapped there, or a free, waits for openings of its
+//    range after it has cleared their [`SOLE`] bits ([`title_memory_changed`],
+//    [`title_memory_freed`]); kernel writes open under the lock and wait
+//    after, as before. So no protection change lands on other memory.
+// Aliased blocks, blocks being armed, and a full queue keep the locked path.
+
+/// The blocks [`open_unlocked`] may open: see the argument above. Set under
+/// the guards' lock with the switch on ([`note_sole`]); taken by an opener;
+/// cleared under the lock wherever a block stops being guarded alone.
+static SOLE: Bits = Bits::new();
+
+/// Whether a bit of [`SOLE`] was ever set (until then the clears over the
+/// ranges of a change of mapping are skipped).
+static SOLE_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The blocks opened outside the lock whose notes no take of the lock has
+/// settled yet ([`settle_unlocked`]). Set before the protection change,
+/// cleared when settled, only then.
+static UNSETTLED: Bits = Bits::new();
+
+/// The openings outside the lock to settle: the block + 1; 0 a free slot;
+/// [`RESERVED`] one an opener is filling.
+static SETTLE: [std::sync::atomic::AtomicUsize; 256] = [const { std::sync::atomic::AtomicUsize::new(0) }; 256];
+const RESERVED: usize = usize::MAX;
+/// Slots of [`SETTLE`] filled (or about to be): none, no look at them.
+static SETTLE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Where the next opener begins to look for a free slot.
+static SETTLE_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Of [`opened_for_writing`] since the last frame line: blocks opened with
+/// no take of the lock; blocks found open or being opened (no take either);
+/// takes of the lock (the old path, the switch off or declined); of those,
+/// declined by [`open_unlocked`] (aliased, being armed, not settled, the
+/// queue full).
+static OPENS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(test)]
+static OPEN_UNLOCKED_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`open_unlocked_on`] for this thread, whatever the others say.
+    static OPEN_UNLOCKED_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: the views' race (`writes_to_views_are_not_lost`) runs with
+    /// the switch on, and its writers open blocks for writing at times.
+    static OPEN_FIRST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `open_unlocked` (`crate::perf::OPEN_UNLOCKED`): read at each opening for
+/// writing and wherever a block is noted guarded alone.
+fn open_unlocked_on() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(on) = OPEN_UNLOCKED_HERE.get() {
+            return on;
+        }
+        if OPEN_UNLOCKED_TEST.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return true;
+        }
+    }
+    crate::perf::OPEN_UNLOCKED.on()
+}
+
+/// Whether `block` is being opened outside the lock, or was and is not
+/// settled: not to be guarded again yet.
+fn busy(block: usize) -> bool {
+    opening(block) || UNSETTLED.any(block, block + 1)
+}
+
+/// Under the guards' lock: `block` is no longer to be opened outside it;
+/// whether such an opening has it already ([`busy`]). (In this order: see
+/// the argument above, step 2.)
+fn unsole(block: usize) -> bool {
+    SOLE.clear(block);
+    busy(block)
+}
+
+/// Under the guards' lock, with the switch on: the blocks of `[from, to)`
+/// that are guarded alone (read-only by our hand, no other view of their
+/// pages known, not being armed, not busy) may be opened outside it.
+fn note_sole(g: &Guards, from: usize, to: usize) {
+    if !open_unlocked_on() {
+        return;
+    }
+    for block in g.protected.range(from..to) {
+        if !g.aliased.contains(block) && !g.arming.contains(block) && !busy(block) {
+            SOLE.set(block);
+            SOLE_EVER.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Under the guards' lock, before what is mapped at `[first, last)`
+/// changes: none of its blocks is opened outside the lock from now on (the
+/// caller still waits for those under way, [`opening_any`]).
+fn shut_unlocked(g: &Guards, first: usize, last: usize) {
+    if SOLE_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+        for block in g.protected.range(first..last) {
+            SOLE.clear(block);
+        }
+    }
+}
+
+/// A free slot of [`SETTLE`], reserved.
+fn settle_reserve() -> Option<&'static std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let from = SETTLE_NEXT.fetch_add(1, Relaxed);
+    (0..SETTLE.len()).map(|i| &SETTLE[(from + i) % SETTLE.len()]).find(|slot| {
+        slot.load(Relaxed) == 0 && slot.compare_exchange(0, RESERVED, SeqCst, Relaxed).is_ok()
+    })
+}
+
+/// Under the guards' lock, at every take ([`Held::new`]): the notes of the
+/// blocks opened outside it, as [`open_alone_note`] makes them.
+fn settle_unlocked(g: &mut Guards) {
+    use std::sync::atomic::Ordering::SeqCst;
+    for slot in &SETTLE {
+        let v = slot.load(SeqCst);
+        if v == 0 || v == RESERVED || slot.compare_exchange(v, 0, SeqCst, SeqCst).is_err() {
+            continue;
+        }
+        SETTLE_N.fetch_sub(1, SeqCst);
+        let block = v - 1;
+        if UNSETTLED.take(block) {
+            g.protected.remove(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            g.opened(block);
+        }
+    }
+}
+
+/// What [`open_unlocked`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Unlocked {
+    /// Opened, with no take of the lock.
+    Opened,
+    /// Not guarded: nothing to open.
+    Open,
+    /// Another thread is opening it.
+    Another,
+    /// Not guarded alone (or the queue is full): for the locked path.
+    Declined,
+}
+
+/// Opens `block` for a write of the title's with no take of the guards'
+/// lock, if it is guarded alone ([`SOLE`]); the steps of the argument above.
+#[track_caller]
+fn open_unlocked(block: usize) -> Unlocked {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !PROTECTED.any(block, block + 1) {
+        return Unlocked::Open;
+    }
+    if !SOLE.any(block, block + 1) {
+        return Unlocked::Declined;
+    }
+    let Some(slot) = settle_reserve() else {
+        return Unlocked::Declined;
+    };
+    OPENING_N.fetch_add(1, SeqCst);
+    if !OPENING.claim(block) {
+        OPENING_N.fetch_sub(1, SeqCst);
+        slot.store(0, SeqCst);
+        return Unlocked::Another;
+    }
+    if !SOLE.take(block) {
+        // Not alone any more (or another opener's): the claim let go.
+        OPENING.clear(block);
+        OPENING_N.fetch_sub(1, SeqCst);
+        slot.store(0, SeqCst);
+        return Unlocked::Declined;
+    }
+    UNSETTLED.set(block);
+    SETTLE_N.fetch_add(1, SeqCst);
+    slot.store(block + 1, SeqCst);
+    BESIDE.set(block);
+    PUBLISHED.clear(block);
+    // For the freeze holder, as a fault's opening at `map_decouple=3`.
+    let opener = if map_decouple() >= 3 {
+        crate::holders::holding(crate::holders::Lock::Opening, true, std::panic::Location::caller())
+    } else {
+        crate::holders::Token::none()
+    };
+    open_alone_finish(block);
+    drop(opener);
+    Unlocked::Opened
+}
+
 /// For the frame line: the guards' lock per frame, all threads.
 pub(crate) fn guard_lock_line(frames: f64) -> String {
     let [waits, wait_ns, opens, opening_waits, opening_ns] =
         [0, 1, 2, 3, 4].map(|i| SPLIT_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
+    let opens_now = [0, 1, 2, 3].map(|i| OPENS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
     format!(
-        "guards' lock per frame, all threads: {waits:.0} takes waited {:.2} ms; guard_lock_split={}: {opens:.0} protection changes outside the lock, {opening_waits:.1} waits for such an opening {:.3} ms",
+        "guards' lock per frame, all threads: {waits:.0} takes waited {:.2} ms; guard_lock_split={}: {opens:.0} protection changes outside the lock, {opening_waits:.1} waits for such an opening {:.3} ms; {}",
         wait_ns / 1e6,
         u8::from(guard_lock_split()),
-        opening_ns / 1e6
+        opening_ns / 1e6,
+        open_unlocked_part(open_unlocked_on(), opens_now),
+    )
+}
+
+/// [`guard_lock_line`]'s part of [`OPENS`], per frame.
+fn open_unlocked_part(on: bool, [unlocked, found, locked, declined]: [f64; 4]) -> String {
+    format!(
+        "open_unlocked={}: opens for writing {:.1} taken unlocked ({unlocked:.1} opened, {found:.1} found open or opening), {locked:.1} under the lock ({declined:.1} fell back: aliased, being armed or not settled)",
+        u8::from(on),
+        unlocked + found
     )
 }
 
@@ -4065,6 +4390,9 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
+        // (Opened here: an opening outside the lock under way changes the
+        // protection to the same, and is settled to the same notes.)
+        SOLE.clear(block);
         // (Being made read-only outside the lock: writable again when that
         // is done, [`Arming`].)
         if g.arming.contains(block) {
@@ -4764,6 +5092,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
+        SOLE.clear(block);
         PROTECTED.clear(block);
     }
     // Being made read-only outside the lock ([`Arming`]): writable again
@@ -4842,6 +5171,17 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&mut g, at, end * BLOCK);
+    freed_after_unlocked(g, first, end);
+}
+
+/// After a free's [`open`] (which took the range's blocks out of [`SOLE`]):
+/// an opening outside the lock ([`open_unlocked`]) that took one before is
+/// waited for, with the lock let go, before the caller frees the memory.
+fn freed_after_unlocked(g: Held, first: usize, end: usize) {
+    if opening_any(first, end) {
+        drop(g);
+        wait_opening(first, end);
+    }
 }
 
 /// [`title_memory_freed`] with `map_decouple` on: the same, but with no
@@ -4906,6 +5246,7 @@ fn title_memory_freed_walked_first(at: usize, len: usize) {
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&mut g, at, end * BLOCK);
+    freed_after_unlocked(g, first, end);
 }
 
 /// [`allocation_end`]`(at, inside)` from the end `whole` of the allocation
@@ -4957,11 +5298,15 @@ fn title_memory_changed(at: usize, len: usize) -> Held {
     // runtime puts there next. (None begins once the lock is held and none
     // is under way: they begin under it, at guarded blocks, which the
     // caller's change opens or forgets under this same take.)
+    // (Openings outside the lock begin anywhere, `open_unlocked`: none of the
+    // range's from here on, then those under way are waited for.)
     let mut g = guards();
+    shut_unlocked(&g, range.start, range.end);
     while opening_any(range.start, range.end) {
         drop(g);
         wait_opening(range.start, range.end);
         g = guards();
+        shut_unlocked(&g, range.start, range.end);
     }
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
@@ -5073,13 +5418,20 @@ pub(crate) fn install() {
             let mut g = guards();
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
-            let alone = (guard_lock_split() || level >= 3) && open_alone_here(&g, block);
+            // An opening for writing outside the lock ([`open_unlocked`])
+            // has the block: once it is done the write is tried again. (Not
+            // to be opened so from here on otherwise.)
+            if unsole(block) {
+                drop(g);
+                wait_opening(block, block + 1);
+                continue;
+            }
+            let alone = (guard_lock_split() || level >= 3) && open_alone_here(&g, block) && open_alone_note(&mut g, block);
             // (Level 3: what still opens under the lock, counted.)
             let under = (level >= 3 && !alone)
                 .then(|| (g.aliased.contains(block), g.arming.contains(block), std::time::Instant::now()));
             let mut opener = crate::holders::Token::none();
             let opened = if alone {
-                open_alone_note(&mut g, block);
                 if level >= 3 {
                     // For the freeze holder: the holder of "an opening"
                     // until the block is writable.
@@ -6744,6 +7096,314 @@ mod tests {
         }
     }
 
+    /// A fresh pagefile section of `size` bytes mapped once, told as title
+    /// memory; closed by `drop_views`.
+    fn one_view(size: usize) -> (usize, usize) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        // SAFETY: a fresh section, mapped once.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, size as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size).Value as usize;
+            assert_ne!(view, 0);
+            crate::inplace::title_memory_view(view, size, section as usize, 0);
+            (section as usize, view)
+        }
+    }
+
+    /// `open_unlocked`: a copy's opening of a block guarded alone takes no
+    /// lock; the block is writable, told as written by the next asking
+    /// (which settles its notes) and not by its bits meanwhile, and guarded
+    /// again after that. With the switch off on the thread, the old path.
+    #[test]
+    fn an_opening_for_writing_outside_the_lock_is_told_and_settled() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const SIZE: usize = 2 * BLOCK;
+        OPEN_UNLOCKED_HERE.set(Some(true));
+        let (section, view) = one_view(SIZE);
+        let b = view / BLOCK + 1;
+        assert!(guard(view, view + SIZE).is_some());
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        assert!(!writable(view + BLOCK) && SOLE.any(b, b + 1), "guarded alone");
+        let (taken, opened) = (TAKEN_HERE.get(), OPENS[0].load(SeqCst));
+        opened_for_writing(view + BLOCK + 8);
+        assert_eq!(TAKEN_HERE.get(), taken, "no take of the guards' lock");
+        assert!(OPENS[0].load(SeqCst) > opened);
+        assert!(writable(view + BLOCK) && !writable(view), "that block only");
+        // (Settled by the next take of the lock, which another test's thread
+        // may make first: `UNSETTLED` is not looked at here.)
+        assert!(!PROTECTED.any(b, b + 1) && !opening(b) && !SOLE.any(b, b + 1));
+        assert!(!published(view + BLOCK, view + SIZE), "not known by its bits");
+        // SAFETY: our view, writable.
+        unsafe { ((view + BLOCK + 8) as *mut u8).write_volatile(9) };
+        // Told by the next asking, which settles it first; guarded again.
+        assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE + 1]));
+        assert!(!UNSETTLED.any(b, b + 1));
+        assert!(!writable(view + BLOCK) && SOLE.any(b, b + 1), "guarded alone again");
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        // The second time with the switch off: a take of the lock, as before.
+        OPEN_UNLOCKED_HERE.set(Some(false));
+        let taken = TAKEN_HERE.get();
+        opened_for_writing(view + BLOCK + 8);
+        assert!(TAKEN_HERE.get() > taken && writable(view + BLOCK));
+        assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE + 1]));
+        OPEN_UNLOCKED_HERE.set(None);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// `open_unlocked`: a block whose pages another view shows is never
+    /// guarded alone; its copy's opening takes the lock (counted as fallen
+    /// back), and the other view is told as written.
+    #[test]
+    fn an_aliased_block_opens_for_writing_under_the_lock() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const SIZE: usize = 2 * BLOCK;
+        OPEN_UNLOCKED_HERE.set(Some(true));
+        let (section, one, two) = two_views(SIZE);
+        let b = one / BLOCK + 1;
+        for _ in 0..4 {
+            let _ = (guard(one, one + SIZE), guard(two, two + SIZE));
+        }
+        assert_eq!(guard(two, two + SIZE), Some(Vec::new()));
+        assert!(!writable(one + BLOCK) && !writable(two + BLOCK));
+        assert!(!SOLE.any(b, b + 1) && !SOLE.any(two / BLOCK + 1, two / BLOCK + 2), "aliased: not alone");
+        let (taken, declined) = (TAKEN_HERE.get(), OPENS[3].load(SeqCst));
+        opened_for_writing(one + BLOCK + 8);
+        assert!(TAKEN_HERE.get() > taken, "under the lock");
+        assert!(OPENS[3].load(SeqCst) > declined, "counted as fallen back");
+        assert!(writable(one + BLOCK));
+        // SAFETY: our view, writable.
+        unsafe { ((one + BLOCK + 8) as *mut u8).write_volatile(5) };
+        assert!(guard(two, two + SIZE).unwrap().contains(&(two / PAGE + 1)), "the other view is told");
+        OPEN_UNLOCKED_HERE.set(None);
+        drop_views(section, &[one, two], SIZE);
+    }
+
+    /// `open_unlocked`: while a copy's opening outside the lock is under
+    /// way (its protection change slowed to 300 ms), the guards' lock is
+    /// free, an asking tells the block as written and does not guard it
+    /// again, and a kernel write and a free of the range wait until it is
+    /// writable.
+    #[test]
+    fn a_block_being_opened_for_writing_outside_the_lock_holds_nobody() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const SIZE: usize = 2 * BLOCK;
+        OPEN_UNLOCKED_HERE.set(Some(true));
+        let (section, view) = one_view(SIZE);
+        let b = view / BLOCK + 1;
+        assert!(guard(view, view + SIZE).is_some());
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        assert!(SOLE.any(b, b + 1));
+        // (One test at a time slows an opening: the setting is shared.)
+        let _slow = SLOW_OPEN_ONE.lock().unwrap_or_else(|e| e.into_inner());
+        SLOW_OPEN_TEST[1].store(300, SeqCst);
+        SLOW_OPEN_TEST[0].store(b, SeqCst);
+        let opener = std::thread::spawn(move || {
+            OPEN_UNLOCKED_HERE.set(Some(true));
+            let taken = TAKEN_HERE.get();
+            opened_for_writing(view + BLOCK + 8);
+            (TAKEN_HERE.get() - taken, writable(view + BLOCK))
+        });
+        // Until it is in its protection change (told as written by then).
+        while !(opening(b) && BESIDE.any(b, b + 1)) && !opener.is_finished() {
+            std::thread::yield_now();
+        }
+        let during = opening(b);
+        let began = std::time::Instant::now();
+        drop(guards());
+        let free_lock = began.elapsed() < std::time::Duration::from_millis(100);
+        let asked = guard(view, view + SIZE);
+        let left = (opening(b), !writable(view + BLOCK));
+        let notes = {
+            let g = guards();
+            (g.protected.contains(b), g.clean.contains(b))
+        };
+        let kernel = std::thread::spawn(move || {
+            writing(view + BLOCK, 16);
+            writable(view + BLOCK)
+        });
+        let freeing = std::thread::spawn(move || {
+            title_memory_freed(view + BLOCK, BLOCK);
+            writable(view + BLOCK)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let waiting = (!kernel.is_finished(), !freeing.is_finished(), opening(b));
+        // Before any assertion: other tests wait for openings too.
+        let opened = opener.join().unwrap();
+        SLOW_OPEN_TEST[0].store(0, SeqCst);
+        let (kernel, freeing) = (kernel.join().unwrap(), freeing.join().unwrap());
+        assert!(during, "under way");
+        assert_eq!(opened, (0, true), "no take of the lock, writable");
+        assert!(free_lock, "the guards' lock is free meanwhile");
+        assert_eq!(asked, Some(vec![view / PAGE + 1]), "told as written meanwhile");
+        assert_eq!(left, (true, true), "not guarded again, still opening");
+        assert_eq!(notes, (false, false), "settled at the take");
+        assert_eq!(waiting, (true, true, true), "the kernel's write and the free wait");
+        assert!(kernel && freeing && !opening(b));
+        OPEN_UNLOCKED_HERE.set(None);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// `open_unlocked`: an opening that runs whole while another thread
+    /// holds the guards' lock (taken before it, so not settled at that take)
+    /// leaves the block writable, its notes old, and busy: that holder does
+    /// not guard it again, nor take it for read-only for another view; the
+    /// next take settles it, and it may be guarded again.
+    #[test]
+    fn an_opening_done_but_not_settled_is_not_guarded_again() {
+        const SIZE: usize = 2 * BLOCK;
+        OPEN_UNLOCKED_HERE.set(Some(true));
+        let (section, view) = one_view(SIZE);
+        let b = view / BLOCK + 1;
+        assert!(guard(view, view + SIZE).is_some());
+        assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        let mut g = guards();
+        let opened = std::thread::spawn(move || {
+            OPEN_UNLOCKED_HERE.set(Some(true));
+            opened_for_writing(view + BLOCK + 8);
+            writable(view + BLOCK)
+        })
+        .join()
+        .unwrap();
+        let stale = (g.protected.contains(b), opening(b), busy(b));
+        let rearm = g.rearmable(b, std::time::Duration::ZERO);
+        let alias = protect_alias(&mut g, b);
+        g.aliased.remove(b);
+        drop(g);
+        let settled = {
+            let g = guards();
+            (g.protected.contains(b), g.clean.contains(b), busy(b), g.rearmable(b, std::time::Duration::ZERO))
+        };
+        assert!(opened, "opened with the lock held by another thread");
+        assert_eq!(stale, (true, false, true), "old notes, done, busy");
+        assert!(!rearm, "not guarded again by that holder");
+        assert!(!alias && writable(view + BLOCK), "not taken for read-only for another view");
+        assert_eq!(settled, (false, false, false, true), "settled by the next take");
+        assert_eq!(guard(view, view + SIZE), Some(vec![view / PAGE + 1]));
+        assert!(!writable(view + BLOCK), "guarded again");
+        OPEN_UNLOCKED_HERE.set(None);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// `open_unlocked`, randomized: writer threads open blocks of one view
+    /// for writing and write them (or let the write fault, or open them for
+    /// the kernel first), each thread turning the switch on and off for
+    /// itself as it goes, while askers guard the blocks again and a refresher
+    /// keeps a copy of the view from what its askings tell: every write is
+    /// told by the writer's next asking, and the copy ends equal to the
+    /// view (no refresh missed a write).
+    #[test]
+    fn openings_for_writing_outside_the_lock_race_askings_without_a_lost_write() {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        const BLOCKS: usize = 8;
+        const SIZE: usize = BLOCKS * BLOCK;
+        const WRITERS: usize = 6;
+        let (section, view) = one_view(SIZE);
+        let opened = OPENS[0].load(SeqCst);
+        OPEN_UNLOCKED_HERE.set(Some(true));
+        assert!(guard(view, view + SIZE).is_some());
+        let stop = std::sync::atomic::AtomicUsize::new(0);
+        let copy = std::sync::Mutex::new(vec![0u8; SIZE]);
+        // What the refresher's askings told: the copy is taken of those
+        // blocks, after the asking (as a refresh reads them).
+        let refresh = |copy: &mut Vec<u8>, last: &mut [u64; BLOCKS]| {
+            let (now, written) = writes(view, view + SIZE, true).expect("a view");
+            for (page, number) in written {
+                let i = page - view / PAGE;
+                if i < BLOCKS && number > last[i] {
+                    // SAFETY: our view, readable.
+                    let bytes = unsafe { std::slice::from_raw_parts((view + i * BLOCK) as *const u8, BLOCK) };
+                    copy[i * BLOCK..(i + 1) * BLOCK].copy_from_slice(bytes);
+                }
+            }
+            *last = [now; BLOCKS];
+        };
+        let mut last_copied = [0u64; BLOCKS];
+        std::thread::scope(|s| {
+            let (stop, copy) = (&stop, &copy);
+            let refresher = {
+                let refresh = &refresh;
+                s.spawn(move || {
+                    OPEN_UNLOCKED_HERE.set(Some(true));
+                    let mut last = [0u64; BLOCKS];
+                    let mut copy = copy.lock().unwrap();
+                    while stop.load(Relaxed) < WRITERS {
+                        refresh(&mut copy, &mut last);
+                    }
+                    OPEN_UNLOCKED_HERE.set(None);
+                    last
+                })
+            };
+            for t in 0..WRITERS {
+                s.spawn(move || {
+                    let mut seed = t as u64 * 104729 + 7;
+                    let mut next = |n: u64| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (seed >> 33) % n
+                    };
+                    let mut last = [0u64; BLOCKS];
+                    for round in 1..=3000u64 {
+                        let block = next(BLOCKS as u64) as usize;
+                        let word = view + block * BLOCK + t * 8;
+                        OPEN_UNLOCKED_HERE.set(Some(next(4) != 0));
+                        match next(8) {
+                            0 => writing(word, 8),
+                            1 => {}
+                            _ => opened_for_writing(word),
+                        }
+                        // SAFETY: our view; a write faults into the handler
+                        // when the block is guarded (again) by now.
+                        unsafe { (word as *mut u64).write_volatile(round) };
+                        let (now, written) = writes(view + block * BLOCK, view + (block + 1) * BLOCK, true).expect("a view");
+                        let number = written.first().map_or(0, |w| w.1);
+                        assert!(number > last[block], "block {block}: {number} is not after {}", last[block]);
+                        last[block] = now;
+                    }
+                    OPEN_UNLOCKED_HERE.set(None);
+                    stop.fetch_add(1, Relaxed);
+                });
+            }
+            for a in 0..2 {
+                s.spawn(move || {
+                    let mut flip = a == 0;
+                    while stop.load(Relaxed) < WRITERS {
+                        OPEN_UNLOCKED_HERE.set(Some(flip));
+                        flip = !flip;
+                        let _ = writes(view, view + SIZE, true);
+                    }
+                    OPEN_UNLOCKED_HERE.set(None);
+                });
+            }
+            last_copied = refresher.join().unwrap();
+        });
+        // All writes done: one more refresh, then the copy is the view.
+        {
+            let mut copy = copy.lock().unwrap();
+            refresh(&mut copy, &mut last_copied);
+            // SAFETY: our view, readable.
+            let now = unsafe { std::slice::from_raw_parts(view as *const u8, SIZE) };
+            let differ = (0..BLOCKS).filter(|&i| copy[i * BLOCK..(i + 1) * BLOCK] != now[i * BLOCK..(i + 1) * BLOCK]).count();
+            assert_eq!(differ, 0, "blocks whose last write no refresh was told of");
+        }
+        assert!(OPENS[0].load(SeqCst) > opened, "none opened outside the lock");
+        assert!(!opening_any(view / BLOCK, view / BLOCK + BLOCKS));
+        drop(guards());
+        assert!(!UNSETTLED.any(view / BLOCK, view / BLOCK + BLOCKS), "all settled by a take");
+        OPEN_UNLOCKED_HERE.set(None);
+        drop_views(section, &[view], SIZE);
+    }
+
+    /// The frame line says how the openings for writing went (its part
+    /// alone: the line itself takes the counters other tests look at).
+    #[test]
+    fn the_guard_lock_line_counts_openings_for_writing() {
+        assert_eq!(
+            open_unlocked_part(true, [500.0, 10.0, 90.0, 40.0]),
+            "open_unlocked=1: opens for writing 510.0 taken unlocked (500.0 opened, 10.0 found open or opening), 90.0 under the lock (40.0 fell back: aliased, being armed or not settled)"
+        );
+    }
+
     /// With [`guard_lock_split`]: writer threads fault on the blocks of one
     /// view as fast as they can while askers take them again, each writer
     /// stamping its own word: an asking after a write always tells its block.
@@ -6850,6 +7510,8 @@ mod tests {
             assert!(guard(view, view + SIZE).is_some());
             assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
             assert!(!writable(view + BLOCK));
+            // (One test at a time slows an opening: the setting is shared.)
+            let _slow = SLOW_OPEN_ONE.lock().unwrap_or_else(|e| e.into_inner());
             SLOW_OPEN_TEST[1].store(500, SeqCst);
             SLOW_OPEN_TEST[0].store(b, SeqCst);
             let began = Instant::now();
@@ -6998,6 +7660,8 @@ mod tests {
         assert!(guard(view, view + SIZE).is_some());
         assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
         assert!(!writable(view + BLOCK));
+        // (One test at a time slows an opening: the setting is shared.)
+        let _slow = SLOW_OPEN_ONE.lock().unwrap_or_else(|e| e.into_inner());
         SLOW_OPEN_TEST[1].store(300, SeqCst);
         SLOW_OPEN_TEST[0].store(b, SeqCst);
         let began = Instant::now();
@@ -7117,6 +7781,8 @@ mod tests {
         let b = view / BLOCK + 1;
         assert!(guard(view, view + SIZE).is_some());
         assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        // (One test at a time slows an opening: the setting is shared.)
+        let _slow = SLOW_OPEN_ONE.lock().unwrap_or_else(|e| e.into_inner());
         SLOW_OPEN_TEST[1].store(300, SeqCst);
         SLOW_OPEN_TEST[0].store(b, SeqCst);
         let began = Instant::now();
@@ -7975,9 +8641,28 @@ mod many_askers_tests {
         super::map_decouple_here(None);
     }
 
+    /// `open_unlocked`: the same, every thread with the switch on and the
+    /// writers opening blocks for writing at times, as the title's copies do
+    /// (with three views every block is aliased: the locked path; with one,
+    /// most go outside the lock).
+    #[test]
+    fn no_write_is_lost_between_askers_when_copies_open_unlocked() {
+        use std::sync::atomic::Ordering::SeqCst;
+        super::OPEN_FIRST_IN_TEST.set(true);
+        let opened = super::OPENS[0].load(SeqCst);
+        writes_to_views_are_not_lost::<1>(0);
+        writes_to_views_are_not_lost::<1>(50);
+        assert!(super::OPENS[0].load(SeqCst) > opened, "none opened outside the lock");
+        let declined = super::OPENS[3].load(SeqCst);
+        writes_to_views_are_not_lost::<3>(0);
+        assert!(super::OPENS[3].load(SeqCst) > declined, "no aliased block fell back to the lock");
+        super::OPEN_FIRST_IN_TEST.set(false);
+    }
+
     /// (Every thread at the caller's `map_decouple` level.)
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64) {
         let level = super::DECOUPLE_HERE.get();
+        let open_first = super::OPEN_FIRST_IN_TEST.get();
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -8005,10 +8690,13 @@ mod many_askers_tests {
         let past = std::sync::atomic::AtomicUsize::new(0);
         let title_beside = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
-            if VIEWS > 1 {
+            // (With `open_unlocked`, one view too: blocks guarded alone
+            // become aliased and are opened as such while it comes and goes.)
+            if VIEWS > 1 || open_first {
                 s.spawn(move || {
                     super::map_decouple_here(level);
                     super::REST_IN_TEST.set(rest);
+                    super::OPEN_UNLOCKED_HERE.set(open_first.then_some(true));
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
@@ -8040,6 +8728,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::map_decouple_here(level);
                     super::REST_IN_TEST.set(rest);
+                    super::OPEN_UNLOCKED_HERE.set(open_first.then_some(true));
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {
@@ -8089,6 +8778,12 @@ mod many_askers_tests {
                                 if next(4) == 0 {
                                     super::writing(word, 8);
                                     how += 4;
+                                }
+                                // (As a copy of the title's that opens the
+                                // block first, `open_unlocked`.)
+                                if open_first && next(2) == 0 {
+                                    super::opened_for_writing(word);
+                                    how += 8;
                                 }
                                 unsafe { (word as *mut u64).write_volatile(1) };
                             }

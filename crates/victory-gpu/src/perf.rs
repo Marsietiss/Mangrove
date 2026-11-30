@@ -834,6 +834,20 @@ pub(crate) fn guard_lock_split() -> bool {
     GUARD_LOCK_SPLIT.now_text() == "1"
 }
 
+/// MAX-OPENUNLOCKED-1: a copy of the title's that opens a guarded block
+/// before it writes (`crate::watch::opened_for_writing`) does so with no take
+/// of the guards' lock, when the block is guarded alone (no other view of
+/// its pages, not being armed); else under the lock as before
+/// (`VICTORY_OPEN_UNLOCKED`, default 0: always under the lock). After the
+/// finding of trustno1-coder/VIctory-NVIDIA #3604 (mstrmoos): those takes
+/// waited 346 ms over three frames while their protection changes took 0.2.
+pub(crate) static OPEN_UNLOCKED: Live = Live::new(
+    "open_unlocked",
+    "VICTORY_OPEN_UNLOCKED",
+    ON_OFF_ALT,
+    "The title's copies open a lone guarded block with no take of the guards' lock (VICTORY_OPEN_UNLOCKED)",
+);
+
 /// PIPE-SPEED-1: the extra pipeline workers (`pso_extra_workers`) also take
 /// the speculative prewarm (early list, slow lane) when no draw is waiting
 /// (`VICTORY_PSO_EXTRA_PREWARM`, default 0: draw-asked pipelines only, as
@@ -1222,7 +1236,7 @@ pub(crate) fn hash_slices() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 59] = [
+pub(crate) static ALL: [&Live; 60] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1260,6 +1274,7 @@ pub(crate) static ALL: [&Live; 59] = [
     &PSO_DEMAND_MOST,
     &PSO_DEDUPE,
     &GUARD_LOCK_SPLIT,
+    &OPEN_UNLOCKED,
     &PSO_EXTRA_PREWARM,
     &PSO_BASE_FIRST,
     &MESH_YZ_OLD,
@@ -1470,6 +1485,7 @@ mod tests {
         assert_eq!(PSO_DEMAND_MOST.choices[0], "0");
         assert_eq!(PSO_DEDUPE.choices[0], "0");
         assert_eq!(GUARD_LOCK_SPLIT.choices[0], "0");
+        assert_eq!(OPEN_UNLOCKED.choices[0], "0");
         assert_eq!(PSO_EXTRA_PREWARM.choices[0], "0");
         assert_eq!(PSO_BASE_FIRST.choices[0], "0");
         assert_eq!(MAP_DECOUPLE.choices[0], "0");
