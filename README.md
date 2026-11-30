@@ -67,7 +67,7 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   New: Microsoft's newer Direct3D 12 runtime in `play-coolfox\D3D12\`, used
   only where Windows' own is older (Windows 11 23H2 and older, Windows 10);
   it brings GPU upload heaps there. Microsoft's licence for it is in
-  `LICENSE-D3D12Core.txt`.
+  `LICENSE-D3D12Core.txt`. The bundled `D3D12Core.dll` is Microsoft's, is covered by the terms in `LICENSE-D3D12Core.txt`, and by using this package you accept those terms for that file.
 
 ## Known issues
 
