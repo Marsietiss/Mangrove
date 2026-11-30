@@ -14575,6 +14575,13 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
+        // The view memory only guarding answers, guarded once here and not by
+        // each span's thread under the guards' one lock (`VICTORY_GUARD_FIRST`,
+        // off unless `1`; after trustno1-coder/VIctory-NVIDIA#4247).
+        if spans.len() > 1 && crate::watch::guard_first_on() {
+            let mut ranges: Vec<(usize, usize)> = spans.iter().filter(|r| !r.0.in_place()).map(|r| (r.1, r.2)).collect();
+            crate::watch::guard_first(&mut ranges);
+        }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]

@@ -782,6 +782,21 @@ fn disjoint(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out
 }
 
+/// `ranges` in order, those that overlap or touch made one, empty ones
+/// left out.
+fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 /// Whether one of `ahead` (in order, apart: [`disjoint`]) holds pages
 /// `[first, last)`.
 fn covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
@@ -1266,6 +1281,67 @@ impl AskBeside {
 impl Drop for AskBeside {
     fn drop(&mut self) {
         self.wait();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_first_on`] for what this thread asks: as the environment says
+    /// (`None`), off (`Some(false)`), or on (`Some(true)`).
+    static GUARD_FIRST_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_GUARD_FIRST`'s value as [`guard_first_on`] takes it: off unless `1`.
+fn parse_guard_first(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether [`guard_first`] is enabled (`VICTORY_GUARD_FIRST=1`; off by default,
+/// `VICTORY_AB` may name it in diagnostics builds).
+pub(crate) fn guard_first_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = GUARD_FIRST_IN_TEST.get() {
+        return on;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_GUARD_FIRST") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_guard_first(std::env::var("VICTORY_GUARD_FIRST").ok().as_deref()))
+}
+
+/// `VICTORY_GUARD_FIRST` (off unless set to `1`): before a flush's updates are
+/// spread over the threads, the view memory of its spans that only guarding
+/// can answer is guarded here, on one thread, once per run of touching
+/// spans. What it finds is noted and published, as [`writes`] does, so each
+/// span's own `writes` after it is answered by the bits ([`published`]) and
+/// does not call [`guard`] again.
+///
+/// After trustno1-coder/VIctory-NVIDIA#4247: each such span called `guard`
+/// on its own worker, under the guards' one lock. Only touching block-aligned
+/// spans are joined, so the same blocks are guarded; a block the title writes
+/// between this and its span's `writes` faults, is no longer published, and
+/// that span guards it itself, as before.
+pub(crate) fn guard_first(ranges: &mut Vec<(usize, usize)>) {
+    if !guard_first_on() || !light() {
+        return;
+    }
+    let ahead = journal().ahead.clone();
+    ranges.retain(|&(start, end)| {
+        if start >= end {
+            return false;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        guarded(start, end) && !published(start, end) && !covers(&ahead, first, last) && !owned(first, last)
+    });
+    if ranges.is_empty() {
+        return;
+    }
+    // Whole blocks, those that touch made one.
+    let runs = merged(ranges.iter().map(|&(start, end)| (start / BLOCK * BLOCK, end.div_ceil(BLOCK) * BLOCK)).collect());
+    for (start, end) in runs {
+        let _ = writes(start, end, true);
     }
 }
 
@@ -11295,6 +11371,282 @@ mod lock_profile_tests {
         assert!(said.contains(&format!("watch.rs:{on} ")) && said.contains("cover "), "{said}");
         assert_eq!(noted(on), None, "the line takes the notes");
         LOCK_PROFILE.store(0, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod guard_first_tests {
+    use super::*;
+
+    struct GuardFirstTestGuard(Option<bool>);
+
+    impl GuardFirstTestGuard {
+        fn set(on: Option<bool>) -> Self {
+            let prev = GUARD_FIRST_IN_TEST.replace(on);
+            Self(prev)
+        }
+    }
+
+    impl Drop for GuardFirstTestGuard {
+        fn drop(&mut self) {
+            GUARD_FIRST_IN_TEST.set(self.0);
+        }
+    }
+
+    struct MappedView {
+        addr: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+        size: usize,
+    }
+
+    impl MappedView {
+        fn new(blocks: usize) -> Self {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
+            let size = blocks * BLOCK;
+            // SAFETY: fresh pagefile-backed section mapped read-write; closing
+            // the section handle leaves the view holding the section alive.
+            let addr = unsafe {
+                let section = CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    size as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size);
+                CloseHandle(section);
+                view
+            };
+            assert!(!addr.Value.is_null());
+            Self { addr, size }
+        }
+
+        fn base(&self) -> usize {
+            self.addr.Value as usize
+        }
+    }
+
+    impl Drop for MappedView {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+            title_memory_unmapping(self.base(), self.size);
+            // SAFETY: our view is still mapped until dropped here.
+            unsafe { UnmapViewOfFile(self.addr) };
+        }
+    }
+
+    static GUARD_FIRST_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn guard_first_is_off_by_default_and_noops_when_disabled() {
+        let _serial = GUARD_FIRST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for off in [None, Some(""), Some("0"), Some(" 0 "), Some("false"), Some("true"), Some("2")] {
+            assert!(!parse_guard_first(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" 1 ")] {
+            assert!(parse_guard_first(on), "{on:?}");
+        }
+        if std::env::var_os("VICTORY_GUARD_FIRST").is_none() {
+            assert!(!guard_first_on(), "VICTORY_GUARD_FIRST must default to off");
+        }
+        let view = MappedView::new(2);
+        let v = view.base();
+        writes(v, v + 2 * BLOCK, true).expect("a view");
+        assert!(published(v, v + 2 * BLOCK));
+        // Fault block 1 so the span is guarded (block 0) and unpublished (block 1).
+        // SAFETY: inside our mapped view; the handler opens block 1.
+        unsafe { ((v + BLOCK + 8) as *mut u8).write_volatile(0x11) };
+        assert!(guarded(v, v + 2 * BLOCK) && !published(v, v + 2 * BLOCK));
+
+        let _off = GuardFirstTestGuard::set(Some(false));
+        let original = vec![(v + 32, v + BLOCK + 64)];
+        let mut ranges = original.clone();
+        let before = TAKES.get();
+        guard_first(&mut ranges);
+        assert_eq!(TAKES.get() - before, 0, "disabled guard_first must not lock guards");
+        assert_eq!(ranges, original, "disabled guard_first must return immediately");
+        assert!(!published(v, v + 2 * BLOCK));
+        assert!(writable(v + BLOCK));
+    }
+
+    #[test]
+    fn guard_first_merges_touching_block_spans_and_publishes() {
+        let _serial = GUARD_FIRST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            merged(vec![(30, 40), (10, 10), (20, 10), (10, 20), (20, 25), (15, 22), (40, 50)]),
+            vec![(10, 25), (30, 50)]
+        );
+
+        let view = MappedView::new(4);
+        let v = view.base();
+        writes(v, v + 4 * BLOCK, true).expect("a view");
+        assert!(published(v, v + 4 * BLOCK));
+        // Open blocks 1 and 2 via writes; blocks 0 and 3 remain guarded.
+        // SAFETY: inside our mapped view; the handler opens blocks 1 and 2.
+        unsafe {
+            ((v + BLOCK + 8) as *mut u8).write_volatile(0x21);
+            ((v + 2 * BLOCK + 8) as *mut u8).write_volatile(0x22);
+        }
+        let span_a = (v + 64, v + BLOCK + 128); // blocks 0..2
+        let span_b = (v + 2 * BLOCK + 32, v + 3 * BLOCK + 64); // blocks 2..4 (touches 0..2 at block 2)
+        assert!(guarded(span_a.0, span_a.1) && !published(span_a.0, span_a.1));
+        assert!(guarded(span_b.0, span_b.1) && !published(span_b.0, span_b.1));
+
+        let _on = GuardFirstTestGuard::set(Some(true));
+        let mut ranges = vec![span_b, span_a];
+        let before = TAKES.get();
+        guard_first(&mut ranges);
+        let during = TAKES.get() - before;
+        // One merged run [0..4) whose first block is protected takes the lock
+        // once under one_take (or twice without it), not once per span.
+        assert_eq!(during, if one_take() { 1 } else { 2 }, "expected one merged guard run");
+        assert!(published(v, v + 4 * BLOCK));
+        assert!(!writable(v + BLOCK) && !writable(v + 2 * BLOCK));
+
+        // Subsequent per-span `writes` answer from published bits without locking guards.
+        let before_writes = TAKES.get();
+        assert!(writes(span_a.0, span_a.1, true).is_some());
+        assert!(writes(span_b.0, span_b.1, true).is_some());
+        assert_eq!(TAKES.get() - before_writes, 0, "published spans must not re-guard");
+    }
+
+    #[test]
+    fn guard_first_keeps_non_touching_spans_apart_and_leaves_gap_unguarded() {
+        let _serial = GUARD_FIRST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let view = MappedView::new(7);
+        let v = view.base();
+        writes(v, v + 7 * BLOCK, true).expect("a view");
+        assert!(published(v, v + 7 * BLOCK));
+        // Fault block 1 (span A), block 3 (unrequested gap), and block 5 (span B).
+        // SAFETY: inside our mapped view; the handler opens those blocks.
+        unsafe {
+            ((v + BLOCK + 8) as *mut u8).write_volatile(0x31);
+            ((v + 3 * BLOCK + 8) as *mut u8).write_volatile(0x33);
+            ((v + 5 * BLOCK + 8) as *mut u8).write_volatile(0x35);
+        }
+        let span_a = (v + 100, v + BLOCK + 200); // blocks 0..2
+        let span_b = (v + 5 * BLOCK + 10, v + 6 * BLOCK + 100); // blocks 5..7
+        let gap = (v + 3 * BLOCK, v + 4 * BLOCK);
+
+        let _on = GuardFirstTestGuard::set(Some(true));
+        let mut ranges = vec![span_b, span_a];
+        guard_first(&mut ranges);
+
+        assert!(published(span_a.0, span_a.1));
+        assert!(published(span_b.0, span_b.1));
+        assert!(!writable(v + BLOCK) && !writable(v + 5 * BLOCK));
+        // Block 3 in the unrequested gap must remain unguarded and writable.
+        assert!(!published(gap.0, gap.1), "gap block must not be published");
+        assert!(!guarded(gap.0, gap.1), "gap block must not be guarded");
+        assert!(writable(gap.0), "gap block must stay writable");
+    }
+
+    #[test]
+    fn guard_first_skips_published_owned_ahead_unguarded_and_empty_spans() {
+        let _serial = GUARD_FIRST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pub_view = MappedView::new(2);
+        let owned_view = MappedView::new(2);
+        let ahead_view = MappedView::new(2);
+        let fresh_view = MappedView::new(2);
+
+        let (p, o, a, f) = (pub_view.base(), owned_view.base(), ahead_view.base(), fresh_view.base());
+        writes(p, p + 2 * BLOCK, true).expect("pub view");
+        writes(o, o + 2 * BLOCK, true).expect("owned view");
+        writes(a, a + 2 * BLOCK, true).expect("ahead view");
+        // Open block 1 on owned_view and ahead_view so both are guarded && !published.
+        // SAFETY: inside our mapped views; the handler opens block 1.
+        unsafe {
+            ((o + BLOCK + 8) as *mut u8).write_volatile(0x41);
+            ((a + BLOCK + 8) as *mut u8).write_volatile(0x42);
+        }
+        assert!(published(p, p + 2 * BLOCK));
+        assert!(guarded(o, o + 2 * BLOCK) && !published(o, o + 2 * BLOCK));
+        assert!(guarded(a, a + 2 * BLOCK) && !published(a, a + 2 * BLOCK));
+        assert!(!guarded(f, f + 2 * BLOCK));
+
+        struct OwnedCleanup(usize, bool);
+        impl Drop for OwnedCleanup {
+            fn drop(&mut self) {
+                if self.1 {
+                    disown(self.0);
+                }
+            }
+        }
+        let owned_ok = own(o, 2 * BLOCK);
+        assert!(owned_ok, "expected watch::own to succeed");
+        let _owned_guard = OwnedCleanup(o, owned_ok);
+
+        struct AheadCleanup(Vec<(usize, usize)>, bool);
+        impl Drop for AheadCleanup {
+            fn drop(&mut self) {
+                let mut j = journal_mut();
+                j.ahead = std::mem::take(&mut self.0);
+                j.kept = self.1;
+            }
+        }
+        let _ahead_guard = {
+            let mut j = journal_mut();
+            let prev = (std::mem::take(&mut j.ahead), j.kept);
+            j.ahead = disjoint(vec![(a / PAGE, (a + 2 * BLOCK).div_ceil(PAGE))]);
+            j.kept = true;
+            AheadCleanup(prev.0, prev.1)
+        };
+
+        let _on = GuardFirstTestGuard::set(Some(true));
+        let mut ranges = vec![
+            (p, p + 2 * BLOCK),
+            (o, o + 2 * BLOCK),
+            (a, a + 2 * BLOCK),
+            (f, f + 2 * BLOCK),
+            (p, p),
+            (p + 64, p),
+        ];
+        let before = TAKES.get();
+        guard_first(&mut ranges);
+        assert_eq!(TAKES.get() - before, 0, "all skipped spans must not lock guards");
+        assert!(ranges.is_empty(), "expected every span to be filtered out, left {ranges:?}");
+        assert!(!published(o, o + 2 * BLOCK) && writable(o + BLOCK), "owned span must stay untouched");
+        assert!(!published(a, a + 2 * BLOCK) && writable(a + BLOCK), "ahead span must stay untouched");
+    }
+
+    #[test]
+    fn guard_first_keeps_coherence_when_written_before_writes() {
+        let _serial = GUARD_FIRST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let view = MappedView::new(2);
+        let v = view.base();
+        writes(v, v + 2 * BLOCK, true).expect("a view");
+        // First write opens block 1.
+        // SAFETY: inside our mapped view; the handler opens block 1.
+        unsafe { ((v + BLOCK + 8) as *mut u8).write_volatile(0x51) };
+        assert!(guarded(v, v + 2 * BLOCK) && !published(v, v + 2 * BLOCK));
+
+        let _on = GuardFirstTestGuard::set(Some(true));
+        let mut ranges = vec![(v, v + 2 * BLOCK)];
+        guard_first(&mut ranges);
+        assert!(published(v, v + 2 * BLOCK));
+        let before_clean = TAKES.get();
+        let (after_prepass, _) = writes(v, v + 2 * BLOCK, true).expect("published answer");
+        assert_eq!(TAKES.get() - before_clean, 0);
+
+        // Title writes block 1 again AFTER guard_first and BEFORE the span's writes.
+        // SAFETY: inside our mapped view; the handler faults, opens, and unpublishes block 1.
+        unsafe { ((v + BLOCK + 16) as *mut u8).write_volatile(0x52) };
+        assert!(!published(v, v + 2 * BLOCK), "write after guard_first must unpublish block 1");
+        assert!(writable(v + BLOCK));
+
+        let before_dirty = TAKES.get();
+        let (asking, written) = writes(v, v + 2 * BLOCK, true).expect("re-guarded answer");
+        assert!(TAKES.get() - before_dirty > 0, "dirty block must re-enter guard");
+        assert!(asking > after_prepass);
+        assert!(
+            written.iter().any(|&(page, at)| page == v / PAGE + 1 && at > after_prepass),
+            "expected dirty page {} after {after_prepass}, got {written:?}",
+            v / PAGE + 1
+        );
+        assert!(!writable(v + BLOCK));
+        assert!(published(v, v + 2 * BLOCK));
     }
 }
 
