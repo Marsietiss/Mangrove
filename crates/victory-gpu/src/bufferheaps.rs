@@ -1,4 +1,4 @@
-//! Long-lived small buffers placed in heaps of [`HEAP`] bytes, each made
+//! Long-lived small buffers placed in heaps of [`HEAP`] bytes, each heap made
 //! resident and waited for once, instead of committed resources of their own
 //! (both default off):
 //!
@@ -11,17 +11,45 @@
 //! (a round trip on a queue of ours), and the world's entry makes thousands
 //! in a second or two.
 //!
-//! A heap is filled front to back and a piece is never used again, so each
-//! buffer starts as zeros, as a committed one does, and no two ever share
-//! memory (no aliasing barriers). A heap goes once it is no longer filled and
-//! none of its buffers is alive, a while after the last one went ([`trim`]).
-//! The heap's region is mapped before a buffer is made in it: nothing new is
-//! mapped for the card then.
+//! A heap's bytes are handed out from a list of free spans ([`LINE`] apart),
+//! best fit, spans that touch joined again. A piece goes back to the list in
+//! two steps:
 //!
-//! The price: a heap with one live buffer stays whole, so a title that frees
-//! buffers all over its heaps leaves holes ([`totals`] says how full they
-//! are).
+//! 1. its buffer is destroyed (the last release of our private data on it);
+//! 2. every submission that was running or in line at that moment has
+//!    finished, and `VICTORY_BURY_LAG` more (the ticket `crate::host::retire`
+//!    waits for). Direct3D 12 does not hold a resource's memory for the card:
+//!    without this a new buffer could be made over bytes the card still reads.
+//!
+//! No aliasing barrier is recorded for a piece used again: buffers have no
+//! layout or compression state, and the work on the old buffer ended
+//! submissions ago.
+//!
+//! The wait has a floor of two submissions even with `VICTORY_BURY_LAG=0`
+//! ([`crate::host::heap_landed_ticket`]): a title buffer's copy is dropped
+//! straight from its table, so a list recorded and not yet counted may still
+//! name its address.
+//!
+//! The title kind's heaps are shared memory: each is counted once, whole, as
+//! it is made (the budget's "made since the last look", and
+//! `VICTORY_OTHER_COUNT`'s "title buffers" until the heap itself goes). A
+//! buffer placed in one is not counted again.
+//!
+//! A piece used before still holds the old buffer's bytes, while a committed
+//! buffer starts as zeros, and the compare on the card takes every byte that
+//! differs between a copy's two sides for a shader's write. So [`Placed`]
+//! says when a piece is stale and the caller makes it good: a mapped one is
+//! zeroed by the CPU, a copy's card side is sent up whole from its CPU side
+//! before anything reads it, and the hashes are made whole anyway.
+//!
+//! A heap with no buffer alive and no piece waiting goes after [`REST_MS`],
+//! but for the newest of its kind, which stays as the spare ([`trim`]); when
+//! shared memory is short every empty title heap goes at once
+//! ([`trim_for_room`]). Heaps are released on the drop thread, never on the
+//! submitting one. A heap with one live buffer stays whole; its free pieces
+//! are used again first ([`totals`] says how full the heaps are).
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -35,8 +63,8 @@ const HEAP: u64 = 32 << 20;
 pub(crate) const MOST: u64 = 4 << 20;
 /// Buffers are placed on this line.
 const LINE: u64 = 64 << 10;
-/// An empty heap that is not being filled goes this long after its last
-/// buffer did.
+/// An empty heap that is not the newest goes this long after its last buffer
+/// did.
 const REST_MS: u64 = 2500;
 
 /// Which memory a heap is.
@@ -57,46 +85,175 @@ pub(crate) fn on(kind: Kind) -> bool {
     *ON[kind as usize].get_or_init(|| std::env::var(SWITCH[kind as usize]).is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Which heaps are there, how far each is filled and what lives in it. The
-/// heaps themselves are `H`.
-struct Heaps<H> {
-    blocks: Vec<Option<Block<H>>>,
-    /// The one being filled.
-    filling: Option<usize>,
+/// Free bytes of one heap as spans `(offset, length)`, in order, no two
+/// touching.
+#[derive(Debug, Default, PartialEq)]
+struct Free(Vec<(u64, u64)>);
+
+impl Free {
+    /// All of a new heap.
+    fn all() -> Self {
+        Free(vec![(0, HEAP)])
+    }
+
+    /// The smallest span that holds `size`, the lowest of those: its index
+    /// and length.
+    fn best(&self, size: u64) -> Option<(usize, u64)> {
+        self.0.iter().enumerate().filter(|(_, s)| s.1 >= size).min_by_key(|(_, s)| (s.1, s.0)).map(|(i, s)| (i, s.1))
+    }
+
+    /// `size` bytes from the front of span `i`: their offset.
+    fn cut(&mut self, i: usize, size: u64) -> u64 {
+        let (offset, len) = self.0[i];
+        if len == size {
+            self.0.remove(i);
+        } else {
+            self.0[i] = (offset + size, len - size);
+        }
+        offset
+    }
+
+    /// `[offset, offset + size)` is free again: joined with what touches it.
+    fn give(&mut self, offset: u64, size: u64) {
+        let at = self.0.partition_point(|s| s.0 < offset);
+        debug_assert!(at == 0 || self.0[at - 1].0 + self.0[at - 1].1 <= offset, "given back twice");
+        debug_assert!(at == self.0.len() || offset + size <= self.0[at].0, "given back twice");
+        let before = at > 0 && self.0[at - 1].0 + self.0[at - 1].1 == offset;
+        let after = at < self.0.len() && offset + size == self.0[at].0;
+        match (before, after) {
+            (true, true) => {
+                self.0[at - 1].1 += size + self.0[at].1;
+                self.0.remove(at);
+            }
+            (true, false) => self.0[at - 1].1 += size,
+            (false, true) => self.0[at] = (offset, size + self.0[at].1),
+            (false, false) => self.0.insert(at, (offset, size)),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.0.iter().map(|s| s.1).sum()
+    }
 }
 
 struct Block<H> {
     heap: H,
-    used: u64,
+    free: Free,
+    /// The end of the highest piece ever handed out: below it lie bytes a
+    /// buffer has had, above it the new heap's zeros.
+    high: u64,
+    /// Buffers alive, and their pieces' bytes.
     alive: u32,
     alive_bytes: u64,
-    /// When the last buffer in it went, ms.
+    /// Pieces whose buffer went and that still wait for the card, and their
+    /// bytes.
+    waiting: u32,
+    waiting_bytes: u64,
+    /// When the last buffer in it went (or it was made), ms.
     emptied: u64,
+}
+
+impl<H> Block<H> {
+    fn idle(&self) -> bool {
+        self.alive == 0 && self.waiting == 0
+    }
+}
+
+/// A piece whose buffer went, to be free once the card is done with
+/// everything up to `ticket`.
+#[derive(Clone, Copy)]
+struct Waiting {
+    ticket: u64,
+    block: usize,
+    offset: u64,
+    size: u64,
+}
+
+/// A piece handed out.
+#[derive(Debug, PartialEq)]
+struct Piece<H> {
+    block: usize,
+    offset: u64,
+    heap: H,
+    /// Another buffer had (some of) these bytes: they are not zeros.
+    stale: bool,
+}
+
+/// Which heaps are there, what is free in each and what lives in it. The
+/// heaps themselves are `H`.
+struct Heaps<H> {
+    blocks: Vec<Option<Block<H>>>,
+    waiting: VecDeque<Waiting>,
+    /// The heap added last: kept even when empty.
+    newest: Option<usize>,
+    /// Since the start: pieces handed out that another buffer had had, and
+    /// empty heaps let go.
+    reused: u64,
+    released: u64,
+}
+
+/// What [`Heaps`] holds now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Totals {
+    pub heaps: u64,
+    /// The heaps' bytes.
+    pub capacity: u64,
+    /// Buffers alive and their pieces' bytes.
+    pub buffers: u64,
+    pub live: u64,
+    /// Bytes on the free lists, and bytes still waiting for the card.
+    pub free: u64,
+    pub waiting: u64,
+    /// Since the start.
+    pub reused: u64,
+    pub released: u64,
 }
 
 impl<H: Clone> Heaps<H> {
     const fn new() -> Self {
-        Heaps { blocks: Vec::new(), filling: None }
+        Heaps { blocks: Vec::new(), waiting: VecDeque::new(), newest: None, reused: 0, released: 0 }
     }
 
-    /// The heap being filled and the offset in it for `size` bytes (a
-    /// multiple of [`LINE`]), if it has the room.
-    fn take(&mut self, size: u64) -> Option<(usize, u64, H)> {
-        let at = self.filling?;
-        let block = self.blocks[at].as_mut()?;
-        if block.used + size > HEAP {
-            return None;
+    /// Frees the pieces whose wait is over: everything up to `landed` has
+    /// finished. Pieces come in the order their buffers went; one that
+    /// overtook another waits behind it.
+    fn settle(&mut self, landed: u64) {
+        while self.waiting.front().is_some_and(|w| w.ticket <= landed) {
+            let Some(w) = self.waiting.pop_front() else { break };
+            if let Some(block) = self.blocks.get_mut(w.block).and_then(Option::as_mut) {
+                block.free.give(w.offset, w.size);
+                block.waiting -= 1;
+                block.waiting_bytes -= w.size;
+            }
         }
-        let offset = block.used;
-        block.used += size;
-        block.alive += 1;
-        block.alive_bytes += size;
-        Some((at, offset, block.heap.clone()))
     }
 
-    /// `heap`, new, is filled from now.
-    fn add(&mut self, heap: H) {
-        let block = Block { heap, used: 0, alive: 0, alive_bytes: 0, emptied: 0 };
+    /// `size` bytes (a multiple of [`LINE`]) of a heap there is, best fit.
+    /// A heap with nothing in it is taken only when no other has the room, so
+    /// that it can go.
+    fn take(&mut self, size: u64, landed: u64) -> Option<Piece<H>> {
+        self.settle(landed);
+        let (block, span, _) = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.as_ref().and_then(|b| b.free.best(size).map(|(span, len)| ((i, span, len), b.idle()))))
+            .min_by_key(|&((i, _, len), idle)| (idle, len, i))
+            .map(|(found, _)| found)?;
+        let b = self.blocks[block].as_mut()?;
+        let offset = b.free.cut(span, size);
+        let stale = offset < b.high;
+        b.high = b.high.max(offset + size);
+        b.alive += 1;
+        b.alive_bytes += size;
+        self.reused += u64::from(stale);
+        Some(Piece { block, offset, heap: b.heap.clone(), stale })
+    }
+
+    /// A new heap.
+    fn add(&mut self, heap: H, now: u64) {
+        let block =
+            Block { heap, free: Free::all(), high: 0, alive: 0, alive_bytes: 0, waiting: 0, waiting_bytes: 0, emptied: now };
         let at = match self.blocks.iter().position(Option::is_none) {
             Some(at) => {
                 self.blocks[at] = Some(block);
@@ -107,42 +264,83 @@ impl<H: Clone> Heaps<H> {
                 self.blocks.len() - 1
             }
         };
-        self.filling = Some(at);
+        self.newest = Some(at);
     }
 
-    /// A buffer of `size` bytes of heap `at` went.
-    fn gone(&mut self, at: usize, size: u64, now: u64) {
-        if let Some(block) = self.blocks.get_mut(at).and_then(Option::as_mut) {
-            block.alive = block.alive.saturating_sub(1);
-            block.alive_bytes = block.alive_bytes.saturating_sub(size);
-            if block.alive == 0 {
-                block.emptied = now;
-            }
+    /// The buffer on the piece `[offset, offset + size)` of heap `at` went;
+    /// the piece is free once everything up to `ticket` has finished.
+    fn gone(&mut self, at: usize, offset: u64, size: u64, ticket: u64, now: u64) {
+        let Some(block) = self.blocks.get_mut(at).and_then(Option::as_mut) else { return };
+        block.alive = block.alive.saturating_sub(1);
+        block.alive_bytes = block.alive_bytes.saturating_sub(size);
+        block.waiting += 1;
+        block.waiting_bytes += size;
+        if block.alive == 0 {
+            block.emptied = now;
+        }
+        self.waiting.push_back(Waiting { ticket, block: at, offset, size });
+    }
+
+    /// A piece [`Self::take`] gave that no buffer was made on: free at once.
+    fn unused(&mut self, piece: &Piece<H>, size: u64, now: u64) {
+        let Some(block) = self.blocks.get_mut(piece.block).and_then(Option::as_mut) else { return };
+        block.alive = block.alive.saturating_sub(1);
+        block.alive_bytes = block.alive_bytes.saturating_sub(size);
+        block.free.give(piece.offset, size);
+        if block.alive == 0 {
+            block.emptied = now;
         }
     }
 
-    /// The heaps that can go now: empty, not being filled, rested.
-    fn trim(&mut self, now: u64) -> Vec<H> {
+    /// The heaps that can go now: no buffer alive, no piece waiting, rested,
+    /// and not the newest.
+    fn trim(&mut self, now: u64, landed: u64) -> Vec<H> {
+        self.settle(landed);
         let mut gone = Vec::new();
         for (at, slot) in self.blocks.iter_mut().enumerate() {
-            if self.filling == Some(at) {
+            if self.newest == Some(at) {
                 continue;
             }
-            if slot.as_ref().is_some_and(|b| b.alive == 0 && now >= b.emptied + REST_MS)
+            if slot.as_ref().is_some_and(|b| b.idle() && now >= b.emptied + REST_MS)
                 && let Some(block) = slot.take()
             {
                 gone.push(block.heap);
             }
         }
+        self.released += gone.len() as u64;
         gone
     }
 
-    /// Heaps alive, buffers alive in them, and those buffers' bytes.
-    fn totals(&self) -> [u64; 3] {
-        self.blocks
-            .iter()
-            .flatten()
-            .fold([0; 3], |[h, n, bytes], b| [h + 1, n + u64::from(b.alive), bytes + b.alive_bytes])
+    /// Every heap with nothing in it and nothing waiting, rested or not, the
+    /// spare too: for memory needed now.
+    fn trim_idle(&mut self, landed: u64) -> Vec<H> {
+        self.settle(landed);
+        let mut gone = Vec::new();
+        for (at, slot) in self.blocks.iter_mut().enumerate() {
+            if slot.as_ref().is_some_and(Block::idle)
+                && let Some(block) = slot.take()
+            {
+                gone.push(block.heap);
+                if self.newest == Some(at) {
+                    self.newest = None;
+                }
+            }
+        }
+        self.released += gone.len() as u64;
+        gone
+    }
+
+    fn totals(&self) -> Totals {
+        let mut t = Totals { reused: self.reused, released: self.released, ..Totals::default() };
+        for b in self.blocks.iter().flatten() {
+            t.heaps += 1;
+            t.capacity += HEAP;
+            t.buffers += u64::from(b.alive);
+            t.live += b.alive_bytes;
+            t.free += b.free.bytes();
+            t.waiting += b.waiting_bytes;
+        }
+        t
     }
 }
 
@@ -156,6 +354,11 @@ fn lock(kind: Kind) -> std::sync::MutexGuard<'static, Heaps<ID3D12Heap>> {
 }
 
 /// A new heap of `kind` for buffers, resident and mapped.
+///
+/// Called with no lock of [`HEAPS`] held, and it must stay so: it waits for
+/// the card and takes `kind`'s lock for its log line. (That lock is a leaf: a
+/// buffer's release takes it from inside whatever table the caller holds, so
+/// nothing may take another lock or release a resource or heap under it.)
 fn heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let properties = match kind {
         Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -184,19 +387,36 @@ fn heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
         tracing::warn!(error = %e, kind = WHAT[kind as usize], "a heap of buffers is not resident");
         return None;
     }
+    if kind == Kind::Title {
+        // Shared memory, whole and once: the buffers placed in it are not
+        // counted again. A heap that goes unused takes its mark with it.
+        crate::shared::made(HEAP);
+        crate::othercount::made_heap(&made, crate::othercount::Class::TitleBuffers, HEAP);
+    }
     let n = MADE[kind as usize][1].fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
-        let [alive, buffers, bytes] = lock(kind).totals();
+        let t = lock(kind).totals();
         tracing::info!(
-            "{} buffers placed in heaps of {} MB ({}=1): {n} heaps made, {} buffers placed so far; before this one {alive} heaps alive with {buffers} buffers, {} MB",
+            "{} buffers placed in heaps of {} MB ({}=1): {n} heaps made, {} buffers placed so far; before this one {} heaps alive with {} buffers, {} MB; {} pieces used again, {} empty heaps let go",
             WHAT[kind as usize],
             HEAP >> 20,
             SWITCH[kind as usize],
             MADE[kind as usize][0].load(Ordering::Relaxed),
-            bytes >> 20
+            t.heaps,
+            t.buffers,
+            t.live >> 20,
+            t.reused,
+            t.released,
         );
     }
     Some(made)
+}
+
+/// A buffer placed in a heap.
+pub(crate) struct Placed {
+    pub resource: ID3D12Resource,
+    /// Its bytes are not zeros: another buffer had them.
+    pub stale: bool,
 }
 
 /// A buffer of `desc` (at most [`MOST`] bytes) in one of `kind`'s heaps;
@@ -205,40 +425,59 @@ fn heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
 ///
 /// # Safety
 /// `desc` is a valid description of a buffer.
-pub(crate) unsafe fn buffer(device: &ID3D12Device, kind: Kind, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+pub(crate) unsafe fn buffer(device: &ID3D12Device, kind: Kind, desc: &D3D12_RESOURCE_DESC) -> Option<Placed> {
     if !on(kind) || desc.Width > MOST {
         return None;
     }
+    // SAFETY: as the caller's.
+    unsafe { place(device, &HEAPS[kind as usize], kind, desc, crate::host::heap_landed_ticket, crate::host::next_flight_ticket) }
+}
+
+/// [`buffer`] in `heaps`, whatever the switches; `landed` says up to which
+/// ticket the card is done, `ticket` what a buffer destroyed now waits for.
+///
+/// # Safety
+/// `desc` is a valid description of a buffer of at most [`MOST`] bytes.
+unsafe fn place(
+    device: &ID3D12Device,
+    heaps: &'static Mutex<Heaps<ID3D12Heap>>,
+    kind: Kind,
+    desc: &D3D12_RESOURCE_DESC,
+    landed: fn() -> u64,
+    ticket: fn() -> u64,
+) -> Option<Placed> {
+    let lock = || heaps.lock().unwrap_or_else(|e| e.into_inner());
     let size = desc.Width.max(1).next_multiple_of(LINE);
-    let piece = lock(kind).take(size);
-    let (at, offset, heap) = match piece {
+    let piece = lock().take(size, landed());
+    let piece = match piece {
         Some(piece) => piece,
         None => {
-            // Made outside the lock (it waits for the card). Two threads may
-            // both make one: the first is then left part filled.
+            // Made outside the lock (it waits for the card). Where room came
+            // meanwhile (another thread's heap, a piece freed) that is used
+            // and the new heap goes unused.
             let new = heap(device, kind)?;
-            let mut heaps = lock(kind);
-            match heaps.take(size) {
+            let mut heaps = lock();
+            match heaps.take(size, landed()) {
                 Some(piece) => piece,
                 None => {
-                    heaps.add(new);
-                    heaps.take(size)?
+                    heaps.add(new, crate::host::now_ms());
+                    heaps.take(size, landed())?
                 }
             }
         }
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the caller's description; the piece is no one else's, and the
-    // heap is held while a buffer of it is alive.
-    let result = unsafe { device.CreatePlacedResource(&heap, offset, desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
+    // heap is held while a buffer of it is alive or a piece of it waits.
+    let result = unsafe { device.CreatePlacedResource(&piece.heap, piece.offset, desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
             MADE[kind as usize][0].fetch_add(1, Ordering::Relaxed);
-            tell_when_gone(&made, kind, at, size);
-            Some(made)
+            tell_when_gone(&made, heaps, ticket, piece.block, piece.offset, size);
+            Some(Placed { resource: made, stale: piece.stale })
         }
         (result, _) => {
-            lock(kind).gone(at, size, crate::host::now_ms());
+            lock().unused(&piece, size, crate::host::now_ms());
             if let Err(e) = result {
                 tracing::warn!(error = %e, size, kind = WHAT[kind as usize], "no buffer in a heap");
             }
@@ -251,17 +490,35 @@ pub(crate) unsafe fn buffer(device: &ID3D12Device, kind: Kind, desc: &D3D12_RESO
 pub(crate) fn trim() {
     for kind in [Kind::Card, Kind::Title] {
         if on(kind) {
-            let gone = lock(kind).trim(crate::host::now_ms());
-            drop(gone);
+            // (A statement of its own: the lock is not held for the release.)
+            let gone = lock(kind).trim(crate::host::now_ms(), crate::host::heap_landed_ticket());
+            if !gone.is_empty() {
+                crate::host::drop_later(gone);
+            }
         }
     }
 }
 
-/// `kind`'s heaps alive, the buffers alive in them and those buffers' bytes;
-/// and the heaps' bytes.
-pub(crate) fn totals(kind: Kind) -> [u64; 4] {
-    let [heaps, buffers, bytes] = lock(kind).totals();
-    [heaps, buffers, bytes, heaps * HEAP]
+/// Shared memory is short: every empty title heap goes now. Their bytes.
+pub(crate) fn trim_for_room() -> u64 {
+    if !on(Kind::Title) {
+        return 0;
+    }
+    let gone = lock(Kind::Title).trim_idle(crate::host::heap_landed_ticket());
+    let bytes = gone.len() as u64 * HEAP;
+    if !gone.is_empty() {
+        crate::host::drop_later(gone);
+    }
+    bytes
+}
+
+/// `kind`'s heaps as they are (the audit's line). Frees what has waited long
+/// enough first.
+pub(crate) fn totals(kind: Kind) -> Totals {
+    let landed = crate::host::heap_landed_ticket();
+    let mut heaps = lock(kind);
+    heaps.settle(landed);
+    heaps.totals()
 }
 
 /// Our private data on a placed buffer: a COM object whose last release, as
@@ -270,8 +527,10 @@ pub(crate) fn totals(kind: Kind) -> [u64; 4] {
 struct Gone {
     methods: &'static [*const (); 3],
     references: AtomicU32,
-    kind: Kind,
+    heaps: &'static Mutex<Heaps<ID3D12Heap>>,
+    ticket: fn() -> u64,
     block: usize,
+    offset: u64,
     size: u64,
 }
 
@@ -307,112 +566,37 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Gone>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Gone>());
-            // Only counted here: the heap goes at a later [`trim`].
-            lock(gone.kind).gone(gone.block, gone.size, crate::host::now_ms());
+            // Only put in line here: nothing is freed or released from inside
+            // a release. (The ticket is two atomic loads.)
+            let ticket = (gone.ticket)();
+            let now = crate::host::now_ms();
+            gone.heaps.lock().unwrap_or_else(|e| e.into_inner()).gone(gone.block, gone.offset, gone.size, ticket, now);
         }
         left
     }
 }
 
-fn tell_when_gone(buffer: &ID3D12Resource, kind: Kind, block: usize, size: u64) {
+fn tell_when_gone(
+    buffer: &ID3D12Resource,
+    heaps: &'static Mutex<Heaps<ID3D12Heap>>,
+    ticket: fn() -> u64,
+    block: usize,
+    offset: u64,
+    size: u64,
+) {
     const KEY: GUID = GUID::from_u128(0x9a1c4f57_0e2b_4d7a_8c53_5b9e1f6a2d40);
-    let made = Box::into_raw(Box::new(Gone { methods: &METHODS.0, references: AtomicU32::new(1), kind, block, size }));
+    let made = Box::into_raw(Box::new(Gone { methods: &METHODS.0, references: AtomicU32::new(1), heaps, ticket, block, offset, size }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the buffer takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
         if buffer.SetPrivateDataInterface(&KEY, &object).is_err() {
-            // Never told: the heap stays for good, nothing goes too soon.
+            // Never told: the piece stays taken and the heap stays for good,
+            // nothing is used again too soon.
             std::mem::forget(object);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn heaps_fill_front_to_back_and_go_when_rested_and_empty() {
-        let mut heaps: Heaps<u32> = Heaps::new();
-        assert!(heaps.take(LINE).is_none(), "no heap yet");
-        heaps.add(1);
-        assert_eq!(heaps.take(LINE), Some((0, 0, 1)));
-        assert_eq!(heaps.take(HEAP - 2 * LINE), Some((0, LINE, 1)));
-        assert!(heaps.take(2 * LINE).is_none(), "no room");
-        assert_eq!(heaps.take(LINE), Some((0, HEAP - LINE, 1)));
-        heaps.add(2);
-        assert_eq!(heaps.take(LINE), Some((1, 0, 2)));
-        assert_eq!(heaps.totals(), [2, 4, HEAP + LINE]);
-        // Nothing goes while a buffer of it is alive, or before the rest.
-        heaps.gone(0, LINE, 10);
-        heaps.gone(0, HEAP - 2 * LINE, 10);
-        assert!(heaps.trim(10 + REST_MS).is_empty());
-        assert_eq!(heaps.totals(), [2, 2, 2 * LINE]);
-        heaps.gone(0, LINE, 20);
-        assert!(heaps.trim(20 + REST_MS - 1).is_empty());
-        assert_eq!(heaps.trim(20 + REST_MS), [1]);
-        // The one being filled stays however empty; its slot-mate is reused.
-        heaps.gone(1, LINE, 30);
-        assert!(heaps.trim(30 + REST_MS).is_empty());
-        heaps.add(3);
-        assert_eq!(heaps.take(LINE), Some((0, 0, 3)));
-        assert_eq!(heaps.trim(100_000), [2]);
-        assert_eq!(heaps.totals(), [1, 1, LINE]);
-    }
-
-    fn buffer_desc(width: u64) -> D3D12_RESOURCE_DESC {
-        D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: width,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        }
-    }
-
-    /// Real buffers of a real device, in both kinds of heap: apart, on the
-    /// line; the CPU's side maps, reads zeros and keeps what is written.
-    #[test]
-    fn placed_buffers_are_apart_zeroed_and_mappable() {
-        let Some(host) = crate::host::host() else { return };
-        let desc = buffer_desc(100_000);
-        for kind in [Kind::Card, Kind::Title] {
-            let mut heaps: Heaps<ID3D12Heap> = Heaps::new();
-            heaps.add(heap(&host.device, kind).expect("a heap"));
-            let mut make = || {
-                let (_, offset, heap) = heaps.take(desc.Width.next_multiple_of(LINE)).expect("room");
-                let mut made: Option<ID3D12Resource> = None;
-                // SAFETY: a buffer's description; the piece is its own.
-                unsafe { host.device.CreatePlacedResource(&heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
-                    .expect("a placed buffer");
-                made.expect("a placed buffer")
-            };
-            let (a, b) = (make(), make());
-            // SAFETY: live buffers.
-            let (a_at, b_at) = unsafe { (a.GetGPUVirtualAddress(), b.GetGPUVirtualAddress()) };
-            assert_eq!(b_at - a_at, 2 * LINE, "{kind:?}");
-            assert_eq!(a_at % LINE, 0);
-            if kind == Kind::Title {
-                let (mut p, mut q) = (std::ptr::null_mut(), std::ptr::null_mut());
-                // SAFETY: CPU-visible memory, mapped while the buffers live;
-                // 100,000 bytes are in each.
-                unsafe {
-                    a.Map(0, None, Some(&mut p)).expect("mapped");
-                    b.Map(0, None, Some(&mut q)).expect("mapped");
-                    let (p, q) = (p.cast::<u8>(), q.cast::<u8>());
-                    assert!(std::slice::from_raw_parts(p, 100_000).iter().all(|&x| x == 0));
-                    std::ptr::write_bytes(p, 0xa5, 100_000);
-                    assert!(std::slice::from_raw_parts(q, 100_000).iter().all(|&x| x == 0));
-                    assert_eq!(p.add(99_999).read(), 0xa5);
-                }
-            }
-        }
-        // SAFETY: a plain query.
-        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
-    }
-}
+mod tests;

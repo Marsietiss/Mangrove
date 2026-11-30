@@ -584,7 +584,11 @@ fn hash_give(class: usize, buffer: ID3D12Resource, gpu: u64) {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+///
+/// With it, whether the buffer holds an older one's bytes
+/// (`crate::bufferheaps`): then the whole of it goes up from the CPU's side
+/// before anything reads it ([`Shadow::card_send_whole`]).
+fn card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     let there = card_room_for(size);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
@@ -596,7 +600,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, false))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -614,7 +618,7 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     if !cards() {
         return None;
     }
@@ -6151,6 +6155,18 @@ impl Shadow {
         self.changes_only.load(Ordering::Relaxed)
     }
 
+    /// The whole of the card's side (the buffer's own length, past the
+    /// copy's end too) goes up from the CPU's side before the next
+    /// submission's lists: for a card buffer that holds another's bytes
+    /// (`crate::bufferheaps`). The compare on the card takes every byte that
+    /// differs between the two sides for a shader's write, so they must
+    /// start the same, as two new buffers' zeros are.
+    pub(crate) fn card_send_whole(&self) {
+        if let Some(card) = &self.card {
+            self.card_changed(0, card.size as usize);
+        }
+    }
+
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
         self.card_changed(from, to);
@@ -8092,8 +8108,10 @@ fn copied_buffer(start: u64, len: u64, size: u64, buffer: ID3D12Resource, data: 
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     // A big one, with `cards`: shaders get a buffer in the card's own
     // memory, and the one just made is the CPU's side.
+    let mut stale = false;
     let (buffer, card) = match card_for(size) {
-        Some(on_card) => {
+        Some((on_card, holds_old)) => {
+            stale = holds_old;
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::info!(start = format_args!("{start:#x}"), len, "a buffer's host copy is in the card's memory");
             let card = Card {
@@ -8123,6 +8141,9 @@ fn copied_buffer(start: u64, len: u64, size: u64, buffer: ID3D12Resource, data: 
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         note_carded(&shadow);
+        if stale {
+            shadow.card_send_whole();
+        }
     }
     shadow
 }

@@ -667,6 +667,19 @@ pub(crate) fn landed_ticket() -> u64 {
     FINISHED.load(Ordering::Acquire).saturating_sub(bury_lag())
 }
 
+/// [`landed_ticket`] for memory of heaps handed out again
+/// (`crate::bufferheaps`): at least two submissions behind, whatever
+/// `VICTORY_BURY_LAG` says.
+pub(crate) fn heap_landed_ticket() -> u64 {
+    FINISHED.load(Ordering::Acquire).saturating_sub(bury_lag().max(2))
+}
+
+/// Releases `object` on the drop thread ([`drop_aside`]), without waiting for
+/// any submission: for what the card is known to be done with.
+pub(crate) fn drop_later<T: 'static>(object: T) {
+    drop_aside(vec![(0, Retired::Any(Box::new(object)))]);
+}
+
 fn with_retired_shard(f: impl FnOnce(&mut std::collections::VecDeque<(u64, Retired)>)) {
     let start = RETIRED_NEXT.fetch_add(1, Ordering::Relaxed) & (RETIRED_SHARDS - 1);
     for offset in 0..RETIRED_SHARDS {
@@ -8003,7 +8016,9 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|bytes| {
-                let before = self.title_card_buffer(bytes)?;
+                // (Stale or not: every hash is made below, in this prelude;
+                // a slice of a shared hash buffer is too.)
+                let (before, _) = self.title_card_buffer(bytes)?;
                 name(&before, || "title buffers on the card, hashes of their pieces".into());
                 Some(before)
             }) {
@@ -15260,8 +15275,11 @@ impl Host {
     fn trim_shared_steps(&self, need: u64, windows: Option<&mut dyn FnMut() -> u64>, steps: &mut [u64; 4]) -> u64 {
         use crate::shared::Step;
         let mut windows = windows;
+        // Empty heaps of title buffers' copies first (nothing without
+        // `VICTORY_TITLE_BUFFER_HEAPS`).
+        let heaps = crate::bufferheaps::trim_for_room();
         let (freed, _) = crate::shared::trim(
-            need,
+            need.saturating_sub(heaps),
             |step| {
                 let (index, gave) = match step {
                     Step::TitleStock => (0, self.drop_title_stock()),
@@ -15280,7 +15298,7 @@ impl Host {
             },
             bury_now,
         );
-        freed
+        freed.saturating_add(heaps)
     }
 
     fn map_shared_buffer(&self, buffer: ID3D12Resource) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
@@ -15406,7 +15424,10 @@ impl Host {
     /// buffers that live as long as the title keeps the buffer. In a heap of
     /// ours with `VICTORY_CARD_BUFFER_HEAPS` (`crate::bufferheaps`), else
     /// [`Self::uav_buffer`].
-    pub(crate) fn title_card_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+    ///
+    /// The flag: the buffer holds an older one's bytes, not zeros (a piece of
+    /// a heap used again), and the caller writes all of it before any use.
+    pub(crate) fn title_card_buffer(&self, size: u64) -> Option<(ID3D12Resource, bool)> {
         use crate::bufferheaps::{Kind, on};
         if on(Kind::Card) {
             let _timed = crate::winaudit::creating();
@@ -15415,11 +15436,11 @@ impl Host {
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
-                crate::book::made(&placed, || "an unordered access buffer in a heap".into());
-                return Some(placed);
+                crate::book::made(&placed.resource, || "an unordered access buffer in a heap".into());
+                return Some((placed.resource, placed.stale));
             }
         }
-        self.uav_buffer(size)
+        self.uav_buffer(size).map(|buffer| (buffer, false))
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect

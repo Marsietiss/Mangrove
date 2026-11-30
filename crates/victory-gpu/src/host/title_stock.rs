@@ -304,12 +304,17 @@ impl Host {
         }
         let _timed = crate::winaudit::creating();
         // SAFETY: a buffer's description.
-        let buffer = unsafe { crate::bufferheaps::buffer(&self.device, Kind::Title, &super::uav_desc(size)) }?;
-        let (buffer, data) = self.map_shared_buffer(buffer).ok()?;
+        let placed = unsafe { crate::bufferheaps::buffer(&self.device, Kind::Title, &super::uav_desc(size)) }?;
+        let (buffer, data) = self.map_shared_buffer(placed.resource).ok()?;
+        if placed.stale {
+            // A committed buffer is zeros, and so a copy starts: what is not
+            // refreshed is zeros on both its sides.
+            // SAFETY: the buffer's own mapped bytes, handed to no one yet.
+            unsafe { std::ptr::write_bytes(data, 0, size.max(1) as usize) };
+        }
         super::MADE[2].fetch_add(1, Relaxed);
         super::MADE[3].fetch_add(size, Relaxed);
-        crate::shared::made(size);
-        crate::othercount::made_as(&self.device, &buffer, crate::othercount::Class::TitleBuffers, size);
+        // (The shared memory is the heap's, counted whole as the heap is made.)
         Some((buffer, data))
     }
 

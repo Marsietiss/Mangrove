@@ -617,8 +617,18 @@ fn report(
         .into_iter()
         .filter(|&(kind, _)| crate::bufferheaps::on(kind))
         .map(|(kind, name)| {
-            let [alive, buffers, bytes, heap_bytes] = crate::bufferheaps::totals(kind);
-            format!("; {name} buffer heaps {alive} ({} MB) with {buffers} buffers of {} MB", heap_bytes / MB, bytes / MB)
+            let t = crate::bufferheaps::totals(kind);
+            format!(
+                "; {name} buffer heaps {} ({} MB) with {} buffers of {} MB, free {} MB, waiting {} MB, pieces used again {}, empty heaps let go {}",
+                t.heaps,
+                t.capacity / MB,
+                t.buffers,
+                t.live / MB,
+                t.free / MB,
+                t.waiting / MB,
+                t.reused,
+                t.released,
+            )
         })
         .collect();
     let p = probes();

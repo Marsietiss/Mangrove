@@ -12,8 +12,9 @@
 //! size the device allocates for it, and taken off exactly once: when the
 //! object of ours attached to it as private data is released, which is when
 //! the resource itself goes. A buffer resting in a pool stays counted; a
-//! piece inside a block is never counted on its own. The class is the file
-//! that asked.
+//! piece inside a block is never counted on its own (a heap of title buffers'
+//! copies is counted whole, until the heap goes). The class is the file that
+//! asked.
 //!
 //! The line (with the memory line, and after an allocation failure):
 //! `non-local X MB = our live buffers Y MB (...) + unexplained Z MB`, where
@@ -29,7 +30,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Object, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Heap, ID3D12Object, ID3D12Resource};
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Who asked for a buffer.
@@ -187,15 +188,29 @@ fn allocated(device: &ID3D12Device, resource: &ID3D12Resource, size: u64) -> u64
     }
 }
 
-/// Attaches the count to `resource`.
-fn watch(counts: &'static Counts, device: &ID3D12Device, resource: &ID3D12Resource, class: Class, size: u64) {
+/// A heap of `bytes` of the shared memory was made (nothing with the switch
+/// off): counted until the heap itself goes. What is placed in it is not
+/// counted.
+pub(crate) fn made_heap(heap: &ID3D12Heap, class: Class, bytes: u64) {
+    if on() {
+        watch_object(&COUNTS, heap.cast::<ID3D12Object>(), class, bytes);
+    }
+}
+
+/// Attaches the count of `bytes` to `object`.
+fn watch_object(counts: &'static Counts, object: windows::core::Result<ID3D12Object>, class: Class, bytes: u64) {
     const KEY: GUID = GUID::from_u128(0x6f1b0a3e_4a51_4f0e_9f3a_2b6c7d1e8a55);
-    let bytes = allocated(device, resource, size);
     record(counts, class, bytes, |mark| {
-        let Ok(object) = resource.cast::<ID3D12Object>() else { return false };
-        // SAFETY: the resource takes its own reference to the object.
+        let Ok(object) = object else { return false };
+        // SAFETY: the object takes its own reference to the mark.
         unsafe { object.SetPrivateDataInterface(&KEY, mark) }.is_ok()
     });
+}
+
+/// Attaches the count to `resource`.
+fn watch(counts: &'static Counts, device: &ID3D12Device, resource: &ID3D12Resource, class: Class, size: u64) {
+    let bytes = allocated(device, resource, size);
+    watch_object(counts, resource.cast::<ID3D12Object>(), class, bytes);
 }
 
 /// A buffer of `size` bytes was made for `caller` (nothing with the switch off).
