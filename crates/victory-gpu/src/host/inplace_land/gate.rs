@@ -19,6 +19,9 @@
 //!   `VICTORY_GATE_LANDINGS` (at least 2,000; 5,000) sets the landings a run.
 //! - `card_bus_...`: what the pass costs storing into the card's memory and
 //!   into title memory, and reading the card side from title memory.
+//!   `VICTORY_CARD_BUS_PATTERNS=1` (off unless `1`) goes on to the store
+//!   patterns ([`PATTERNS`]: 1 to 8 runs of stored dwords in a 64-byte line)
+//!   by one pass, by one thread a line and by a dispatch a run, in ns a line.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -27,6 +30,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 use windows_sys::Win32::System::Memory as mem;
 
+use super::gap::{Plan, Variants, Way, pattern, runs_of, size_name, variant_pass};
 use super::rig::{Rig, card, shared};
 use super::{COUNT_PASS, PIECE, RECORD_BYTES, pipeline};
 use crate::host::transition;
@@ -665,7 +669,8 @@ pub(super) fn median(mut v: Vec<f64>) -> f64 {
 /// title memory opened in place, and reading the card side from title memory
 /// opened in place (storing into the card's memory). Per case 2 landings to
 /// warm up, then 20: the time from the submit to the fence (median), and the
-/// pass's GPU time by timestamps.
+/// pass's GPU time by timestamps. With `VICTORY_CARD_BUS_PATTERNS=1` the store
+/// patterns after it ([`bus_patterns`]).
 #[test]
 #[ignore = "the card gate: run it by name with --ignored --nocapture"]
 fn card_bus_speed_of_the_store_pass_card_and_title_memory() {
@@ -765,5 +770,193 @@ fn card_bus_speed_of_the_store_pass_card_and_title_memory() {
             }
         }
     }
+    if patterns_asked(std::env::var("VICTORY_CARD_BUS_PATTERNS").ok().as_deref()) {
+        bus_patterns(&mut rig);
+    }
     eprintln!("after: {}", game_running());
+}
+
+/// `VICTORY_CARD_BUS_PATTERNS`: whether `card_bus` goes on to the store
+/// patterns ([`bus_patterns`]); off unless `1`.
+fn patterns_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// The store patterns, and the runs of stored dwords each 64-byte line has.
+/// Two series change the runs and little else: runs of one dword, four dwords
+/// apart (1, 2, 3 and 4 runs; `ALTERNATE`'s 8 are two apart), and 8 dwords
+/// stored a line in 1, 2, 3, 4 and 8 runs (`HALF_LINES`, `0x0F0F`, `0x0737`,
+/// `0x3333`, `ALTERNATE`). `0xFFFB` is a whole line but for a hole of one dword.
+const PATTERNS: [(u32, u32); 10] = [
+    (SPARSE, 1),
+    (HALF_LINES, 1),
+    (LINE | 0x0011, 2), // dwords 0, 4
+    (LINE | 0x0F0F, 2), // 0-3, 8-11
+    (LINE | 0xFFFB, 2), // 0-1, 3-15
+    (LINE | 0x0111, 3), // 0, 4, 8
+    (LINE | 0x0737, 3), // 0-2, 4-5, 8-10
+    (LINE | 0x1111, 4), // 0, 4, 8, 12
+    (LINE | 0x3333, 4), // 0-1, 4-5, 8-9, 12-13
+    (ALTERNATE, 8),
+];
+
+/// How the patterns are stored: the gate's pass; the line's first thread, in
+/// address order; a dispatch a run, dispatch `j` storing the `j`-th run of
+/// each line, a UAV barrier between (`gap.rs`'s A, C1 and B1). None stores a
+/// dword the pass does not own.
+const PATTERN_WAYS: [Way; 3] = [Way::OnePass, Way::LineThread, Way::Split];
+
+/// The byte the stores' place is cleared to: not 0, a stray store of which
+/// would not show (group memory no thread wrote reads as 0 at times).
+const CLEARED: u8 = 0xA5;
+
+/// The store patterns ([`PATTERNS`], each by every one of [`PATTERN_WAYS`])
+/// over 8 MiB and 64 MiB of card side, into title memory opened in place and
+/// into the card's memory (what the passes cost with no bus): 2 landings to
+/// warm up, then 20, and the pass's GPU time in ns a 64-byte line. After each
+/// row every dword the pass owns is checked to hold the last landing's value,
+/// and every other one to hold what it was cleared to ([`CLEARED`]). The ns a
+/// line again at the end, a pattern a row.
+fn bus_patterns(rig: &mut Rig) {
+    const MOST: u32 = 1024;
+    const LANDINGS: usize = 20;
+    const WARM: usize = 2;
+    let bytes = u64::from(MOST) * PIECE;
+    let gate = Gate::new(&rig.device, MOST);
+    let variants = Variants::new(&rig.device);
+    let source = card(&rig.device, bytes);
+    let twin = card(&rig.device, bytes);
+    let out_card = card(&rig.device, bytes);
+    let out_host = HostMem::new(&rig.device, bytes as usize, 0, bytes as usize);
+    let (back, back_at) = shared(&rig.device, bytes);
+    // SAFETY: live buffers.
+    let (source_at, twin_at, out_card_at, results_at) =
+        unsafe { (source.GetGPUVirtualAddress(), twin.GetGPUVirtualAddress(), out_card.GetGPUVirtualAddress(), gate.results.GetGPUVirtualAddress()) };
+    let args = records(rig, source_at, twin_at, MOST);
+    let stamps = Stamps::new(rig);
+    let places = [("title memory", out_host.gpu(), true), ("card memory", out_card_at, false)];
+    eprintln!("\nstore patterns (VICTORY_CARD_BUS_PATTERNS=1):");
+    eprintln!(
+        "| store into | way | runs a line | pattern (owned dwords of each 64 B line) | size | dispatches | pass GPU ms (timestamps, median of {LANDINGS}; min-max) | ns per line | submit to fence ms (median) | owned dwords right | other dwords untouched |"
+    );
+    let (mut landing, mut table, mut wrong) = (0u32, Vec::new(), Vec::new());
+    for size in [8u64 << 20, 64 << 20] {
+        let pieces = (size / PIECE) as u32;
+        let dwords = pieces * PIECE_DWORDS;
+        for (kind, runs) in PATTERNS {
+            let mut ns = [[0f64; PATTERN_WAYS.len()]; 2];
+            for (w, way) in PATTERN_WAYS.into_iter().enumerate() {
+                let plan = (way != Way::OnePass).then(|| Plan::new(&variants, results_at, way, kind));
+                let store: &dyn Landing = match &plan {
+                    Some(plan) => plan,
+                    None => &gate,
+                };
+                assert_eq!(store.lists(), (1, false), "{way:?} is one list");
+                // (The places in turn: card rows alone are so short the card
+                // lowers its clocks between them.)
+                for (p, (place, out_at, in_title)) in places.into_iter().enumerate() {
+                    // The stores' place cleared, the twin at the landing before.
+                    let clear_at = if in_title { out_host.title_part() } else { back_at };
+                    // SAFETY: inside the title's view of the section, or the mapping.
+                    unsafe { std::ptr::write_bytes(clear_at, CLEARED, size as usize) };
+                    // SAFETY: our list; live buffers.
+                    rig.run(|list| unsafe {
+                        gate.record_fill(list, twin_at, dwords, kind, landing);
+                        if !in_title {
+                            list.CopyBufferRegion(&out_card, 0, &back, 0, size);
+                        }
+                    });
+                    let (mut walls, mut gpus) = (Vec::new(), Vec::new());
+                    for i in 0..WARM + LANDINGS {
+                        landing += 1;
+                        // SAFETY: as above.
+                        rig.run(|list| unsafe { gate.record_fill(list, source_at, dwords, kind, landing) });
+                        // SAFETY: as above; `args` decays to common after each run.
+                        let wall = rig.run_timed(|list| unsafe {
+                            store.record(0, list, &args, pieces, out_at, Some(&stamps.heap));
+                            stamps.resolve(list);
+                        });
+                        if i >= WARM {
+                            walls.push(wall);
+                            gpus.push(stamps.ms());
+                        }
+                    }
+                    // What the last landing left.
+                    let left_at = if in_title {
+                        out_host.title_part().cast_const()
+                    } else {
+                        // SAFETY: as above.
+                        rig.run(|list| unsafe { list.CopyBufferRegion(&back, 0, &out_card, 0, size) });
+                        back_at.cast_const()
+                    };
+                    // SAFETY: `size` bytes of a mapping; the card is idle.
+                    let left = unsafe { std::slice::from_raw_parts(left_at.cast::<u32>(), dwords as usize) };
+                    let (mut right, mut untouched) = (true, true);
+                    for (d, &got) in (0..dwords).zip(left) {
+                        if mask(kind, d) == u32::MAX {
+                            right &= got == value(kind, landing, d);
+                        } else {
+                            untouched &= got == u32::from_ne_bytes([CLEARED; 4]);
+                        }
+                    }
+                    let (lo, hi) = (gpus.iter().copied().fold(f64::MAX, f64::min), gpus.iter().copied().fold(0.0, f64::max));
+                    let (wall, gpu) = (median(walls), median(gpus));
+                    ns[p][w] = gpu * 1e6 / (size as f64 / 64.0);
+                    eprintln!(
+                        "| {place} | {} | {runs} | {} | {} | {} | {gpu:.3} ({lo:.3}-{hi:.3}) | {:.2} | {wall:.3} | {right} | {untouched} |",
+                        way.label(),
+                        pattern(kind),
+                        size_name(size),
+                        if way == Way::Split { runs } else { 1 },
+                        ns[p][w],
+                    );
+                    if !right || !untouched {
+                        wrong.push(format!("{place} / {} / {} / {}", way.label(), pattern(kind), size_name(size)));
+                    }
+                }
+            }
+            table.push((size, kind, runs, ns));
+        }
+    }
+    eprintln!(
+        "\nns per line:\n| store into | size | runs a line | pattern (owned dwords of each 64 B line) | {} |",
+        PATTERN_WAYS.map(Way::label).join(" | ")
+    );
+    for (p, (place, ..)) in places.into_iter().enumerate() {
+        for &(size, kind, runs, ns) in &table {
+            eprintln!("| {place} | {} | {runs} | {} | {} |", size_name(size), pattern(kind), ns[p].map(|ns| format!("{ns:.2}")).join(" | "));
+        }
+    }
+    assert!(wrong.is_empty(), "rows that stored wrong or touched other dwords: {wrong:?}");
+}
+
+/// No card: the store patterns are off unless asked for, the passes that
+/// store them compile (FXC cs_5_1) and read no title memory, and every
+/// pattern has the runs said.
+#[test]
+fn the_bus_patterns_are_off_by_default_and_their_passes_compile() {
+    assert!(!patterns_asked(None), "off when unset");
+    for off in ["", "0", "2", "on", "true"] {
+        assert!(!patterns_asked(Some(off)), "off at {off:?}");
+    }
+    assert!(patterns_asked(Some("1")) && patterns_asked(Some(" 1 ")));
+    for way in PATTERN_WAYS {
+        let source = if way == Way::OnePass { store_pass() } else { variant_pass(way.mode()) };
+        assert!(!source.contains("title.Load"), "{way:?}: nothing reads title memory");
+        assert_eq!(source.matches("title.").count(), 1, "{way:?}: one store into title memory");
+        crate::host::compile(&source, s!("main"), s!("cs_5_1")).unwrap_or_else(|e| panic!("FXC takes {way:?}: {e}"));
+    }
+    for (kind, runs) in PATTERNS {
+        assert_eq!(runs_of(kind), runs, "{}", pattern(kind));
+        // As the split's shader counts them: owned dwords with none owned before.
+        let line = (0..16).fold(0u32, |m, i| if mask(kind, i) == u32::MAX { m | 1 << i } else { m });
+        assert_eq!((line & !(line << 1)).count_ones(), runs, "{}", pattern(kind));
+        // Every line alike; a dword is owned whole or never changes.
+        for d in 0..64 {
+            assert_eq!(mask(kind, d), if line >> (d % 16) & 1 != 0 { u32::MAX } else { 0 }, "{} dword {d}", pattern(kind));
+        }
+    }
+    for runs in [1, 2, 3, 4, 8] {
+        assert!(PATTERNS.iter().any(|p| p.1 == runs), "{runs} runs a line");
+    }
 }

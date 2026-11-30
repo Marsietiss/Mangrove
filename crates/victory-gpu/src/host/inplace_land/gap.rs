@@ -32,7 +32,7 @@ use crate::host::transition;
 
 /// How a landing's store reaches title memory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Way {
+pub(super) enum Way {
     /// A: the gate's store pass: one dispatch, a thread per dword, each owned
     /// dword stored by its thread.
     OnePass,
@@ -102,7 +102,7 @@ impl Way {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Way::OnePass => "A one pass (gate store)",
             Way::Split => "B1 split, dispatch per run + UAV barrier",
@@ -121,7 +121,7 @@ impl Way {
 
     /// The variant's mode in [`variant_pass`] (0: none, the gate's pass or
     /// copies).
-    fn mode(self) -> u32 {
+    pub(super) fn mode(self) -> u32 {
         match self {
             Way::Split | Way::SplitLists | Way::SplitFenced | Way::SplitFree => 1,
             Way::Columns => 2,
@@ -240,7 +240,7 @@ fn store_body(mode: u32) -> String {
 /// A landing may take several dispatches (`pass_no` of `passes`): the twin
 /// and the class counts change in the last only, so every dispatch sees the
 /// same owned dwords.
-fn variant_pass(mode: u32) -> String {
+pub(super) fn variant_pass(mode: u32) -> String {
     let stores = format!("    // Variant {mode}.\n{STORE_HEAD}{}", store_body(mode));
     let mut source = COUNT_PASS.to_owned();
     let swaps: [(&str, String); 7] = [
@@ -271,10 +271,10 @@ struct Variant {
 }
 
 /// The variants by mode.
-struct Variants(HashMap<u32, Variant>);
+pub(super) struct Variants(HashMap<u32, Variant>);
 
 impl Variants {
-    fn new(device: &ID3D12Device) -> Variants {
+    pub(super) fn new(device: &ID3D12Device) -> Variants {
         Variants(
             (1..=7)
                 .map(|mode| {
@@ -289,7 +289,7 @@ impl Variants {
 }
 
 /// The most runs of owned dwords a 64-byte line of `kind` has.
-fn runs_of(kind: u32) -> u32 {
+pub(super) fn runs_of(kind: u32) -> u32 {
     (0..4u32)
         .map(|line| {
             let owned = |i: u32| mask(kind, line * 16 + i) == u32::MAX;
@@ -331,7 +331,7 @@ struct Step {
 }
 
 /// A landing by a variant: its dispatches, by command list.
-struct Plan<'a> {
+pub(super) struct Plan<'a> {
     variants: &'a Variants,
     /// The count's results.
     results: u64,
@@ -340,7 +340,7 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    fn new(variants: &'a Variants, results: u64, way: Way, kind: u32) -> Plan<'a> {
+    pub(super) fn new(variants: &'a Variants, results: u64, way: Way, kind: u32) -> Plan<'a> {
         let runs = runs_of(kind);
         let mode = way.mode();
         let step = |pass_no: u32, passes: u32| Step { mode, pass_no, passes, runs, barrier: true };
@@ -417,7 +417,7 @@ impl Landing for Copier<'_> {
 }
 
 /// A pattern's name in the tables.
-fn pattern(kind: u32) -> String {
+pub(super) fn pattern(kind: u32) -> String {
     match kind {
         DENSE => "every dword (1 run of 64 B)".to_owned(),
         SPARSE => "dword 0 (1 run of 4 B, 1 in 16)".to_owned(),
@@ -442,7 +442,7 @@ fn pattern(kind: u32) -> String {
     }
 }
 
-fn size_name(size: u64) -> String {
+pub(super) fn size_name(size: u64) -> String {
     if size < 1 << 20 { format!("{} KiB", size >> 10) } else { format!("{} MiB", size >> 20) }
 }
 
