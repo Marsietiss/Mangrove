@@ -57,11 +57,22 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
+    // (The blocks let go of: dropped under the lock, as before, or with
+    // `sweep_aside` after it and apart, `crate::host::sweep_spares`.)
+    let aside = crate::perf::sweep_aside();
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        let gone = pool.reclaim(tick, limit, true);
+        if aside {
+            drop(pool);
+        }
+        crate::host::sweep_spares(crate::host::swept::BLOCKS, gone.len(), gone);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, staging_limit, true);
+        let gone = pool.reclaim(tick, staging_limit, true);
+        if aside {
+            drop(pool);
+        }
+        crate::host::sweep_spares(crate::host::swept::BLOCKS, gone.len(), gone);
     }
 }
 
@@ -375,9 +386,11 @@ impl<'a, B: Clone> Pool<'a, B> {
     }
 
     /// Return ready ranges and trim empty blocks to the current budget.
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    /// The blocks let go of come back: dropped where the caller drops
+    /// them (at once, unless it keeps them).
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<Block<B>> {
         let became_empty = self.release_ready(now);
-        self.trim(limit, sweep || became_empty);
+        self.trim(limit, sweep || became_empty)
     }
 
     fn release_ready(&mut self, now: u64) -> bool {
@@ -394,7 +407,8 @@ impl<'a, B: Clone> Pool<'a, B> {
         any
     }
 
-    fn trim(&mut self, limit: usize, sweep: bool) {
+    fn trim(&mut self, limit: usize, sweep: bool) -> Vec<Block<B>> {
+        let mut gone = Vec::new();
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || most < previous {
@@ -403,12 +417,13 @@ impl<'a, B: Clone> Pool<'a, B> {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
                     if spare > most {
-                        *block = None;
+                        gone.extend(block.take());
                         self.counts[4] += 1;
                     }
                 }
             }
         }
+        gone
     }
 
     fn blocks(&self) -> usize {
@@ -823,6 +838,28 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    /// The blocks a reclaim lets go of come back to its caller (the sweep
+    /// hands them on, `sweep_aside`): as many as the pool is short of, all
+    /// of them empty.
+    #[test]
+    fn the_blocks_a_reclaim_lets_go_of_come_back() {
+        let mut pool = Pool::new(STAGING_KEPT, &SPARES);
+        let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(100)).unwrap();
+        for i in 0..12 {
+            pool.add(i, 0);
+        }
+        let before = pool.blocks();
+        let gone = pool.reclaim(0, 2, true);
+        assert_eq!(pool.blocks(), 2 + 1);
+        assert_eq!(gone.len(), before - pool.blocks());
+        assert!(gone.iter().all(|b| b.free.whole(BLOCK) && b.memory != 100));
+        assert!(pool.reclaim(0, 2, true).is_empty());
+        pool.give(held, 0);
+        let gone = pool.reclaim(REST, 0, true);
+        assert_eq!((gone.len(), pool.blocks()), (3, 0));
+        assert_eq!(gone.iter().filter(|b| b.memory == 100).count(), 1);
     }
 
     #[test]

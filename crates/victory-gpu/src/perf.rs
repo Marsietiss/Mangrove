@@ -1014,6 +1014,52 @@ pub(crate) static STRETCH_ROUTE: Live = Live::new(
     "Count bytes copies are given before the flight that changes them landed (VICTORY_STRETCH_ROUTE)",
 );
 
+/// [`BURY_ASIDE`]'s: as before, the thread posts a number, the thread
+/// hands a batch over, the first two in turn.
+pub(crate) const BURY_ASIDE_CHOICES: &[&str] = &["0", "1", "2", "alt"];
+
+/// MAX-BURYASIDE-1, after trustno1-coder #1358 (qlfu) and #3476 (nyxctura,
+/// its `VICTORY_BURY_ASIDE` half): retired host objects past their lag are
+/// taken out of their lists and dropped by a thread of their own
+/// (`VICTORY_BURY_ASIDE`, default 0: the thread that lands takes them out
+/// and `victory-drops` drops them, as before). `1`: the landing thread
+/// posts the number buried up to, nothing more. `2`: it takes them out and
+/// hands the batch over (#1358's shape). Both: that thread at most 64
+/// buries behind, else the caller buries in place. `crate::host::burial`.
+/// Read at each bury.
+pub(crate) static BURY_ASIDE: Live = Live::new(
+    "bury_aside",
+    "VICTORY_BURY_ASIDE",
+    BURY_ASIDE_CHOICES,
+    "Retired host objects taken out and dropped by a thread of their own, at most 64 buries behind (VICTORY_BURY_ASIDE)",
+);
+
+/// MAX-BURYASIDE-1, after trustno1-coder #3951 (Colej1921): the spares the
+/// once-a-second sweep trims (scratch chunks, upload buffers, pool blocks,
+/// staging buffers of textures) are not dropped by the submitting thread
+/// in the sweep but listed with the retired objects, and dropped by
+/// whoever buries, once every submission begun or queued at the sweep has
+/// finished and the lag after it (`VICTORY_SWEEP_ASIDE`, default 0: in the
+/// sweep, as before). What the sweep already retired or sent to the drop
+/// thread (windows, replaced textures, buffer heaps) is as it was. Read at
+/// each trim.
+pub(crate) static SWEEP_ASIDE: Live = Live::new(
+    "sweep_aside",
+    "VICTORY_SWEEP_ASIDE",
+    ON_OFF_ALT,
+    "Spares the sweep trims are dropped apart, after the lag, not by the submitting thread (VICTORY_SWEEP_ASIDE)",
+);
+
+/// [`SWEEP_ASIDE`] in effect now.
+pub(crate) fn sweep_aside() -> bool {
+    SWEEP_ASIDE.on()
+}
+
+/// [`BURY_ASIDE`] in effect now: 0, 1 or 2.
+pub(crate) fn bury_aside() -> usize {
+    BURY_ASIDE.now()
+}
+
 /// With [`TABLE_SAME`]: table entries not made afresh, and those of them
 /// left as they were, since the last frame line (`crate::draw`).
 pub(crate) static TABLE_SAME_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1588,7 +1634,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 79] = [
+pub(crate) static ALL: [&Live; 81] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1668,6 +1714,8 @@ pub(crate) static ALL: [&Live; 79] = [
     &CHEAP_PREP,
     &PREP_SPLIT,
     &STRETCH_ROUTE,
+    &BURY_ASIDE,
+    &SWEEP_ASIDE,
 ];
 
 /// The switch named `name`.
@@ -1754,6 +1802,38 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MAX-BURYASIDE-1: `bury_aside` is in the registry and the menu's
+    /// table with the same choices, off first; `alt` goes between the old
+    /// path and the posted number.
+    #[test]
+    fn bury_aside_is_registered_and_off_at_launch() {
+        let live = find("bury_aside").expect("registered");
+        assert!(std::ptr::eq(live, &BURY_ASIDE));
+        assert_eq!(live.var, "VICTORY_BURY_ASIDE");
+        assert_eq!(live.choices, ["0", "1", "2", "alt"]);
+        assert_eq!(parse(live.choices, None), None, "not given: the first choice, the old path");
+        assert_eq!(parse(live.choices, Some("on")), Some(1));
+        assert_eq!(parse(live.choices, Some("2")), Some(2));
+        assert_eq!(parse(live.choices, Some("batch")), None);
+        assert!(live.is_alt(3) && !live.is_alt(2));
+        let menu = crate::host::modmenu::SWITCHES.iter().find(|s| s.name == "bury_aside").expect("in the menu's table");
+        assert_eq!((menu.var, menu.choices), (live.var, live.choices));
+    }
+
+    /// MAX-BURYASIDE-1: `sweep_aside` is in the registry and the menu's
+    /// table, off first.
+    #[test]
+    fn sweep_aside_is_registered_and_off_at_launch() {
+        let live = find("sweep_aside").expect("registered");
+        assert!(std::ptr::eq(live, &SWEEP_ASIDE));
+        assert_eq!(live.var, "VICTORY_SWEEP_ASIDE");
+        assert_eq!(live.choices, ON_OFF_ALT);
+        assert_eq!(parse(live.choices, None), None, "not given: the first choice, the old path");
+        assert_eq!(parse(live.choices, Some("on")), Some(1));
+        let menu = crate::host::modmenu::SWITCHES.iter().find(|s| s.name == "sweep_aside").expect("in the menu's table");
+        assert_eq!((menu.var, menu.choices), (live.var, live.choices));
+    }
 
     /// MAX-PARBACK-1: `parallel_copy_back` is off at launch, and its
     /// threads are 8 unless asked, never fewer than 2 nor more than 16.
@@ -1907,6 +1987,8 @@ mod tests {
         assert_eq!(WRITTEN_EPOCHS.choices[0], "0", "the journal's map behind its lock, as before");
         assert_eq!(PREP_SPLIT.choices[0], "0", "MAX-PREPSPLIT-1: nothing timed, as before");
         assert_eq!(STRETCH_ROUTE.choices[0], "0", "measure only, off unless asked for");
+        assert_eq!(BURY_ASIDE.choices[0], "0", "taken out where flights land, dropped by victory-drops, as before");
+        assert_eq!(SWEEP_ASIDE.choices[0], "0", "dropped in the sweep by the submitting thread, as before");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

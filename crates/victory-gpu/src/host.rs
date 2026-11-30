@@ -627,28 +627,75 @@ fn sweep() {
     {
         return;
     }
+    // (Timed step by step for the line of [`burial`], if that is kept.)
+    let mut timed = burial::Swept::begin();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::autotrim::start();
     crate::residency::refresh();
+    timed.step(0);
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    trim_upload_pool(upload_pool_budget());
+    timed.step(1);
+    let gone = trim_upload_pool_gone(upload_pool_budget());
+    sweep_spares(swept::UPLOADS, gone.len(), gone);
+    timed.step(2);
     let host = host();
     let memory = host.and_then(|h| h.video_memory());
+    timed.step(3);
     if let Some(host) = host {
         host.trim_title_stock(memory);
     }
+    timed.step(4);
     if entry_burst::level() >= 1 {
         entry_burst::tick();
     }
+    timed.step(5);
     crate::pool::room(memory);
+    timed.step(6);
     crate::bufferheaps::trim();
+    timed.step(7);
     crate::pipeline::trim_library();
+    timed.step(8);
     crate::shadow::let_go_idle();
+    timed.step(9);
     crate::texture::let_go_idle();
+    timed.step(10);
     crate::resource::let_go_idle();
+    timed.step(11);
+    timed.end();
+}
+
+pub(crate) use burial::swept;
+
+/// `count` spares of `kind` ([`swept`]) that the sweep trimmed are let go
+/// of: dropped here, by the submitting thread, as before; or, with
+/// `sweep_aside` (`VICTORY_SWEEP_ASIDE`, [`crate::perf::SWEEP_ASIDE`]),
+/// listed with the retired objects ([`retire_spares`]), which whoever
+/// buries drops (`victory-drops`, or the thread of [`burial`]). Only for
+/// what the sweep trims: who needs the memory back before going on (a
+/// commit refused, a hard flush) drops in place.
+pub(crate) fn sweep_spares<T: 'static>(kind: usize, count: usize, spares: T) {
+    if count == 0 {
+        return;
+    }
+    let aside = crate::perf::sweep_aside();
+    burial::trimmed(kind, count, aside);
+    if aside {
+        retire_spares(spares);
+    } else {
+        drop(spares);
+    }
+}
+
+/// `spares` wait with the retired objects for every submission begun or
+/// queued by now, and the lag ([`bury_lag`]) after that: never dropped
+/// here, whatever is running (not [`retire`]'s shortcut). No list names a
+/// spare; this keeps them even from one that would.
+fn retire_spares<T: 'static>(spares: T) {
+    let number = burial::held_until(STARTED.load(Ordering::Acquire), crate::queue::queued());
+    push_retired((number, Retired::Any(Box::new(spares))));
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -834,8 +881,18 @@ fn bury_lag() -> u64 {
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
-fn bury(finished: u64) {
-    bury_lagged(finished, bury_lag());
+///
+/// `site`: which caller ([`burial::RELAY`] and the others). With
+/// `bury_aside` (`VICTORY_BURY_ASIDE`, [`crate::perf::BURY_ASIDE`]) the
+/// thread of [`burial`] does it: the caller posts the number (1) or hands
+/// over what it took (2).
+fn bury(finished: u64, site: usize) {
+    let mode = crate::perf::bury_aside();
+    let began = burial::began(mode);
+    if mode == 0 || !burial::bury(finished.saturating_sub(bury_lag()), mode) {
+        bury_lagged(finished, bury_lag());
+    }
+    burial::spent(site, began);
 }
 
 /// [`bury`] for memory the PC's shared budget needs back now: what finished
@@ -855,6 +912,7 @@ fn bury_lagged(finished: u64, lag: u64) {
         }
     }
     if !done.is_empty() {
+        burial::handed_old(done.len());
         drop_aside(done);
     }
 }
@@ -2817,7 +2875,8 @@ fn trim_spare_chunks() {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    // (The sweep's alone: dropped here, or with `sweep_aside` apart.)
+    sweep_spares(swept::CHUNKS, count as usize, freed);
 }
 
 /// Drops every spare scratch chunk, whatever the floor, when a commit was
@@ -3454,21 +3513,24 @@ pub(crate) fn upload_pool_try() -> Option<u64> {
 }
 
 fn trim_upload_pool(budget: u64) {
-    let gone: Vec<UploadEntry> = {
-        let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.kept.is_empty() || pool.bytes <= budget {
-            return;
-        }
-        let mut drop_count = 0usize;
-        let mut remaining = pool.bytes;
-        while drop_count < pool.kept.len() && remaining > budget {
-            remaining = remaining.saturating_sub(pool.kept[drop_count].size);
-            drop_count += 1;
-        }
-        pool.bytes = remaining;
-        pool.kept.drain(..drop_count).collect()
-    };
-    drop(gone);
+    drop(trim_upload_pool_gone(budget));
+}
+
+/// [`trim_upload_pool`], the buffers let go of handed back (the pool's
+/// lock let go): for the sweep ([`sweep_spares`]).
+fn trim_upload_pool_gone(budget: u64) -> Vec<UploadEntry> {
+    let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.kept.is_empty() || pool.bytes <= budget {
+        return Vec::new();
+    }
+    let mut drop_count = 0usize;
+    let mut remaining = pool.bytes;
+    while drop_count < pool.kept.len() && remaining > budget {
+        remaining = remaining.saturating_sub(pool.kept[drop_count].size);
+        drop_count += 1;
+    }
+    pool.bytes = remaining;
+    pool.kept.drain(..drop_count).collect()
 }
 
 struct HeldUpload {
@@ -7038,6 +7100,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+mod burial;
 pub(crate) mod awake;
 pub(crate) mod entry_burst;
 mod title_stock;
@@ -9772,10 +9835,12 @@ impl Host {
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    let giving_back = burial::tables_began();
                     for detached in &mut flight.lists {
                         detached.release_tables();
                         detached.release_scratch();
                     }
+                    burial::tables_spent(flight.lists.len(), giving_back);
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -9791,7 +9856,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
+            bury(last, burial::RELAY);
         }
         stage.next("landing: the rest");
         self.log_messages();
@@ -10492,7 +10557,7 @@ impl Host {
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
-                bury(last);
+                bury(last, burial::SETTLE);
             }
             line().landed.extend(landed);
         }
@@ -11436,7 +11501,7 @@ impl Host {
         lap.beside(crate::prepsplit::beside::SENDING);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
-        bury(this_submission);
+        bury(this_submission, burial::SUBMIT);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -15433,6 +15498,7 @@ impl Meter {
             tracing::info!("{line}");
         }
         late_line(frames);
+        burial::line(frames);
         send_line(frames);
         crate::stretchroute::line(frames);
         crate::queue::behind_line(frames);
