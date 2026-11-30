@@ -15005,7 +15005,22 @@ impl Meter {
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}{memo}",
+                memo = {
+                    // MAX-RANGEMEMO-1: ranges of copies the memo alone knew as
+                    // taken whole, and their bytes not read again (nothing
+                    // said with the switch off and nothing served).
+                    let [ranges, bytes] = [0, 1].map(|i| crate::shadow::MEMO_SERVED[i].swap(0, Ordering::Relaxed));
+                    if ranges == 0 && !crate::perf::range_memo() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; copies served by the memo (VICTORY_RANGE_MEMO): {:.0} ranges {:.1} MB a frame",
+                            ranges as f64 / frames,
+                            bytes as f64 / 1e6 / frames
+                        )
+                    }
+                },
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
