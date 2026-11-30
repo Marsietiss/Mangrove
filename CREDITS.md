@@ -64,7 +64,8 @@ upstream repositories linked below.
   (fl4rion); #2185 present drain (bemfavivaEC807E52, reproduced by
   MagroDaniel, counting method and data DoubleD17; also Praisser, milesah3ad;
   in the code, off); #3500 (SackDipo; `wrote_parts`, `fence_narrow`,
-  `VICTORY_LIST_BELOW_SUBMIT`; in the code, off); #938 (face-program exemption).
+  `VICTORY_LIST_BELOW_SUBMIT`; in the code, off); #938 (face-program exemption);
+  #894 (the divergent-loop atomics test our cloud tile sort test is made from).
   **gurvancampion/VIctory-NVIDIA** 2d58acc5a and **readmet3xt-lab/foxhound**
   9f8838b1 (cloud tile sort fixes). **Dont-DMCA-ME/VIctory-32FPS** 108a8971
   (physical page numbers given out again; itself after avatarmanz #316).

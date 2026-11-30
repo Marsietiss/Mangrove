@@ -58,6 +58,8 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
 - Some textures can still take seconds to refresh after loading.
 - Hair colour can be wrong; haze in some interiors.
 - A cold first start waits long at world entry while pipelines are made.
+- The ground and objects can be missing for a few seconds, above all on a first
+  start. More known issues are listed in CHANGES.md.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
 - PCs with 16 GB of RAM can run out of memory. Use `Play-mangrove-16gb.cmd`
   (not tried on a 16 GB PC yet).

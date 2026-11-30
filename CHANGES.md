@@ -17,7 +17,9 @@ every pipeline again and is slow.
 For DLSS, run `play-coolfox\Get-DLSS.cmd` once: it downloads NVIDIA's
 Streamline and DLSS files from NVIDIA's own GitHub release into
 `%LOCALAPPDATA%\victory\nvidia-sdk`. Nothing from NVIDIA is in this zip.
-Without those files the title's own temporal pass is used, as in 0.3.0-dev.1.
+Without those files the launcher keeps the title's own temporal pass
+(`VICTORY_RENDERER_TEMPORAL=1`), as in 0.3.0-dev.1; that switch is not used
+while DLSS runs.
 
 ### Fixed
 
@@ -36,9 +38,10 @@ Without those files the title's own temporal pass is used, as in 0.3.0-dev.1.
 - **Loading hold**: after a loading screen, draws whose missing pipeline would
   leave a hole (missing heads, staircase shadows) wait for it instead of being
   dropped (`VICTORY_GATE_ALWAYS=3`, live switch `gate_always`). The run before
-  this fix dropped 4,679 such draws at world entry. With it, a cold-cache start
-  dropped 8, but stood still longer: its longest frame at world entry was
-  19.5 s. A longer loading screen was chosen over a broken first minute.
+  this fix dropped 4,679 such draws at world entry. In one cold-cache start
+  with it, about 2,200 draws of the same classes were dropped in the hold
+  window, about half as many, but it stood still longer: its longest frame at
+  world entry was 19.5 s. That is one run each. A longer loading screen was chosen over a broken first minute.
 - **Clouds**: the cloud tile sort lost or toggled tiles (rectangles in the
   sky). Its local-memory atomics in loops are now fenced and its out-of-range
   local memory reads zero, for that one program only (`VICTORY_LDS_LOOP_ATOMICS=1`,
@@ -118,6 +121,16 @@ stretch characters, so the cap stays at 32.
 - Haze in some interiors.
 - PCs with 16 GB of RAM may run out (`Play-mangrove-16gb.cmd`, untested on
   such a PC).
+- The ground and objects can be missing for a few seconds. It is not known
+  whether this is pipelines still being made or late loading.
+- The first seconds of a brand-new start can be uneven while the remaining
+  pipelines build in the background.
+- Blocks of light and dark shading can appear on and around characters, and
+  come and go. **Unproven workaround, off by default:** set `cascade_alpha` to
+  `skip` in the F8 menu's switches (or `VICTORY_CASCADE_ALPHA_SKIP=1` in a copy
+  of the launcher). It leaves out one shadow pass, so some shadows can be
+  missing or wrong, and stair-step shadow edges can come back.
+- Stair-step edges can show underwater. The cause is not known.
 - A cold first start waits long at world entry (see Loading hold).
 - Tested on one machine only.
 

@@ -70,7 +70,7 @@ pub fn run(
             "upscaling      DLSS {}, frame generation {}{}",
             if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
             match (available.framegen, asked.framegen_ask) {
-                (true, victory_hle::streamline::plan::FramegenAsk::Default) => "on (default with DLSS; VICTORY_FRAMEGEN=0 for off)",
+                (true, victory_hle::streamline::plan::FramegenAsk::Default) => "ready, off by default (F8 Graphics > Frame generation, VICTORY_FRAMEGEN=1 or the launcher argument fg)",
                 (true, _) => "on",
                 (false, victory_hle::streamline::plan::FramegenAsk::Default) => "off (not available here: see the log)",
                 (false, victory_hle::streamline::plan::FramegenAsk::ForcedOff) => "off (VICTORY_FRAMEGEN=0)",
