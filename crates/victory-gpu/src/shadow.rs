@@ -2292,11 +2292,17 @@ fn wide(jobs: Vec<Job>) {
 /// without).
 fn wide_with(jobs: Vec<Job>, wake: Option<usize>) -> u64 {
     if jobs.len() < 2 {
+        crate::prepsplit::fan_inline();
         for job in jobs {
             job();
         }
         return 0;
     }
+    // MAX-PREPSPLIT-1: a spread of the submitting thread's preparing, timed
+    // from handing out to the last done, and each job where it runs.
+    let fan = crate::prepsplit::fan_begin();
+    let timed = fan.is_some();
+    let count = jobs.len();
     // `VICTORY_GUARD_SUBMIT_WAIT`: jobs of a submission are marked as such on
     // the threads that run them.
     let jobs: Vec<Job> = if crate::watch::submitwait::in_submission() {
@@ -2327,7 +2333,9 @@ fn wide_with(jobs: Vec<Job>, wake: Option<usize>) -> u64 {
             let done = done.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
+                let begun = crate::prepsplit::job_begin(timed);
                 job();
+                crate::prepsplit::job_end(begun);
                 if done.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                     let _guard = done.wait.0.lock().unwrap_or_else(|e| e.into_inner());
                     done.wait.1.notify_all();
@@ -2361,7 +2369,9 @@ fn wide_with(jobs: Vec<Job>, wake: Option<usize>) -> u64 {
             guard = done.wait.1.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
-    since.map_or(0, |since| since.elapsed().as_nanos() as u64)
+    let waited = since.map_or(0, |since| since.elapsed().as_nanos() as u64);
+    crate::prepsplit::fan_end(fan, count);
+    waited
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -2379,6 +2389,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     }
     // Vice-Tay#396: fewer than two pieces need no hand-off to the workers.
     if n == 1 && crate::perf::WIDE_EACH_INLINE.on() {
+        crate::prepsplit::fan_inline();
         work(0);
         return;
     }
@@ -2439,6 +2450,7 @@ pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl F
     }
     let threads = (wide_threads() + 1).min(shares(n, single, chunk));
     if threads < 2 {
+        crate::prepsplit::fan_inline();
         (0..n).for_each(work);
         return;
     }
@@ -6174,7 +6186,11 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            // MAX-PREPSPLIT-1: a refresh's asking, timed by call.
+            let asking = crate::prepsplit::any(crate::prepsplit::any::REFRESH_ASK);
+            let asked = crate::watch::writes(from, to, true);
+            drop(asking);
+            if let Some((now, written)) = asked {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -6266,9 +6282,14 @@ impl Shadow {
         // Read once: the runs and the note agree (`range_memo` is live).
         let memo = light && crate::perf::range_memo();
         let span = (self.start as usize, (self.start + self.len) as usize);
+        // MAX-PREPSPLIT-1: the bookkeeping, then the bytes taken.
+        let finding = crate::prepsplit::any(crate::prepsplit::any::STALE_RUNS);
         let (runs, again_at, memo_kept) = copied.stale_runs(span, from, to, now, written, light, memo);
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        drop(finding);
+        let taking = crate::prepsplit::any(crate::prepsplit::any::TAKE);
         let bytes = self.take_all(runs);
+        drop(taking);
         if light {
             // All of the range is in the copy as of this asking.
             copied.took_whole(from, to, now, memo, self.len as usize);

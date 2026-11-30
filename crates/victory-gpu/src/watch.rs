@@ -651,6 +651,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        // MAX-PREPSPLIT-1: the kernel's call, timed.
+        let asking = crate::prepsplit::any(crate::prepsplit::any::KERNEL_ASKS);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -662,6 +664,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        drop(asking);
         #[cfg(feature = "diagnostics")]
         {
             let elapsed = started.elapsed().as_nanos() as u64;
@@ -3577,6 +3580,8 @@ thread_local! {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    // MAX-PREPSPLIT-1: the guards asked and armed again, timed by call.
+    let _guarding = crate::prepsplit::any(crate::prepsplit::any::GUARDS);
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -6485,6 +6490,8 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // MAX-PREPSPLIT-1: a write fault handled (our guards' opening), timed.
+        let _handled = crate::prepsplit::any(crate::prepsplit::any::FAULTS);
         // `VICTORY_WRITE_TRACK_AUDIT` (read by `install` already).
         let audit = crate::wtaudit::on().then(std::time::Instant::now);
         if ours.is_none()

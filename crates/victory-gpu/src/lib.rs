@@ -87,6 +87,8 @@ pub mod queue;
 #[cfg(windows)]
 mod perf;
 #[cfg(windows)]
+mod prepsplit;
+#[cfg(windows)]
 mod reflection;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
