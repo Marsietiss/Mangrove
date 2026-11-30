@@ -508,6 +508,11 @@ fn translate(
     let code = blake3::hash(dxil);
     let code8 = code.to_hex()[..8].to_owned();
     let example = || format!("{} ~{code8}", example());
+    // With `--list` and a SKY-LDS switch on: the containers the shader cache keys on the
+    // switches (`shader_cache.rs` `lds_switch_key`), duplicates too, as a run keys each.
+    if t.list && emit::lds_switch_scope_of(&bytes, &hash) {
+        t.lines.push(format!("{}  lds-switch scope", example()));
+    }
     // `VICTORY_DUMP_MATCH=<dir>;<text>|<text>...`: the containers whose
     // line holds one of the texts (a name, `#hash`), as the title has them.
     if let Ok(spec) = std::env::var("VICTORY_DUMP_MATCH")
@@ -543,8 +548,11 @@ fn translate(
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     // `VICTORY_WAVE_WIDE_ONLY`: the wave-wide form for the containers it names.
     // `VICTORY_WAVE_PAIRS_ONLY`: the paired wave64 form first, as in a run.
-    emit::with_wave_pairs_of(emit::wave_pairs_only(&hash), || {
-        emit::with_wave_wide(emit::wave_wide_only(&hash), || translate_programs(&container, programs, &example, t, checks))
+    // The program's name for `VICTORY_LDS_BOUNDS_EXEMPT`, as in a run.
+    emit::with_program(&hash, || {
+        emit::with_wave_pairs_of(emit::wave_pairs_only(&hash), || {
+            emit::with_wave_wide(emit::wave_wide_only(&hash), || translate_programs(&container, programs, &example, t, checks))
+        })
     });
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {

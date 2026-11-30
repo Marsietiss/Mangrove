@@ -1233,6 +1233,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// The frame it was made in (`crate::frame::current`): `show_new_only`
+    /// (`crate::descriptor::host::neutral_wanted`).
+    pub(crate) made_frame: u64,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2729,6 +2732,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            made_frame: crate::frame::current(),
         }
     }
 
@@ -2755,6 +2759,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            made_frame: crate::frame::current(),
         }
     }
 }

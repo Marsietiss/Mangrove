@@ -69,7 +69,14 @@ pub fn run(
         println!(
             "upscaling      DLSS {}, frame generation {}{}",
             if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
-            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+            match (available.framegen, asked.framegen_ask) {
+                (true, victory_hle::streamline::plan::FramegenAsk::Default) => "ready, off by default (F8 Graphics > Frame generation, VICTORY_FRAMEGEN=1 or the launcher argument fg)",
+                (true, _) => "on",
+                (false, victory_hle::streamline::plan::FramegenAsk::Default) => "off (not available here: see the log)",
+                (false, victory_hle::streamline::plan::FramegenAsk::ForcedOff) => "off (VICTORY_FRAMEGEN=0)",
+                (false, _) if asked.framegen => "asked, not available",
+                (false, _) => "off",
+            },
             upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
         );
     }

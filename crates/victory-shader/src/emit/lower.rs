@@ -342,6 +342,9 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// With `split_lds`: the LDS atomics that get a fence where the host waves would meet
+    /// ([`lds_looped`], `VICTORY_LDS_LOOP_ATOMICS=1`; empty otherwise).
+    lds_looped: HashSet<(usize, usize)>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1140,6 +1143,299 @@ fn meeting_mode() -> u32 {
     if super::group_sync() == 0 { 8 } else { 1 | 8 }
 }
 
+// SKY-LDS: the cloud ray-tile sort's two fixes, ported from gurvancampion/VIctory-NVIDIA
+// 2d58acc5a, itself a port of readmet3xt-lab/foxhound 9f8838b1, with
+// trustno1-coder/VIctory-NVIDIA #938's face programs left out of the bounds. GPL-3.0, as the
+// rest of this file. Both are off unless asked for (upstream has them on): unset, the
+// translation is the one before, byte for byte.
+
+/// `VICTORY_LDS_LOOP_ATOMICS=1`: LDS atomics in a loop with nothing but atomics leading in
+/// ([`lds_looped`]) get a shared-memory fence where the host waves of a console wave would meet,
+/// not a wait, in the programs `VICTORY_LDS_ONLY` lists ([`lds_only`]). Unset or anything else:
+/// they meet, as before.
+pub(super) fn loop_atomics_on() -> bool {
+    #[cfg(test)]
+    if let Some((_, on)) = TEST_LDS_SWITCHES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LDS_LOOP_ATOMICS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_LDS_BOUNDS=1`: LDS accesses outside the program's own shared memory are done as
+/// the console does them (reads give 0, writes and atomics are dropped), only in the programs
+/// `VICTORY_LDS_ONLY` lists ([`lds_only`]; by default the ray-tile sort alone) and never in the
+/// ones [`lds_bounds_exempt`] names. Unset or anything else: every address is taken as inside,
+/// as before.
+pub(super) fn lds_bounds_asked() -> bool {
+    #[cfg(test)]
+    if let Some((on, _)) = TEST_LDS_SWITCHES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's (`VICTORY_LDS_BOUNDS`, `VICTORY_LDS_LOOP_ATOMICS`), for its thread only.
+    pub(super) static TEST_LDS_SWITCHES: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+    /// The fences [`lds_looped`] put where the host waves would have met, on this thread.
+    pub(super) static TEST_LOOPED_FENCES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// A test's `VICTORY_LDS_ONLY`, for its thread only.
+    pub(super) static TEST_LDS_ONLY: std::cell::RefCell<Option<LdsOnly>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the program being translated on this thread gets [`lds_bounds_asked`]'s bounds.
+fn lds_bounds() -> bool {
+    lds_bounds_asked() && lds_listed() && !lds_bounds_exempt()
+}
+
+/// Whether the program being translated on this thread gets [`loop_atomics_on`]'s fences.
+fn loop_atomics() -> bool {
+    loop_atomics_on() && lds_listed()
+}
+
+/// The programs the SKY-LDS switches apply to while one of them is on, by default: the cloud
+/// pass's ray-tile sort (`scattering_transmittance_system` `CS_SortRayTiles`, the program both
+/// fixes were made for). By the first 16 hex digits of the container's BLAKE3.
+pub const LDS_ONLY_DEFAULT: [&str; 1] = ["a1bf269d5b19f025"];
+
+/// Which programs the SKY-LDS switches apply to ([`lds_only`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LdsOnly {
+    /// Every program in their scope (`VICTORY_LDS_ONLY=all`: as before this list existed).
+    All,
+    /// Only the programs whose hash starts with one of these (lower case hex).
+    List(Vec<String>),
+}
+
+impl LdsOnly {
+    /// `VICTORY_LDS_ONLY`'s value: unset gives [`LDS_ONLY_DEFAULT`], `all` (or `*`) every
+    /// program, otherwise a comma list of hashes or hash prefixes (spaces and case do not
+    /// matter; `0`, `none` or nothing at all: no program).
+    pub fn parse(value: Option<&str>) -> Self {
+        let Some(v) = value else {
+            return Self::List(LDS_ONLY_DEFAULT.iter().map(|h| (*h).to_owned()).collect());
+        };
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("all") || v == "*" {
+            return Self::All;
+        }
+        Self::List(
+            v.split(',')
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty() && h != "0" && h != "none")
+                .collect(),
+        )
+    }
+
+    /// Whether the program named `program` (its hash) is on the list.
+    pub fn takes(&self, program: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::List(list) => !program.is_empty() && list.iter().any(|h| program.starts_with(h.as_str())),
+        }
+    }
+
+    /// For the shader cache's key: the list as one string (`*` for every program).
+    pub fn key(&self) -> String {
+        match self {
+            Self::All => "*".to_owned(),
+            Self::List(list) => list.join(","),
+        }
+    }
+}
+
+/// `f` of `VICTORY_LDS_ONLY` as read once ([`LdsOnly::parse`]).
+fn with_lds_only<T>(f: impl FnOnce(&LdsOnly) -> T) -> T {
+    #[cfg(test)]
+    if let Some(only) = TEST_LDS_ONLY.with(|o| o.borrow().clone()) {
+        return f(&only);
+    }
+    static ONLY: std::sync::OnceLock<LdsOnly> = std::sync::OnceLock::new();
+    f(ONLY.get_or_init(|| LdsOnly::parse(std::env::var("VICTORY_LDS_ONLY").ok().as_deref())))
+}
+
+/// `VICTORY_LDS_ONLY` as read once ([`LdsOnly::parse`]).
+pub fn lds_only() -> LdsOnly {
+    with_lds_only(LdsOnly::clone)
+}
+
+/// Whether the program being translated on this thread is one [`lds_only`] takes.
+fn lds_listed() -> bool {
+    with_lds_only(|only| PROGRAM.with(|p| only.takes(&p.borrow())))
+}
+
+/// The programs [`lds_bounds`] leaves alone unless `VICTORY_LDS_BOUNDS_EXEMPT` names others
+/// (trustno1-coder #938, tested on an RTX 5080): the face network's `compute_graph_ops`
+/// programs (23: matrix products, dot products, reductions) and the two that rebuild the face's
+/// normals from its blend shapes (`ped_morphable_model_cs`, `ped_standard_head_cs`). They use
+/// shared memory past the size their headers give; held to that size their results were zeros,
+/// and cutscene faces were drawn as eyes and teeth only. By the first 16 hex digits of the
+/// container's BLAKE3, as run logs name shaders.
+const FACE_PROGRAMS: [&str; 25] = [
+    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
+    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
+    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
+    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
+    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
+    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
+    "e4a7e088c7780ce8",
+];
+
+thread_local! {
+    /// The 16 hex digits of the container being translated on this thread ([`with_program`]).
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs `f` (a translation) with `hash` (the first 16 hex digits of the container's BLAKE3) as
+/// the program being translated, for the switches that name programs ([`lds_bounds_exempt`]).
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    let before = PROGRAM.with(|p| std::mem::replace(&mut *p.borrow_mut(), hash.to_ascii_lowercase()));
+    let out = f();
+    PROGRAM.with(|p| *p.borrow_mut() = before);
+    out
+}
+
+/// Whether the program being translated is one [`lds_bounds`] leaves alone:
+/// `VICTORY_LDS_BOUNDS_EXEMPT=<hash>[,<hash>..]` names them (`0` or empty: none), unset gives
+/// [`FACE_PROGRAMS`].
+fn lds_bounds_exempt() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_LDS_BOUNDS_EXEMPT") {
+        Err(_) => FACE_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) => v
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h != "0")
+            .collect(),
+    });
+    !list.is_empty()
+        && PROGRAM.with(|p| {
+            let p = p.borrow();
+            !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+        })
+}
+
+/// Whether a switch above may change the translation of `native` (the program being translated
+/// on this thread, for the exemption and for `VICTORY_LDS_ONLY`, [`lds_only`]): a compute or
+/// mesh program with shared memory of its own,
+/// and for the loop atomics a console wave64 compute group of more than 32 threads on a 32-lane
+/// host (where the host waves meet around LDS accesses). The shader cache keys only these on the
+/// switches' values, so turning them on translates no other program again. A superset: most of
+/// these come out the same.
+pub fn lds_switch_scope(native: &crate::native::NativeProgram) -> bool {
+    use crate::native::StageIo;
+    let (lds, group) = match &native.io {
+        StageIo::Cs(cs) => (cs.lds_bytes(), cs.threads.iter().product::<u32>()),
+        StageIo::Ms(ms) => (ms.lds_bytes, 0),
+        _ => return false,
+    };
+    if lds == 0 {
+        return false;
+    }
+    let bounds = lds_bounds();
+    let looped = loop_atomics()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && host_max_wave() == 32
+        && group > 32;
+    bounds || looped
+}
+
+/// LDS atomics (block, instruction) in a loop that no plain LDS read or write leads into or
+/// stands in ([`loop_atomics_on`]): the program cut at its `s_barrier`s into pieces joined by
+/// the edges between blocks; an atomic counts when its piece reaches itself and it and every
+/// piece that reaches it hold nothing but atomics (gurvan 2d58acc5a's `LdsOrder::looped`).
+///
+/// A meeting is a group barrier, and the host waves take a loop each on its own, lane by lane:
+/// one that makes fewer rounds stands at the barrier behind the loop while the others stand at
+/// the one inside it, the host lets them all go on, and the first reads what the others have
+/// not written yet. foxhound saw this in `CS_SortRayTiles` (a1bf269d, the cloud pass, 256
+/// threads, RTX 4070 SUPER captures): its counting and its scattering loops take up to 15
+/// entries a thread, the last threads none; of the 1,068 tiles of the sorted class 971 were
+/// left, the others written over or never moved. A tile not in the list gets no ray: a square
+/// of clear sky in a cloud, 8 by 4 of the clouds' pixels.
+///
+/// Without the meeting the atomic's order against the accesses around the loop is kept by
+/// their own meetings and the title's barriers: what comes before the loop is nothing but
+/// atomics back to a barrier, and what comes behind it meets first, which every thread does
+/// only once its loop is done. Among themselves atomics need no order: the console's two
+/// halves of a wave64 run each atomic one after the other, and in which order the lanes get
+/// their old values is not given, so only the set of results counts.
+pub(super) fn lds_looped(p: &crate::ir::Program, st: &Structured) -> HashSet<(usize, usize)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Plain,
+        Atomic,
+    }
+    let n = st.exits.len().min(p.blocks.len());
+    // pieces: per block, the barriers' places; piece k of block b lies after its k-th barrier
+    let mut first = vec![0usize; n + 1];
+    for b in 0..n {
+        let barriers = p.blocks[b].insts.iter().filter(|i| i.name() == "s_barrier").count();
+        first[b + 1] = first[b] + barriers + 1;
+    }
+    let pieces = first[n];
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); pieces];
+    let mut accesses: Vec<Vec<(usize, usize, Kind)>> = vec![Vec::new(); pieces];
+    for b in 0..n {
+        let mut k = first[b];
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let name = inst.name();
+            if name == "s_barrier" {
+                k += 1;
+                continue;
+            }
+            if !matches!(inst.fields, Fields::Ds { gds: false, .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            let kind = if name.starts_with("ds_read") || name.starts_with("ds_write") { Kind::Plain } else { Kind::Atomic };
+            accesses[k].push((b, i, kind));
+        }
+        let last = first[b + 1] - 1;
+        let to: Vec<usize> = match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End => Vec::new(),
+            // (anywhere: every access keeps its meeting)
+            LaneExit::Indirect => return HashSet::new(),
+        };
+        succ[last].extend(to.into_iter().filter(|&t| t < n).map(|t| first[t]));
+    }
+    let mut pred: Vec<Vec<usize>> = vec![Vec::new(); pieces];
+    for (a, s) in succ.iter().enumerate() {
+        for &t in s {
+            pred[t].push(a);
+        }
+    }
+    // the pieces reachable from one along `edges`, itself only on a cycle
+    let reach = |edges: &Vec<Vec<usize>>, from: usize| -> Vec<bool> {
+        let mut seen = vec![false; pieces];
+        let mut stack = edges[from].clone();
+        while let Some(x) = stack.pop() {
+            if !seen[x] {
+                seen[x] = true;
+                stack.extend(edges[x].iter().copied());
+            }
+        }
+        seen
+    };
+    let mut out = HashSet::new();
+    for k in 0..pieces {
+        if accesses[k].is_empty() || !accesses[k].iter().all(|a| a.2 == Kind::Atomic) {
+            continue;
+        }
+        let (fwd, bwd) = (reach(&succ, k), reach(&pred, k));
+        // (on a cycle, and nothing but atomics in it and in what leads to it)
+        if fwd[k] && (0..pieces).filter(|&x| bwd[x]).flat_map(|x| accesses[x].iter()).all(|a| a.2 == Kind::Atomic) {
+            out.extend(accesses[k].iter().map(|a| (a.0, a.1)));
+        }
+    }
+    out
+}
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -1734,6 +2030,7 @@ impl<'a> Lower<'a> {
             };
             s.threads = Some(threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            s.title_lds_dwords = s.lds_dwords;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1904,6 +2201,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.title_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -2012,6 +2310,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            lds_looped: if split_lds && loop_atomics() { lds_looped(p, x.st) } else { HashSet::new() },
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -5717,10 +6016,44 @@ impl<'a> Lower<'a> {
             return self.paired_lds(inst, a, guard, dwords);
         }
         // Shortcut: other modes take LDS addresses as dword-aligned and in bounds.
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // `VICTORY_LDS_BOUNDS=1` (gurvan 2d58acc5a / foxhound 9f8838b): outside the program's
+        // own shared memory the console reads 0 and drops writes, where the host's group-shared
+        // memory is undefined (and behind the program's dwords lie ours: the exchange dwords
+        // and the wave counter). So: the dword's place, and whether it is inside (`None`: not
+        // asked, the place is taken as inside). A place outside is given as the last dword
+        // inside: reads of it are replaced by 0, writes left out. `CS_SortRayTiles` (a1bf269d)
+        // clears and reads its 256 bins at the thread's number in the whole dispatch: of its 32
+        // groups only the first stays inside its 2.5 KiB, the others reach up to 32 KiB behind.
+        let limit = if lds_bounds() { self.s.title_lds_dwords } else { 0 };
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let index = index(l, bytes);
             let lds = l.s.lds();
-            l.s.m.element(l.cur, lds, index)
+            if limit == 0 {
+                return (l.s.m.element(l.cur, lds, index), None);
+            }
+            let c = l.cur;
+            let end = l.s.m.i32(limit);
+            let inside = l.s.m.cmp(c, pred::IULT, index, end);
+            let last = l.s.m.i32(limit - 1);
+            let index = l.s.m.select(c, inside, index, last);
+            (l.s.m.element(c, lds, index), Some(inside))
+        };
+        // (a guard and "inside" together; what a read gives outside)
+        let both = |l: &mut Self, guard: Option<V>, inside: Option<V>| -> Option<V> {
+            match (guard, inside) {
+                (Some(g), Some(i)) => Some(l.s.m.bin(l.cur, Bin::And, g, i)),
+                (g, None) => g,
+                (None, i) => i,
+            }
+        };
+        let read = |l: &mut Self, x: V, inside: Option<V>| -> V {
+            match inside {
+                Some(i) => {
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(l.cur, i, x, zero)
+                }
+                None => x,
+            }
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -5754,7 +6087,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -5764,6 +6097,7 @@ impl<'a> Lower<'a> {
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
+                let w = read(self, w, inside);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -5806,6 +6140,7 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
+                let guard = both(self, guard, inside);
                 let at = self.begin_guarded(guard);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
@@ -5825,8 +6160,9 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (p, inside) = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = read(self, x, inside);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -5850,8 +6186,10 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, inside) = dword(self, off);
+                let here = self.begin_guarded(inside);
                 self.s.m.store(self.cur, p, x);
+                self.end_guarded(here, &[]);
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -5886,7 +6224,20 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        let (p, inside) = dword(self, offset);
+        // (outside the memory nothing is done; a lane that runs gets 0 back, as a read does)
+        let outside = match inside {
+            Some(i) => {
+                let zero = self.s.m.i32(0);
+                let missed = match guard {
+                    Some(g) => self.s.m.select(self.cur, g, zero, outside),
+                    None => zero,
+                };
+                self.s.m.select(self.cur, i, outside, missed)
+            }
+            None => outside,
+        };
+        let guard = both(self, guard, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
@@ -6069,7 +6420,12 @@ impl<'a> Lower<'a> {
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
-            let mode = self.s.m.i32(meeting_mode());
+            // (an atomic in a loop of atomics: a fence, no wait, `lds_looped`)
+            let looped = self.lds_looped.contains(&(b, i));
+            #[cfg(test)]
+            TEST_LOOPED_FENCES.set(TEST_LOOPED_FENCES.get() + u32::from(looped));
+            let mode = if looped { 8 } else { meeting_mode() };
+            let mode = self.s.m.i32(mode);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }

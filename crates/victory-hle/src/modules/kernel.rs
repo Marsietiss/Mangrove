@@ -425,13 +425,24 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// [`title_priority`]. What is given is kept by thread
+/// (`victory_gpu::title_priority_set`, bookkeeping only): with `title_raise`
+/// on, a thread given less than normal runs our locked code at above normal
+/// and comes back to it after. `VICTORY_THREAD_CALLS_LOG=1`: said once per
+/// thread and value (`affinity`).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let asked = priority;
     let priority = if as_set { priority } else { title_priority(priority) };
-    // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    // SAFETY: the title passes a thread handle; 0 for one that is not.
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+    let r = victory_gpu::title_priority_set(tid, priority, |p| {
+        // SAFETY: as above.
+        unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, p) }
+    });
+    super::affinity::priority_said(tid, asked, priority, r);
+    r
 }
 
 pub(crate) fn module() -> HleModule {
@@ -696,6 +707,35 @@ mod tests {
             assert_eq!(SetThreadPriority(thread, -15), 1);
             // SAFETY: as above.
             assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The shim keeps what it gave; with `title_raise` on, a thread given
+    /// less than normal runs our locked code raised and comes back to it.
+    #[test]
+    fn what_the_shim_gives_is_what_a_raised_thread_comes_back_to() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadPriority};
+        std::thread::spawn(|| {
+            // SAFETY: plain calls on this thread.
+            let (thread, tid) = unsafe { (GetCurrentThread(), GetCurrentThreadId()) };
+            victory_gpu::title_priority_forget(tid);
+            victory_gpu::title_raise_here(Some(true));
+            assert_eq!(SetThreadPriority(thread, -15), 1);
+            assert_eq!(victory_gpu::title_priority_given(tid), Some(-1), "the clamp's value is kept");
+            {
+                let _r = victory_gpu::title_raise();
+                // SAFETY: as above.
+                assert_eq!(unsafe { GetThreadPriority(thread) }, victory_gpu::RAISED_TO);
+                // The title asks again while raised: given at the end.
+                assert_eq!(SetThreadPriority(thread, -2), 1);
+                // SAFETY: as above.
+                assert_eq!(unsafe { GetThreadPriority(thread) }, victory_gpu::RAISED_TO);
+            }
+            // SAFETY: as above.
+            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+            victory_gpu::title_raise_here(None);
         })
         .join()
         .unwrap();

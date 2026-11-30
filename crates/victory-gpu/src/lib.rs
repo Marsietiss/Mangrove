@@ -50,6 +50,7 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+pub mod holders;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -106,6 +107,10 @@ mod tile_lists;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+/// `VICTORY_STREAM_TRACE=1`: request -> refresh -> present times (log-only).
+pub mod stream_trace;
+#[cfg(windows)]
+pub mod upscale_fallback;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
@@ -122,6 +127,8 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod title_raise;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -166,6 +173,24 @@ pub use watch::{
     MappingRanges, kernel_writing, mapping_stripes, title_memory_remapping_in, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,};
+#[cfg(windows)]
+pub use watch::{
+    UrgentGuards, map_decouple, map_decouple_batch, map_decouple_here, map_decouple_noted, map_decouple_say, map_first,
+    map_first_here, urgent_guards,
+};
+#[cfg(windows)]
+pub use title_raise::{
+    RAISED_TO, TitleRaise, title_priority_forget, title_priority_given, title_priority_set, title_raise, title_raise_here,
+};
+
+/// Stream fix 2 (live switch `stream_first`, default off: nothing done):
+/// a DirectStorage request's bytes are in title memory `[at, at + len)`, an
+/// address where the title sees them. The placed textures there go first at
+/// the next pass over textures picked by index.
+#[cfg(windows)]
+pub fn stream_written(at: usize, len: usize) {
+    descriptor::host::streamed(at, len);
+}
 
 /// `VICTORY_WATCH_LARGE_XMEM` (live switch `watch_large_xmem`, default off):
 /// whether `XMemAllocDefault` reserves blocks of 1 MiB or more with write
@@ -173,4 +198,20 @@ pub use watch::{
 #[cfg(windows)]
 pub fn watch_large_xmem() -> bool {
     perf::WATCH_LARGE_XMEM.on()
+}
+
+/// `VICTORY_DSTORAGE_OVERWRITE` (live switch `dstorage_overwrite`, default
+/// off): DirectStorage's source and zlib buffers are reused without zeroing
+/// (trustno1 #3607).
+#[cfg(windows)]
+pub fn dstorage_overwrite() -> bool {
+    perf::DSTORAGE_OVERWRITE.on()
+}
+
+/// `VICTORY_DSTORAGE_FILE_HOLD` (live switch `dstorage_file_hold`, default
+/// off): a DirectStorage read holds its file object until done (trustno1
+/// #3586).
+#[cfg(windows)]
+pub fn dstorage_file_hold() -> bool {
+    perf::DSTORAGE_FILE_HOLD.on()
 }
