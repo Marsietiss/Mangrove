@@ -4332,16 +4332,32 @@ fn send_line(frames: f64) {
 /// Not writers: fence signals behind it (whoever reads one waits for it), and
 /// everything that only writes the card's own memory (render targets, host
 /// textures, the present's copy).
-fn writes_title(sent: &Sent, runs: &[&HostList]) -> bool {
-    sent.back.iter().any(|(_, ranges)| !ranges.is_empty())
-        || !sent.texture_back_ranges.is_empty()
-        || !sent.writes.is_empty()
+///
+/// Which of them, as `crate::throttle::WRITES_` bits (0: not a writer); the
+/// frame throttle line counts them.
+fn writes_title(sent: &Sent, runs: &[&HostList]) -> u8 {
+    use crate::throttle::{WRITES_BACK, WRITES_BOTTOM, WRITES_CARD_COPY, WRITES_READ_BACK};
+    let mut w = 0;
+    if sent.back.iter().any(|(_, ranges)| !ranges.is_empty())
         || sent.card.as_ref().is_some_and(|c| c.ranges.iter().any(|r| !r.picked))
-        || sent.own.as_ref().is_some_and(card_steps::Taken::copies_any)
+    {
+        w |= WRITES_BACK;
+    }
+    if !sent.texture_back_ranges.is_empty()
         || runs.iter().any(|list| {
             let d = list.deferred();
             !d.backs.is_empty() || !d.texture_backs.is_empty()
         })
+    {
+        w |= WRITES_READ_BACK;
+    }
+    if sent.own.as_ref().is_some_and(card_steps::Taken::copies_any) {
+        w |= WRITES_CARD_COPY;
+    }
+    if !sent.writes.is_empty() {
+        w |= WRITES_BOTTOM;
+    }
+    w
 }
 
 /// The title memory `runs` read (or wrote on the CPU) when they were
@@ -9984,6 +10000,7 @@ impl Host {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             (writes_title(&sent, &runs), crate::throttle::probe::on().then(|| prepared_ranges(&runs)))
         };
+        crate::throttle::writer_kinds(writer);
         let most = {
             let mut line = line();
             let first = line.line.len();
@@ -10009,7 +10026,7 @@ impl Host {
             // (`crate::throttle`, MAX-THROTTLE-1 A6), and whether it writes
             // title memory (MAX-THROTTLE-2).
             let mark = line.landed_items + line.taking + line.line.len() as u64;
-            crate::throttle::flight(crate::passframe::entry_frame(), mark, writer);
+            crate::throttle::flight(crate::passframe::entry_frame(), mark, writer != 0);
             if let Some(prepared) = prepared {
                 let writes: Vec<(usize, usize)> = card_steps::writers(&line.line[first..]).iter().map(card_steps::Writer::span).collect();
                 crate::throttle::probe::flight(crate::passframe::entry_frame(), mark, prepared, writes);
@@ -10165,6 +10182,7 @@ impl Host {
         };
         let number = sent.number;
         let writer = writes_title(&sent, &[list]);
+        crate::throttle::writer_kinds(writer);
         let prepared = crate::throttle::probe::on().then(|| prepared_ranges(&[list]));
         let mark = {
             let mut line = line();
@@ -10189,7 +10207,7 @@ impl Host {
             let mark = line.landed_items + line.taking + line.line.len() as u64;
             // (The present's copy writes no title memory; anything of ours
             // that does is a writer of the frame, MAX-THROTTLE-2.)
-            if writer {
+            if writer != 0 {
                 crate::throttle::flight(crate::passframe::entry_frame(), mark, true);
             }
             if let Some(prepared) = prepared {
