@@ -64,8 +64,26 @@
 //!   the first root signature, mark `samplers-v2`).
 //!
 //! `VICTORY_SAMPLER_ORDER=0`: nothing of this (as before).
+//!
+//! `VICTORY_SAMPLER_SLOT_TAG=1` (default off; only with
+//! `VICTORY_SAMPLER_FIRST` on): the kept order holds within one cache folder,
+//! but the driver keeps compiled pipelines of its own, by executable, and
+//! finds one by the shader and the serialized root signature alone. Another
+//! cache folder (a judge run's own `VICTORY_CACHE_DIR`), or a list made
+//! anew, numbers the samplers otherwise with the same root signature, and
+//! the driver may then hand back a pipeline compiled under the other
+//! numbers (the poisoning of #1459 as measured on another PC). With the tag,
+//! every root signature of a title pipeline with static samplers gets one
+//! more root parameter that nothing binds or reads: one 32-bit constant in a
+//! register space of its own (`0x0100_0000` and up), whose register and
+//! space carry a hash of its samplers, their places in the list, and the
+//! list up to the last of them. Two launches give the same root signature
+//! only with the same list up to there, so the same numbers. The library's
+//! mark is then of `samplers-v4-slots` (`-strict` with `=2`): a library of
+//! untagged root signatures is let go once, and one of tagged ones is let go
+//! when the tag is off again. No mark is shared between the two forms.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -128,18 +146,41 @@ fn first_of(value: Option<&str>) -> u8 {
     }
 }
 
+/// `VICTORY_SAMPLER_SLOT_TAG=1`: root signatures of title pipelines with
+/// static samplers carry a tag of their samplers' places in the list (see
+/// the module's notes). Only with the order kept and `VICTORY_SAMPLER_FIRST`
+/// on; off by default.
+pub(crate) fn slot_tag_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_SAMPLER_SLOT_TAG").ok();
+        let tagged = slot_tag_of(on(), first(), asked.as_deref());
+        if asked.as_deref().map(str::trim) == Some("1") && !tagged {
+            tracing::warn!("VICTORY_SAMPLER_SLOT_TAG=1 needs the sampler order kept and VICTORY_SAMPLER_FIRST on: not tagging");
+        }
+        tagged
+    })
+}
+
+fn slot_tag_of(order_on: bool, first: u8, value: Option<&str>) -> bool {
+    order_on && first > 0 && value.map(str::trim) == Some("1")
+}
+
 /// The name of this launch's list file.
 pub(crate) fn list_file() -> &'static str {
     if first() == 0 { LIST_FILE } else { FIRST_FILE }
 }
 
-/// The version of the marks of a list kept as `first` says; a mark of
-/// another version does not fit.
-fn version_of(first: u8) -> &'static str {
-    match first {
-        0 => "samplers-v2",
-        2 => "samplers-v3-strict",
-        _ => "samplers-v3",
+/// The version of the marks of a list kept as `first` says, with root
+/// signatures tagged ([`slot_tag_on`]) or not; a mark of another version
+/// does not fit. Each form has a version of its own.
+fn version_of(first: u8, slots: bool) -> &'static str {
+    match (first, slots) {
+        (0, _) => "samplers-v2",
+        (2, false) => "samplers-v3-strict",
+        (_, false) => "samplers-v3",
+        (2, true) => "samplers-v4-slots-strict",
+        (_, true) => "samplers-v4-slots",
     }
 }
 
@@ -329,6 +370,10 @@ struct Order {
     late: HashSet<Key>,
     /// A heap sampler was made unlisted (the list is full).
     unlisted: bool,
+    /// Each listed sampler's place in the list.
+    at: HashMap<Entry, u32>,
+    /// The hash of the list up to each place, as [`hash`] takes it.
+    prefix: Vec<u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -355,6 +400,8 @@ impl Order {
             strict: first == 2,
             late: HashSet::new(),
             unlisted: false,
+            at: HashMap::new(),
+            prefix: Vec::new(),
         };
         for e in &entries {
             order.make(device, e);
@@ -385,6 +432,7 @@ impl Order {
         if !self.seen.insert(*e) {
             return;
         }
+        self.place(e);
         match e {
             Entry::Static(k) => match alone(device, k) {
                 Ok(root) => self.kept.push(root),
@@ -394,6 +442,45 @@ impl Order {
             },
             Entry::Heap(k) => self.make_heap(device, k),
         }
+    }
+
+    /// `e` takes the list's next place (its number, made or not).
+    fn place(&mut self, e: &Entry) {
+        let mut h = self.prefix.last().copied().unwrap_or(FNV_START);
+        hash_add(&mut h, e, self.tagged);
+        self.at.insert(*e, self.prefix.len() as u32);
+        self.prefix.push(h);
+    }
+
+    /// The tag of a root signature with `samplers`, all listed already
+    /// ([`slot_tag_on`]): its register and register space. `None`: no
+    /// static samplers, or one not in the list.
+    fn tag(&self, samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<(u32, u32)> {
+        if samplers.is_empty() {
+            return None;
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(b"victory-sampler-slots-v1");
+        h.update(&(samplers.len() as u32).to_le_bytes());
+        let mut last = 0;
+        for s in samplers {
+            let k = key(s);
+            let at = *self.at.get(&Entry::Static(k))?;
+            last = last.max(at as usize);
+            for w in k {
+                h.update(&w.to_le_bytes());
+            }
+            h.update(&at.to_le_bytes());
+        }
+        h.update(&self.prefix.get(last)?.to_le_bytes());
+        // After heap samplers made unlisted (a full list) a new static
+        // sampler's number depends on this launch alone: a tag of this
+        // launch's own, so that no other launch's pipeline matches.
+        if self.unlisted && samplers.iter().any(|s| self.late.contains(&key(s))) {
+            h.update(&launch_salt().to_le_bytes());
+        }
+        let digest = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().ok()?);
+        Some(((digest & 0x00FF_FFFF) as u32, TAG_SPACE | ((digest >> 24) & 0x00FF_FFFF) as u32))
     }
 
     /// A heap sampler in a heap of ours, kept for the run.
@@ -487,6 +574,23 @@ fn folder_for(file: &Path) -> std::io::Result<()> {
 
 static ORDER: Mutex<Option<Order>> = Mutex::new(None);
 
+/// The first register space of the tags ([`slot_tag_on`]): `0x0100_0000`
+/// to `0x01FF_FFFF`, far from the translator's spaces (0 and 1) and below
+/// the spaces the host keeps for itself.
+pub(crate) const TAG_SPACE: u32 = 0x0100_0000;
+
+/// A number of this launch's own ([`Order::tag`]).
+fn launch_salt() -> u64 {
+    static SALT: OnceLock<u64> = OnceLock::new();
+    *SALT.get_or_init(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        now ^ (u64::from(std::process::id()) << 32)
+    })
+}
+
 /// `f` with this launch's order, started (the list's samplers made) at the
 /// first call.
 fn with_order<R>(device: &ID3D12Device, dir: Option<&Path>, f: impl FnOnce(&mut Order) -> R) -> R {
@@ -537,6 +641,26 @@ pub(crate) fn before(device: &ID3D12Device, samplers: &[D3D12_STATIC_SAMPLER_DES
     })
 }
 
+/// [`before`], with [`slot_tag_on`]: also the tag of a root signature with
+/// `samplers` ([`Order::tag`]), taken under the same lock right after they
+/// are listed.
+pub(crate) fn before_tagged(
+    device: &ID3D12Device,
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    dir: Option<&Path>,
+) -> (bool, Option<(u32, u32)>) {
+    if !on() {
+        return (before(device, samplers, dir), None);
+    }
+    with_order(device, dir, |order| {
+        for s in samplers {
+            order.add(device, Entry::Static(key(s)));
+        }
+        let late = !order.late.is_empty() && samplers.iter().any(|s| order.late.contains(&key(s)));
+        (late, order.tag(samplers))
+    })
+}
+
 /// Makes the heap sampler `desc` at `at`, after it took its place in the
 /// list (`VICTORY_SAMPLER_FIRST` on): every heap sampler of the layer is
 /// made here (the `every_sampler_goes_through_the_list` test).
@@ -579,7 +703,7 @@ pub(crate) fn is_late_root(bytes: &[u8]) -> bool {
 /// list as long as its first `n` are the same ([`fits`]).
 pub(crate) fn mark(dir: &Path) -> Option<String> {
     let entries = parse_entries(&std::fs::read_to_string(dir.join(list_file())).ok()?);
-    Some(mark_of(version_of(first()), first() > 0, &entries))
+    Some(mark_of(version_of(first(), slot_tag_on()), first() > 0, &entries))
 }
 
 /// The library's mark for `entries` ([`mark`]).
@@ -609,25 +733,30 @@ fn fnv(bytes: &[u8]) -> u64 {
 fn hash(entries: &[Entry], tagged: bool) -> u64 {
     let mut h = FNV_START;
     for e in entries {
-        if tagged {
-            let kind: u32 = match e {
-                Entry::Static(_) => 0,
-                Entry::Heap(_) => 1,
-            };
-            fnv_add(&mut h, &kind.to_le_bytes());
-        }
-        for w in words(e) {
-            fnv_add(&mut h, &w.to_le_bytes());
-        }
+        hash_add(&mut h, e, tagged);
     }
     h
+}
+
+/// [`hash`] of one more entry.
+fn hash_add(h: &mut u64, e: &Entry, tagged: bool) {
+    if tagged {
+        let kind: u32 = match e {
+            Entry::Static(_) => 0,
+            Entry::Heap(_) => 1,
+        };
+        fnv_add(h, &kind.to_le_bytes());
+    }
+    for w in words(e) {
+        fnv_add(h, &w.to_le_bytes());
+    }
 }
 
 /// Whether a library's mark `text` fits the list in `dir`: its samplers are
 /// the list's first ones in the same order. `Err`: why not.
 pub(crate) fn fits(dir: &Path, text: &str) -> Result<(), String> {
     let entries = std::fs::read_to_string(dir.join(list_file())).map(|t| parse_entries(&t)).unwrap_or_default();
-    fits_keys(version_of(first()), first() > 0, &entries, text)
+    fits_keys(version_of(first(), slot_tag_on()), first() > 0, &entries, text)
 }
 
 fn fits_keys(version: &str, tagged: bool, entries: &[Entry], text: &str) -> Result<(), String> {
@@ -842,7 +971,103 @@ mod tests {
     fn the_switch_reads_its_values() {
         assert_eq!([first_of(None), first_of(Some("1")), first_of(Some("")), first_of(Some("yes"))], [1; 4]);
         assert_eq!((first_of(Some("0")), first_of(Some(" 0 ")), first_of(Some("2"))), (0, 0, 2));
-        assert_eq!((version_of(0), version_of(1), version_of(2)), ("samplers-v2", "samplers-v3", "samplers-v3-strict"));
+        assert_eq!(
+            (version_of(0, false), version_of(1, false), version_of(2, false)),
+            ("samplers-v2", "samplers-v3", "samplers-v3-strict")
+        );
+    }
+
+    /// `VICTORY_SAMPLER_SLOT_TAG`: on only with 1, the order kept and
+    /// `VICTORY_SAMPLER_FIRST` on; each form's marks have a version of their
+    /// own, so no library is shared between tagged and untagged root
+    /// signatures, nor with another order's.
+    #[test]
+    fn the_slot_tag_has_marks_of_its_own() {
+        assert!(slot_tag_of(true, 1, Some("1")) && slot_tag_of(true, 2, Some(" 1 ")));
+        assert!(!slot_tag_of(true, 1, None) && !slot_tag_of(true, 1, Some("0")) && !slot_tag_of(true, 1, Some("yes")));
+        assert!(!slot_tag_of(true, 0, Some("1")) && !slot_tag_of(false, 1, Some("1")));
+        assert_eq!((version_of(1, true), version_of(2, true)), ("samplers-v4-slots", "samplers-v4-slots-strict"));
+        // With VICTORY_SAMPLER_FIRST=0 the tag is never on: its version stays.
+        assert_eq!(version_of(0, true), "samplers-v2");
+        let all = [version_of(0, false), version_of(1, false), version_of(2, false), version_of(1, true), version_of(2, true)];
+        let distinct: HashSet<&str> = all.iter().copied().collect();
+        assert_eq!(distinct.len(), all.len(), "every form has its own mark version");
+        let (a, b) = (Entry::Static(key(&some(0x15, 12.0))), Entry::Static(key(&some(0x14, 12.0))));
+        for (i, x) in all.iter().enumerate() {
+            for (j, y) in all.iter().enumerate() {
+                let tagged = !x.ends_with("v2");
+                let mark = mark_of(x, tagged, &[a, b]);
+                assert_eq!(fits_keys(y, tagged, &[a, b], &mark).is_ok(), i == j, "{x} fits {y}");
+            }
+        }
+    }
+
+    /// An order of `entries` as the list made them, without a device.
+    fn listed(entries: &[Entry], strict: bool) -> Order {
+        let mut order = Order {
+            seen: HashSet::new(),
+            listed: 0,
+            most: MOST,
+            kept: Vec::new(),
+            heaps: Vec::new(),
+            slot: 0,
+            file: None,
+            tagged: true,
+            strict,
+            late: HashSet::new(),
+            unlisted: false,
+            at: HashMap::new(),
+            prefix: Vec::new(),
+        };
+        for e in entries {
+            assert!(order.seen.insert(*e));
+            order.place(e);
+        }
+        order
+    }
+
+    /// The tag of a root signature names its samplers, their places in the
+    /// list and the list up to the last of them: the same list gives the
+    /// same tag in any launch; another place, another sampler before them
+    /// (heap ones too) or other samplers give another; samplers listed
+    /// after them change nothing. The register space is the tags' own.
+    #[test]
+    fn the_tag_follows_the_samplers_places() {
+        let (sa, sb) = (some(0x15, 12.0), some(0x14, 12.0));
+        let (a, b) = (Entry::Static(key(&sa)), Entry::Static(key(&sb)));
+        let (h1, h2) = (Entry::Heap(heap_key(&some_heap(0, 0.0))), Entry::Heap(heap_key(&some_heap(0x15, -1.0))));
+        let c = Entry::Static(key(&some(0x15, f32::MAX)));
+        let tag = |entries: &[Entry], samplers: &[D3D12_STATIC_SAMPLER_DESC]| listed(entries, false).tag(samplers);
+        let one = tag(&[a, h1, b], &[sa, sb]).expect("a tag");
+        assert_eq!(tag(&[a, h1, b], &[sa, sb]), Some(one));
+        assert!(one.1 & 0xFF00_0000 == TAG_SPACE, "the tags' register space");
+        // Listed after them: the same tag.
+        assert_eq!(tag(&[a, h1, b, c, h2], &[sa, sb]), Some(one));
+        // Another heap sampler between them, or the two in another order.
+        assert_ne!(tag(&[a, h2, b], &[sa, sb]), Some(one));
+        assert_ne!(tag(&[b, h1, a], &[sa, sb]), Some(one));
+        // Another heap sampler before them, with their places the same.
+        assert_ne!(tag(&[h2, a, b], &[sa, sb]), tag(&[h1, a, b], &[sa, sb]));
+        // The root signature's own samplers count, and their order in it.
+        assert_ne!(tag(&[a, h1, b], &[sa]), Some(one));
+        assert_ne!(tag(&[a, h1, b], &[sb, sa]), Some(one));
+        // None without static samplers or with one not listed.
+        assert_eq!(tag(&[a, h1, b], &[]), None);
+        assert_eq!(tag(&[a, h1], &[sa, sb]), None);
+        // The running hash is the list's mark hash up to each place.
+        let order = listed(&[a, h1, b, c], false);
+        for n in 1..=4 {
+            assert_eq!(order.prefix[n - 1], hash(&[a, h1, b, c][..n], true));
+        }
+        // After heap samplers made unlisted, a static sampler added late gets
+        // a tag of this launch's own.
+        let mut full = listed(&[a, h1, b], false);
+        let plain = full.tag(&[sa, sb]);
+        full.unlisted = true;
+        full.late.insert(key(&sb));
+        let salted = full.tag(&[sa, sb]);
+        assert!(salted.is_some() && salted != plain);
+        assert_eq!(full.tag(&[sa]), tag(&[a, h1, b], &[sa]), "not for samplers listed before");
     }
 
     /// A list of static and heap samplers keeps its order and each kind;
@@ -903,9 +1128,9 @@ mod tests {
 ";
         let entries = parse_entries(LIST);
         assert_eq!(entries.len(), 26);
-        assert_eq!(mark_of(version_of(0), false, &entries), "samplers-v2 26 30efa43b5391af40");
+        assert_eq!(mark_of(version_of(0, false), false, &entries), "samplers-v2 26 30efa43b5391af40");
         // That mark does not fit a list of both kinds, even of the same samplers.
-        assert!(fits_keys(version_of(1), true, &entries, "samplers-v2 26 30efa43b5391af40").is_err());
+        assert!(fits_keys(version_of(1, false), true, &entries, "samplers-v2 26 30efa43b5391af40").is_err());
     }
 
     /// A library's mark fits its own list and the list grown at its end;
@@ -916,7 +1141,7 @@ mod tests {
     fn a_mark_fits_only_the_same_first_samplers() {
         let (a, b, c) = (key(&some(0x15, 12.0)), key(&some(0x14, 12.0)), key(&some(0x15, f32::MAX)));
         let (a, b, c) = (Entry::Static(a), Entry::Static(b), Entry::Static(c));
-        let v2 = version_of(0);
+        let v2 = version_of(0, false);
         let mark = mark_of(v2, false, &[a, b]);
         assert_eq!(fits_keys(v2, false, &[a, b], &mark), Ok(()));
         assert_eq!(fits_keys(v2, false, &[a, b, c], &mark), Ok(()));
@@ -925,12 +1150,12 @@ mod tests {
         assert!(fits_keys(v2, false, &[a, b], &mark.replace(v2, "samplers-v1")).is_err());
         assert!(fits_keys(v2, false, &[a, b], "").is_err());
         assert_eq!(fits_keys(v2, false, &[], &mark_of(v2, false, &[])), Ok(()));
-        let (v3, h) = (version_of(1), Entry::Heap(heap_key(&some_heap(0, 0.0))));
+        let (v3, h) = (version_of(1, false), Entry::Heap(heap_key(&some_heap(0, 0.0))));
         let mark = mark_of(v3, true, &[a, h, b]);
         assert_eq!(fits_keys(v3, true, &[a, h, b, c], &mark), Ok(()));
         assert!(fits_keys(v3, true, &[h, a, b], &mark).is_err());
         assert!(fits_keys(v3, true, &[a, b, h], &mark).is_err());
-        assert!(fits_keys(version_of(2), true, &[a, h, b], &mark).is_err());
+        assert!(fits_keys(version_of(2, false), true, &[a, h, b], &mark).is_err());
         assert!(fits_keys(v2, false, &[a, h, b], &mark).is_err());
     }
 
@@ -985,6 +1210,8 @@ mod tests {
             strict: false,
             late: HashSet::new(),
             unlisted: false,
+            at: HashMap::new(),
+            prefix: Vec::new(),
         };
         saved.save(&[s1, h1, s2]);
         let text = std::fs::read_to_string(dir.join(FIRST_FILE)).expect("the list, in the folder made for it");

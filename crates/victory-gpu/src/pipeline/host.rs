@@ -1164,6 +1164,66 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    // `VICTORY_SAMPLER_SLOT_TAG=1` (`super::samplers::slot_tag_on`): the
+    // samplers take their places first, and the root signature carries their
+    // tag as one more root constant that nothing binds or reads.
+    let (bytes, late) = if super::samplers::slot_tag_on() && !samplers.is_empty() {
+        let (late, tag) = super::samplers::before_tagged(device, samplers, super::library::dir());
+        let tagged = tag.and_then(|t| with_slot_tag(params, t));
+        (serialize_root(tagged.as_deref().unwrap_or(params), samplers, compute)?, late)
+    } else {
+        let bytes = serialize_root(params, samplers, compute)?;
+        // The host first sees different static samplers in the same order
+        // in every launch (`super::samplers`); pipelines with one that may
+        // have another number in the next launch are not kept.
+        let late = super::samplers::before(device, samplers, super::library::dir());
+        (bytes, late)
+    };
+    if late {
+        super::samplers::late_root(&bytes);
+    }
+    // SAFETY: a root signature serialized just now.
+    Ok((unsafe { device.CreateRootSignature(0, &bytes) }?, bytes))
+}
+
+/// `params` with the slot tag `(register, space)` after them
+/// (`super::samplers::slot_tag_on`): one 32-bit root constant no shader
+/// declares. `None` if the root signature has no room for one more dword
+/// (64 in all): it is then made untagged, said once.
+fn with_slot_tag(params: &[D3D12_ROOT_PARAMETER1], (register, space): (u32, u32)) -> Option<Vec<D3D12_ROOT_PARAMETER1>> {
+    let dwords: u32 = params
+        .iter()
+        .map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            // SAFETY: the union's member is the one `ParameterType` names.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            _ => 2,
+        })
+        .sum();
+    if dwords >= 64 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(dwords, "a root signature has no room for the sampler slot tag: made untagged (VICTORY_SAMPLER_SLOT_TAG)");
+        }
+        return None;
+    }
+    let mut tagged = params.to_vec();
+    tagged.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: register, RegisterSpace: space, Num32BitValues: 1 },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    });
+    Some(tagged)
+}
+
+/// The root signature of `params` and `samplers`, serialized.
+fn serialize_root(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1199,15 +1259,7 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        // The host first sees different static samplers in the same order
-        // in every launch (`super::samplers`); pipelines with one that may
-        // have another number in the next launch are not kept.
-        if super::samplers::before(device, samplers, super::library::dir()) {
-            super::samplers::late_root(bytes);
-        }
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec())
     }
 }
 
@@ -1782,4 +1834,76 @@ mod tests {
         assert!(explicit.depth.DepthEnable.as_bool());
     }
 
+
+    /// `VICTORY_SAMPLER_SLOT_TAG`: the tag is one more root constant after
+    /// the parameters; the same tag gives the same bytes, another tag or none
+    /// other bytes (so another library name); on a device, with the debug
+    /// layer, a compute pipeline that does not read it is made. A root
+    /// signature with no room left is not tagged.
+    #[test]
+    fn a_slot_tagged_root_signature_makes_pipelines() {
+        let full = vec![
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 64 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            1
+        ];
+        assert!(with_slot_tag(&full, (1, 0x0100_0001)).is_none());
+        let tagged = with_slot_tag(&[], (5, 0x0100_0007)).expect("room for the tag");
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let s = |filter: D3D12_FILTER, comparison: D3D12_COMPARISON_FUNC, register: u32| D3D12_STATIC_SAMPLER_DESC {
+            Filter: filter,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: comparison,
+            MaxLOD: f32::MAX,
+            ShaderRegister: register,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let samplers = [
+            s(D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, D3D12_COMPARISON_FUNC_LESS_EQUAL, 0),
+            s(D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_COMPARISON_FUNC_NEVER, 1),
+        ];
+        let (a, b) = ((0x12_3456, 0x0100_0000 | 0xAB_CDEF), (0x65_4321, 0x0100_0000 | 0x00_0001));
+        let none = serialize_root(&[], &samplers, true).expect("untagged");
+        let blob_a = serialize_root(&with_slot_tag(&[], a).unwrap(), &samplers, true).expect("tagged a");
+        let blob_a2 = serialize_root(&with_slot_tag(&[], a).unwrap(), &samplers, true).expect("tagged a again");
+        let blob_b = serialize_root(&with_slot_tag(&[], b).unwrap(), &samplers, true).expect("tagged b");
+        assert_eq!(blob_a, blob_a2);
+        assert_ne!(blob_a, none);
+        assert_ne!(blob_a, blob_b);
+        let dxil: &[u8] = b"dxil";
+        let name = |root: &[u8]| super::super::library::name("compute", root, &[dxil], "");
+        assert_ne!(name(&none), name(&blob_a));
+        assert_ne!(name(&blob_a), name(&blob_b));
+        // SAFETY: a root signature serialized just now.
+        let root = unsafe { super::super::create_root_signature(&host.device, &blob_a, "slot tag test") }.expect("tagged root signature");
+        if let Some(dxc) = dxc() {
+            let dir = tempfile::tempdir().expect("a folder");
+            let cs = compile(&dxc, dir.path(), "[numthreads(1, 1, 1)] void main() {}", "cs_6_5");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: the root signature outlives the call.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: code(&cs),
+                ..Default::default()
+            };
+            // SAFETY: a live root signature and compiled code.
+            let pso: ID3D12PipelineState =
+                unsafe { host.device.CreateComputePipelineState(&desc) }.expect("a pipeline with the tagged root signature");
+            drop(pso);
+        }
+        host.log_messages();
+    }
 }
