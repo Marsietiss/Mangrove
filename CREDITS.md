@@ -57,7 +57,27 @@ upstream repositories linked below.
   readmet3xt-lab's look-up fix through it), Vice-Tay #350 and #351 (Ahmet
   BAGCI), ad3lre (BvtterFvcker; out-of-memory back-off), flamingo
   (realblastex; view words, logs), and Marvisak/VIctory #3787 (shaneth4312).
-- **fever308**: Mangrove PR #7 (the NPC stretch findings).
+- In 0.4.0-dev.1 also: **trustno1-coder/VIctory-NVIDIA** DLSS fixes (commits
+  cd02cc3a1 and 3f4c5bc86 by jhon17parizotto-byte, 374806cad (#788),
+  07177e925, 6bf7ecbbb) on **readmet3xt-lab**'s Streamline route (DLSS and
+  frame generation); streaming ports #3607 (tphira612), #3586 and #3592
+  (fl4rion); #2185 present drain (bemfavivaEC807E52, reproduced by
+  MagroDaniel, counting method and data DoubleD17; also Praisser, milesah3ad;
+  in the code, off); #3500 (SackDipo; `wrote_parts`, `fence_narrow`,
+  `VICTORY_LIST_BELOW_SUBMIT`; in the code, off); #938 (face-program exemption).
+  **gurvancampion/VIctory-NVIDIA** 2d58acc5a and **readmet3xt-lab/foxhound**
+  9f8838b1 (cloud tile sort fixes). **Dont-DMCA-ME/VIctory-32FPS** 108a8971
+  (physical page numbers given out again; itself after avatarmanz #316).
+  **Marker689/VIctory-NVIDIA** 454043c5 (a block smaller than its mapping
+  opens the pages that exist), and its unlocked fault path, the same idea as
+  `map_decouple` level 3. **Melsinus/VIctory-NVIDIA** b8b55ab5 (DirectStorage
+  worker boost). **Marvisak/VIctory** #3635 (TG0000, after maren-halv/VIctory-Fast
+  eb37550c; title thread placement, in the code, off). #1179
+  (EduardoMFOliveira; neutral texture for unmade slots, the green tree tops).
+  Issue #1459 (the static-sampler numbering mechanism behind the sampler-order
+  fix). Vice-Tay #178/#397 (title host copies made during loading in batches).
+- **fever308**: Mangrove PR #7 (the NPC stretch findings) and the 64-list test
+  that showed where the stretch comes from.
 - The F8 mod menu and its PRs (#17-#19) came from Codex-assisted work.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only): read for behaviour
   only; no code copied.

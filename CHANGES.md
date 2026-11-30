@@ -1,5 +1,126 @@
 # Changes
 
+## 0.4.0-dev.1 (since 0.3.0-dev.1)
+
+Pre-release. Every number below is from our own runs on one PC (RTX 5080
+16 GB, Series S mode), mostly one session each: treat them as rough.
+
+### Run it
+
+As 0.3.0-dev.1: your own copy of the title in `game\` next to
+`play-coolfox\` (or `VICTORY_GAME_DIR`), then `play-coolfox\Play-mangrove.cmd`
+(`s` / `x`, `rt`, `30`, `auto` as before). New: `fg` anywhere in the
+arguments (or `Play-mangrove-fg.cmd`) starts with frame generation on. This
+version keeps its own cache (`bvh-runs\cache-0.4.0`), so the first start makes
+every pipeline again and is slow.
+
+For DLSS, run `play-coolfox\Get-DLSS.cmd` once: it downloads NVIDIA's
+Streamline and DLSS files from NVIDIA's own GitHub release into
+`%LOCALAPPDATA%\victory\nvidia-sdk`. Nothing from NVIDIA is in this zip.
+Without those files the title's own temporal pass is used, as in 0.3.0-dev.1.
+
+### Fixed
+
+- **Freezes of several seconds.** The title's memory-mapping calls no longer
+  wait behind our guards' lock, and a write fault changes page protection after
+  letting go of it (`VICTORY_MAP_DECOUPLE=3`, live switch `map_decouple`). With
+  it off we logged a 4.2 s stop and the chain of locks behind it. In a
+  26-minute run with it on there was one 2 s pause at world entry and no other
+  stop of 2 s or more. The idea of taking the fault out of the lock is also in
+  Marker689's fork.
+- **The repeat-launch "BAD state"**: a start with a filled cache could come up
+  with flat, mirror-like water and no clouds or waves for the whole session.
+  Every sampler is now made in one fixed order right after the device
+  (`VICTORY_SAMPLER_FIRST=1`, the default). Two warm launches came up right
+  after the change.
+- **Loading hold**: after a loading screen, draws whose missing pipeline would
+  leave a hole (missing heads, staircase shadows) wait for it instead of being
+  dropped (`VICTORY_GATE_ALWAYS=3`, live switch `gate_always`). The run before
+  this fix dropped 4,679 such draws at world entry. With it, a cold-cache start
+  dropped 8, but stood still longer: its longest frame at world entry was
+  19.5 s. A longer loading screen was chosen over a broken first minute.
+- **Clouds**: the cloud tile sort lost or toggled tiles (rectangles in the
+  sky). Its local-memory atomics in loops are now fenced and its out-of-range
+  local memory reads zero, for that one program only (`VICTORY_LDS_LOOP_ATOMICS=1`,
+  `VICTORY_LDS_BOUNDS=1`; ports of gurvancampion 2d58acc5a, itself
+  readmet3xt-lab/foxhound 9f8838b, with the face-program exemption of
+  trustno1-coder #938).
+- **Green tree tops**: a texture slot with no view yet shows a neutral gray
+  texture instead of a null view that decodes to green
+  (`VICTORY_NEUTRAL_UNMAKE=1`; port of #1179, EduardoMFOliveira). It was on in
+  our last runs but was not judged on its own.
+- **White tree flashes**: the texture keep rule (`VICTORY_TEXTURE_KEEP`) is no
+  longer set.
+
+### New
+
+- **DLSS Super Resolution** (NVIDIA Streamline, `VICTORY_DLSS=1`) in place of
+  the title's upscaler, quality mode, never DLAA in Series S mode. Looked at by
+  eye: no leaf flicker. Live switch `dlss_mode` in the F8 menu. Ports of
+  readmet3xt-lab's Streamline route through trustno1-coder, with its DLSS
+  fixes (commits cd02cc3a1, 3f4c5bc86, 374806cad (#788), 07177e925, 6bf7ecbbb).
+- **Frame generation** (DLSS FG) is built in but **off by default**. Switch it
+  on in the F8 menu (Graphics, Frame generation: off, on (2x), 3x, 4x where the
+  card offers them), or start with `fg`. Its generated frames make motion
+  look smoother. Input still answers at the real frame rate, and there is
+  about one more real frame of latency. If the NVIDIA App has a frame
+  generation override set for `victory.exe`, that override wins over ours: with
+  "dynamic" we saw about 5 generated frames for each rendered one.
+- **Lean build**: the release exe is built without the `diagnostics` feature,
+  about 2 ms a frame faster at the same spot (3-4% per draw). Frame capture and
+  some timing lines are not in it.
+- **Streaming**: the title's page-mapping calls go before our texture refreshes
+  (`VICTORY_MAP_FIRST`), textures DirectStorage just wrote are refreshed first
+  (`VICTORY_STREAM_FIRST`), and real-time queues have 3 workers of their own
+  (`VICTORY_DSTORAGE_RT_WORKERS=3`). The wait of a DirectStorage request for
+  a worker was 30-130 ms (p99) before. Now it is typically 0-2 ms (p50 and p99
+  over 5 s), with peaks up to about 195 ms while loading.
+- **Streaming ports** from trustno1-coder: DirectStorage buffers are not
+  zeroed before being written over (#3607, tphira612), a file stays open until
+  its reads finish (#3586, fl4rion), and card-copy piece hashes are slices of
+  shared buffers (#3592, fl4rion).
+- Freed physical page numbers are given out again before the 21-bit limit
+  (`VICTORY_PAGE_RECYCLE`; Dont-DMCA-ME 108a8971, itself a port of avatarmanz
+  #316). A block whose mapping is smaller than the block opens the pages that
+  exist (`VICTORY_SMALL_MAP_OPEN`; Marker689 454043c5). DirectStorage workers
+  run below normal priority and are raised while requests wait
+  (`VICTORY_DSTORAGE_BOOST_MS=16`; Melsinus b8b55ab5).
+- A world-entry burst of new host memory (`VICTORY_ENTRY_BURST=2`), the
+  pipeline packet's wave-32 bit and launch settings as the console keeps them
+  (`VICTORY_PIPELINE_PACKET=1`), and host copies made during loading in
+  batches (`VICTORY_TITLE_PREWARM_COUNT=3584`, a Vice-Tay #178/#397 recipe).
+
+### In the code, off
+
+- Present drain (`VICTORY_PRESENT_DRAIN`, live `present_drain`; port of
+  trustno1-coder #2185 by bemfavivaEC807E52, reproduced by MagroDaniel,
+  counting method DoubleD17). With 64 lists in the air it stopped the
+  character stretch, but it was no faster than 32.
+- Flight capture (`VICTORY_FLIGHT_CAPTURE`), `wrote_parts` and `fence_narrow`
+  (after trustno1-coder #3500, SackDipo), `VICTORY_LIST_BELOW_SUBMIT`, the
+  title thread placement switch (`VICTORY_TITLE_AFFINITY=ignore`; Marvisak/VIctory
+  #3635, TG0000), `title_raise`, the stream trace (`VICTORY_STREAM_TRACE=1`) and
+  `show_new_only` (it made textures flicker).
+
+### Pacing
+
+At our heavy spot with 32 lists in the air: about 46 ms a frame at about
+7,000 draws (46.2-46.9 ms). 64 lists were about 20% faster per draw but
+stretch characters, so the cap stays at 32.
+
+### Known issues
+
+- Characters stretch with more than 32 lists in the air, so the cap stays at 32
+  (being worked on).
+- One car model's rear hatch is not drawn.
+- Some textures can still take seconds to refresh after loading.
+- Hair colour can be wrong.
+- Haze in some interiors.
+- PCs with 16 GB of RAM may run out (`Play-mangrove-16gb.cmd`, untested on
+  such a PC).
+- A cold first start waits long at world entry (see Loading hold).
+- Tested on one machine only.
+
 ## 0.3.0-dev.1 (since 0.2.0-dev.22)
 
 ### Run it

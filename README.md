@@ -43,18 +43,24 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
 - **Shadow and cloud tile lists** made on the card are kept from older title
   bytes (`VICTORY_TILE_LISTS=both`, set by the launchers `Play-mangrove.cmd`
   and `Play-mangrove-16gb.cmd`).
+- **0.4.0-dev.1**: fixes for freezes of several seconds, the repeat-launch
+  "BAD state" (sampler order), the loading hold (no dropped hole draws after a
+  loading screen), cloud tiles and green tree tops; DLSS Super Resolution with
+  your own NVIDIA files (`Get-DLSS.cmd`); frame generation built in but off by
+  default (F8 menu, or the launcher argument `fg`); streaming fixes; a lean
+  release build. See [CHANGES.md](CHANGES.md).
 
 ## Known issues
 
-- **Severe freezes** (several seconds a frame) happened in the last first-start
-  test. The cause is not known; free RAM was low.
-- The ground and objects can be missing for a few seconds, above all on a first
-  start.
+- Characters stretch with more than 32 lists in the air, so the launchers keep
+  the cap at 32 (being worked on).
+- One car model's rear hatch is not drawn.
+- Some textures can still take seconds to refresh after loading.
+- Hair colour can be wrong; haze in some interiors.
+- A cold first start waits long at world entry while pipelines are made.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
-- Rectangles in the sky (stuck cloud tiles).
-- Far trees fade with a wrong tint.
-- PCs with 16 GB of RAM can run out of shared GPU memory. Use
-  `Play-mangrove-16gb.cmd` (not tried on a 16 GB PC yet).
+- PCs with 16 GB of RAM can run out of memory. Use `Play-mangrove-16gb.cmd`
+  (not tried on a 16 GB PC yet).
 - Behaviour is judged on one machine; expect rough edges elsewhere.
 
 ## Requirements and tested hardware
@@ -69,8 +75,11 @@ untested.
 ## Build
 
 ```powershell
-cargo build --release -p victory --features diagnostics
+cargo build --locked --release -p victory
 ```
+
+Release zips are built this way (lean). `--features diagnostics` adds frame
+capture and more timing lines, at about 2 ms a frame.
 
 ## Run
 
@@ -79,10 +88,14 @@ the scripts in `scripts/coolfox-play`). The ready-made launchers are in
 [`play-coolfox/`](play-coolfox): put the built `victory.exe` next to them and
 the title in `game\` beside that folder, or set `VICTORY_GAME_DIR`. Start with
 `Play-mangrove.cmd s`; `-16gb`, `-sweep` (8 GB cards), `-fg` (frame
-generation; run `Get-DLSS.cmd` once) and `-rt` (ray tracing) are variants.
+generation on from the start) and `-rt` (ray tracing) are variants. Run
+`Get-DLSS.cmd` once for DLSS (it downloads NVIDIA's files; none ship here).
+Frame generation is off by default: switch it on in the F8 menu (Graphics,
+Frame generation) or pass `fg`.
 The early list and first-use order (`early-seed-0.2.0.bin`,
 `first-use-0.2.0.txt`) are in the release ZIP, not in this repository.
-`Warm-mangrove.cmd all` builds the shader cache once. scripts/coolfox-play
+`Warm-mangrove.cmd all` builds the shader cache once (with the switches of
+`Play-mangrove.cmd`). scripts/coolfox-play
 holds the base launcher and test rig ([README](scripts/coolfox-play/README.md)). Nothing from the game is
 ever committed ([docs/asset-policy.md](docs/asset-policy.md)).
 
