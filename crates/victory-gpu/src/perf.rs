@@ -945,6 +945,31 @@ pub(crate) fn range_memo() -> bool {
     RANGE_MEMO.now_text() == "1"
 }
 
+/// [`BURY_ASIDE`]'s: as before, the thread posts a number, the thread
+/// hands a batch over, the first two in turn.
+pub(crate) const BURY_ASIDE_CHOICES: &[&str] = &["0", "1", "2", "alt"];
+
+/// MAX-BURYASIDE-1, after trustno1-coder #1358 (qlfu) and #3476 (nyxctura,
+/// its `VICTORY_BURY_ASIDE` half): retired host objects past their lag are
+/// taken out of their lists and dropped by a thread of their own
+/// (`VICTORY_BURY_ASIDE`, default 0: the thread that lands takes them out
+/// and `victory-drops` drops them, as before). `1`: the landing thread
+/// posts the number buried up to, nothing more. `2`: it takes them out and
+/// hands the batch over (#1358's shape). Both: that thread at most 64
+/// buries behind, else the caller buries in place. `crate::host::burial`.
+/// Read at each bury.
+pub(crate) static BURY_ASIDE: Live = Live::new(
+    "bury_aside",
+    "VICTORY_BURY_ASIDE",
+    BURY_ASIDE_CHOICES,
+    "Retired host objects taken out and dropped by a thread of their own, at most 64 buries behind (VICTORY_BURY_ASIDE)",
+);
+
+/// [`BURY_ASIDE`] in effect now: 0, 1 or 2.
+pub(crate) fn bury_aside() -> usize {
+    BURY_ASIDE.now()
+}
+
 /// With [`TABLE_SAME`]: table entries not made afresh, and those of them
 /// left as they were, since the last frame line (`crate::draw`).
 pub(crate) static TABLE_SAME_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1500,7 +1525,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 74] = [
+pub(crate) static ALL: [&Live; 75] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1575,6 +1600,7 @@ pub(crate) static ALL: [&Live; 74] = [
     &FRAME_THROTTLE,
     &RANGE_MEMO,
     &PARALLEL_COPY_BACK,
+    &BURY_ASIDE,
 ];
 
 /// The switch named `name`.
@@ -1661,6 +1687,24 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MAX-BURYASIDE-1: `bury_aside` is in the registry and the menu's
+    /// table with the same choices, off first; `alt` goes between the old
+    /// path and the posted number.
+    #[test]
+    fn bury_aside_is_registered_and_off_at_launch() {
+        let live = find("bury_aside").expect("registered");
+        assert!(std::ptr::eq(live, &BURY_ASIDE));
+        assert_eq!(live.var, "VICTORY_BURY_ASIDE");
+        assert_eq!(live.choices, ["0", "1", "2", "alt"]);
+        assert_eq!(parse(live.choices, None), None, "not given: the first choice, the old path");
+        assert_eq!(parse(live.choices, Some("on")), Some(1));
+        assert_eq!(parse(live.choices, Some("2")), Some(2));
+        assert_eq!(parse(live.choices, Some("batch")), None);
+        assert!(live.is_alt(3) && !live.is_alt(2));
+        let menu = crate::host::modmenu::SWITCHES.iter().find(|s| s.name == "bury_aside").expect("in the menu's table");
+        assert_eq!((menu.var, menu.choices), (live.var, live.choices));
+    }
 
     /// MAX-PARBACK-1: `parallel_copy_back` is off at launch, and its
     /// threads are 8 unless asked, never fewer than 2 nor more than 16.
@@ -1810,6 +1854,7 @@ mod tests {
         assert_eq!(FRAME_THROTTLE.choices[0], "0", "the clock, as before");
         assert_eq!(RANGE_MEMO.choices[0], "0", "off by default here, though upstream has it on");
         assert_eq!(PARALLEL_COPY_BACK.choices[0], "0", "the landing pool's launch count, as before");
+        assert_eq!(BURY_ASIDE.choices[0], "0", "taken out where flights land, dropped by victory-drops, as before");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

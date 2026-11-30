@@ -834,8 +834,18 @@ fn bury_lag() -> u64 {
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
-fn bury(finished: u64) {
-    bury_lagged(finished, bury_lag());
+///
+/// `site`: which caller ([`burial::RELAY`] and the others). With
+/// `bury_aside` (`VICTORY_BURY_ASIDE`, [`crate::perf::BURY_ASIDE`]) the
+/// thread of [`burial`] does it: the caller posts the number (1) or hands
+/// over what it took (2).
+fn bury(finished: u64, site: usize) {
+    let mode = crate::perf::bury_aside();
+    let began = burial::began(mode);
+    if mode == 0 || !burial::bury(finished.saturating_sub(bury_lag()), mode) {
+        bury_lagged(finished, bury_lag());
+    }
+    burial::spent(site, began);
 }
 
 /// [`bury`] for memory the PC's shared budget needs back now: what finished
@@ -855,6 +865,7 @@ fn bury_lagged(finished: u64, lag: u64) {
         }
     }
     if !done.is_empty() {
+        burial::handed_old(done.len());
         drop_aside(done);
     }
 }
@@ -6963,6 +6974,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+mod burial;
 pub(crate) mod awake;
 pub(crate) mod entry_burst;
 mod title_stock;
@@ -9686,10 +9698,12 @@ impl Host {
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    let giving_back = burial::tables_began();
                     for detached in &mut flight.lists {
                         detached.release_tables();
                         detached.release_scratch();
                     }
+                    burial::tables_spent(flight.lists.len(), giving_back);
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -9705,7 +9719,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
+            bury(last, burial::RELAY);
         }
         stage.next("landing: the rest");
         self.log_messages();
@@ -10400,7 +10414,7 @@ impl Host {
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
-                bury(last);
+                bury(last, burial::SETTLE);
             }
             line().landed.extend(landed);
         }
@@ -11287,7 +11301,7 @@ impl Host {
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
-        bury(this_submission);
+        bury(this_submission, burial::SUBMIT);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -14957,6 +14971,7 @@ impl Meter {
             tracing::info!("{line}");
         }
         late_line(frames);
+        burial::line(frames);
         send_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
