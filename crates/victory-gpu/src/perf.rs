@@ -670,6 +670,26 @@ pub(crate) static SETTLE_UNLOCKED: Live = Live::new(
     "Settles wait for landings without the submission lock (VICTORY_SETTLE_UNLOCKED)",
 );
 
+/// With the present sent ahead (`VICTORY_LATE_WAIT` stage 3)
+/// (`VICTORY_PRESENT_DRAIN`, default 0: the present flies with the others,
+/// as before): at 1 every flight in the air is settled at the present,
+/// before the next frame's first submission, so lists overlap freely inside
+/// a frame (up to `late_wait_lists`) and never across a present; at 2 the
+/// title's present returns only once the frame `VICTORY_PRESENT_GATE_FRAMES`
+/// (1) before it has landed, as the console's frame period holds the title
+/// back, and the card still overlaps frames. After
+/// trustno1-coder/VIctory-NVIDIA#2185 (bemfavivaEC807E52, MagroDaniel):
+/// `host::drain`.
+/// [`PRESENT_DRAIN`]'s choices (also the mod menu's).
+pub(crate) const PRESENT_DRAIN_CHOICES: &[&str] = &["0", "1", "2", "alt"];
+
+pub(crate) static PRESENT_DRAIN: Live = Live::new(
+    "present_drain",
+    "VICTORY_PRESENT_DRAIN",
+    PRESENT_DRAIN_CHOICES,
+    "Flights settled at each present (1), or the title held to the landed frame before (2) (VICTORY_PRESENT_DRAIN)",
+);
+
 /// Whether a submission sends the lists in front of the first one that
 /// waits for flights before it waits (`VICTORY_SEND_FREE_FIRST`, default 0:
 /// as before). After trustno1-coder/VIctory-NVIDIA#1728 (101Leafy).
@@ -838,6 +858,11 @@ pub(crate) fn pso_base_first() -> bool {
 
 pub(crate) fn settle_unlocked() -> bool {
     SETTLE_UNLOCKED.now_text() == "1"
+}
+
+/// [`PRESENT_DRAIN`]'s level in effect now (`alt`: 0 and 1 in turn).
+pub(crate) fn present_drain() -> u8 {
+    PRESENT_DRAIN.now_text().parse().unwrap_or(0)
 }
 
 pub(crate) fn send_free_first() -> bool {
@@ -1034,7 +1059,7 @@ pub(crate) fn let_go_stamp_kept() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 48] = [
+pub(crate) static ALL: [&Live; 49] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1083,6 +1108,7 @@ pub(crate) static ALL: [&Live; 48] = [
     &ENTRY_BURST,
     &TITLE_RAISE,
     &GATE_ALWAYS,
+    &PRESENT_DRAIN,
 ];
 
 /// The switch named `name`.
@@ -1272,6 +1298,7 @@ mod tests {
         assert_eq!(MAP_DECOUPLE.choices[0], "0");
         assert_eq!(ENTRY_BURST.choices[0], "0");
         assert_eq!(GATE_ALWAYS.choices[0], "0");
+        assert_eq!(PRESENT_DRAIN.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
