@@ -6053,6 +6053,13 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Microseconds a blocking fence wait stood without settling (live switch
+/// `fence_narrow`, after trustno1-coder/VIctory-NVIDIA#3500): counted as a
+/// blocking fence wait in the waits' line, as its settle was.
+pub(crate) fn fence_waited(us: u64) {
+    LATE_WAITED[WHY_FENCE].fetch_add(us, Ordering::Relaxed);
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {

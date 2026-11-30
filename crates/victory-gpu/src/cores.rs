@@ -214,6 +214,54 @@ fn ask(what: &str, from: u32) {
     }
 }
 
+/// The priority `victory-submit` runs at (`queue::behind`).
+pub(crate) const SUBMIT_PRIORITY: i32 = windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+
+/// A translator priority (`None`: normal, as set by nobody) that is not
+/// below the submitting thread's is put one below it; one below already is
+/// kept. After trustno1-coder/VIctory-NVIDIA#3500 (SackDipo): there the
+/// eight translators could run at the submitting thread's own priority,
+/// 653 ms of translation a frame beside it on 12 logical processors.
+fn below_submit(priority: Option<i32>, submit: i32) -> Option<i32> {
+    if priority.unwrap_or(0) >= submit { Some((submit - 1).max(-2)) } else { priority }
+}
+
+/// Whether list translators are kept below the submitting thread
+/// (`VICTORY_LIST_BELOW_SUBMIT=1`, launch-only; default 0: as before). Here
+/// they set no priority (normal) and `victory-submit` runs above normal,
+/// so this changes nothing unless one of the two is changed.
+fn list_below_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_BELOW_SUBMIT").is_some_and(|v| v == "1"))
+}
+
+/// For a command-list translator (`victory-list-*`), on its own thread: its
+/// processors ([`keep_many_on_fast_cores`]) and, with
+/// [`list_below_submit`], a priority below the submitting thread's.
+pub(crate) fn keep_list_worker(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    keep_many_on_fast_cores(what);
+    if !list_below_submit() {
+        return;
+    }
+    // Translators set no priority of their own.
+    let was = None;
+    let now = below_submit(was, SUBMIT_PRIORITY);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            was = was.unwrap_or(0),
+            now = now.unwrap_or(0),
+            submit = SUBMIT_PRIORITY,
+            "list translators run below the submitting thread (VICTORY_LIST_BELOW_SUBMIT=1; 0: as before)"
+        );
+    });
+    if let Some(priority) = now.filter(|_| now != was) {
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +273,29 @@ mod tests {
         assert!(fast_by_class(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    /// `VICTORY_LIST_BELOW_SUBMIT` (#3500): one below the submitting
+    /// thread unless already below it; here (normal under above normal)
+    /// nothing changes.
+    #[test]
+    fn translators_are_put_below_the_submitting_thread() {
+        use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
+        assert_eq!(below_submit(Some(1), 1), Some(0));
+        assert_eq!(below_submit(None, 1), None);
+        assert_eq!(below_submit(None, 0), Some(-1));
+        assert_eq!(below_submit(Some(THREAD_PRIORITY_BELOW_NORMAL), 2), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(below_submit(Some(2), 2), Some(1));
+        assert_eq!(below_submit(Some(-2), -2), Some(-2));
+        assert_eq!(SUBMIT_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(below_submit(None, SUBMIT_PRIORITY), None, "our translators are below it already");
+        // Never at or above the submitting thread, whatever it was.
+        for submit in -1..=2 {
+            for p in [None, Some(-2), Some(-1), Some(0), Some(1), Some(2)] {
+                assert!(below_submit(p, submit).unwrap_or(0) < submit, "{p:?} under {submit}");
+            }
+        }
+        std::thread::spawn(|| keep_list_worker("test")).join().unwrap();
     }
 
     const MB: u32 = 1 << 20;

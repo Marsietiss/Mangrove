@@ -110,37 +110,19 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         #[cfg(windows)]
         if crate::host::late() {
             drop(waiters);
+            // What the title gave its queues before goes to the card first.
             crate::queue::before_sync();
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
+            // Live switch `fence_narrow` (after trustno1-coder/VIctory-NVIDIA#3500,
+            // SackDipo): with the relay the thread that lands flights sets the
+            // fence once the flight that signals it has landed, behind every
+            // flight before it, so the value alone is waited for; the settle
+            // runs only if it is not reached within the first wait.
+            let narrow = crate::host::relay() && crate::perf::fence_narrow();
+            let met = block_until(fence, value, narrow, STAND, crate::host::settle_for_fence, crate::host::fence_waited);
+            if met {
                 return S_OK;
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-            loop {
-                let current = fence.value.load(Ordering::Acquire);
-                if current >= value {
-                    return S_OK;
-                }
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let ms = (deadline - now).as_millis().min(10) as u32;
-                // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
-                unsafe {
-                    windows_sys::Win32::System::Threading::WaitOnAddress(
-                        (&raw const fence.value).cast(),
-                        (&raw const current).cast(),
-                        size_of::<u64>(),
-                        ms.max(1),
-                    );
-                }
-                crate::queue::release_held(false);
-            }
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "blocking fence wait timed out");
+            tracing::warn!(value, narrow, "blocking fence wait timed out");
             return E_NOTIMPL;
         }
         // shortcut: a null event means "block until reached"; nothing can
@@ -151,6 +133,80 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     waiters.push((value, event as usize));
     S_OK
 }
+/// How long a blocking fence wait stands for its value after a settle (and,
+/// with `fence_narrow`, before it).
+#[cfg(windows)]
+const STAND: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A blocking fence wait (`SetEventOnCompletion` with no event, with
+/// `crate::host::late`): whether `value` was reached. Without `narrow`: one
+/// `settle`, then up to `stand` for the value (as before). With it: up to
+/// `stand` for the value with no settle, its time told to `stood` (µs);
+/// if not reached, one `settle` and up to `stand` again, so a narrow wait
+/// never gives up sooner than the old one. The value only ever moves by
+/// [`set`] (release order, then a wake), so whoever is woken by it sees
+/// what the setter wrote before.
+#[cfg(windows)]
+fn block_until(
+    fence: &Fence,
+    value: u64,
+    narrow: bool,
+    stand: std::time::Duration,
+    mut settle: impl FnMut(),
+    mut stood: impl FnMut(u64),
+) -> bool {
+    let reached = || fence.value.load(Ordering::Acquire) >= value;
+    if narrow {
+        if reached() {
+            return true;
+        }
+        let from = std::time::Instant::now();
+        let met = stand_for(fence, value, stand);
+        stood(from.elapsed().as_micros() as u64);
+        if met {
+            return true;
+        }
+    }
+    settle();
+    if reached() {
+        return true;
+    }
+    let from = std::time::Instant::now();
+    let met = stand_for(fence, value, stand);
+    if narrow {
+        stood(from.elapsed().as_micros() as u64);
+    }
+    met
+}
+
+/// Up to `stand` until the fence reaches `value`, woken by [`set`] or every
+/// 10 ms; what queues hold is looked at again after each wake.
+#[cfg(windows)]
+fn stand_for(fence: &Fence, value: u64, stand: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + stand;
+    loop {
+        let current = fence.value.load(Ordering::Acquire);
+        if current >= value {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return fence.value.load(Ordering::Acquire) >= value;
+        }
+        let ms = (deadline - now).as_millis().min(10) as u32;
+        // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitOnAddress(
+                (&raw const fence.value).cast(),
+                (&raw const current).cast(),
+                size_of::<u64>(),
+                ms.max(1),
+            );
+        }
+        crate::queue::release_held(false);
+    }
+}
+
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
@@ -208,6 +264,8 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+    #[cfg(windows)]
+    use std::time::Duration;
 
     #[cfg(windows)]
     #[test]
@@ -240,6 +298,120 @@ mod tests {
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// A fence of our own for the `block_until` tests, released at the end.
+    #[cfg(windows)]
+    fn with_fence(test: impl FnOnce(This)) {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        test(f);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// `fence_narrow` off: one settle first, then the value, as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_wide_fence_wait_settles_first() {
+        with_fence(|f| {
+            let mut settles = 0;
+            let mut stood = 0;
+            let met = block_until(fence(f), 1, false, Duration::from_millis(200), || {
+                settles += 1;
+                set(f, 1);
+            }, |us| stood += us);
+            assert!(met);
+            assert_eq!((settles, stood), (1, 0), "the old path tells nothing to the narrow count");
+            // Reached already: still one settle (the old path settled first).
+            let mut settles = 0;
+            assert!(block_until(fence(f), 1, false, Duration::from_millis(1), || settles += 1, |_| {}));
+            assert_eq!(settles, 1);
+        });
+    }
+
+    /// `fence_narrow` on: the value set by the landing thread ends the wait,
+    /// with no settle, and what that thread wrote before setting it is seen.
+    #[cfg(windows)]
+    #[test]
+    fn a_narrow_fence_wait_waits_for_its_value_alone() {
+        use std::sync::atomic::AtomicU32;
+        static TITLE_BYTES: AtomicU32 = AtomicU32::new(0);
+        with_fence(|f| {
+            let at = f as usize;
+            let lander = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                // A flight's merge into title memory, then its signal.
+                TITLE_BYTES.store(0xC0FFEE, Ordering::Relaxed);
+                set(at as This, 7);
+            });
+            let mut settles = 0;
+            let mut stood = 0;
+            let from = std::time::Instant::now();
+            let met = block_until(fence(f), 7, true, Duration::from_secs(5), || settles += 1, |us| stood += us);
+            lander.join().unwrap();
+            assert!(met);
+            assert_eq!(settles, 0, "nothing settled");
+            assert_eq!(TITLE_BYTES.load(Ordering::Relaxed), 0xC0FFEE, "the landing's writes are seen at the value");
+            assert!(stood >= 20_000 && from.elapsed() < Duration::from_secs(2), "woken by the set, stood {stood} us");
+            // Reached already: no settle, nothing stood.
+            let mut settles = 0;
+            assert!(block_until(fence(f), 6, true, Duration::from_millis(1), || settles += 1, |_| {}));
+            assert_eq!(settles, 0);
+        });
+    }
+
+    /// `fence_narrow` on, the value not reached in the first wait: the old
+    /// settle runs once, and the wait gives up no sooner than the old one.
+    #[cfg(windows)]
+    #[test]
+    fn a_narrow_fence_wait_settles_once_it_has_stood() {
+        with_fence(|f| {
+            let stand = Duration::from_millis(40);
+            let mut settles = 0;
+            let mut stood = 0;
+            let met = block_until(fence(f), 3, true, stand, || {
+                settles += 1;
+                set(f, 3);
+            }, |us| stood += us);
+            assert!(met);
+            assert_eq!(settles, 1);
+            assert!(stood >= 30_000, "the first wait is counted, {stood} us");
+            // Never reached: false after both waits, one settle.
+            let mut settles = 0;
+            let from = std::time::Instant::now();
+            assert!(!block_until(fence(f), 9, true, stand, || settles += 1, |_| {}));
+            assert_eq!(settles, 1);
+            assert!(from.elapsed() >= 2 * stand - Duration::from_millis(5));
+            // The wide path never reached: one settle, one wait.
+            let from = std::time::Instant::now();
+            assert!(!block_until(fence(f), 9, false, stand, || {}, |_| {}));
+            assert!(from.elapsed() >= stand - Duration::from_millis(5));
+        });
+    }
+
+    /// Signals in order: a narrow wait for an earlier value is met by it and
+    /// not held for a later one (the console's `SetEventOnCompletion`
+    /// returns at its value).
+    #[cfg(windows)]
+    #[test]
+    fn a_narrow_fence_wait_is_met_by_an_earlier_value_in_order() {
+        with_fence(|f| {
+            let at = f as usize;
+            let lander = std::thread::spawn(move || {
+                for v in 1..=4u64 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    set(at as This, v);
+                }
+            });
+            let mut seen = Vec::new();
+            for v in [2u64, 4] {
+                assert!(block_until(fence(f), v, true, Duration::from_secs(5), || panic!("no settle"), |_| {}));
+                seen.push(completed(f));
+            }
+            lander.join().unwrap();
+            assert!(seen[0] >= 2, "met at its value or later: {seen:?}");
+            assert!(seen.windows(2).all(|w| w[0] <= w[1]) && seen[1] == 4, "{seen:?}");
+        });
     }
 
     #[test]
