@@ -211,6 +211,40 @@ fn epoch_waits(waits: crate::epochs::Waits) {
     epoch_stat(2, waits.waited);
     epoch_stat(3, waits.ns);
     epoch_stat(4, waits.gave_up);
+    for (i, n) in [waits.waited, waits.ns, waits.gave_up].into_iter().enumerate() {
+        if n != 0 {
+            EPOCH_WAITS[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Since the last frame line, with `written_epochs`, in every build (the
+/// host's frame lines, [`epochs_line`]): leaves waited for (notes under
+/// way), the nanoseconds of it, quick answers given up on for a note under
+/// way, changes of where the notes are kept. Counted only where a read
+/// waited or gave up, and at a change: nothing on the way of an answer or a
+/// note that met none (those are [`EPOCH_STATS`]', with diagnostics).
+static EPOCH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// For the host's frame lines, in every build: what readers waited for
+/// notes under way with `written_epochs` ([`EPOCH_WAITS`], taken). `None`
+/// with the notes in the map and nothing counted (the switch at 0).
+pub(crate) fn epochs_line(frames: f64) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let on = EPOCHS_GEN.load(Relaxed) & 1 == 1;
+    let now: [u64; 4] = std::array::from_fn(|i| EPOCH_WAITS[i].swap(0, Relaxed));
+    (on || now.iter().any(|&n| n != 0)).then(|| epochs_part(on, now, frames))
+}
+
+fn epochs_part(on: bool, [waited, ns, gave_up, changes]: [u64; 4], frames: f64) -> String {
+    let per = |n: u64| n as f64 / frames.max(1.0);
+    format!(
+        "written_epochs {}, per frame, all threads: {:.1} waits for notes under way {:.3} ms, {:.1} quick answers given up; {changes} changes of where the notes are kept",
+        u8::from(on),
+        per(waited),
+        per(ns) / 1e6,
+        per(gave_up),
+    )
 }
 
 /// The pages of `[first, last)` noted written and their last notes, from
@@ -273,6 +307,7 @@ fn epochs_follow(j: &mut Journal) {
         EPOCHS_GEN.fetch_add(1, SeqCst);
     }
     epoch_stat(5, 1);
+    EPOCH_WAITS[3].fetch_add(1, Relaxed);
     tracing::info!(
         target: "victory_gpu::watch",
         "written_epochs {}: the write journal's notes of {pages} pages are now in {} ({} ms)",
@@ -11308,6 +11343,24 @@ mod epochs_tests {
     fn set_epochs(on: bool) {
         crate::perf::WRITTEN_EPOCHS.set(if on { "1" } else { "0" }).expect("a choice");
         epochs_follow(&mut journal_mut());
+    }
+
+    /// The frame line in every build says what readers waited for notes
+    /// under way, and nothing while the switch is off and nothing was
+    /// counted; a wait and a change are counted for it.
+    #[test]
+    fn the_lean_frame_line_counts_waits_for_notes_under_way() {
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(
+            epochs_part(true, [30, 4_500_000, 20, 1], 10.0),
+            "written_epochs 1, per frame, all threads: 3.0 waits for notes under way 0.450 ms, 2.0 quick answers given up; 1 changes of where the notes are kept"
+        );
+        assert!(epochs_part(false, [0, 0, 0, 2], 0.0).starts_with("written_epochs 0, per frame, all threads: 0.0 waits"));
+        let before: [u64; 4] = std::array::from_fn(|i| EPOCH_WAITS[i].load(Relaxed));
+        epoch_waits(crate::epochs::Waits { waited: 2, ns: 700, gave_up: 1 });
+        epoch_waits(crate::epochs::Waits::default());
+        let after: [u64; 4] = std::array::from_fn(|i| EPOCH_WAITS[i].load(Relaxed));
+        assert!(after[0] >= before[0] + 2 && after[1] >= before[1] + 700 && after[2] >= before[2] + 1);
     }
 
     /// Puts `written_epochs` back as it was, when dropped.
