@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+<title id="title">Mangrove app mark: a mangrove before a low sun, drawn by our own code</title>
+<defs>
+<linearGradient id="s" x1="0" y1="0" x2="0" y2="179.2" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffe193"/><stop offset=".05" stop-color="#ffde8f"/><stop offset=".1" stop-color="#ffd989"/><stop offset=".15" stop-color="#ffd482"/><stop offset=".2" stop-color="#ffce7b"/><stop offset=".25" stop-color="#ffc873"/><stop offset=".3" stop-color="#ffc36c"/><stop offset=".35" stop-color="#ffbe65"/><stop offset=".4" stop-color="#ffba60"/><stop offset=".45" stop-color="#ffb65e"/><stop offset=".5" stop-color="#ffb05c"/><stop offset=".55" stop-color="#ffa85a"/><stop offset=".6" stop-color="#ffa057"/><stop offset=".65" stop-color="#ff9755"/><stop offset=".7" stop-color="#ff8f53"/><stop offset=".75" stop-color="#ff8851"/><stop offset=".8" stop-color="#fe8450"/><stop offset=".85" stop-color="#fb7b50"/><stop offset=".9" stop-color="#f7714f"/><stop offset=".95" stop-color="#f3674f"/><stop offset="1" stop-color="#f0604f"/></linearGradient>
+<linearGradient id="w" x1="0" y1="179.2" x2="0" y2="256" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#5a2150"/><stop offset=".167" stop-color="#56204e"/><stop offset=".333" stop-color="#4e1d49"/><stop offset=".5" stop-color="#421842"/><stop offset=".667" stop-color="#36143b"/><stop offset=".833" stop-color="#2e1136"/><stop offset="1" stop-color="#2a1034"/></linearGradient>
+<clipPath id="d"><circle cx="128" cy="128" r="127.65"/></clipPath>
+</defs>
+<g clip-path="url(#d)">
+<rect width="256" height="179.2" fill="url(#s)"/>
+<rect y="179.2" width="256" height="76.8" fill="url(#w)"/>
+<g fill="none" stroke="#ffb070" opacity="0.9">
+<path d="M64 194.6H192" stroke-width="6.66"/>
+<path d="M84.5 212.5H171.5" stroke-width="5.63"/>
+<path d="M102.4 230.4H153.6" stroke-width="4.61"/>
+</g>
+<g fill="#1c0e24">
+<ellipse cx="74.2" cy="98.6" rx="39.7" ry="25.6"/>
+<ellipse cx="181.8" cy="98.6" rx="39.7" ry="25.6"/>
+<ellipse cx="128" cy="84.5" rx="51.2" ry="35.8"/>
+<ellipse cx="97.3" cy="67.8" rx="33.3" ry="25.6"/>
+<ellipse cx="158.7" cy="67.8" rx="33.3" ry="25.6"/>
+<ellipse cx="128" cy="52.5" rx="30.7" ry="21.8"/>
+<ellipse cx="61.4" cy="111.4" rx="23" ry="12.8"/>
+<ellipse cx="99.8" cy="115.2" rx="28.2" ry="12.8"/>
+<ellipse cx="156.2" cy="115.2" rx="28.2" ry="12.8"/>
+<ellipse cx="194.6" cy="111.4" rx="23" ry="12.8"/>
+</g>
+<g fill="none" stroke="#1c0e24">
+<path d="M128 102.4V147.2" stroke-width="15.81"/>
+<path d="M124.9 128.3C81.5 107 41.8 125.7 43.5 186.9" stroke-width="9"/>
+<path d="M124.9 136.7C97 118.3 70.6 134.1 71.7 186.9" stroke-width="9"/>
+<path d="M124.9 145.2C112.5 129.5 99.3 142.6 99.8 186.9" stroke-width="9"/>
+<path d="M131.1 145.2C143.5 129.5 156.7 142.6 156.2 186.9" stroke-width="9"/>
+<path d="M131.1 136.7C159 118.3 185.4 134.1 184.3 186.9" stroke-width="9"/>
+<path d="M131.1 128.3C174.5 107 214.2 125.7 212.5 186.9" stroke-width="9"/>
+</g>
+</g>
+</svg>
