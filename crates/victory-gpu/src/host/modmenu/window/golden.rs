@@ -126,7 +126,13 @@ fn the_menu_pages_keep_their_rows() {
             .filter(|f| f[0] == page_name)
             .map(|f| (f[2].to_string(), name(f[3])))
             .collect();
-        let now: Vec<(String, String)> = rows(page).into_iter().map(|(a, label)| (format!("{a:?}"), name(&label))).collect();
+        let mut now: Vec<(String, String)> = rows(page).into_iter().map(|(a, label)| (format!("{a:?}"), name(&label))).collect();
+        if page == Page::AdvancedPerformance {
+            // A switch declared since comes after the golden ones.
+            assert!(now.len() >= before.len(), "{page_name}");
+            assert!(now[before.len()..].iter().all(|(a, _)| a.starts_with("Perf(")), "{page_name}: {now:?}");
+            now.truncate(before.len());
+        }
         assert_eq!(now, before, "{page_name}");
     }
 }
