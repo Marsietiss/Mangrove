@@ -4135,9 +4135,10 @@ fn late_most() -> usize {
 static LATE_MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `VICTORY_LATE_WAIT_LISTS`'s value as [`late_most`] takes it: a number, at
-/// least 1; unset or not a number, 256.
+/// least 1; unset or not a number, 32 (the safe pair's; 256 is the opt-in fast pair's, which
+/// stretches faces without copy-back by class).
 pub(crate) fn parse_late_most(value: Option<&str>) -> usize {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(32).max(1)
 }
 
 /// [`LATE_MOST`], read from the variable at the first call.

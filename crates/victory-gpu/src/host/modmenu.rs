@@ -234,7 +234,7 @@ pub(crate) fn key_code(name: &str) -> Option<u8> {
 // --- Switches -----------------------------------------------------------
 
 /// The lists-in-the-air choices the menu steps through (32: the stretch fix
-/// of mem10, the shipped launcher's; 256 is the default unset).
+/// of mem10, the shipped launcher's; 32 is the default unset).
 pub(crate) const LISTS: [usize; 4] = [16, 32, 64, 512];
 
 /// The most lists in the air the menu and the control port offer without
@@ -1070,20 +1070,20 @@ mod tests {
         assert!(!shipped.waits_writers, "off unless asked");
         assert!(Settings::from_vars(vars(&[("VICTORY_REFRESH_WAITS_WRITERS", "1")])).waits_writers);
         let unset = Settings::from_vars(vars(&[]));
-        assert_eq!(unset.lists, 256);
+        assert_eq!(unset.lists, 32);
         assert!(!unset.tells);
         assert_eq!(unset.uncap, None);
         // The switches' own parsing, odd values too.
         assert_eq!(crate::host::parse_late_most(Some(" 64 ")), 64);
         assert_eq!(crate::host::parse_late_most(Some("0")), 1);
-        assert_eq!(crate::host::parse_late_most(Some("lots")), 256);
-        assert_eq!(crate::host::parse_late_most(None), 256);
+        assert_eq!(crate::host::parse_late_most(Some("lots")), 32);
+        assert_eq!(crate::host::parse_late_most(None), 32);
         let tells = |v: &str| crate::watch::parse_tells_textures(Some(std::ffi::OsStr::new(v)));
         assert!(tells("1"));
         assert!(!tells("0") && !tells("yes") && !tells(""));
         assert!(!crate::watch::parse_tells_textures(None));
         // And what the code read before (OnceLock): the same answers.
-        let before = |v: Option<&str>| v.and_then(|v| v.trim().parse().ok()).unwrap_or(256usize).max(1);
+        let before = |v: Option<&str>| v.and_then(|v| v.trim().parse().ok()).unwrap_or(32usize).max(1);
         for v in [None, Some("16"), Some("0"), Some(" 512"), Some("x")] {
             assert_eq!(crate::host::parse_late_most(v), before(v));
         }
