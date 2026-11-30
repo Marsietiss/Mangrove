@@ -83,11 +83,16 @@ pub mod fix {
 
     /// The part of the trace's line.
     pub(super) fn line(c: &[u64; N]) -> String {
+        #[cfg(windows)]
+        let [map_first, stream_first, show_new_only] =
+            [&crate::perf::MAP_FIRST, &crate::perf::STREAM_FIRST, &crate::perf::SHOW_NEW_ONLY].map(|l| l.text());
+        #[cfg(not(windows))]
+        let [map_first, stream_first, show_new_only] = [(); 3].map(|()| String::from("-"));
         format!(
             "streamfix (map_first={} stream_first={} show_new_only={} rt_workers={}): mapping calls with nothing to change {}, pages kept in place {}, page unmaps joined {}, changes that waited for readers {} (longest {:.1} ms), refresh groups that let go for a change {}, refreshes copied out before detiling {}; streamed slots due at once {}, served first {}, left by the cap {}; neutral for textures made this frame {}, shown at once (made before) {}; requests on reserved real-time workers {}",
-            crate::perf::MAP_FIRST.text(),
-            crate::perf::STREAM_FIRST.text(),
-            crate::perf::SHOW_NEW_ONLY.text(),
+            map_first,
+            stream_first,
+            show_new_only,
             c[RT_WORKERS],
             c[CALLS_KEPT],
             c[PAGES_KEPT],

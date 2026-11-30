@@ -1518,6 +1518,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
+    // `map_first`: the pages that show what is asked already stay.
+    if victory_gpu::map_first()
+        && let Some(pages) = &pages
+        && let Some(done) = map_kept(&mut physical, base, pages)
+    {
+        return if done { address } else { std::ptr::null_mut() };
+    }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -1555,6 +1562,70 @@ pub extern "system" fn XMemMapPhysicalPages(
         i += run;
     }
     address
+}
+
+/// Whether the page at `at` shows `slice` now.
+fn shows(physical: &Physical, at: usize, slice: &Slice) -> bool {
+    physical.slice_at(at).is_some_and(|s| Arc::ptr_eq(&s.section, &slice.section) && s.index == slice.index)
+}
+
+/// `map_first` (`victory_gpu::map_first`) in [`XMemMapPhysicalPages`] of
+/// `pages` at `base`, with [`PHYSICAL`] held: the pages at the ends of the
+/// call that show the page asked for already are left as they are; from
+/// the first page that changes to the last one, all is as before (unmapped,
+/// then mapped by runs). A call all of whose pages show what is asked
+/// changes nothing and does not take the mapping lock, so it waits for no
+/// reader. The console's map over mapped pages replaces them (GDKX
+/// 10.0.26100.9661, `reference\system\xmem\functions\xmemmapphysicalpages.md`):
+/// a page replaced by itself holds what it held, and so does it here.
+/// `None`: the old path does the call (a page unknown, or none to keep);
+/// else whether the host did it.
+fn map_kept(physical: &mut Physical, base: usize, pages: &[usize]) -> Option<bool> {
+    use victory_gpu::stream_trace::fix;
+    let n = pages.len();
+    if n == 0 {
+        return None;
+    }
+    let slices: Vec<Slice> = {
+        let table = page_table();
+        pages.iter().map(|page| table.pages.get(page).cloned()).collect::<Option<Vec<Slice>>>()?
+    };
+    let (first, last) = {
+        let changed = |i: &usize| !shows(physical, base + i * PAGE, &slices[*i]);
+        let Some(first) = (0..n).find(changed) else {
+            fix::add(fix::CALLS_KEPT, 1);
+            fix::add(fix::PAGES_KEPT, n as u64);
+            return Some(true);
+        };
+        (first, (first..n).rev().find(changed).unwrap_or(first))
+    };
+    let kept = n - (last + 1 - first);
+    if kept == 0 {
+        return None;
+    }
+    fix::add(fix::PAGES_KEPT, kept as u64);
+    let (at, len) = (base + first * PAGE, (last + 1 - first) * PAGE);
+    // As in the old path, for the pages that change.
+    let _changing = victory_gpu::title_memory_remapping_in(|| changing_ranges(physical, [(at, len)]));
+    unmap(physical, at, len);
+    victory_gpu::allocclass::forget_within(at, len);
+    let slices = &slices[first..=last];
+    let mut i = 0;
+    while i < slices.len() {
+        let first = &slices[i];
+        // One view per run of consecutive slices of one section.
+        let run = 1 + slices[i + 1..]
+            .iter()
+            .zip(1..)
+            .take_while(|&(s, k)| Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k)
+            .count();
+        note_physical(at + i * PAGE, run * PAGE, first.section.flags);
+        if !map(physical, at + i * PAGE, run * PAGE, first.clone()) {
+            return Some(false);
+        }
+        i += run;
+    }
+    Some(true)
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -1821,6 +1892,18 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
+        // `map_first`: an address that shows the page asked already stays
+        // as it is ([`map_kept`]); a group with nothing left takes no lock.
+        if victory_gpu::map_first() {
+            use victory_gpu::stream_trace::fix;
+            let asked = ops.len();
+            ops.retain(|op| !op.slice.as_ref().is_some_and(|slice| shows(&physical, op.at, slice)));
+            fix::add(fix::PAGES_KEPT, (asked - ops.len()) as u64);
+            if ops.is_empty() {
+                fix::add(fix::CALLS_KEPT, 1);
+                continue;
+            }
+        }
         let _changing = victory_gpu::title_memory_remapping_in(|| changing_ranges(&physical, ops.iter().map(|o| (o.at, PAGE))));
         ok &= change(&mut physical, ops);
     }
@@ -1967,28 +2050,47 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
-    for op in &mut ops {
-        let there = physical
-            .views
-            .range(..=op.at)
-            .next_back()
-            .filter(|(base, view)| op.at < **base + view.0)
-            .map(|(base, view)| (*base, view.0));
-        match there {
-            Some((base, PAGE)) if base == op.at => {
-                if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
+    // `map_first`: the next ops of the pages after this one, in one larger
+    // view with it, are cut out of it by the same unmap (which maps what
+    // stays of the view again once, not once a page).
+    let join = victory_gpu::map_first();
+    let mut joined = 0;
+    for i in 0..ops.len() {
+        if joined > 0 {
+            // Unmapped with an op before it.
+            joined -= 1;
+        } else {
+            let at = ops[i].at;
+            let there = physical
+                .views
+                .range(..=at)
+                .next_back()
+                .filter(|(base, view)| at < **base + view.0)
+                .map(|(base, view)| (*base, view.0));
+            match there {
+                Some((base, PAGE)) if base == at => {
+                    if let Some((size, slice)) = physical.views.remove(&at) {
+                        shown_mut().forget(at, size, &slice);
+                    }
+                    victory_gpu::title_memory_unmapping(at, PAGE);
+                    physical.holes.remove(&at);
+                    (ops[i].had, ops[i].own) = (true, lean());
                 }
-                victory_gpu::title_memory_unmapping(op.at, PAGE);
-                physical.holes.remove(&op.at);
-                (op.had, op.own) = (true, lean());
+                // Part of a larger view.
+                Some((base, size)) => {
+                    if join {
+                        joined = joined_pages(&ops[i + 1..], at, base + size);
+                    }
+                    unmap(physical, at, (1 + joined) * PAGE);
+                    if joined > 0 {
+                        use victory_gpu::stream_trace::fix;
+                        fix::add(fix::UNMAPS_JOINED, joined as u64);
+                    }
+                }
+                None => {}
             }
-            // Part of a larger view.
-            Some(_) => {
-                unmap(physical, op.at, PAGE);
-            }
-            None => {}
         }
+        let op = &mut ops[i];
         if op.had {
             continue;
         }
@@ -2019,6 +2121,12 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         }
     }
     ok
+}
+
+/// Of `next` (the ops after one at `at` in a view that ends at `end`): how
+/// many follow it page after page inside that view ([`change`]).
+fn joined_pages(next: &[Op], at: usize, end: usize) -> usize {
+    next.iter().zip(1..).take_while(|&(op, k)| op.at == at + k * PAGE && op.at < end).count()
 }
 
 /// The threads that do the system calls of [`change`].
@@ -3110,6 +3218,106 @@ mod tests {
         }
         victory_gpu::map_decouple_here(None);
         assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
+    }
+
+    /// MAX-STREAMFIX 1: with `map_first` the title's calls leave pages that
+    /// show what is asked as they are, and a scatter cuts neighbouring pages
+    /// out of one view with one unmap: the views made are those of the old
+    /// path, and no byte written is lost.
+    #[test]
+    fn map_first_keeps_pages_in_place_and_maps_the_same_without_a_lost_write() {
+        let pages = allocate(6);
+        let mut first: Option<Vec<(usize, usize, usize, usize)>> = None;
+        for on in [false, true] {
+            victory_gpu::map_first_here(Some(on));
+            let a = XMemVirtualAlloc(std::ptr::null_mut(), 10 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!a.is_null());
+            let at = |k: usize| a as usize + k * PAGE;
+            let byte = |k: usize| {
+                // SAFETY: mapped read-write below before each look.
+                unsafe { (at(k) as *const u8).read() }
+            };
+            assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
+            for k in 0..4 {
+                // SAFETY: mapped read-write.
+                unsafe { (at(k) as *mut u8).write(10 + k as u8) };
+            }
+            // Pages 4 and 5 filled through a view of their own.
+            assert_eq!(XMemMapPhysicalPages(at(8) as *mut c_void, 2, pages[4..].as_ptr()), at(8) as *mut c_void);
+            // SAFETY: mapped read-write.
+            unsafe {
+                (at(8) as *mut u8).write(44);
+                (at(9) as *mut u8).write(55);
+            }
+            // The same pages again: nothing changes, every byte stays.
+            assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
+            assert_eq!((0..4).map(byte).collect::<Vec<_>>(), [10, 11, 12, 13], "on {on}");
+            // A title thread writes a kept page while the same pages are
+            // mapped there again and again: its last write is there. (With
+            // `map_first` only: the old path unmaps the page each time, and
+            // the write waits in the fault handler, `a_title_thread_goes_on_using_the_rest_of_a_view`.)
+            if on {
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let last = std::thread::spawn({
+                    let (stop, to) = (stop.clone(), at(3));
+                    move || {
+                        let mut n = 0u32;
+                        while !stop.load(Ordering::Relaxed) || n < 1000 {
+                            n += 1;
+                            // SAFETY: page 3 stays mapped read-write (mapped
+                            // again over itself only).
+                            unsafe { (to as *mut u32).write_volatile(n) };
+                        }
+                        n
+                    }
+                });
+                for _ in 0..50 {
+                    assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
+                }
+                stop.store(true, Ordering::Relaxed);
+                let n = last.join().unwrap();
+                // SAFETY: mapped read-write.
+                assert_eq!(unsafe { (at(3) as *const u32).read_volatile() }, n, "on {on}");
+            }
+            // SAFETY: mapped read-write.
+            unsafe { (at(3) as *mut u8).write(13) };
+            // Only the third page changes: the others keep their bytes.
+            let mixed = [pages[0], pages[1], pages[4], pages[3]];
+            assert_eq!(XMemMapPhysicalPages(a, 4, mixed.as_ptr()), a);
+            assert_eq!((0..4).map(byte).collect::<Vec<_>>(), [10, 11, 44, 13], "on {on}");
+            // A view of four pages, two of them changed by one scatter: cut
+            // out together (with `map_first`, one unmap).
+            assert_eq!(XMemMapPhysicalPages(at(4) as *mut c_void, 4, pages.as_ptr()), at(4) as *mut c_void);
+            let addresses = [at(5) as *mut c_void, at(6) as *mut c_void];
+            assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages[4..].as_ptr()), 1);
+            assert_eq!((4..8).map(byte).collect::<Vec<_>>(), [10, 44, 55, 13], "on {on}");
+            // A scatter of pages shown there already changes nothing.
+            let same = [at(5) as *mut c_void, at(7) as *mut c_void];
+            let again = [pages[4], pages[3]];
+            assert_eq!(XMemMapPhysicalPagesScatter(same.as_ptr(), 2, again.as_ptr()), 1);
+            assert_eq!((4..8).map(byte).collect::<Vec<_>>(), [10, 44, 55, 13], "on {on}");
+            let made: Vec<(usize, usize, usize, usize)> = physical()
+                .views
+                .range(at(0)..at(10))
+                .map(|(&base, (size, slice))| (base - at(0), *size, Arc::as_ptr(&slice.section) as usize, slice.index))
+                .collect();
+            match &first {
+                None => first = Some(made),
+                Some(was) => assert_eq!(&made, was, "map_first maps as the old path does"),
+            }
+            assert_eq!(XMemMapPhysicalPages(a, 10, std::ptr::null()), a);
+        }
+        victory_gpu::map_first_here(None);
+        assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn joined_pages_follow_page_after_page_inside_the_view() {
+        let op = |at: usize| Op::new(at, None);
+        let next = [op(2 * PAGE), op(3 * PAGE), op(5 * PAGE)];
+        assert_eq!(joined_pages(&next, PAGE, 8 * PAGE), 2);
+        assert_eq!(joined_pages(&next, PAGE, 3 * PAGE), 1, "not past the view's end");
+        assert_eq!(joined_pages(&next[2..], PAGE, 8 * PAGE), 0);
     }
 
     #[test]

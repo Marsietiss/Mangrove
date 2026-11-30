@@ -175,7 +175,8 @@ pub use watch::{
     writing as kernel_will_write,};
 #[cfg(windows)]
 pub use watch::{
-    UrgentGuards, map_decouple, map_decouple_batch, map_decouple_here, map_decouple_noted, map_decouple_say, urgent_guards,
+    UrgentGuards, map_decouple, map_decouple_batch, map_decouple_here, map_decouple_noted, map_decouple_say, map_first,
+    map_first_here, urgent_guards,
 };
 #[cfg(windows)]
 pub use title_raise::{
