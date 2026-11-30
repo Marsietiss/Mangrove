@@ -137,9 +137,13 @@ fn the_release_launchers_start_with_the_release_defaults() {
     for name in LAUNCHERS {
         let l = Launch::read(name);
         for (key, want) in RELEASE {
+            // The 16 GB launcher keeps 32 lists in the air (checked below).
+            let want = if key == "VICTORY_LATE_WAIT_LISTS" && name == "Play-mangrove-16gb.cmd" { "32" } else { want };
             assert_eq!(l.value(key), Some(want), "{name}: {key}");
         }
-        assert_eq!(crate::host::parse_late_most(l.value("VICTORY_LATE_WAIT_LISTS")), 256, "{name}: lists in the air as asked");
+        // The low-memory (16 GB) launcher keeps 32 lists in the air on purpose.
+        let lists = if name == "Play-mangrove-16gb.cmd" { 32 } else { 256 };
+        assert_eq!(crate::host::parse_late_most(l.value("VICTORY_LATE_WAIT_LISTS")), lists, "{name}: lists in the air as asked");
         // Beside the launcher (`%~dp0` ends in a backslash), as packed.
         assert_eq!(l.value("VICTORY_UNIFIED_READ_BLOCKS"), Some("%~dp0unified-read-blocks.txt"), "{name}: read blocks");
         // (The warm launcher logs everything at info.)
