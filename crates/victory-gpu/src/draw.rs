@@ -2789,10 +2789,16 @@ impl State {
         // frame (2026-11-24, run 11).
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
+        // "Once per frame": per the title's origin count, as before, or with
+        // `pass_frame` per the list's own frame (`crate::passframe`).
         let frame = crate::frame::current();
-        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+        let own = crate::passframe::list_frame();
+        list.pass_note.wants(own);
+        if crate::passframe::heap_due(crate::passframe::lane(), frame, own, &host.buffer_frame, &host.pass_gate).is_none() {
             return Some(gpu);
         }
+        list.pass_note.carries(gpu);
+        crate::passframe::fired(crate::passframe::Kind::Heap, frame, own);
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {

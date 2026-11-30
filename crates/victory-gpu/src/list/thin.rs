@@ -185,6 +185,9 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// The title's frame when it began the recording: one plus its presents
+    /// (`crate::passframe`; the translating thread's list frame).
+    frame: u64,
 }
 
 #[derive(Default)]
@@ -208,6 +211,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            frame: crate::passframe::issued_frame(),
         }
     }
 
@@ -256,7 +260,8 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) =
+                crate::passframe::with_list_frame(self.frame, || translate(back, &chunk, || self.abandoned.load(Acquire)));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);

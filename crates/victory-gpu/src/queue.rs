@@ -1016,6 +1016,11 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// The title's presents so far (`crate::passframe`).
+pub(crate) fn issued() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
@@ -1061,6 +1066,14 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // The frame's plane token (the origin's, `crate::frame`), for the
+    // throttle's origin gate (`crate::throttle`, `VICTORY_FRAME_THROTTLE`).
+    #[cfg(windows)]
+    {
+        // SAFETY: the title passes `planes` plane descriptions.
+        let token = if planes > 0 { unsafe { plane_parameters.as_ref() }.map_or(0, |p| p.token) } else { 0 };
+        crate::throttle::called(frame, token);
+    }
     crate::list::uav_clears_frame();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1181,6 +1194,13 @@ extern "system" fn present(
         }
         let _ = host;
         crate::host::drain::gate(frame);
+    }
+    // Prepared here, on the title's thread (without the line): the frame's
+    // mark if the host's present made none, and the frame ends.
+    #[cfg(windows)]
+    {
+        crate::throttle::sent(frame, crate::host::line_mark());
+        crate::passframe::present_prepared();
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
