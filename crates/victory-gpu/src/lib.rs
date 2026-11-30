@@ -199,3 +199,19 @@ pub fn stream_written(at: usize, len: usize) {
 pub fn watch_large_xmem() -> bool {
     perf::WATCH_LARGE_XMEM.on()
 }
+
+/// `VICTORY_DSTORAGE_OVERWRITE` (live switch `dstorage_overwrite`, default
+/// off): DirectStorage's source and zlib buffers are reused without zeroing
+/// (trustno1 #3607).
+#[cfg(windows)]
+pub fn dstorage_overwrite() -> bool {
+    perf::DSTORAGE_OVERWRITE.on()
+}
+
+/// `VICTORY_DSTORAGE_FILE_HOLD` (live switch `dstorage_file_hold`, default
+/// off): a DirectStorage read holds its file object until done (trustno1
+/// #3586).
+#[cfg(windows)]
+pub fn dstorage_file_hold() -> bool {
+    perf::DSTORAGE_FILE_HOLD.on()
+}

@@ -1143,9 +1143,48 @@ pub(crate) fn stream_first_cap() -> usize {
 pub(crate) fn show_new_only() -> bool {
     SHOW_NEW_ONLY.now_text() == "1"
 }
+/// DirectStorage requests keep a spare source buffer and a spare zlib
+/// intermediate per worker thread and do not zero them before the read or
+/// the inflate writes over them (`VICTORY_DSTORAGE_OVERWRITE`, default 0: a
+/// fresh zeroed `vec` each, as before). After trustno1 #3607 (tphira612;
+/// his micro numbers: 8 MiB read 1,559 -> 845 us). Read per request.
+pub(crate) static DSTORAGE_OVERWRITE: Live = Live::new(
+    "dstorage_overwrite",
+    "VICTORY_DSTORAGE_OVERWRITE",
+    &["0", "1"],
+    "DirectStorage source and zlib buffers reused, not zeroed first (VICTORY_DSTORAGE_OVERWRITE)",
+);
+
+/// A DirectStorage read holds a reference on its file object from enqueue
+/// until a worker has read it, so a title that releases the file right after
+/// submitting reads of it does not free it under them
+/// (`VICTORY_DSTORAGE_FILE_HOLD`, default 0: no hold, as before). After
+/// trustno1 #3586 (fl4rion). Read at each enqueue.
+pub(crate) static DSTORAGE_FILE_HOLD: Live = Live::new(
+    "dstorage_file_hold",
+    "VICTORY_DSTORAGE_FILE_HOLD",
+    &["0", "1"],
+    "A file released with DirectStorage reads in flight stays open until they are done (VICTORY_DSTORAGE_FILE_HOLD)",
+);
+
+/// The hashes of a card copy's pieces are slices of shared 4 MiB buffers, not
+/// a committed buffer each (`VICTORY_HASH_SLICES`, default 0: a buffer each,
+/// as before). Read when a copy first gets its hashes. After trustno1 #3592
+/// (fl4rion).
+pub(crate) static HASH_SLICES: Live = Live::new(
+    "hash_slices",
+    "VICTORY_HASH_SLICES",
+    &["0", "1"],
+    "Card copies' piece hashes are slices of shared buffers (VICTORY_HASH_SLICES)",
+);
+
+/// [`HASH_SLICES`] in effect now.
+pub(crate) fn hash_slices() -> bool {
+    HASH_SLICES.now_text() == "1"
+}
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 54] = [
+pub(crate) static ALL: [&Live; 57] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1200,6 +1239,9 @@ pub(crate) static ALL: [&Live; 54] = [
     &MAP_FIRST,
     &STREAM_FIRST,
     &SHOW_NEW_ONLY,
+    &DSTORAGE_OVERWRITE,
+    &DSTORAGE_FILE_HOLD,
+    &HASH_SLICES,
 ];
 
 /// The switch named `name`.
@@ -1375,6 +1417,9 @@ mod tests {
         assert_eq!(HOST_TEXTURE_SCOPE.choices[0], "0");
         assert_eq!(BAKE_PASS_SKIP.choices[0], "0");
         assert_eq!(WIDE_EACH_INLINE.choices[0], "0");
+        assert_eq!(DSTORAGE_OVERWRITE.choices[0], "0");
+        assert_eq!(DSTORAGE_FILE_HOLD.choices[0], "0");
+        assert_eq!(HASH_SLICES.choices[0], "0");
         assert_eq!(SETTLE_UNLOCKED.choices[0], "0");
         assert_eq!(SEND_FREE_FIRST.choices[0], "0");
         assert_eq!(TEXBACK_SAME.choices[0], "0");

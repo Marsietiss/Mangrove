@@ -31,7 +31,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -709,6 +708,9 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    /// The file the read is of, held until the worker has read it
+    /// ([`FileHold`]; none with the switch off or a memory source).
+    file: Option<FileHold>,
 }
 
 // SAFETY: as for `Lane`.
@@ -982,7 +984,7 @@ fn work(scheduler: &'static Scheduler, base: i32, realtime: bool) {
     let mut lanes = scheduler.lock();
     let mut boosted = false;
     loop {
-        let Some(job) = lanes.start_in(realtime) else {
+        let Some(mut job) = lanes.start_in(realtime) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -1018,6 +1020,9 @@ fn work(scheduler: &'static Scheduler, base: i32, realtime: bool) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Done with the file: if the title has released it, it closes here,
+        // not under the lock.
+        drop(job.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -1087,14 +1092,13 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -1108,6 +1112,7 @@ impl Lanes {
             request,
             note,
             staging,
+            file,
         })
     }
 
@@ -1311,10 +1316,59 @@ enum Signal {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    /// Its file, held until the read is done or dropped.
+    file: Option<FileHold>,
+}
+
+impl Read {
+    fn new(request: Request, note: Note) -> Read {
+        Read { request, note, file: FileHold::of(&request) }
+    }
+}
+
+/// A reference on the file a read is of, so that the title releasing its
+/// last one with reads of the file in flight does not free the file under
+/// the workers. Kit: the console's `IDStorageFileX::Close` waits for the
+/// reads of the file, and they complete with its bytes (see
+/// `MAX-STREAMPORT-1.md` for the page). Only with `VICTORY_DSTORAGE_FILE_HOLD`
+/// (live `dstorage_file_hold`); trustno1 #3586.
+struct FileHold(*mut Instance<File>);
+
+/// Tests turn the hold on without the live switch.
+#[cfg(test)]
+static HOLD_FORCED: AtomicBool = AtomicBool::new(false);
+
+fn file_hold_on() -> bool {
+    #[cfg(test)]
+    if HOLD_FORCED.load(Ordering::Relaxed) {
+        return true;
+    }
+    victory_gpu::dstorage_file_hold()
+}
+
+impl FileHold {
+    /// The request's file, unless its source is memory (or the switch is off).
+    fn of(request: &Request) -> Option<FileHold> {
+        FileHold::with(request, file_hold_on())
+    }
+
+    fn with(request: &Request, on: bool) -> Option<FileHold> {
+        if request.options & MEMORY_SOURCE != 0 || request.source.is_null() || !on {
+            return None;
+        }
+        let file = request.source.cast::<Instance<File>>().cast_mut();
+        add_ref_instance(file);
+        Some(FileHold(file))
+    }
+}
+
+impl Drop for FileHold {
+    fn drop(&mut self) {
+        release(self.0);
+    }
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1590,7 +1644,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read::new(request, note)));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2012,10 +2066,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::for_overwrite(request.intermediate_size as usize, 1);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
-        Cow::Owned(packed)
+        Held::Scratch(packed)
     } else {
         source
     };
@@ -2123,16 +2177,108 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Held, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Held::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    // `read_into` fills it whole, or the request fails and it is never read.
+    let mut bytes = Scratch::for_overwrite(size, 0);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Held::Scratch(bytes))
+}
+
+/// A compressed request's source or zlib intermediate: borrowed title
+/// memory, or a buffer of ours.
+enum Held {
+    Borrowed(&'static [u8]),
+    Scratch(Scratch),
+}
+
+impl std::ops::Deref for Held {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Held::Borrowed(bytes) => bytes,
+            Held::Scratch(bytes) => bytes,
+        }
+    }
+}
+
+/// The most a worker keeps of one spare buffer.
+const SPARE_MAX: usize = 16 << 20;
+
+thread_local! {
+    /// A worker's spare buffers: 0 for sources, 1 for zlib intermediates.
+    static SPARE: std::cell::RefCell<[Vec<u8>; 2]> = const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+/// Tests turn the reuse on without the live switch.
+#[cfg(test)]
+static OVERWRITE_FORCED: AtomicBool = AtomicBool::new(false);
+
+fn overwrite_on() -> bool {
+    #[cfg(test)]
+    if OVERWRITE_FORCED.load(Ordering::Relaxed) {
+        return true;
+    }
+    victory_gpu::dstorage_overwrite()
+}
+
+/// A buffer a request writes over whole before it reads any of it (or cuts
+/// to what it wrote), kept by its worker for the next request. With
+/// `VICTORY_DSTORAGE_OVERWRITE` (live `dstorage_overwrite`) off, or above
+/// [`SPARE_MAX`], it is `vec![0; len]` and kept for nothing, as before.
+///
+/// The spare one is not zeroed first: what it held stays, and only a part
+/// past what it held is zeroed (every byte of it was written once, so no
+/// memory is read before it is initialized). Same output: the source is
+/// filled whole by the read or never read, and the intermediate is cut to the
+/// `n` bytes the stream wrote before BCPack reads it. After trustno1 #3607.
+struct Scratch {
+    bytes: Vec<u8>,
+    /// The spare slot it goes back to, if it is kept.
+    slot: Option<usize>,
+}
+
+impl Scratch {
+    fn for_overwrite(len: usize, slot: usize) -> Scratch {
+        if len > SPARE_MAX || !overwrite_on() {
+            return Scratch { bytes: vec![0; len], slot: None };
+        }
+        let mut bytes = SPARE.with_borrow_mut(|spare| std::mem::take(&mut spare[slot]));
+        bytes.resize(len, 0);
+        Scratch { bytes, slot: Some(slot) }
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.bytes
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            let bytes = std::mem::take(&mut self.bytes);
+            // A thread that is ending has no slot to give it back to.
+            let _ = SPARE.try_with(|spare| {
+                if let Ok(mut spare) = spare.try_borrow_mut() {
+                    spare[slot] = bytes;
+                }
+            });
+        }
+    }
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -2554,6 +2700,101 @@ mod tests {
         void(queue, 0x40);
     }
 
+    /// The title releases its last reference right after submitting reads
+    /// of the file: they complete with the file's bytes, as on the console,
+    /// where the last release waits for them. (#3586's test.)
+    #[test]
+    fn a_file_released_with_reads_in_flight_is_read() {
+        HOLD_FORCED.store(true, Ordering::Relaxed);
+        const READS: usize = 8;
+        const SIZE: usize = 64 << 10;
+        let contents = pattern(READS * SIZE);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = vec![0u8; contents.len()];
+        for (i, chunk) in out.chunks_mut(SIZE).enumerate() {
+            enqueue(queue, &request(0, chunk.as_mut_ptr().cast(), SIZE, file, (i * SIZE) as u64, SIZE));
+        }
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        let release: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        release(file);
+        assert_eq!(wait(array, 0), S_OK);
+        assert!(out == contents, "the reads have the file's bytes");
+        void(queue, 0x40);
+    }
+
+    /// A read holds one reference on its file until it is done or dropped
+    /// unrun; with the switch off, none; a memory source, none.
+    #[test]
+    fn a_read_holds_its_file_only_with_the_switch() {
+        let (_dir, file) = file_with(&pattern(4096));
+        let refs = || unsafe { &*file.cast::<Instance<File>>() }.refs.load(Ordering::Relaxed);
+        let before = refs();
+        let mut out = [0u8; 16];
+        let r = request(0, out.as_mut_ptr().cast(), 16, file, 0, 16);
+        assert!(FileHold::with(&r, false).is_none());
+        assert_eq!(refs(), before, "off: the old path takes nothing");
+        let mut memory = r;
+        memory.options = MEMORY_SOURCE;
+        assert!(FileHold::with(&memory, true).is_none());
+        let held = FileHold::with(&r, true).expect("a hold");
+        assert_eq!(refs(), before + 1);
+        drop(held);
+        assert_eq!(refs(), before, "dropped: given back");
+    }
+
+    /// A spare buffer to write over keeps what it held and zeroes only the
+    /// part past it; with the switch off it is zeroed as before.
+    #[test]
+    fn a_buffer_to_write_over_is_reused_without_zeroing() {
+        OVERWRITE_FORCED.store(true, Ordering::Relaxed);
+        std::thread::spawn(|| {
+            let mut first = Scratch::for_overwrite(100_000, 0);
+            assert!(first.iter().all(|&b| b == 0), "the first is new");
+            first.fill(0xAB);
+            let at = first.as_ptr();
+            drop(first);
+            let shorter = Scratch::for_overwrite(90_000, 0);
+            assert_eq!(shorter.as_ptr(), at, "the same memory");
+            assert_eq!(shorter.len(), 90_000);
+            assert!(shorter.iter().all(|&b| b == 0xAB), "not zeroed");
+            drop(shorter);
+            let longer = Scratch::for_overwrite(95_000, 0);
+            assert!(longer[..90_000].iter().all(|&b| b == 0xAB), "what it held stays");
+            assert!(longer[90_000..].iter().all(|&b| b == 0), "the part past that is zeroed");
+            drop(longer);
+            let other = Scratch::for_overwrite(95_000, 1);
+            assert!(other.iter().all(|&b| b == 0), "the two kinds keep their own");
+            let huge = Scratch::for_overwrite(SPARE_MAX + 1, 0);
+            assert!(huge.slot.is_none() && huge.iter().all(|&b| b == 0));
+        })
+        .join()
+        .expect("the worker");
+    }
+
+    /// The same output with the reuse: requests of different sizes whose
+    /// sources are read into buffers that held other bytes, zlib then BCPack
+    /// off (source only) and a zlib file source, all equal to the plain bytes.
+    #[test]
+    fn requests_through_reused_buffers_give_the_same_bytes() {
+        OVERWRITE_FORCED.store(true, Ordering::Relaxed);
+        let (queue, array) = (new_queue(0), status_array(1));
+        for (round, len) in [150_000usize, 40_000, 90_000, 3, 120_000, 70_000].into_iter().enumerate() {
+            let plain: Vec<u8> = pattern(len).iter().map(|b| b ^ round as u8).collect();
+            let packed = compress_zlib(&plain);
+            let (_dir, file) = file_with(&packed);
+            let mut out = vec![0u8; plain.len()];
+            let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
+            enqueue(queue, &r);
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            assert_eq!(wait(array, 0), S_OK, "round {round}");
+            assert!(out == plain, "round {round}: the bytes of the file's stream");
+        }
+        void(queue, 0x40);
+    }
+
     #[test]
     fn memory_sources_inflate_too() {
         let plain = pattern(70_000);
@@ -2841,7 +3082,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read::new(r, note)));
     }
 
     #[test]
@@ -3427,7 +3668,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             for out in out_addrs {
                 let r = request(0, out as *mut c_void, 16, file as *const c_void, 8, 16);
-                queue_with(queue as QueueRef, Command::Read(Read { request: r, note: Note::default() }), true);
+                queue_with(queue as QueueRef, Command::Read(Read::new(r, Note::default())), true);
             }
         });
         std::thread::sleep(Duration::from_millis(150));
@@ -3563,7 +3804,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             for _ in 0..3 {
                 let r = request(0, out as *mut c_void, 16, file as *const c_void, 8, 16);
-                queue_with(queue as QueueRef, Command::Read(Read { request: r, note: Note::default() }), true);
+                queue_with(queue as QueueRef, Command::Read(Read::new(r, Note::default())), true);
             }
         });
         std::thread::sleep(Duration::from_millis(100));
