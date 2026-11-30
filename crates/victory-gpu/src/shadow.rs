@@ -39,8 +39,8 @@ impl CopiedState {
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
-    /// at them ([`Shadow::take_landed`]); empty until then.
-    landings: Mutex<Vec<u64>>,
+    /// at them ([`Shadow::take_landed`]); empty until then ([`LandBits`]).
+    landings: LandBits,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
@@ -2827,6 +2827,144 @@ fn land_echo() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Since the last frame-rate line, of what refreshes gave
+/// [`Shadow::take_landed`]: the bytes, the bytes it went through 4 KiB at a
+/// time, and the nanoseconds it took (with the copies it made).
+pub(crate) static LANDED_LOOK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether a refresh looks at the landing bits of a copy without a lock,
+/// a word of 64 pages at a time, and copies a stretch with none set in one
+/// go (`land_free`, `VICTORY_LAND_FREE`, live; 0: under the lock, page by
+/// page, as before). After trustno1-coder/VIctory-NVIDIA #3753 c9d75052.
+fn land_free() -> bool {
+    crate::perf::LAND_FREE.on()
+}
+
+/// [`Shadow`]'s landing bits: title memory's pages of 4 KiB (from the one
+/// the copy starts in on), a bit each, that what shaders wrote was put into
+/// since a refresh last looked at them; none until the first landing.
+///
+/// One store for both ways of looking ([`land_free`]): off, every note and
+/// every look holds `lock` while it goes through the bits, as the
+/// `Mutex<Vec<u64>>` this was did; on, nothing is locked. The bits are the
+/// same either way, so the switch flips with no landing lost or left over.
+///
+/// What a look may rely on: a bit is set (release) after the landing's bytes
+/// are in title memory and in the copy, and a look clears the bits of whole
+/// pages it takes with one read-and-clear (acquire) of their word before it
+/// reads those pages, so the bytes it reads are those of every landing whose
+/// bit it cleared. A bit set after that stays for the next look. A page
+/// whose bit a look does not see is copied and sent up whole, as any page
+/// no landing was noted in.
+#[derive(Default)]
+pub(crate) struct LandBits {
+    words: std::sync::OnceLock<Box<[AtomicU64]>>,
+    lock: Mutex<()>,
+}
+
+/// The bits `at..at + n` of a word (`n` in 1..=64, `at + n` <= 64).
+fn word_bits(at: usize, n: usize) -> u64 {
+    (u64::MAX >> (64 - n)) << at
+}
+
+impl LandBits {
+    /// A landing was put into `pages` (counted from the copy's first page);
+    /// the copy has `all` pages. `free`: [`land_free`].
+    fn note(&self, pages: std::ops::Range<usize>, all: usize, free: bool) {
+        let _held = (!free).then(|| self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let words = self.words.get_or_init(|| (0..all.div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
+        let mut page = pages.start;
+        while page < pages.end {
+            let until = ((page / 64 + 1) * 64).min(pages.end);
+            if let Some(word) = words.get(page / 64) {
+                word.fetch_or(word_bits(page % 64, until - page), Ordering::Release);
+            }
+            page = until;
+        }
+    }
+
+    /// `land_free` 0: runs of `[from, to)` (title addresses; `first`, the
+    /// copy's first page) noted and not, the bits of whole pages noted
+    /// cleared, under the lock and a page at a time, as before. Runs are of
+    /// 64 KiB at most.
+    fn take_locked(&self, from: usize, to: usize, first: usize) -> Vec<(usize, usize, bool)> {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let words = self.words.get();
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut at = from;
+        while at < to {
+            let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+            let page = at / KERNEL_PAGE - first;
+            let bit = 1u64 << (page % 64);
+            let word = words.and_then(|w| w.get(page / 64));
+            let mut noted = word.is_some_and(|w| w.load(Ordering::Acquire) & bit != 0);
+            // (A page looked at in part is looked at again.) What clears the
+            // bit says whether it was set: under the lock always (nothing
+            // else clears it then); while `land_free` flips, a look without
+            // the lock may have taken it meanwhile.
+            if noted
+                && next - at == KERNEL_PAGE
+                && let Some(word) = word
+            {
+                noted = word.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
+            }
+            match runs.last_mut() {
+                Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
+                _ => runs.push((at, next, noted)),
+            }
+            at = next;
+        }
+        runs
+    }
+
+    /// `land_free` 1: [`LandBits::take_locked`] without the lock, a word at
+    /// a time: `None` if no page of `[from, to)` is noted (the caller copies
+    /// it whole); else the runs, those not noted as long as they come,
+    /// those noted of 64 KiB at most. Also the bytes gone through a page at
+    /// a time (those of words with a bit set).
+    fn take_free(&self, from: usize, to: usize, first: usize) -> Option<(Vec<(usize, usize, bool)>, usize)> {
+        let words = self.words.get()?;
+        if from >= to {
+            return Some((Vec::new(), 0));
+        }
+        let (p0, p1) = (from / KERNEL_PAGE - first, to.div_ceil(KERNEL_PAGE) - first);
+        let span = |w: usize| {
+            let (lo, hi) = (p0.max(w * 64), p1.min(w * 64 + 64));
+            word_bits(lo - w * 64, hi - lo)
+        };
+        let (w0, w1) = (p0 / 64, p1.div_ceil(64));
+        if (w0..w1).all(|w| words.get(w).is_none_or(|word| word.load(Ordering::Acquire) & span(w) == 0)) {
+            return None;
+        }
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut push = |a: usize, b: usize, noted: bool| match runs.last_mut() {
+            Some(last) if last.2 == noted && (!noted || b - last.0 <= PAGE) => last.1 = b,
+            _ => runs.push((a, b, noted)),
+        };
+        let mut walked = 0;
+        for w in w0..w1 {
+            let (lo, hi) = (p0.max(w * 64), p1.min(w * 64 + 64));
+            let bounds = |page: usize| (((first + page) * KERNEL_PAGE).max(from), ((first + page + 1) * KERNEL_PAGE).min(to));
+            let word = words.get(w);
+            if word.is_none_or(|word| word.load(Ordering::Acquire) & span(w) == 0) {
+                push(bounds(lo).0, bounds(hi - 1).1, false);
+                continue;
+            }
+            let word = word.expect("set");
+            // The whole pages of the word inside: looked at and cleared in
+            // one go (a page looked at in part is looked at again).
+            let whole = (lo..hi).filter(|&p| bounds(p).1 - bounds(p).0 == KERNEL_PAGE).fold(0u64, |m, p| m | 1 << (p % 64));
+            let was = if whole != 0 { word.fetch_and(!whole, Ordering::AcqRel) } else { word.load(Ordering::Acquire) };
+            for page in lo..hi {
+                let (a, b) = bounds(page);
+                push(a, b, was >> (page % 64) & 1 != 0);
+                walked += b - a;
+            }
+        }
+        Some((runs, walked))
+    }
+}
+
 /// Whether a refresh of a copy in the card's memory takes, and sends up,
 /// the dwords that title memory changed and no others
 /// (`VICTORY_SEND_CHANGED=1`; off: the 64 KiB pages written since it last
@@ -3687,12 +3825,23 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 
 #[cfg(test)]
 mod landing_tests {
-    use super::{KERNEL_PAGE, Shadow};
+    use super::{KERNEL_PAGE, LandBits, PAGE, Shadow};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A page that only a landing wrote is not sent up again; one the title
     /// wrote too is, and so is every page no landing was noted in.
     #[test]
     fn what_a_landing_wrote_is_not_sent_up_again() {
+        landed_once(false);
+    }
+
+    /// The same, the bits looked at without the lock (`land_free` 1).
+    #[test]
+    fn what_a_landing_wrote_is_not_sent_up_again_without_the_lock() {
+        landed_once(true);
+    }
+
+    fn landed_once(free: bool) {
         const PAGES: usize = 6;
         let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
         let title = room.as_ptr() as usize;
@@ -3708,7 +3857,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed_in(from, to, free);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -3716,15 +3865,181 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed_in(from, to, free);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed_in(from, from + 100, free);
+        copy.take_landed_in(from, to, free);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
+    }
+
+    /// A small random source (xorshift), seeded.
+    struct Dice(u64);
+
+    impl Dice {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// The copy's first page, as a title address's page: not on a word.
+    const FIRST: usize = 0x1_2345;
+
+    /// A random `[from, to)` of title addresses over a copy of `pages`
+    /// pages: mostly on pages, now and then in the middle of one.
+    fn some_range(dice: &mut Dice, pages: usize) -> (usize, usize) {
+        let a = dice.below(pages);
+        let b = a + 1 + dice.below(pages - a);
+        let (mut from, mut to) = ((FIRST + a) * KERNEL_PAGE, (FIRST + b) * KERNEL_PAGE);
+        if dice.below(4) == 0 {
+            from += dice.below(KERNEL_PAGE);
+        }
+        if dice.below(4) == 0 && to - from > KERNEL_PAGE {
+            to -= 1 + dice.below(KERNEL_PAGE - 1);
+        }
+        (from, to)
+    }
+
+    /// The runs a look gave, 4 KiB at a time: (page, noted, whole).
+    fn by_page(runs: &[(usize, usize, bool)]) -> Vec<(usize, bool, bool)> {
+        let mut out = Vec::new();
+        for &(a, b, noted) in runs {
+            let mut at = a;
+            while at < b {
+                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(b);
+                out.push((at / KERNEL_PAGE - FIRST, noted, next - at == KERNEL_PAGE));
+                at = next;
+            }
+        }
+        out
+    }
+
+    /// A look at `[from, to)`, under the lock or not; with none noted (no
+    /// lock), the one run the caller copies.
+    fn look(bits: &LandBits, from: usize, to: usize, free: bool) -> Vec<(usize, usize, bool)> {
+        if free {
+            bits.take_free(from, to, FIRST).map_or_else(|| vec![(from, to, false)], |(runs, _)| runs)
+        } else {
+            bits.take_locked(from, to, FIRST)
+        }
+    }
+
+    fn words(bits: &LandBits) -> Vec<u64> {
+        bits.words.get().map_or_else(Vec::new, |w| w.iter().map(|w| w.load(Ordering::Relaxed)).collect())
+    }
+
+    /// Both ways of looking tell the same pages noted and clear the same
+    /// bits; their runs are in order, touching, over the whole range, and
+    /// of 64 KiB at most where noted (under the lock, all of them).
+    #[test]
+    fn both_ways_of_looking_at_landing_bits_agree() {
+        let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2000 {
+            let pages = 1 + dice.below(300);
+            let (locked, free) = (LandBits::default(), LandBits::default());
+            for _ in 0..dice.below(6) {
+                let a = dice.below(pages);
+                let b = a + 1 + dice.below((pages - a).min(80));
+                locked.note(a..b, pages, false);
+                free.note(a..b, pages, true);
+            }
+            for _ in 0..4 {
+                let (from, to) = some_range(&mut dice, pages);
+                let (one, two) = (look(&locked, from, to, false), look(&free, from, to, true));
+                assert_eq!(by_page(&one), by_page(&two), "{pages} pages, [{from:#x}, {to:#x})");
+                assert_eq!(words(&locked), words(&free));
+                for (runs, all_capped) in [(&one, true), (&two, false)] {
+                    assert_eq!(runs.first().map(|r| r.0), Some(from));
+                    assert_eq!(runs.last().map(|r| r.1), Some(to));
+                    assert!(runs.windows(2).all(|w| w[0].1 == w[1].0));
+                    assert!(runs.iter().all(|r| r.0 < r.1 && (!(r.2 || all_capped) || r.1 - r.0 <= PAGE)));
+                }
+                // Without the lock, runs not noted are never cut.
+                assert!(two.windows(2).all(|w| w[0].2 || w[1].2));
+            }
+        }
+    }
+
+    /// Landers on three threads and a looker on another, each note and
+    /// each look under the lock or not at random (`land_free` flipping all
+    /// the while): no landing is lost (the last bytes of every page landed
+    /// are what some look read after clearing its bit) and none is taken
+    /// twice (a page's bit is cleared no more often than it was set).
+    #[test]
+    fn landing_bits_lose_and_double_nothing_with_landers_and_a_looker() {
+        const ROUNDS: u64 = 600;
+        // Looks made while landers were still at it, over all rounds.
+        let mut meanwhile = 0;
+        for round in 0..ROUNDS {
+            let mut dice = Dice(0x2545_f491_4f6c_dd1d ^ (round + 1).wrapping_mul(0x9e37_79b9));
+            let pages = 1 + dice.below(260);
+            let bits = LandBits::default();
+            // Per page: the bytes landed last (a sequence number) and how
+            // many notes it was in; how many looks cleared it, and the
+            // newest bytes such a look read.
+            let bytes: Vec<AtomicU64> = (0..pages).map(|_| AtomicU64::new(0)).collect();
+            let notes: Vec<AtomicU64> = (0..pages).map(|_| AtomicU64::new(0)).collect();
+            let mut taken = vec![0u64; pages];
+            let mut seen = vec![0u64; pages];
+            let landers_done = AtomicU64::new(0);
+            let sequence = AtomicU64::new(1);
+            std::thread::scope(|s| {
+                for lander in 0..3u64 {
+                    let (bits, bytes, notes, done, sequence) = (&bits, &bytes, &notes, &landers_done, &sequence);
+                    let mut dice = Dice(dice.next() ^ lander);
+                    s.spawn(move || {
+                        for _ in 0..150 {
+                            let a = dice.below(pages);
+                            let b = a + 1 + dice.below((pages - a).min(70));
+                            let n = sequence.fetch_add(1, Ordering::Relaxed);
+                            for p in a..b {
+                                // (The landing's bytes, in before its note.)
+                                bytes[p].fetch_max(n, Ordering::Relaxed);
+                                notes[p].fetch_add(1, Ordering::Relaxed);
+                            }
+                            bits.note(a..b, pages, dice.below(2) == 0);
+                            if dice.below(3) == 0 {
+                                std::thread::yield_now();
+                            }
+                        }
+                        done.fetch_add(1, Ordering::Release);
+                    });
+                }
+                let mut read = |runs: &[(usize, usize, bool)]| {
+                    for (p, noted, whole) in by_page(runs) {
+                        if noted && whole {
+                            taken[p] += 1;
+                            seen[p] = seen[p].max(bytes[p].load(Ordering::Relaxed));
+                        }
+                    }
+                };
+                while landers_done.load(Ordering::Acquire) < 3 {
+                    let (from, to) = some_range(&mut dice, pages);
+                    read(&look(&bits, from, to, dice.below(2) == 0));
+                    meanwhile += 1;
+                }
+                let all = (FIRST * KERNEL_PAGE, (FIRST + pages) * KERNEL_PAGE);
+                read(&look(&bits, all.0, all.1, dice.below(2) == 0));
+            });
+            assert!(words(&bits).iter().all(|&w| w == 0), "round {round}: bits left after the last look");
+            for p in 0..pages {
+                let (landed, noted) = (bytes[p].load(Ordering::Relaxed), notes[p].load(Ordering::Relaxed));
+                assert_eq!(seen[p], landed, "round {round}, page {p}: the last landing's bytes were never read");
+                assert!(taken[p] <= noted, "round {round}, page {p}: taken {} times for {noted} notes", taken[p]);
+                assert_eq!(taken[p] == 0, noted == 0, "round {round}, page {p}");
+            }
+        }
+        assert!(meanwhile > 10 * ROUNDS, "{meanwhile} looks while landing: not at the same time");
     }
 }
 
@@ -4037,7 +4352,7 @@ impl Shadow {
         crate::lazy::copy_made(id, start as usize, len as usize);
         crate::wcnoback::copy_made(id, start as usize, len as usize);
         Shadow {
-            landings: Mutex::default(),
+            landings: LandBits::default(),
             landing: Default::default(),
             width: Default::default(),
             buffer,
@@ -5502,14 +5817,8 @@ impl Shadow {
     fn note_landing(&self, from: usize, to: usize) {
         let first = self.start as usize / KERNEL_PAGE;
         let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
-        let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-        if bits.is_empty() {
-            let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
-            bits.resize(all.div_ceil(64), 0);
-        }
-        for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
-        }
+        let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
+        self.landings.note(pages, all, land_free());
         self.landing.store(true, Ordering::Release);
     }
 
@@ -5518,6 +5827,11 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        self.take_landed_in(from, to, land_free())
+    }
+
+    /// [`Shadow::take_landed`], with [`land_free`] as `free`.
+    fn take_landed_in(&self, from: usize, to: usize, free: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -5525,32 +5839,29 @@ impl Shadow {
         // page ahead is never read back, whatever its landing bit says.)
         if let Some(runs) = self.lazy_runs(from, to) {
             for (a, b) in runs {
-                self.take_landed(a, b);
+                self.take_landed_in(a, b, free);
             }
             return to - from;
         }
+        let took = std::time::Instant::now();
+        let looked = |walked: usize| {
+            LANDED_LOOK[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+            LANDED_LOOK[1].fetch_add(walked as u64, Ordering::Relaxed);
+            LANDED_LOOK[2].fetch_add(took.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        };
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
         // Runs of pages noted, and not noted (any more).
-        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
-        {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-            let mut at = from;
-            while at < to {
-                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
-                // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
-                }
-                match runs.last_mut() {
-                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
-                    _ => runs.push((at, next, noted)),
-                }
-                at = next;
-            }
-        }
+        let (runs, walked) = if free {
+            let Some(runs) = self.landings.take_free(from, to, first) else {
+                self.copy(from, to);
+                looked(0);
+                return to - from;
+            };
+            runs
+        } else {
+            (self.landings.take_locked(from, to, first), to - from)
+        };
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -5580,6 +5891,7 @@ impl Shadow {
                 }
             }
         });
+        looked(walked);
         to - from
     }
 

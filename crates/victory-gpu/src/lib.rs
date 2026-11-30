@@ -83,6 +83,8 @@ mod reflection;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
+mod autotrim;
+#[cfg(windows)]
 mod residency;
 #[cfg(windows)]
 mod fetchmem;

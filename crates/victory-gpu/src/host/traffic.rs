@@ -54,11 +54,16 @@ pub(super) fn line(frames: f64) {
     let sum = |way: usize| all.iter().map(|(_, m)| m.bytes[way]).sum::<u64>();
     // Copies that only move one way.
     let only = |way: usize| all.iter().filter(|(_, m)| m.bytes[1 - way] == 0).map(|(_, m)| m.bytes[way]).sum::<u64>();
+    let look = |i: usize| crate::shadow::LANDED_LOOK[i].swap(0, std::sync::atomic::Ordering::Relaxed);
     tracing::info!(
         "landings in title memory looked at by refreshes per frame (VICTORY_LAND_ECHO=0: sent up): {:.1} MB held already and left, \
-         {:.1} MB the title's too",
+         {:.1} MB the title's too; take_landed (land_free={}): {:.2} MB given, {:.2} MB gone through page by page, {:.3} ms",
         mb(crate::shadow::ECHO[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
         mb(crate::shadow::ECHO[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
+        crate::perf::LAND_FREE.text(),
+        mb(look(0)),
+        mb(look(1)),
+        look(2) as f64 / 1e6 / frames.max(1.0),
     );
     tracing::info!(
         "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
