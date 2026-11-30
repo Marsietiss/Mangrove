@@ -1,0 +1,58 @@
+name: Problem report
+description: Something broke, looked wrong or ran badly. Attach the report file.
+labels: ["report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `play-coolfox\Report-Log.cmd` after the session and attach `victory-report.txt`. It holds hardware names, frame times and memory lines from the newest run, and no personal data. Reports without it usually cannot be acted on.
+  - type: input
+    id: version
+    attributes:
+      label: Mangrove version
+      placeholder: 0.4.5-dev.2
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Graphics card, card memory, driver version, RAM, CPU, Windows build (or Proton version)
+      placeholder: RTX 4070 12 GB, 591.86, 32 GB, Ryzen 7 7800X3D, Windows 11 26200
+    validations:
+      required: true
+  - type: input
+    id: start
+    attributes:
+      label: How it was started
+      description: The line the launcher shows under "Runs" (console mode, preset, toggles), or the .cmd file and its words.
+      placeholder: Play-mangrove.cmd s - - -  + 3 settings
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of problem
+      options:
+        - Crash or the window closed
+        - Freeze or long stall
+        - Picture wrong (say where and attach a picture)
+        - Slow (frame rate)
+        - Out of memory
+        - Launcher window
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, where, and after how long
+      description: Was it the first start with this version (shaders still being made) or a later one? Does it happen every time?
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: victory-report.txt and pictures
+      description: Drag the files here. Do not attach anything from the game's own files.
+    validations:
+      required: true

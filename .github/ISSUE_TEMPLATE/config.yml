@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and test talk
+    url: https://github.com/Marsietiss/Mangrove/discussions
+    about: Ask, compare notes and post results that need a conversation.

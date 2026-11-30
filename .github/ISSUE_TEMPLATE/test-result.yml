@@ -1,0 +1,45 @@
+name: Test result
+description: Numbers from a run or from the card tests on your PC, good or bad.
+labels: ["test result"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Results that worked are as useful as ones that did not. See [TESTING.md](https://github.com/Marsietiss/Mangrove/blob/main/TESTING.md) for what to run. Say what you measured and what you only saw.
+  - type: input
+    id: version
+    attributes:
+      label: Version, or branch and commit
+      placeholder: 0.4.5-dev.2, or rtx5080/zerocopy-gate 8cdbeece
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Graphics card, card memory, driver version, RAM, CPU, Windows build (or Proton version)
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What was tested
+      options:
+        - A play session (attach victory-report.txt)
+        - First start against second start (shader cache)
+        - A switch compared on and off
+        - Card tests (cargo test ... --ignored)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Result
+      description: Frame rate and where, how long, what was compared with what. For card tests paste the table the test prints.
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Files
+      description: victory-report.txt, test output, pictures. Nothing from the game's own files.

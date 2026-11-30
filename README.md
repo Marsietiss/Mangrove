@@ -37,7 +37,7 @@ trademarks or logos.
 | Upscaling, frame generation | NVIDIA's upscaler after `Get-DLSS.cmd`; frame generation built in, off by default |
 | F8 mod menu, native 1:1 mouse aiming, seat-based vehicle controls | in every release |
 | Fast copy (`fastcopy`, 0.4.5 line) | **picture broken**: stretches faces and people, cold or warm; opt-in only |
-| Launcher window | 0.4.5-dev.2 only; checked with snapshots and tests, not yet clicked through live |
+| Launcher window | 0.4.5-dev.2 only; clicked through live once on one PC (start, console modes, ray-traced lighting); otherwise checked with snapshots and tests |
 | PCs with 16 GB of RAM | a tester's PC ran out of memory at world entry (0.4.5-dev.1, 16 GB launcher) |
 | 8 GB cards | a tester's RTX 4060 8 GB: about 5 fps (192 ms a frame) on 0.4.0-dev.1, held up by the card |
 
@@ -153,6 +153,8 @@ Details: [docs/HOW-WE-MEASURE.md](docs/HOW-WE-MEASURE.md).
 - Research: land the card's writes in the title's memory in place instead of copying them back. Card tests only so far, on one RTX 5080; in no release, no dates.
 
 ## Reporting a bug
+
+What to run, what to attach and where to post it: [TESTING.md](TESTING.md). Results that worked are as welcome as ones that did not.
 
 1. After the session, run `play-coolfox\Report-Log.cmd`. It writes
    `victory-report.txt` beside the newest run's `victory.log` in `bvh-runs\`
