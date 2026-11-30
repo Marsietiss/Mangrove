@@ -1467,7 +1467,11 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            let made = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device);
+            // The runtime this runs on (`D3D12\` beside the exe or Windows'
+            // own), also when the device was refused.
+            crate::d3d12core::log();
+            made?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }

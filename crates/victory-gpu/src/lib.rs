@@ -133,6 +133,8 @@ mod ab;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+mod d3d12core;
+#[cfg(windows)]
 mod texture;
 pub mod timeline;
 #[cfg(windows)]

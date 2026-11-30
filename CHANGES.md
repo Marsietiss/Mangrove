@@ -37,6 +37,19 @@ one PC (RTX 5080 16 GB, Series S mode, 1080p output): treat them as rough.
   stretched, and stayed so. One cold launch with `copyall` showed clean faces.
   Warm launches at the defaults were fine.
 
+### Newer Direct3D 12 runtime beside the exe
+
+- The release carries Microsoft's DirectX 12 Agility SDK runtime 1.614.1
+  (`play-coolfox\D3D12\D3D12Core.dll`, from the NuGet package
+  Microsoft.Direct3D.D3D12, under Microsoft's licence in
+  `LICENSE-D3D12Core.txt`, not the project's). Windows uses it only where its
+  own runtime is older (Windows 11 23H2 and older, Windows 10); there it brings
+  GPU upload heaps, which `VICTORY_WINDOWS_BAR_MB` and `VICTORY_SEND_BAR` need
+  (the card must also have Resizable BAR / Smart Access Memory on). Where
+  Windows' own is the same or newer (Windows 11 24H2 and later), or the folder
+  is missing, nothing changes. The log says which runtime runs:
+  `d3d12 runtime core=... core_version=... sdk_asked=... beside=...`.
+
 ### What stays on
 
 As 0.4.5-dev.1: `table_same`, 256 lists in the air, copy-back by memory class

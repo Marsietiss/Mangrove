@@ -5,6 +5,8 @@
 
 mod census;
 #[cfg(windows)]
+mod d3d12_runtime;
+#[cfg(windows)]
 mod discord;
 mod inspect;
 #[cfg(windows)]
@@ -205,6 +207,10 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Before any Direct3D 12 call: the runtime Windows loads (`D3D12\`
+    // beside the exe where newer than Windows' own).
+    #[cfg(windows)]
+    d3d12_runtime::choose();
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

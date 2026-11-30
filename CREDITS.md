@@ -96,6 +96,11 @@ upstream repositories linked below.
   `parallel_copy_back`, off). **DoubleGhosty/cool_fox** #183 (waldyss, after
   KyleS98/VIctory-Neo; `VICTORY_OWN_CPUS`, on). **TaynanGT/Vice-Tay** #462
   (`wc_no_back`, off).
+- In 0.4.5-dev.2 also: **trustno1-coder/VIctory-NVIDIA** 0f0ada190 and
+  e69e39c55 (trustno1-coder; the `D3D12SDKVersion` / `D3D12SDKPath` exports,
+  the delay-loaded `d3d12.dll`, the version of the runtime beside the exe) and
+  **gurvancampion/VIctory-NVIDIA** 7ef182e7d (wzl271; the exports for GNU
+  targets); re-implemented.
 - **fever308**: Mangrove PR #7 (the NPC stretch findings) and the 64-list test
   that showed where the stretch comes from.
 - **lxcky77**: shared-memory and lock-wait counters, window and write-tracking
@@ -108,5 +113,15 @@ upstream repositories linked below.
 - Third-party notices stay in the files that carry them (e.g. the AMD MIT
   header in `crates/victory-formats/src/texture.rs`, the Valve notice in
   `crates/victory-shader/src/gfx10/opcodes.rs`).
+
+## Third-party files in the release
+
+- `play-coolfox/D3D12/D3D12Core.dll` (release zip only, never in this
+  repository): Microsoft's DirectX 12 Agility SDK runtime 1.614.1, from the
+  NuGet package Microsoft.Direct3D.D3D12, unmodified. © Microsoft
+  Corporation. It is not covered by this project's licence: it is
+  distributed under the Microsoft Software License Terms for Microsoft
+  DirectX in `LICENSE-D3D12Core.txt`, and by using it you agree to those
+  terms.
 
 Changes in this fork were made with the help of Claude Code.

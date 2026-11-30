@@ -64,6 +64,10 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   The samplers are now made in a fixed order before the plugin gets the
   device. Old caches are rebuilt once: the first launch is slow, like a new
   install. Everything else of 0.4.5-dev.1 stays on, `table_same` included.
+  New: Microsoft's newer Direct3D 12 runtime in `play-coolfox\D3D12\`, used
+  only where Windows' own is older (Windows 11 23H2 and older, Windows 10);
+  it brings GPU upload heaps there. Microsoft's licence for it is in
+  `LICENSE-D3D12Core.txt`.
 
 ## Known issues
 
