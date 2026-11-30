@@ -622,6 +622,7 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    crate::autotrim::start();
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
