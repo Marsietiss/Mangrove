@@ -46,7 +46,7 @@ trademarks or logos.
 | Bug | Seen with, or since |
 |---|---|
 | Surfaces flash white for a moment, then come back (ground, a streak in a shadow); cause not known | the safe default too |
-| Heads missing or speckled in a crowded indoor scene: their textures never arrive | fast copy on; not yet checked at the safe default |
+| Heads missing or speckled in a crowded indoor scene: their textures never arrive | fast copy on. At the safe default the heads were there in one warm run of the 0.4.5-dev.2 build (recording, 2026-11-30); one run is not a fix |
 | People and cars stretch with more than 32 lists in the air | fast copy off (why the default is 32) |
 | Ground and objects missing for a few seconds, above all on a first start | since 0.3.0-dev.1 |
 | Blocks of light and dark shading on and around characters; stair-step edges underwater | since 0.3.0-dev.1 |
@@ -148,7 +148,7 @@ Details: [docs/HOW-WE-MEASURE.md](docs/HOW-WE-MEASURE.md).
 
 ## Roadmap
 
-- Picture at the safe default: the white flashes and the heads whose textures never arrive.
+- Picture at the safe default: the white flashes; more runs of the indoor scene before the missing heads are called gone.
 - Smaller PCs, from testers' logs: memory on 16 GB of RAM, speed on 8 GB cards.
 - Research: land the card's writes in the title's memory in place instead of copying them back. Card tests only so far, on one RTX 5080; in no release, no dates.
 
