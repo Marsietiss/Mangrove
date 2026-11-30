@@ -986,7 +986,7 @@ pub(crate) static TITLE_RAISE: Live = Live::new(
 );
 
 /// The choices of [`GATE_ALWAYS`].
-pub(crate) const GATE_ALWAYS_CHOICES: &[&str] = &["0", "1", "2"];
+pub(crate) const GATE_ALWAYS_CHOICES: &[&str] = &["0", "1", "2", "3"];
 
 /// MAX-GATE: a draw whose drop leaves a hole (compute, depth and shadow
 /// passes, opaque colour, depth-writing blends) waits for its pipeline at
@@ -996,7 +996,11 @@ pub(crate) const GATE_ALWAYS_CHOICES: &[&str] = &["0", "1", "2"];
 /// only blends on top is dropped at once (`VICTORY_GATE_ALWAYS`, default 0:
 /// as before). `2`: as 1, and pipelines known to take long wait from a
 /// quarter budget of their own, so they cannot use up the quick ones' time.
-/// `pipeline::make` (`wait_always`, `Queue::holes`).
+/// `3` (MAX-GATE3): as 2, and after a loading or fade screen hole draws wait
+/// with no frame budget until their pipeline is made (within a 20 s stall
+/// and a cap of `VICTORY_GATE_MAX_S`, 60 s), and loading screens run the slow
+/// prewarm as before world entry. `pipeline::make` (`wait_always`,
+/// `wait_hold`, `Queue::holes`).
 pub(crate) static GATE_ALWAYS: Live = Live::new(
     "gate_always",
     "VICTORY_GATE_ALWAYS",
