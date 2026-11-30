@@ -16,9 +16,14 @@ pub mod bmp;
 pub mod choices;
 pub mod cmdfile;
 pub mod png;
+pub mod prepared;
 pub mod presets;
 pub mod runinfo;
 pub mod store;
+
+/// The warm-up launcher: makes the pipelines earlier runs asked for, no game
+/// window (its run folders are `<time>-mangrove-warm`).
+pub const WARM_CMD: &str = "Warm-mangrove.cmd";
 
 /// The release this launcher belongs to. Line 2 of every Play launcher must
 /// carry the same version (checked by `tests/cmd_words.rs` and at run time).

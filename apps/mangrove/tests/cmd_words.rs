@@ -2,9 +2,8 @@
 //! play-coolfox Play launchers. Fails when a launcher changes a word, its
 //! meaning, the run folder name, or the version the window expects.
 
-use mangrove::RELEASE;
 use mangrove::choices::{Choices, Memory, NO_OP, RIG_ONLY};
-use mangrove::cmdfile;
+use mangrove::{RELEASE, WARM_CMD, cmdfile, prepared};
 use std::path::PathBuf;
 
 fn play_dir() -> PathBuf {
@@ -171,6 +170,76 @@ fn names_and_paths_the_window_reads() {
         );
         // The upscaling line the window shows: DLSS on where its files are, no mode words.
         assert_eq!(cmdfile::set_value(&text, "VICTORY_DLSS"), Some("1"), "{f}");
+    }
+}
+
+/// Every launcher the window starts, the warm-up included.
+fn all_four() -> Vec<(&'static str, String)> {
+    Memory::ALL.into_iter().map(|m| (m.cmd_file(), read(m.cmd_file()))).chain([(WARM_CMD, read(WARM_CMD))]).collect()
+}
+
+/// One bundled seed and one first-use order for both console modes (a run in
+/// x asks for the same pipeline keys as runs in s), the same in all four
+/// launchers, set once and never per word; only hash-only files are named.
+#[test]
+fn one_seed_and_one_order_for_both_consoles() {
+    let mut seen: Option<(String, String, String)> = None;
+    for (f, text) in all_four() {
+        let seed = cmdfile::set_value(&text, "VICTORY_EARLY_SEED").unwrap_or_else(|| panic!("{f}: no seed"));
+        let order = cmdfile::set_value(&text, "VICTORY_PREFETCH_ORDER").unwrap_or_else(|| panic!("{f}: no order"));
+        let cache = cmdfile::set_value(&text, "VICTORY_CACHE_DIR").unwrap_or_else(|| panic!("{f}: no cache"));
+        let seed_file = seed.strip_prefix("%~dp0").unwrap_or_else(|| panic!("{f}: the seed is bundled beside the launcher"));
+        let order_file = order.strip_prefix("%~dp0").unwrap_or_else(|| panic!("{f}: the order is bundled beside the launcher"));
+        let ver = |s: &str, head: &str, tail: &str| {
+            s.strip_prefix(head).and_then(|r| r.strip_suffix(tail)).is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        };
+        assert!(ver(seed_file, "early-seed-", ".bin"), "{f}: {seed_file}");
+        assert!(ver(order_file, "first-use-", ".txt"), "{f}: {order_file}");
+        assert!(cache.starts_with(r"%W%\bvh-runs\cache-"), "{f}: the window looks for runs of this cache in bvh-runs\\");
+        for name in ["VICTORY_EARLY_SEED", "VICTORY_PREFETCH_ORDER", "VICTORY_CACHE_DIR"] {
+            let per_word = text.lines().any(|l| {
+                let l = l.trim_start();
+                l.starts_with("if ") && l.contains(&format!("set \"{name}="))
+            });
+            assert!(!per_word, "{f}: {name} is chosen per word; one value serves both console modes");
+        }
+        let got = (seed.to_string(), order.to_string(), cache.to_string());
+        match &seen {
+            None => seen = Some(got),
+            Some(want) => assert_eq!(&got, want, "{f}: another seed, order or cache than {}", Memory::Normal.cmd_file()),
+        }
+    }
+}
+
+/// The warm-up: same version, its own run folder name, and an exit.txt the
+/// window reads (exit 0 = this cache's pipelines are made, prepared.rs).
+#[test]
+fn the_warm_up_leaves_a_run_folder_with_its_exit() {
+    let text = read(WARM_CMD);
+    assert_eq!(cmdfile::banner_version(&text), Some(RELEASE));
+    assert_eq!(cmdfile::run_leaf_suffix(&text, "").as_deref(), Some("-mangrove-warm"));
+    assert_eq!(cmdfile::run_leaf_suffix(&text, "series-s").as_deref(), Some("-mangrove-warm"), "no console in its name");
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let warm = lines.iter().position(|l| l.starts_with("\"%EXE%\" warm --used")).expect("warm line");
+    let exit = lines.iter().position(|l| *l == "echo exit %ERRORLEVEL% > \"%RUN%\\exit.txt\"").expect("exit.txt line");
+    assert!(warm < exit, "exit.txt is written after the warm-up ends");
+    assert!(lines[warm + 1..exit].iter().all(|l| l.starts_with("echo ")), "only echo lines between: they keep ERRORLEVEL");
+    // Its words: `all` first (translate everything first), `rt` second as in the Play launchers.
+    assert_eq!(cmdfile::words(&text).positional[1], ["all"]);
+}
+
+/// The two log lines the window's pipeline note reads are still the game's.
+#[test]
+fn the_lines_the_pipeline_note_reads_are_logged() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+    assert!(src("crates/victory-gpu/src/pipeline.rs").contains(&format!("\"{}\"", prepared::WORLD)));
+    assert!(src("crates/victory-gpu/src/pipeline/make.rs").contains(&format!("\"{}\"", prepared::DRAINED)));
+    for m in Memory::ALL {
+        let text = read(m.cmd_file());
+        let log = cmdfile::set_value(&text, "VICTORY_LOG").expect("log filter");
+        assert!(log.split(',').any(|t| t == "victory_gpu::pipeline=info"), "{}: both lines are info under victory_gpu::pipeline", m.cmd_file());
+        assert_eq!(cmdfile::set_value(&text, "VICTORY_COVERAGE_FIX"), None, "{}: the sample mask stays on (its default)", m.cmd_file());
     }
 }
 

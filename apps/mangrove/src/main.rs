@@ -17,8 +17,14 @@
 //! [--snapshot-dpi N] [--snapshot-preset auto|<id>] [--snapshot-hw <card GB>,<RAM GB>,<cores>,<threads>]`
 //! renders the window (never shown), writes a 24-bit BMP and exits. `running`
 //! shows the state right after PLAY (an empty job object stands in for the
-//! game; nothing is started); `parts` draws every button kind in its normal,
-//! hover, pressed, focus and disabled states.
+//! game; nothing is started), `warming` the same after "Warm up first";
+//! `parts` draws every button kind in its normal, hover, pressed, focus and
+//! disabled states.
+//!
+//! Under the Runs line an amber note says when this cache has not yet made
+//! the pipelines of the chosen lighting (prepared.rs reads the run folders),
+//! with "Warm up first" (Warm-mangrove.cmd, same words) where the cache has a
+//! pipeline book to warm up from.
 
 #![windows_subsystem = "windows"]
 
@@ -35,7 +41,7 @@ use mangrove::presets::{
     self, APPLIED_FILE, ENV_FILE, Hw, MAX_SHOWN, MY_SETTINGS, MY_SETTINGS_TEMPLATE, Merged, PRESETS_DIR, Pick,
     Presets, Setting, SettingsFile, Skip, Source,
 };
-use mangrove::{RELEASE, cmdfile, runinfo, store};
+use mangrove::{RELEASE, WARM_CMD, cmdfile, prepared, runinfo, store};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom};
@@ -69,8 +75,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, IDC_ARROW, IMAGE_ICON, IsDialogMessageW, KillTimer, LR_DEFAULTCOLOR,
     LoadCursorW, LoadImageW, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSMICON,
-    SM_CYICON, SM_CYSMICON, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
-    WNDCLASSEXW,
+    SM_CYICON, SM_CYSMICON, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WNDCLASSEXW,
 };
 
 // Window and control styles (winuser.h values).
@@ -151,9 +157,13 @@ const MB_YESNO: u32 = 4;
 const MB_ICONERROR: u32 = 0x10;
 const MB_ICONWARNING: u32 = 0x30;
 const IDYES: i32 = 6;
+const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
 const SW_MINIMIZE: i32 = 6;
+const SW_SHOWNA: i32 = 8;
 const SW_RESTORE: i32 = 9;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
 const GWLP_USERDATA: i32 = -21;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const COINIT_APARTMENTTHREADED: u32 = 2;
@@ -210,6 +220,8 @@ const ID_L_UPSCALE: i32 = 135;
 const ID_L_CONSOLE: i32 = 136;
 const ID_T_PRESET: i32 = 137;
 const ID_T_APPLIED: i32 = 138;
+/// "Warm up first", beside the note that this setup has made no pipelines yet.
+const ID_WARM: i32 = 139;
 /// Preset rows (one radio group): Automatic, then one per listed preset file.
 const ID_ROW0: i32 = 150;
 const ID_ROW_LAST: i32 = ID_ROW0 + MAX_SHOWN as i32;
@@ -250,8 +262,14 @@ const PLAY_BOX: (i32, i32, i32, i32) = (CLIENT_W - 16 - 150, FOOTER_Y + 19, 150,
 const STOP_BOX: (i32, i32, i32, i32) = (PLAY_BOX.0 - 22 - 92, PLAY_BOX.1, 92, 48);
 /// "Open run folder" (a link) left of Stop.
 const OPEN_BOX: (i32, i32, i32, i32) = (STOP_BOX.0 - 14 - 152, FOOTER_Y + 30, 152, 26);
+/// Under the Runs line: why PLAY cannot run, or the pipeline note; "Warm up
+/// first" at its right end while the note offers it (the text then narrows).
+const PROBLEM_BOX: (i32, i32, i32, i32) = (16, CARD_PICTURE.1 + CARD_PICTURE.3 + 40, 688, 34);
+const WARM_BOX: (i32, i32, i32, i32) = (PROBLEM_BOX.0 + PROBLEM_BOX.2 - 150, PROBLEM_BOX.1 + 2, 150, 30);
 
 struct Running {
+    /// A warm-up (Warm-mangrove.cmd), not a game.
+    warm: bool,
     job: HANDLE,
     before: Vec<String>,
     suffix: String,
@@ -319,6 +337,11 @@ struct App {
     /// PLAY's hover / pressed state as it last drew itself (its light around
     /// it is the window's to paint).
     play_look: Cell<(bool, bool)>,
+    /// What the run folders say of the cache's pipelines (prepared.rs), with
+    /// what it was read for: the cache folder and the run folders then.
+    made: RefCell<Option<(PathBuf, String, bool, prepared::Made)>>,
+    /// Whether "Warm up first" shows (the note beside it then narrows).
+    warm_shown: Cell<bool>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -464,7 +487,7 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
 fn surface(id: i32) -> u32 {
     match id {
         ID_LAST | ID_ERR | ID_OPEN | ID_STOP | ID_PLAY => FOOTER,
-        ID_RUNS | ID_PROBLEM => BG,
+        ID_RUNS | ID_PROBLEM | ID_WARM => BG,
         _ => CARD,
     }
 }
@@ -516,6 +539,77 @@ impl App {
 
     fn running(&self) -> bool {
         self.run.try_borrow().map(|r| r.is_some()).unwrap_or(true)
+    }
+
+    /// A warm-up is what runs now.
+    fn warming(&self) -> bool {
+        self.run.try_borrow().map(|r| r.as_ref().is_some_and(|r| r.warm)).unwrap_or(false)
+    }
+
+    /// Run folder suffixes of the Play launchers, both consoles.
+    fn play_suffixes(&self) -> Vec<String> {
+        let mut suffixes = Vec::new();
+        for m in Memory::ALL {
+            if let Some(t) = self.text(m) {
+                for w in ["s", "x"] {
+                    if let Some(s) = cmdfile::console_value(&t, w).and_then(|v| cmdfile::run_leaf_suffix(&t, v)) {
+                        suffixes.push(s);
+                    }
+                }
+            }
+        }
+        suffixes
+    }
+
+    /// The warm-up's run folder suffix (`-mangrove-warm`), from its RUN line.
+    fn warm_suffix(&self) -> String {
+        let text = self.play.as_ref().and_then(|p| read_text(&p.join(WARM_CMD)));
+        text.and_then(|t| cmdfile::run_leaf_suffix(&t, "")).unwrap_or_default()
+    }
+
+    /// The cache folder the chosen .cmd sets (`%W%\bvh-runs\cache-<version>`).
+    fn cache_dir(&self, text: &str) -> Option<PathBuf> {
+        let play = self.play.as_ref()?;
+        let v = cmdfile::set_value(text, "VICTORY_CACHE_DIR")?;
+        cmdfile::expand(v, &play.to_string_lossy(), &self.release.to_string_lossy(), None).map(PathBuf::from)
+    }
+
+    /// The amber note when the cache has not made the chosen lighting's
+    /// pipelines yet (prepared.rs). The run folders are read again only
+    /// when they changed (a new folder, or the newest one ended).
+    fn pipeline_note(&self, c: &Choices) -> Option<prepared::Note> {
+        let text = self.text(c.memory)?;
+        let cache = self.cache_dir(&text)?;
+        let key = prepared::cache_key(&cache.to_string_lossy())?;
+        let runs = self.bvh_runs();
+        let names = list_dirs(&runs);
+        let newest = names.iter().max().cloned().unwrap_or_default();
+        let ended = runs.join(&newest).join("exit.txt").is_file();
+        let seen = format!("{} {newest} {ended}", names.len());
+        let stale = self.made.borrow().as_ref().is_none_or(|(p, s, _, _)| *p != cache || *s != seen);
+        if stale {
+            let book = prepared::has_book(&cache);
+            let made = prepared::scan(&runs, &key, &self.play_suffixes(), &self.warm_suffix());
+            *self.made.borrow_mut() = Some((cache, seen, book, made));
+        }
+        let (_, _, book, made) = self.made.borrow().clone()?;
+        prepared::note(book, made, c.rt)
+    }
+
+    /// "Warm up first" shown or hidden; the note beside it narrows for it.
+    fn show_warm(&self, on: bool) {
+        if self.warm_shown.replace(on) == on {
+            return;
+        }
+        let l = &self.ui.look;
+        let (x, y, w, h) = PROBLEM_BOX;
+        let tw = if on { w - WARM_BOX.2 - 12 } else { w };
+        unsafe {
+            ShowWindow(item(self.hwnd, ID_WARM), if on { SW_SHOWNA } else { SW_HIDE });
+            let problem = item(self.hwnd, ID_PROBLEM);
+            SetWindowPos(problem, null_mut(), l.s(x), l.s(y), l.s(tw), l.s(h), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        self.invalidate(PROBLEM_BOX);
     }
 
     /// The .cmd follows the preset(s) (their `# launcher:` line).
@@ -719,9 +813,13 @@ impl App {
             &if found { format!("found: {title} ({shown})") } else { format!("not found: {title} ({shown})") },
         );
         let problem = self.problem(&c);
-        set_text(h, ID_PROBLEM, problem.as_deref().unwrap_or(""));
+        // Nothing in the way: say so when this lighting has made no pipelines with this cache yet.
+        let note = if problem.is_none() && !running { self.pipeline_note(&c) } else { None };
+        set_text(h, ID_PROBLEM, problem.as_deref().or(note.map(|n| n.text)).unwrap_or(""));
+        self.show_warm(note.is_some_and(|n| n.warm));
+        enable(h, ID_WARM, !running);
         enable(h, ID_PLAY, problem.is_none() && !running);
-        set_text(h, ID_PLAY, if running { "Running..." } else { "PLAY" });
+        set_text(h, ID_PLAY, if self.warming() { "Warming up..." } else if running { "Running..." } else { "PLAY" });
         let can_stop = self.run.try_borrow().map(|r| r.as_ref().is_some_and(|r| !r.job.is_null())).unwrap_or(false);
         enable(h, ID_STOP, can_stop);
         let have_dir = self.last_run.try_borrow().map(|d| d.is_some()).unwrap_or(false)
@@ -836,16 +934,7 @@ impl App {
 
     /// The newest run folder of any Play launcher, shown at start.
     fn show_newest(&self) {
-        let mut suffixes = Vec::new();
-        for m in Memory::ALL {
-            if let Some(t) = self.text(m) {
-                for w in ["s", "x"] {
-                    if let Some(s) = cmdfile::console_value(&t, w).and_then(|v| cmdfile::run_leaf_suffix(&t, v)) {
-                        suffixes.push(s);
-                    }
-                }
-            }
-        }
+        let suffixes = self.play_suffixes();
         let names = list_dirs(&self.bvh_runs());
         match runinfo::newest_run(&names, &suffixes) {
             Some(n) => self.show_result(&self.bvh_runs().join(n), false),
@@ -906,6 +995,12 @@ impl App {
     }
 
     fn play(&self) {
+        self.launch(false);
+    }
+
+    /// PLAY (`warm` false) or "Warm up first": Warm-mangrove.cmd with the same
+    /// words and settings file, no game window, the launcher stays open.
+    fn launch(&self, warm: bool) {
         let h = self.hwnd;
         if self.running() {
             return;
@@ -919,7 +1014,20 @@ impl App {
             return;
         }
         let Some(play) = self.play.clone() else { return };
-        let Some(text) = self.text(c.memory) else { return };
+        let Some(play_text) = self.text(c.memory) else { return };
+        let file = if warm { WARM_CMD } else { c.memory.cmd_file() };
+        let text = if warm {
+            match read_text(&play.join(WARM_CMD)) {
+                Some(t) if cmdfile::banner_version(&t) == Some(RELEASE) => t,
+                _ => {
+                    let why = format!(r"play-coolfox\{WARM_CMD} is missing or of another version.");
+                    message(h, &why, MB_OK | MB_ICONWARNING);
+                    return;
+                }
+            }
+        } else {
+            play_text
+        };
         // bvh-runs\ must be writable, or the .cmd makes no run folder and the exe never starts.
         let runs = self.bvh_runs();
         let probe = runs.join(format!(".launcher-write-test-{}", std::process::id()));
@@ -944,11 +1052,12 @@ impl App {
         }
         self.refresh();
 
+        // (The warm-up's run folder has no console in its name.)
         let console = cmdfile::console_value(&text, c.words()[0]).unwrap_or_default();
         let suffix = cmdfile::run_leaf_suffix(&text, console).unwrap_or_default();
         let before = list_dirs(&runs);
-        let line = c.command_line();
-        let mut cmd = Command::new(play.join(c.memory.cmd_file()));
+        let line = if warm { format!("{WARM_CMD} {}", c.words().join(" ")) } else { c.command_line() };
+        let mut cmd = Command::new(play.join(file));
         cmd.args(c.words())
             .current_dir(&self.release)
             .env(ENV_FILE, &applied)
@@ -967,7 +1076,7 @@ impl App {
         let mut child = match cmd.spawn() {
             Ok(ch) => ch,
             Err(e) => {
-                message(h, &format!("Could not start {}: {e}", c.memory.cmd_file()), MB_OK | MB_ICONERROR);
+                message(h, &format!("Could not start {file}: {e}"), MB_OK | MB_ICONERROR);
                 return;
             }
         };
@@ -978,17 +1087,20 @@ impl App {
             unsafe { CloseHandle(job) };
             job = null_mut();
         }
-        *self.run.borrow_mut() = Some(Running { job, before, suffix, line, settings, dir: None, stopped: false });
+        *self.run.borrow_mut() = Some(Running { warm, job, before, suffix, line, settings, dir: None, stopped: false });
         let hwnd = h as usize;
         std::thread::spawn(move || {
             let _ = child.wait();
             unsafe { PostMessageW(hwnd as HWND, WM_APP_DONE, 0, 0) };
         });
         unsafe { SetTimer(h, TIMER_RUN, 1000, None) };
-        set_text(h, ID_LAST, "Starting...");
+        set_text(h, ID_LAST, if warm { "Warming up: starting..." } else { "Starting..." });
         set_text(h, ID_ERR, "");
         self.refresh();
-        unsafe { ShowWindow(h, SW_MINIMIZE) };
+        // A warm-up has no game window: the launcher stays in view and says when it ends.
+        if !warm {
+            unsafe { ShowWindow(h, SW_MINIMIZE) };
+        }
     }
 
     /// Look for the run folder this launch made; note the launch line in it.
@@ -1004,7 +1116,7 @@ impl App {
             let dir = runs.join(n);
             let note = format!("Runs: {}\r\nSettings file at PLAY (bvh-runs\\{APPLIED_FILE}):\r\n{}", r.line, r.settings);
             let _ = std::fs::write(dir.join("launcher.txt"), note);
-            set_text(self.hwnd, ID_LAST, &format!("Running: {n}"));
+            set_text(self.hwnd, ID_LAST, &format!("{}: {n}", if r.warm { "Warming up" } else { "Running" }));
             r.dir = Some(dir);
             return true;
         }
@@ -1012,16 +1124,19 @@ impl App {
     }
 
     fn stop(&self) {
-        let job = match self.run.try_borrow() {
+        let (job, warm) = match self.run.try_borrow() {
             Ok(r) => match r.as_ref() {
-                Some(r) if !r.job.is_null() => r.job,
+                Some(r) if !r.job.is_null() => (r.job, r.warm),
                 _ => return,
             },
             Err(_) => return,
         };
-        if message(self.hwnd, "Stop the game now? Progress since the last save is lost.", MB_YESNO | MB_ICONWARNING)
-            != IDYES
-        {
+        let ask = if warm {
+            "Stop the warm-up now? The pipelines made so far are kept; the next warm-up goes on from there."
+        } else {
+            "Stop the game now? Progress since the last save is lost."
+        };
+        if message(self.hwnd, ask, MB_YESNO | MB_ICONWARNING) != IDYES {
             return;
         }
         if let Ok(mut r) = self.run.try_borrow_mut()
@@ -1056,6 +1171,8 @@ impl App {
                 }
             }
         }
+        // The run may have made this cache's pipelines: read the run folders again.
+        *self.made.borrow_mut() = None;
         unsafe { ShowWindow(self.hwnd, SW_RESTORE) };
         self.refresh();
     }
@@ -1088,6 +1205,7 @@ impl App {
                 self.invalidate(self.list_box);
             }
             (ID_PLAY, BN_CLICKED) => self.play(),
+            (ID_WARM, BN_CLICKED) => self.launch(true),
             (ID_STOP, BN_CLICKED) => self.stop(),
             (ID_OPEN, BN_CLICKED) => self.open_run(),
             _ => {}
@@ -1234,7 +1352,7 @@ impl App {
             ID_PLAY => Kind::Primary,
             ID_STOP => Kind::Danger,
             ID_OPEN => Kind::Ghost,
-            ID_BROWSE | ID_EDIT_MY | ID_OPEN_PRESETS => Kind::Secondary,
+            ID_BROWSE | ID_EDIT_MY | ID_OPEN_PRESETS | ID_WARM => Kind::Secondary,
             ID_FG | ID_RT | ID_FASTCOPY => Kind::Toggle,
             ID_ROW0..=ID_ROW_LAST => Kind::Choice,
             _ => return self.ui.segs.iter().find(|s| s.0 == id).map(|s| Kind::Segment(s.1)),
@@ -1307,11 +1425,13 @@ impl App {
 
     /// `--snapshot`: the client area through PrintWindow, as a 24-bit BMP.
     fn snapshot(&self, path: &Path, state: &str) -> i32 {
-        if state == "running" {
-            // The state right after PLAY. The empty job only lets Stop show as it does then.
+        if state == "running" || state == "warming" {
+            // The state right after PLAY (or Warm up first). The empty job only lets Stop show as it does then.
+            let warm = state == "warming";
             let job = unsafe { CreateJobObjectW(null(), null()) };
             let line = self.choices().command_line();
             *self.run.borrow_mut() = Some(Running {
+                warm,
                 job,
                 before: Vec::new(),
                 suffix: String::new(),
@@ -1320,7 +1440,7 @@ impl App {
                 dir: None,
                 stopped: false,
             });
-            set_text(self.hwnd, ID_LAST, "Starting...");
+            set_text(self.hwnd, ID_LAST, if warm { "Warming up: starting..." } else { "Starting..." });
             set_text(self.hwnd, ID_ERR, "");
             self.refresh();
         }
@@ -1661,7 +1781,12 @@ fn build_controls(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
 
     let ry = CARD_PICTURE.1 + CARD_PICTURE.3 + 8;
     l.stat(ID_RUNS, "", 16, ry, 688, 26);
-    l.stat(ID_PROBLEM, "", 16, ry + 32, 688, 34);
+    let (x, y, w, h) = PROBLEM_BOX;
+    l.stat(ID_PROBLEM, "", x, y, w, h);
+    // Shown (and the note narrowed) by refresh() when the note offers it.
+    let (x, y, w, h) = WARM_BOX;
+    l.button(ID_WARM, "Warm up first", BS_PUSHBUTTON, x, y, w, h);
+    unsafe { ShowWindow(item(l.hwnd, ID_WARM), SW_HIDE) };
 
     let (ox, oy, ow, oh) = OPEN_BOX;
     let text_w = ox - 16 - 16;
@@ -1856,6 +1981,8 @@ fn main() {
         field_on: Cell::new(true),
         banner: RefCell::new(None),
         play_look: Cell::new((false, false)),
+        made: RefCell::new(None),
+        warm_shown: Cell::new(false),
     }));
     app.reload_texts();
     app.load_settings();
