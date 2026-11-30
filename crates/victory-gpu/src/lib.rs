@@ -63,6 +63,10 @@ pub mod holders;
 mod book;
 #[cfg(windows)]
 mod host;
+// As on upstream main (e1251c31), unchanged: `blob` and `is_dxil` are not used here.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod hlsl;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
