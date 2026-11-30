@@ -116,6 +116,10 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// With `crate::lazy`: 0 not known yet, 1 not lazy, else its slot + 2.
     lazy: std::sync::atomic::AtomicUsize,
+    /// `wc_no_back` (`crate::wcnoback`): `UNKNOWN` until a shader write is
+    /// declared with the switch on, then whether that write stays on the
+    /// card (`CARD_ONLY`) or why not.
+    wcnb: AtomicU8,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4028,8 +4032,10 @@ impl Shadow {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             NEXT.fetch_add(1, Ordering::Relaxed)
         };
-        // Copies of the same memory: none of them is lazy (`crate::lazy`).
+        // Copies of the same memory: none of them is lazy (`crate::lazy`),
+        // and none leaves its shader writes on the card (`crate::wcnoback`).
         crate::lazy::copy_made(id, start as usize, len as usize);
+        crate::wcnoback::copy_made(id, start as usize, len as usize);
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
@@ -4062,6 +4068,7 @@ impl Shadow {
             place: None,
             ahead: Default::default(),
             lazy: std::sync::atomic::AtomicUsize::new(0),
+            wcnb: AtomicU8::new(crate::wcnoback::UNKNOWN),
         }
     }
 
@@ -4093,7 +4100,85 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // `wc_no_back`: big write-combined title buffers keep what shaders
+        // write on the card (`crate::wcnoback`): nothing declared, so no
+        // hashes, compare, fetch or landing in title memory.
+        if self.wc_keeps() {
+            crate::wcnoback::left(len);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether a shader write declared now stays on the card (`wc_no_back`
+    /// on, and [`Shadow::wc_card_only`]); with the switch off nothing is
+    /// looked at or changed.
+    fn wc_keeps(self: &Arc<Self>) -> bool {
+        crate::wcnoback::on() && self.wc_card_only()
+    }
+
+    /// `wc_no_back` is on: whether what shaders write in this copy stays on
+    /// the card, decided at the first declared write that can tell
+    /// (`crate::wcnoback`'s rules), and from then on until it is spoiled.
+    fn wc_card_only(self: &Arc<Self>) -> bool {
+        use crate::wcnoback::{CARD_ONLY, NOT_WC, REFUSED, Refused, SMALL, UNKNOWN};
+        let state = self.wcnb.load(Ordering::Relaxed);
+        if state != UNKNOWN {
+            crate::wcnoback::declared(state);
+            return state == CARD_ONLY;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let settle = |state: u8| {
+            let _ = self.wcnb.compare_exchange(UNKNOWN, state, Ordering::Relaxed, Ordering::Relaxed);
+            crate::wcnoback::declared(state);
+            false
+        };
+        if !crate::wcnoback::write_combined(start, end) {
+            return settle(NOT_WC);
+        }
+        if self.len < crate::wcnoback::min_bytes() {
+            return settle(SMALL);
+        }
+        let why = if self.card.is_none() || self.window || self.mapped || self.place.is_some() {
+            Some(Refused::Kind)
+        } else {
+            match self.watched.load(Ordering::Relaxed) {
+                // Not refreshed yet: asked again at the next write.
+                0 => return false,
+                NOT_WATCHED => Some(Refused::Unwatched),
+                _ if crate::inplace::shown_bytes(start, end - start).is_some() => Some(Refused::Views),
+                _ if self.lazy.load(Ordering::Relaxed) >= 2 => Some(Refused::Shared),
+                _ => match others_hold(self.id, start, end) {
+                    // The tables were busy: asked again at the next write.
+                    None => return false,
+                    Some(true) => Some(Refused::Shared),
+                    Some(false) => None,
+                },
+            }
+        };
+        if let Some(why) = why {
+            crate::wcnoback::refused(why);
+            return settle(REFUSED);
+        }
+        // Only the dwords the title changes go up from here on: a title
+        // write into a page does not take back what shaders wrote beside it.
+        self.keep_stores();
+        if self.wcnb.compare_exchange(UNKNOWN, CARD_ONLY, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return self.wcnb.load(Ordering::Relaxed) == CARD_ONLY;
+        }
+        crate::wcnoback::card_only(self, self.id, start, end);
+        // A copy made over it since the look above: spoiled at once.
+        if others_hold(self.id, start, end) != Some(false) {
+            crate::wcnoback::copy_made(u64::MAX, start, end - start);
+        }
+        self.wcnb.load(Ordering::Relaxed) == CARD_ONLY
+    }
+
+    /// `wc_no_back`: another copy, a texture or a change of the memory met
+    /// this one ([`crate::wcnoback`]): its shader writes are copied back
+    /// again from the next one declared.
+    pub(crate) fn wc_spoil(&self) {
+        self.wcnb.store(crate::wcnoback::SPOILED, Ordering::Relaxed);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -5550,6 +5635,9 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
+                if !runs.is_empty() && self.wcnb.load(Ordering::Relaxed) == crate::wcnoback::CARD_ONLY {
+                    crate::wcnoback::title_changed(runs.len());
+                }
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -7319,6 +7407,24 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// `wc_no_back`: whether a host copy other than `id` holds any of title
+/// memory `[start, end)` (a title buffer's, as `lookup` finds them among the
+/// 256 that start below, or a window); `None` if a table was busy.
+fn others_hold(id: u64, start: usize, end: usize) -> Option<bool> {
+    let (start, end) = (start as u64, end as u64);
+    {
+        let map = BUFFERS.try_read().ok()?;
+        let other = map.range(..(end, 0)).rev().take(256).any(|(_, e)| {
+            e.end > start && e.shadow.as_ref().is_some_and(|s| s.id != id)
+        });
+        if other {
+            return Some(true);
+        }
+    }
+    let loose = LOOSE.try_read().ok()?;
+    Some(loose.range((start.saturating_sub(WINDOW), 0)..(end, 0)).any(|(key, s)| key.0 + key.1 > start && s.id != id))
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
@@ -8815,5 +8921,126 @@ mod hash_pool_tests {
         let d = pool.take(2 << 20, block(&mut made)).unwrap();
         assert_eq!((d.0, d.1 & 0xff_ffff), (1, 2 << 20), "taken from the end of block 1");
         assert_eq!(made, 2);
+    }
+}
+
+#[cfg(test)]
+mod wc_no_back_tests {
+    use super::*;
+    use crate::wcnoback::{CARD_ONLY, NOT_WC, SMALL, SPOILED, UNKNOWN};
+
+    const MIB: usize = 1 << 20;
+
+    /// Write-watched private memory of our own (as the title's reservations
+    /// are), never freed.
+    fn memory(len: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a fresh allocation of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        at as usize
+    }
+
+    /// A copy in the card's memory of `[at, at + len)`, as refreshed once.
+    fn card_copy(at: usize, len: usize) -> Arc<Shadow> {
+        let data = memory(len) as *mut u8;
+        let shadow = Shadow::unbacked(at as u64, data, len as u64, true);
+        shadow.watched.store(1, Ordering::Relaxed);
+        shadow
+    }
+
+    /// With the switch on, a big write-combined copy keeps its shader writes
+    /// on the card (nothing is declared, so nothing is compared, fetched or
+    /// landed in title memory); one below the minimum, one outside
+    /// write-combined memory and one in the PC's memory are declared as
+    /// before; with the switch off none is looked at.
+    #[test]
+    fn wc_no_back_keeps_only_big_write_combined_card_copies() {
+        let wc = memory(4 * MIB);
+        crate::wcnoback::title_memory_write_combined(wc, 4 * MIB);
+        let plain = memory(2 * MIB);
+        let (big, small, other) = (card_copy(wc, 2 * MIB), card_copy(wc + 3 * MIB, 64 << 10), card_copy(plain, 2 * MIB));
+        let in_pc = Shadow::unbacked((wc + 2 * MIB) as u64, memory(MIB) as *mut u8, MIB as u64, false);
+        in_pc.watched.store(1, Ordering::Relaxed);
+
+        crate::perf::WC_NO_BACK.set("0").unwrap();
+        for copy in [&big, &small, &other, &in_pc] {
+            assert!(!copy.wc_keeps(), "switch off: declared as before");
+            assert_eq!(copy.wcnb.load(Ordering::Relaxed), UNKNOWN, "switch off: not even looked at");
+            assert!(!copy.stores_kept());
+        }
+
+        crate::perf::WC_NO_BACK.set("1").unwrap();
+        assert!(big.wc_keeps(), "a big write-combined card copy keeps its writes on the card");
+        assert_eq!(big.wcnb.load(Ordering::Relaxed), CARD_ONLY);
+        assert!(big.stores_kept(), "only the dwords the title changes go up from then on");
+        assert!(big.wc_keeps(), "and again");
+        assert!(!small.wc_keeps(), "below VICTORY_WC_NO_BACK_MIN_KB: declared as before");
+        assert_eq!(small.wcnb.load(Ordering::Relaxed), SMALL);
+        assert!(!other.wc_keeps(), "not write-combined: declared as before");
+        assert_eq!(other.wcnb.load(Ordering::Relaxed), NOT_WC);
+        assert!(!in_pc.wc_keeps(), "a copy in the PC's memory: declared as before");
+        assert!(!small.stores_kept() && !other.stores_kept() && !in_pc.stores_kept());
+
+        // Another copy over its memory: copied back again from then on.
+        let _over = card_copy(wc + MIB, 4096);
+        assert_eq!(big.wcnb.load(Ordering::Relaxed), SPOILED);
+        assert!(!big.wc_keeps(), "spoiled: declared as before");
+
+        // A texture or the memory going spoils one too.
+        let wc2 = memory(2 * MIB);
+        crate::wcnoback::title_memory_write_combined(wc2, 2 * MIB);
+        let second = card_copy(wc2, 2 * MIB);
+        assert!(second.wc_keeps());
+        crate::wcnoback::texture_reads(wc2 + 4096, 4096);
+        assert!(!second.wc_keeps(), "a texture over it");
+        let wc3 = memory(2 * MIB);
+        crate::wcnoback::title_memory_write_combined(wc3, 2 * MIB);
+        let third = card_copy(wc3, 2 * MIB);
+        assert!(third.wc_keeps());
+        crate::wcnoback::memory_gone(wc3, wc3 + 4096);
+        assert!(!third.wc_keeps(), "its memory freed in part");
+
+        // Released write-combined memory is not taken for such any more.
+        let wc4 = memory(2 * MIB);
+        crate::wcnoback::title_memory_write_combined(wc4, 2 * MIB);
+        crate::wcnoback::title_memory_write_combined_released(wc4, 0);
+        assert!(!card_copy(wc4, 2 * MIB).wc_keeps());
+
+        crate::perf::WC_NO_BACK.set("0").unwrap();
+        crate::wcnoback::forget_all_spans();
+    }
+
+    /// A copy left on the card is refreshed by the dwords the title changed:
+    /// a title write into a page does not send the page's other bytes (which
+    /// may be older than what shaders wrote on the card). A copy as before
+    /// (not left on the card, no `send_changed`) sends the page whole.
+    #[test]
+    fn a_copy_left_on_the_card_sends_only_what_the_title_changed() {
+        let wc = memory(2 * MIB);
+        crate::wcnoback::title_memory_write_combined(wc, 2 * MIB);
+        let plain = memory(2 * MIB);
+        crate::perf::WC_NO_BACK.set("1").unwrap();
+        let kept = card_copy(wc, 2 * MIB);
+        assert!(kept.wc_keeps());
+        let before = card_copy(plain, 2 * MIB);
+        crate::perf::WC_NO_BACK.set("0").unwrap();
+        for (copy, at) in [(&kept, wc), (&before, plain)] {
+            // Both sides hold what title memory holds.
+            copy.take(at, at + PAGE, true);
+            copy.take_dirty();
+            // The title writes one dword of the page.
+            // SAFETY: the test's own memory.
+            unsafe { (at as *mut u32).add(100).write(0xdead_beef) };
+            copy.take(at, at + PAGE, true);
+            let dirty = copy.take_dirty();
+            if Arc::ptr_eq(copy, &kept) {
+                assert_eq!(dirty, vec![(400, 404)], "only the title's dword goes up");
+            } else {
+                assert_eq!(dirty, vec![(0, PAGE)], "as before: the page goes up whole");
+            }
+        }
+        crate::wcnoback::forget_all_spans();
     }
 }

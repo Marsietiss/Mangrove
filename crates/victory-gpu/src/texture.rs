@@ -1329,6 +1329,11 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
+        // A texture over memory whose shader writes stay on the card would
+        // read title memory without them (`crate::wcnoback`).
+        if crate::wcnoback::any() {
+            crate::wcnoback::texture_reads(self.memory as usize, self.read);
+        }
         let read = self.refresh_now(mapping);
         // `VICTORY_STREAM_TRACE=1`: streamed bytes there reach the host copy.
         if read > 0 && crate::stream_trace::on() {

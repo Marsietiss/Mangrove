@@ -739,6 +739,19 @@ pub(crate) static ATTR_SKIP: Live = Live::new(
     "Fetch back nothing from GPU-read-only (1) / and write-combined (2) memory; 3 verifies (VICTORY_ATTR_SKIP)",
 );
 
+/// Whether what shaders write into the card copies of big title buffers in
+/// memory the title reserved write-combined stays on the card, not copied
+/// back into title memory (`VICTORY_WC_NO_BACK`, default 0: copied back, as
+/// before; `VICTORY_WC_NO_BACK_MIN_KB`, 1024, the smallest such copy).
+/// `crate::wcnoback`. After TaynanGT/Vice-Tay #462 (trustno1-coder/
+/// VIctory-NVIDIA 50c15a145, 2f81d0c85).
+pub(crate) static WC_NO_BACK: Live = Live::new(
+    "wc_no_back",
+    "VICTORY_WC_NO_BACK",
+    ON_OFF_ALT,
+    "Shader writes into big write-combined buffers stay on the card, no copy-back (VICTORY_WC_NO_BACK)",
+);
+
 /// [`ATTR_SKIP`] in effect now.
 pub(crate) fn attr_skip() -> u8 {
     ATTR_SKIP.now_text().parse().unwrap_or(0)
@@ -1222,7 +1235,7 @@ pub(crate) fn hash_slices() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 59] = [
+pub(crate) static ALL: [&Live; 60] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1282,6 +1295,7 @@ pub(crate) static ALL: [&Live; 59] = [
     &DSTORAGE_FILE_HOLD,
     &HASH_SLICES,
     &PRESENT_DRAIN,
+    &WC_NO_BACK,
 ];
 
 /// The switch named `name`.
@@ -1482,6 +1496,7 @@ mod tests {
         assert_eq!(STREAM_FIRST.choices[0], "0");
         assert_eq!(SHOW_NEW_ONLY.choices[0], "0");
         assert_eq!(PRESENT_DRAIN.choices[0], "0");
+        assert_eq!(WC_NO_BACK.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

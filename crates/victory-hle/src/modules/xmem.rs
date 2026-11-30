@@ -232,6 +232,12 @@ pub extern "system" fn XMemVirtualAlloc(
         }
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // Reserved write-combined (0x400): memory the title's CPU writes and the
+    // GPU reads. Fixed at reserve time on the console (a commit cannot change
+    // it), so noted only for a reservation (`victory_gpu`'s `wc_no_back`).
+    if !at.is_null() && asked & 0x400 != 0 && (base.is_null() || asked_kind & MEM_RESERVE != 0) {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
     if !at.is_null() && base.is_null() {
         victory_gpu::allocclass::note(
             at as usize,
@@ -2558,6 +2564,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+        if kind & MEM_RELEASE != 0 {
+            victory_gpu::title_memory_write_combined_released(address as usize, size);
+        }
     }
     if kind & MEM_RELEASE != 0 {
         untrack_virtual(address as usize);

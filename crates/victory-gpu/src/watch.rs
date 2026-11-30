@@ -4740,6 +4740,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    if len != 0 && crate::wcnoback::any() {
+        crate::wcnoback::memory_gone(at, at.saturating_add(len));
+    }
     remap_invalidate(at, len);
     views_forget(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     crate::texback::remapped(at, len);
@@ -4779,6 +4782,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if crate::wcnoback::any() {
+        let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at).max(at.saturating_add(1)) };
+        crate::wcnoback::memory_gone(at, end);
+    }
     if map_decouple() != 0 {
         title_memory_freed_walked_first(at, len);
         map_decouple_say();
