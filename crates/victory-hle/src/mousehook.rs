@@ -719,6 +719,20 @@ pub fn vehicle_seat() -> VehicleSeat {
     seat
 }
 
+/// The start state's read (`victory_core::start`): a menu or pause up, and
+/// the seat (which says nothing while one is).
+fn start_read() -> victory_core::start::PlayerRead {
+    use victory_core::start::{PlayerRead, Seat};
+    let paused = is_menu_or_paused();
+    let seat = match vehicle_seat() {
+        VehicleSeat::None => Seat::None,
+        VehicleSeat::Driver => Seat::Driver,
+        VehicleSeat::Passenger => Seat::Passenger,
+        VehicleSeat::AircraftPilot => Seat::Pilot,
+    };
+    PlayerRead { paused, seat }
+}
+
 /// Installs the native mouse camera hook if `VICTORY_NATIVE_MOUSE != "0"`.
 ///
 /// # Safety
@@ -739,12 +753,18 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: caller's promise; `hook_entry` validates the exact 8-byte prologue.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            sens = native::sensitivity(),
-            invert_y = native::invert_y(),
-            "native mouse camera hook installed (cursor frees on Map/Menu; Weapon Wheel uses the mouse stick; F9 lock toggle; [ ] sensitivity; F7 vehicle auto-center)"
-        ),
+        Ok(()) => {
+            // The start state (`VICTORY_START_*`) reads the seat and pause here.
+            if victory_core::start::config().is_some() {
+                victory_core::start::set_player_reader(start_read);
+            }
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                sens = native::sensitivity(),
+                invert_y = native::invert_y(),
+                "native mouse camera hook installed (cursor frees on Map/Menu; Weapon Wheel uses the mouse stick; F9 lock toggle; [ ] sensitivity; F7 vehicle auto-center)"
+            )
+        }
         Err(e) => {
             BASE.store(0, Ordering::Release);
             tracing::warn!(

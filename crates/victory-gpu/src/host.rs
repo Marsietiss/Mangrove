@@ -16170,7 +16170,10 @@ impl Host {
             );
             let called = crate::streamline::present_called(&presenting);
             crate::frame::before_present();
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let presented = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            // `VICTORY_WINDOW=background`: occluded presents counted (`background`).
+            crate::background::presented(presented);
+            crate::picture::swap_chain(p.width, p.height);
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
