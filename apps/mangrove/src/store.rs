@@ -1,13 +1,25 @@
 //! Saved window settings: `key=value` lines, written as UTF-8 by the window
 //! (never through the ANSI profile functions). Pure.
 
-use crate::choices::{Choices, Console, Memory};
+use crate::choices::{Choices, Console};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The preset choice saved for "Automatic".
+pub const AUTO: &str = "auto";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {
     /// Empty = `game\` beside play-coolfox\ (the .cmd default).
     pub game_dir: String,
+    /// The launcher (`choices.memory`) follows the preset and is not saved.
     pub choices: Choices,
+    /// [`AUTO`] or a preset id (its file name without `.txt`).
+    pub preset: String,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Saved { game_dir: String::new(), choices: Choices::default(), preset: AUTO.to_string() }
+    }
 }
 
 pub fn to_text(s: &Saved) -> String {
@@ -15,13 +27,13 @@ pub fn to_text(s: &Saved) -> String {
     let b = |v: bool| if v { "1" } else { "0" };
     format!(
         "# Mangrove launcher settings (written by the launcher window)\r\n\
-game_dir={}\r\nconsole={}\r\nmemory={}\r\nrt={}\r\nfps30={}\r\ncopyall={}\r\nfg={}\r\n",
+game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\ncopyall={}\r\nfg={}\r\n",
         s.game_dir,
         match c.console {
             Console::S => "s",
             Console::X => "x",
         },
-        c.memory.key(),
+        s.preset,
         b(c.rt),
         b(c.fps30),
         b(c.copyall),
@@ -29,7 +41,8 @@ game_dir={}\r\nconsole={}\r\nmemory={}\r\nrt={}\r\nfps30={}\r\ncopyall={}\r\nfg=
     )
 }
 
-/// Unknown keys and bad values fall back to the defaults.
+/// Unknown keys and bad values fall back to the defaults (an older file's
+/// `memory=` line is ignored: the preset picks the launcher now).
 pub fn from_text(text: &str) -> Saved {
     let mut s = Saved::default();
     for line in text.lines() {
@@ -42,7 +55,12 @@ pub fn from_text(text: &str) -> Saved {
                 }
             }
             "console" => s.choices.console = if v.trim() == "x" { Console::X } else { Console::S },
-            "memory" => s.choices.memory = Memory::from_key(v.trim()).unwrap_or(Memory::Normal),
+            "preset" => {
+                let v = v.trim();
+                if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+                    s.preset = v.to_string();
+                }
+            }
             "rt" => s.choices.rt = on,
             "fps30" => s.choices.fps30 = on,
             "copyall" => s.choices.copyall = on,
@@ -71,6 +89,7 @@ pub fn check_game_dir(dir: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::choices::Memory;
 
     #[test]
     fn round_trip() {
@@ -81,20 +100,24 @@ mod tests {
             r"C:\Users\Zoë\Spiele\ゲーム",
             r"E:\a b\c",
         ] {
-            let s = Saved {
-                game_dir: dir.to_string(),
-                choices: Choices {
-                    console: Console::X,
-                    memory: Memory::Card8,
-                    rt: true,
-                    fps30: false,
-                    copyall: true,
-                    fg: true,
-                },
-            };
-            assert_eq!(from_text(&to_text(&s)), s, "{dir}");
+            for preset in [AUTO, "8gb-card", "my_own.2"] {
+                let s = Saved {
+                    game_dir: dir.to_string(),
+                    choices: Choices {
+                        console: Console::X,
+                        memory: Memory::Normal,
+                        rt: true,
+                        fps30: false,
+                        copyall: true,
+                        fg: true,
+                    },
+                    preset: preset.to_string(),
+                };
+                assert_eq!(from_text(&to_text(&s)), s, "{dir} {preset}");
+            }
         }
-        assert_eq!(from_text("junk\nmemory=zzz\n"), Saved::default());
+        assert_eq!(from_text("junk\nmemory=16gb\npreset=a b\n"), Saved::default());
+        assert_eq!(from_text("preset=..\\x\n").preset, AUTO, "a preset id is a plain name");
     }
 
     #[test]

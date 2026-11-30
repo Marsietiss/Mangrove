@@ -279,6 +279,13 @@ rem fast: accepted and changes nothing in this version (256 lists in the air, wr
 rem 8 GB cards: placed copies no longer mapped are freed
 set "VICTORY_SWEEP_UNMAPPED=1"
 set "EXE=%~dp0victory.exe"
+rem --- settings file from the launcher window (Mangrove.exe). Its path comes in MANGROVE_SETTINGS_FILE, which is unset when this file is started by hand: then nothing here runs. Each line VICTORY_NAME=value is set after every default above, if NAME has only capitals, digits and _ and the value only letters, digits and _ . , : = + - (not starting with =); lines starting with # are comments; any other line is skipped and counted. ---
+if defined MANGROVE_SETTINGS_FILE if not exist "%MANGROVE_SETTINGS_FILE%" echo The launcher's settings file was not found: "%MANGROVE_SETTINGS_FILE%"
+if defined MANGROVE_SETTINGS_FILE set "MANGROVE_SETTINGS_SKIPPED=0"
+if defined MANGROVE_SETTINGS_FILE if exist "%MANGROVE_SETTINGS_FILE%" for /f "usebackq tokens=1,* delims==" %%a in (`findstr /r /x /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=[-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+][-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+=]*" /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=" ^< "%%MANGROVE_SETTINGS_FILE%%"`) do set "%%a=%%b"
+if defined MANGROVE_SETTINGS_FILE if exist "%MANGROVE_SETTINGS_FILE%" for /f "usebackq eol=# delims=" %%a in (`findstr /r /v /x /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=[-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+][-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:+=]*" /c:"VICTORY_[ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*=" /c:"#.*" ^< "%%MANGROVE_SETTINGS_FILE%%"`) do set /a "MANGROVE_SETTINGS_SKIPPED+=1"
+if defined MANGROVE_SETTINGS_FILE if not "%MANGROVE_SETTINGS_SKIPPED%"=="0" echo %MANGROVE_SETTINGS_SKIPPED% lines of the launcher's settings file were skipped (not VICTORY_NAME=value with a plain value).
+rem --- end of the settings file from the launcher window ---
 set > "%RUN%\env.txt"
 cd /d "%W%"
 "%EXE%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --execute --console %CONSOLE% >> "%RUN%\victory.log" 2>&1

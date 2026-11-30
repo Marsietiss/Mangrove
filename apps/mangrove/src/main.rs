@@ -1,21 +1,28 @@
 //! The launcher window. Plain Win32: one fixed window that picks a
 //! play-coolfox Play launcher and its words, starts it hidden in a job object,
-//! and shows the run's result. It never sets launch variables itself apart
-//! from the game folder, which the .cmd already takes from the environment.
+//! and shows the run's result. Besides the game folder (which the .cmd takes
+//! from the environment) it sets launch variables only through one settings
+//! file: the hardware preset(s), thread counts from this CPU and the user's
+//! my-settings.txt, merged (presets.rs), written to
+//! `bvh-runs\launcher-applied-settings.txt` and passed by path in
+//! `MANGROVE_SETTINGS_FILE`; each launcher applies it after its own defaults.
 //!
 //! The controls are the stock ones (edit, auto check boxes, auto radio
-//! buttons, push buttons, statics), so focus, Tab, arrows and Space behave as
-//! before; only their drawing is the window's own (look.rs): buttons through
-//! NM_CUSTOMDRAW, statics owner-drawn, the edit through WM_CTLCOLOREDIT.
+//! buttons, push buttons, statics, one list box), so focus, Tab, arrows and
+//! Space behave as before; only their drawing is the window's own (look.rs):
+//! buttons through NM_CUSTOMDRAW, statics and the list owner-drawn, the edit
+//! through WM_CTLCOLOREDIT.
 //!
-//! `mangrove.exe --snapshot <file.bmp> [--snapshot-state ready|running|parts]`
-//! renders the window (never shown) with PrintWindow, writes a 24-bit BMP and
-//! exits. `running` shows the state right after PLAY (an empty job object
-//! stands in for the game; nothing is started); `parts` draws every button
-//! kind in its normal, hover, pressed, focus and disabled states.
+//! `mangrove.exe --snapshot <file.bmp> [--snapshot-state ready|running|parts]
+//! [--snapshot-dpi N] [--snapshot-preset auto|<id>] [--snapshot-hw <card GB>,<RAM GB>,<cores>,<threads>]`
+//! renders the window (never shown), writes a 24-bit BMP and exits. `running`
+//! shows the state right after PLAY (an empty job object stands in for the
+//! game; nothing is started); `parts` draws every button kind in its normal,
+//! hover, pressed, focus and disabled states.
 
 #![windows_subsystem = "windows"]
 
+mod hw;
 mod look;
 
 use look::{
@@ -23,6 +30,10 @@ use look::{
     State, TEXT, TEXT_LINE, Text, cref, mix,
 };
 use mangrove::choices::{Choices, Console, Memory};
+use mangrove::presets::{
+    self, APPLIED_FILE, ENV_FILE, Hw, MAX_SHOWN, MY_SETTINGS, MY_SETTINGS_TEMPLATE, Merged, PRESETS_DIR, Pick,
+    Presets, Setting, SettingsFile, Skip, Source,
+};
 use mangrove::{RELEASE, cmdfile, runinfo, store};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -43,9 +54,9 @@ use windows_sys::Win32::Storage::Xps::{PW_CLIENTONLY, PrintWindow};
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMCUSTOMDRAW, NMHDR,
+    SetWindowTheme,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, SetProcessDpiAwarenessContext,
@@ -69,6 +80,12 @@ const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+const WS_VSCROLL: u32 = 0x0020_0000;
+const LBS_NOTIFY: u32 = 0x0001;
+const LBS_OWNERDRAWFIXED: u32 = 0x0010;
+const LBS_HASSTRINGS: u32 = 0x0040;
+const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
+const LBS_NOSEL: u32 = 0x4000;
 const WS_EX_CONTROLPARENT: u32 = 0x0001_0000;
 const BS_PUSHBUTTON: u32 = 0;
 const BS_DEFPUSHBUTTON: u32 = 1;
@@ -78,6 +95,15 @@ const ES_AUTOHSCROLL: u32 = 0x80;
 const SS_OWNERDRAW: u32 = 0x0D;
 // Messages and notifications.
 const WM_DESTROY: u32 = 0x0002;
+const WM_ACTIVATE: u32 = 0x0006;
+const WA_INACTIVE: usize = 0;
+const WM_CTLCOLORLISTBOX: u32 = 0x0134;
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_SETITEMHEIGHT: u32 = 0x01A0;
+const LBN_SETFOCUS: u32 = 4;
+const LBN_KILLFOCUS: u32 = 5;
+const ODT_LISTBOX: u32 = 2;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
@@ -150,9 +176,6 @@ const ID_BROWSE: i32 = 102;
 const ID_FOUND: i32 = 103;
 const ID_S: i32 = 104;
 const ID_X: i32 = 105;
-/// Memory: Normal (the three memory pills are one radio group).
-const ID_MEM: i32 = 106;
-const ID_RAM: i32 = 107;
 const ID_DLSS: i32 = 108;
 const ID_FG: i32 = 109;
 const ID_RT: i32 = 110;
@@ -166,40 +189,72 @@ const ID_PLAY: i32 = 117;
 const ID_LAST: i32 = 118;
 const ID_ERR: i32 = 119;
 const ID_OPEN: i32 = 120;
-const ID_MEM16: i32 = 121;
-const ID_MEM8: i32 = 122;
+/// This PC's line and the thread counts from its CPU.
+const ID_PC: i32 = 123;
+const ID_THREADS: i32 = 124;
+/// Why the preset(s) apply; the settings list; skipped lines.
+const ID_PICK: i32 = 125;
+const ID_APPLIED: i32 = 126;
+const ID_SKIPPED: i32 = 127;
+const ID_EDIT_MY: i32 = 128;
+const ID_OPEN_PRESETS: i32 = 129;
 // Card titles and row labels (statics, so a screen reader reads them).
 const ID_T_GAME: i32 = 130;
 const ID_T_CONSOLE: i32 = 131;
-const ID_T_MEMORY: i32 = 132;
+const ID_T_PC: i32 = 132;
 const ID_T_PICTURE: i32 = 133;
 const ID_L_RATE: i32 = 134;
 const ID_L_UPSCALE: i32 = 135;
 const ID_L_CONSOLE: i32 = 136;
+const ID_T_PRESET: i32 = 137;
+const ID_T_APPLIED: i32 = 138;
+/// Preset rows (one radio group): Automatic, then one per listed preset file.
+const ID_ROW0: i32 = 150;
+const ID_ROW_LAST: i32 = ID_ROW0 + MAX_SHOWN as i32;
 
 /// Frame generation needs these besides the interposer (Get-DLSS fetches them).
 const FG_FILES: [&str; 3] = ["sl.interposer.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll"];
 const SETTINGS_FILE: &str = "launcher-settings.txt";
 
 // Layout in 96-dpi units: (x, y, w, h).
-const CLIENT_W: i32 = 720;
+const CLIENT_W: i32 = 1056;
 const CLIENT_H: i32 = 658;
 const HEADER_H: i32 = 60;
 const CARD_GAME: (i32, i32, i32, i32) = (16, 60, 688, 96);
 const CARD_CONSOLE: (i32, i32, i32, i32) = (16, 168, 208, 108);
-const CARD_MEMORY: (i32, i32, i32, i32) = (236, 168, 468, 108);
+const CARD_PC: (i32, i32, i32, i32) = (236, 168, 468, 108);
 const CARD_PICTURE: (i32, i32, i32, i32) = (16, 288, 688, 164);
+const CARD_PRESET: (i32, i32, i32, i32) = (720, 60, 320, 472);
 const FIELD_BOX: (i32, i32, i32, i32) = (32, 92, 544, 32);
 const DIVIDER: (i32, i32, i32, i32) = (392, 326, 1, 114);
 const FOOTER_Y: i32 = 540;
+/// The preset card's rows: first row's top, row pitch, row height.
+const ROW_Y: i32 = 92;
+const ROW_STEP: i32 = 28;
+const ROW_H: i32 = 26;
+/// Bottom of the settings list's frame (the skipped note and buttons below it).
+const LIST_BOTTOM: i32 = 452;
 
 struct Running {
     job: HANDLE,
     before: Vec<String>,
     suffix: String,
     line: String,
+    /// The settings file as written at PLAY (copied into launcher.txt).
+    settings: String,
     dir: Option<PathBuf>,
     stopped: bool,
+}
+
+/// What PLAY applies on top of the chosen .cmd, from the preset choice.
+struct Effective {
+    /// The presets applied, in order.
+    ids: Vec<String>,
+    memory: Memory,
+    merged: Merged,
+    skipped: Vec<Skip>,
+    /// Picked ids with no file in presets\.
+    missing: Vec<String>,
 }
 
 /// Fonts, brushes and the pill tracks, made once for the system DPI.
@@ -218,7 +273,21 @@ struct App {
     play: Option<PathBuf>,
     release: PathBuf,
     ui: Ui,
-    ram: u64,
+    hw: Hw,
+    /// The preset(s) Automatic applies on this PC.
+    auto: Pick,
+    /// Preset ids of the rows after Automatic (fixed at start, in list order).
+    rows: Vec<String>,
+    /// Preset files beyond MAX_SHOWN (not listed).
+    unlisted: usize,
+    presets: RefCell<Presets>,
+    /// my-settings.txt, if it exists.
+    my: RefCell<Option<SettingsFile>>,
+    /// The settings list's lines as shown (the list box draws from these).
+    list_lines: RefCell<Vec<String>>,
+    list_focus: Cell<bool>,
+    /// The settings list's frame, 96-dpi units.
+    list_box: (i32, i32, i32, i32),
     texts: RefCell<[Option<String>; 3]>,
     copyall_user: Cell<bool>,
     run: RefCell<Option<Running>>,
@@ -324,23 +393,44 @@ fn list_dirs(p: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn ram_gb() -> u64 {
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        return 0;
+/// Every `presets\*.txt`, read, by id (the file name without `.txt`).
+fn load_presets(play: &Path) -> Presets {
+    let mut out = Presets::new();
+    let Ok(rd) = std::fs::read_dir(play.join(PRESETS_DIR)) else { return out };
+    for e in rd.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".txt").filter(|id| !id.is_empty()) else { continue };
+        if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        if let Ok(b) = std::fs::read(e.path()) {
+            let f = presets::parse(&format!(r"presets\{name}"), id, &presets::decode(&b));
+            out.insert(id.to_string(), f);
+        }
     }
-    (m.ullTotalPhys + (1 << 29)) >> 30
+    out
 }
 
-fn ram_hint(ram: u64) -> String {
-    if ram == 0 {
-        "this PC: RAM size unknown".to_string()
-    } else if ram <= 20 {
-        format!("this PC: {ram} GB RAM - the 16 GB RAM launcher is meant for this size")
-    } else {
-        format!("this PC: {ram} GB RAM")
+fn load_my(play: &Path) -> Option<SettingsFile> {
+    let b = std::fs::read(play.join(MY_SETTINGS)).ok()?;
+    Some(presets::parse(MY_SETTINGS, "my-settings", &presets::decode(&b)))
+}
+
+/// Open a file or folder the way Explorer would; a .txt file falls back to Notepad.
+fn shell_open(hwnd: HWND, p: &Path) -> bool {
+    let op = wide("open");
+    let f = wide_os(p);
+    let r = unsafe { ShellExecuteW(hwnd, op.as_ptr(), f.as_ptr(), null(), null(), SW_SHOWNORMAL) } as isize;
+    if r > 32 {
+        return true;
     }
+    if p.is_file() {
+        let np = wide("notepad.exe");
+        let arg = wide(&format!("\"{}\"", p.display()));
+        return unsafe { ShellExecuteW(hwnd, op.as_ptr(), np.as_ptr(), arg.as_ptr(), null(), SW_SHOWNORMAL) } as isize
+            > 32;
+    }
+    false
 }
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -358,15 +448,25 @@ fn surface(id: i32) -> u32 {
 
 fn text_kind(id: i32) -> Text {
     match id {
-        ID_T_GAME | ID_T_CONSOLE | ID_T_MEMORY | ID_T_PICTURE => Text::Title,
+        ID_T_GAME | ID_T_CONSOLE | ID_T_PC | ID_T_PICTURE | ID_T_PRESET | ID_T_APPLIED => Text::Title,
         ID_FOUND => Text::Found,
         ID_L_RATE | ID_L_UPSCALE => Text::Label,
+        ID_PC => Text::Body,
+        ID_SKIPPED => Text::Warn,
         ID_RUNS => Text::Runs,
         ID_PROBLEM => Text::Problem,
         ID_LAST => Text::Last,
         ID_ERR => Text::Err,
         _ => Text::Note,
     }
+}
+
+/// "a + b" from preset ids, by their titles (the rows carry the untested tags).
+fn titles(presets: &Presets, ids: &[&str]) -> String {
+    ids.iter()
+        .map(|id| presets.get(*id).map(|f| f.title.clone()).unwrap_or_else(|| format!("{id} (no file)")))
+        .collect::<Vec<_>>()
+        .join(" + ")
 }
 
 impl App {
@@ -390,23 +490,95 @@ impl App {
         self.run.try_borrow().map(|r| r.is_some()).unwrap_or(true)
     }
 
+    /// The .cmd follows the preset(s) (their `# launcher:` line).
     fn choices(&self) -> Choices {
         let h = self.hwnd;
-        let memory = if checked(h, ID_MEM16) {
-            Memory::Ram16
-        } else if checked(h, ID_MEM8) {
-            Memory::Card8
-        } else {
-            Memory::Normal
-        };
+        let console = if checked(h, ID_X) { Console::X } else { Console::S };
         Choices {
-            console: if checked(h, ID_X) { Console::X } else { Console::S },
-            memory,
+            console,
+            memory: self.effective(console).memory,
             rt: checked(h, ID_RT),
             fps30: checked(h, ID_30),
             copyall: checked(h, ID_COPYALL),
             fg: checked(h, ID_FG),
         }
+    }
+
+    /// The preset row chosen by hand, or None for Automatic.
+    fn selected(&self) -> Option<String> {
+        self.rows.iter().enumerate().find(|(i, _)| checked(self.hwnd, ID_ROW0 + 1 + *i as i32)).map(|(_, id)| id.clone())
+    }
+
+    fn select(&self, preset: &str) {
+        let at = self.rows.iter().position(|r| r == preset);
+        set_check(self.hwnd, ID_ROW0, at.is_none());
+        for i in 0..self.rows.len() {
+            set_check(self.hwnd, ID_ROW0 + 1 + i as i32, at == Some(i));
+        }
+    }
+
+    /// Presets, then the thread counts from this CPU, then my-settings.txt.
+    fn effective(&self, console: Console) -> Effective {
+        let ids: Vec<String> = match self.selected() {
+            Some(id) => vec![id],
+            None => self.auto.ids.iter().map(|s| s.to_string()).collect(),
+        };
+        let all = self.presets.borrow();
+        let (mut sources, mut skipped, mut missing, mut used) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for id in &ids {
+            match all.get(id) {
+                Some(f) => {
+                    sources.push(Source { label: format!("preset: {}", f.label()), settings: f.settings.clone() });
+                    skipped.extend(f.skipped.iter().cloned());
+                    used.push(f);
+                }
+                None => missing.push(id.clone()),
+            }
+        }
+        let threads = presets::thread_settings(self.hw.threads);
+        if !threads.is_empty() {
+            let settings = threads
+                .into_iter()
+                .map(|(n, v)| Setting { name: n.to_string(), value: v.to_string(), console: None })
+                .collect();
+            sources.push(Source { label: format!("this CPU: {} threads", self.hw.threads), settings });
+        }
+        if let Some(my) = self.my.borrow().as_ref() {
+            sources.push(Source { label: MY_SETTINGS.to_string(), settings: my.settings.clone() });
+            skipped.extend(my.skipped.iter().cloned());
+        }
+        let memory = presets::launcher(used);
+        Effective { ids, memory, merged: presets::merge(&sources, console), skipped, missing }
+    }
+
+    /// Read the preset files and my-settings.txt again (they may have been edited).
+    fn reload_presets(&self) {
+        let Some(play) = &self.play else { return };
+        if let Ok(mut p) = self.presets.try_borrow_mut() {
+            *p = load_presets(play);
+        }
+        if let Ok(mut m) = self.my.try_borrow_mut() {
+            *m = load_my(play);
+        }
+    }
+
+    /// The comment lines at the top of the settings file.
+    fn applied_header(&self, c: &Choices, eff: &Effective) -> Vec<String> {
+        let how = if self.selected().is_some() { "chosen by hand" } else { "automatic" };
+        let console = match c.console {
+            Console::S => "s",
+            Console::X => "x",
+        };
+        let maker = if self.hw.maker.is_empty() { String::new() } else { format!(" (card maker: {})", self.hw.maker) };
+        vec![
+            format!(
+                "Mangrove {RELEASE} launcher window: the settings for this launch, written at PLAY. {} applies each VICTORY_ line after its own defaults; # lines are comments.",
+                c.memory.cmd_file()
+            ),
+            format!("Preset: {} ({how}); console {console}", eff.ids.join(" + ")),
+            format!("{}{maker}", self.hw.line()),
+            format!("Lines skipped in the preset and my-settings files: {}", eff.skipped.len()),
+        ]
     }
 
     fn game_dir_field(&self) -> String {
@@ -496,20 +668,19 @@ impl App {
         } else {
             set_check(h, ID_COPYALL, self.copyall_user.get());
         }
-        for id in [ID_GAME, ID_BROWSE, ID_S, ID_X, ID_MEM, ID_MEM16, ID_MEM8, ID_RT, ID_UNCAP, ID_30] {
+        for id in [ID_GAME, ID_BROWSE, ID_S, ID_X, ID_RT, ID_UNCAP, ID_30] {
+            enable(h, id, !running);
+        }
+        for id in ID_ROW0..=ID_ROW0 + self.rows.len() as i32 {
             enable(h, id, !running);
         }
         enable(h, ID_FG, fg_ok && !running);
         enable(h, ID_COPYALL, !c.rt && !running);
 
         let c = self.choices();
-        // The pills say "untested"; the note gives the whole label of a non-default choice.
-        let note = match c.memory {
-            Memory::Normal => ram_hint(self.ram),
-            m => format!("{}  \u{b7}  {}", m.label(), ram_hint(self.ram)),
-        };
-        set_text(h, ID_RAM, &note);
-        set_text(h, ID_RUNS, &format!("Runs: {}", c.command_line()));
+        let eff = self.effective(c.console);
+        self.show_presets(&eff);
+        set_text(h, ID_RUNS, &format!("Runs: {}  + {} settings", c.command_line(), eff.merged.count()));
         let title = text.as_deref().and_then(cmdfile::title_exe).unwrap_or("the title");
         let found = self.game_dir().join(title).is_file();
         let shown = if self.game_dir_field().is_empty() { r"game\ beside play-coolfox\" } else { "this folder" };
@@ -542,6 +713,79 @@ impl App {
         if self.field_on.replace(!running) == running {
             self.invalidate(FIELD_BOX);
         }
+    }
+
+    /// The preset card: row texts, why, the settings list and skipped lines.
+    fn show_presets(&self, eff: &Effective) {
+        let h = self.hwnd;
+        let all = self.presets.borrow();
+        for (i, id) in self.rows.iter().enumerate() {
+            let (title, tag) = match all.get(id) {
+                Some(f) => (f.title.clone(), if f.tested { "" } else { "untested" }),
+                None => (format!("{id} (file gone)"), ""),
+            };
+            let chip = if self.auto.ids.contains(&id.as_str()) { "this PC" } else { "" };
+            set_text(h, ID_ROW0 + 1 + i as i32, &format!("{title}\n{tag}\n{chip}"));
+        }
+        let auto = titles(&all, &self.auto.ids);
+        let mut why = match self.selected() {
+            None => format!("Automatic applies {auto}: {}.", self.auto.why),
+            Some(_) => format!("Chosen by hand. Automatic would apply {auto} ({}).", self.auto.why),
+        };
+        if !eff.missing.is_empty() {
+            why.push_str(&format!(r" Not in presets\: {}.txt, so nothing of it applies.", eff.missing.join(".txt, ")));
+        }
+        if self.unlisted > 0 {
+            why.push_str(&format!(" {} more preset files are not listed ({MAX_SHOWN} at most).", self.unlisted));
+        }
+        drop(all);
+        set_text(h, ID_PICK, &why);
+        set_text(h, ID_T_APPLIED, &format!("Settings that will be applied: {}", eff.merged.count()));
+        // The list is the settings file below its header, line for line.
+        let mut lines = eff.merged.display();
+        lines.extend(presets::skip_comments(&eff.skipped));
+        let changed = *self.list_lines.borrow() != lines;
+        if changed {
+            // The list draws from list_lines: set them before the list box hears of them.
+            *self.list_lines.borrow_mut() = lines.clone();
+            let lb = item(h, ID_APPLIED);
+            unsafe { SendMessageW(lb, LB_RESETCONTENT, 0, 0) };
+            for l in &lines {
+                let w = wide(l);
+                unsafe { SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as LPARAM) };
+            }
+        }
+        let skipped = match eff.skipped.len() {
+            0 => String::new(),
+            1 => "1 line skipped (not applied): where and why at the end of the list.".to_string(),
+            n => format!("{n} lines skipped (not applied): where and why at the end of the list."),
+        };
+        set_text(h, ID_SKIPPED, &skipped);
+    }
+
+    fn my_path(&self) -> Option<PathBuf> {
+        self.play.as_ref().map(|p| p.join(MY_SETTINGS))
+    }
+
+    /// "Edit settings": make my-settings.txt the first time, then open it.
+    fn edit_my(&self) {
+        let Some(p) = self.my_path() else { return };
+        if !p.exists() && std::fs::write(&p, MY_SETTINGS_TEMPLATE.replace('\n', "\r\n")).is_err() {
+            message(self.hwnd, &format!("{} could not be written.", p.display()), MB_OK | MB_ICONERROR);
+            return;
+        }
+        if !shell_open(self.hwnd, &p) {
+            message(self.hwnd, &format!("No program opened {}.", p.display()), MB_OK | MB_ICONWARNING);
+        }
+        self.reload_presets();
+        self.refresh();
+    }
+
+    fn open_presets(&self) {
+        let Some(play) = &self.play else { return };
+        let dir = play.join(PRESETS_DIR);
+        let _ = std::fs::create_dir_all(&dir);
+        shell_open(self.hwnd, &dir);
     }
 
     fn invalidate(&self, (x, y, w, h): (i32, i32, i32, i32)) {
@@ -583,7 +827,9 @@ impl App {
     fn save_settings(&self, c: &Choices) {
         let mut c = *c;
         c.copyall = self.copyall_user.get();
-        let s = store::Saved { game_dir: self.game_dir_field(), choices: c };
+        c.memory = Memory::Normal;
+        let preset = self.selected().unwrap_or_else(|| store::AUTO.to_string());
+        let s = store::Saved { game_dir: self.game_dir_field(), choices: c, preset };
         let _ = std::fs::write(self.bvh_runs().join(SETTINGS_FILE), store::to_text(&s));
     }
 
@@ -594,9 +840,7 @@ impl App {
         set_text(h, ID_GAME, &s.game_dir);
         set_check(h, ID_S, c.console == Console::S);
         set_check(h, ID_X, c.console == Console::X);
-        set_check(h, ID_MEM, c.memory == Memory::Normal);
-        set_check(h, ID_MEM16, c.memory == Memory::Ram16);
-        set_check(h, ID_MEM8, c.memory == Memory::Card8);
+        self.select(&s.preset);
         set_check(h, ID_RT, c.rt);
         set_check(h, ID_UNCAP, !c.fps30);
         set_check(h, ID_30, c.fps30);
@@ -638,6 +882,7 @@ impl App {
             return;
         }
         self.reload_texts();
+        self.reload_presets();
         let c = self.choices();
         if let Some(p) = self.problem(&c) {
             self.refresh();
@@ -660,6 +905,16 @@ impl App {
         let _ = std::fs::remove_file(&probe);
         self.save_settings(&c);
 
+        // The settings file: written fresh for every launch, read by the .cmd after its defaults.
+        let eff = self.effective(c.console);
+        let settings = eff.merged.file_text(&self.applied_header(&c, &eff), &presets::skip_comments(&eff.skipped));
+        let applied = runs.join(APPLIED_FILE);
+        if let Err(e) = std::fs::write(&applied, &settings) {
+            message(h, &format!("{} could not be written: {e}", applied.display()), MB_OK | MB_ICONERROR);
+            return;
+        }
+        self.refresh();
+
         let console = cmdfile::console_value(&text, c.words()[0]).unwrap_or_default();
         let suffix = cmdfile::run_leaf_suffix(&text, console).unwrap_or_default();
         let before = list_dirs(&runs);
@@ -667,6 +922,7 @@ impl App {
         let mut cmd = Command::new(play.join(c.memory.cmd_file()));
         cmd.args(c.words())
             .current_dir(&self.release)
+            .env(ENV_FILE, &applied)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -693,7 +949,7 @@ impl App {
             unsafe { CloseHandle(job) };
             job = null_mut();
         }
-        *self.run.borrow_mut() = Some(Running { job, before, suffix, line, dir: None, stopped: false });
+        *self.run.borrow_mut() = Some(Running { job, before, suffix, line, settings, dir: None, stopped: false });
         let hwnd = h as usize;
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -717,7 +973,8 @@ impl App {
         }
         if let Some(n) = runinfo::newest_new_run(&r.before, &names, &r.suffix) {
             let dir = runs.join(n);
-            let _ = std::fs::write(dir.join("launcher.txt"), format!("Runs: {}\r\n", r.line));
+            let note = format!("Runs: {}\r\nSettings file at PLAY (bvh-runs\\{APPLIED_FILE}):\r\n{}", r.line, r.settings);
+            let _ = std::fs::write(dir.join("launcher.txt"), note);
             set_text(self.hwnd, ID_LAST, &format!("Running: {n}"));
             r.dir = Some(dir);
             return true;
@@ -794,8 +1051,12 @@ impl App {
                 self.copyall_user.set(checked(self.hwnd, ID_COPYALL));
                 self.refresh();
             }
-            (ID_S | ID_X | ID_MEM | ID_MEM16 | ID_MEM8 | ID_FG | ID_RT | ID_UNCAP | ID_30, BN_CLICKED) => {
-                self.refresh()
+            (ID_S | ID_X | ID_FG | ID_RT | ID_UNCAP | ID_30 | ID_ROW0..=ID_ROW_LAST, BN_CLICKED) => self.refresh(),
+            (ID_EDIT_MY, BN_CLICKED) => self.edit_my(),
+            (ID_OPEN_PRESETS, BN_CLICKED) => self.open_presets(),
+            (ID_APPLIED, LBN_SETFOCUS | LBN_KILLFOCUS) => {
+                self.list_focus.set(code == LBN_SETFOCUS);
+                self.invalidate(self.list_box);
             }
             (ID_PLAY, BN_CLICKED) => self.play(),
             (ID_STOP, BN_CLICKED) => self.stop(),
@@ -860,10 +1121,15 @@ impl App {
         cv.circle(fx + l.f(13.0), cy as f32, l.f(3.5), c);
         cv.text(label, &l.small, c, rect(cx + l.s(21), ct, cx + cw, ct + ch), TEXT_LINE);
 
-        for (x, y, w, h) in [CARD_GAME, CARD_CONSOLE, CARD_MEMORY, CARD_PICTURE] {
+        for (x, y, w, h) in [CARD_GAME, CARD_CONSOLE, CARD_PC, CARD_PICTURE, CARD_PRESET] {
             cv.rrect(l.p(x), l.p(y), l.p(w), l.p(h), l.f(8.0), CARD);
             cv.ring(l.p(x), l.p(y), l.p(w), l.p(h), l.f(8.0), l.f(1.0), CARD_LINE);
         }
+        // The settings list's frame (accent while the list has focus).
+        let (x, y, w, h) = self.list_box;
+        let line = if self.list_focus.get() { ACCENT } else { FIELD_LINE };
+        cv.rrect(l.p(x), l.p(y), l.p(w), l.p(h), l.f(6.0), FIELD);
+        cv.ring(l.p(x), l.p(y), l.p(w), l.p(h), l.f(6.0), l.f(1.0), line);
         // The folder field: the edit sits inside; 1 px border, accent while it has focus.
         let (x, y, w, h) = FIELD_BOX;
         let on = self.field_on.get();
@@ -893,13 +1159,24 @@ impl App {
         cv.blit(d.hDC, r.left, r.top);
     }
 
+    /// One line of the settings list (owner-drawn list box, no selection).
+    fn draw_list_item(&self, d: &DRAWITEMSTRUCT) {
+        let r = d.rcItem;
+        let Some(mut cv) = Canvas::new(r.right - r.left, r.bottom - r.top) else { return };
+        let lines = self.list_lines.borrow();
+        let text = lines.get(d.itemID as usize).map(String::as_str).unwrap_or("");
+        look::list_line(&mut cv, &self.ui.look, text, FIELD);
+        cv.blit(d.hDC, r.left, r.top);
+    }
+
     fn kind(&self, id: i32) -> Option<Kind> {
         Some(match id {
             ID_PLAY => Kind::Primary,
             ID_STOP => Kind::Danger,
             ID_OPEN => Kind::Ghost,
-            ID_BROWSE => Kind::Secondary,
+            ID_BROWSE | ID_EDIT_MY | ID_OPEN_PRESETS => Kind::Secondary,
             ID_FG | ID_RT | ID_COPYALL => Kind::Toggle,
+            ID_ROW0..=ID_ROW_LAST => Kind::Choice,
             _ => return self.ui.segs.iter().find(|s| s.0 == id).map(|s| Kind::Segment(s.1)),
         })
     }
@@ -938,6 +1215,13 @@ impl App {
 
     fn ctl_color(&self, msg: u32, hdc: HDC, ctl: HWND) -> LRESULT {
         let id = unsafe { GetDlgCtrlID(ctl) };
+        if msg == WM_CTLCOLORLISTBOX {
+            unsafe {
+                SetTextColor(hdc, cref(look::CODE));
+                SetBkColor(hdc, cref(FIELD));
+            }
+            return self.ui.brush_field as LRESULT;
+        }
         if id == ID_GAME {
             // Enabled: WM_CTLCOLOREDIT; disabled (during a run): WM_CTLCOLORSTATIC.
             let fg = if msg == WM_CTLCOLOREDIT { TEXT } else { look::DIM };
@@ -961,8 +1245,15 @@ impl App {
             // The state right after PLAY. The empty job only lets Stop show as it does then.
             let job = unsafe { CreateJobObjectW(null(), null()) };
             let line = self.choices().command_line();
-            *self.run.borrow_mut() =
-                Some(Running { job, before: Vec::new(), suffix: String::new(), line, dir: None, stopped: false });
+            *self.run.borrow_mut() = Some(Running {
+                job,
+                before: Vec::new(),
+                suffix: String::new(),
+                line,
+                settings: String::new(),
+                dir: None,
+                stopped: false,
+            });
             set_text(self.hwnd, ID_LAST, "Starting...");
             set_text(self.hwnd, ID_ERR, "");
             self.refresh();
@@ -1000,7 +1291,9 @@ impl App {
 fn snapshot_parts(l: &Look, path: &Path) -> i32 {
     let cols = ["normal", "hover", "pressed", "focus", "disabled"];
     let (cell_w, cell_h, head) = (l.s(330), l.s(64), l.s(30));
-    let rows: [(Kind, &str, bool, i32, i32); 9] = [
+    let rows: [(Kind, &str, bool, i32, i32); 11] = [
+        (Kind::Choice, "8 GB card\nuntested\nthis PC", true, 304, ROW_H),
+        (Kind::Choice, "16 GB card (default)\n\n", false, 304, ROW_H),
         (Kind::Primary, "PLAY", false, 156, 54),
         (Kind::Danger, "Stop", false, 98, 54),
         (Kind::Secondary, "Browse...", false, 110, 38),
@@ -1068,7 +1361,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.draw_static(d);
                 return 1;
             }
+            if d.CtlType == ODT_LISTBOX {
+                app.draw_list_item(d);
+                return 1;
+            }
             0
+        }
+        // Back to the window (perhaps from editing my-settings.txt): read the files again.
+        WM_ACTIVATE => {
+            if wp & 0xFFFF != WA_INACTIVE {
+                app.reload_presets();
+                app.refresh();
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_NOTIFY => {
             // SAFETY: lParam of WM_NOTIFY points at an NMHDR; NM_CUSTOMDRAW's is an NMCUSTOMDRAW.
@@ -1078,7 +1383,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
-        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => app.ctl_color(msg, wp as HDC, lp as HWND),
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
+            app.ctl_color(msg, wp as HDC, lp as HWND)
+        }
         WM_TIMER => {
             if app.find_run_dir() {
                 app.refresh();
@@ -1172,9 +1479,54 @@ impl Layout<'_> {
     }
 }
 
-/// Creation order is the Tab order: folder, Browse, console, memory, the
-/// picture switches, frame rate, Open run folder, Stop, PLAY.
-fn build_controls(l: &Layout) {
+/// The preset card's column, top to bottom, for `n` rows (Automatic + files);
+/// returns the settings list's frame.
+fn build_preset_card(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
+    let (cx, _, cw, _) = CARD_PRESET;
+    let (x, w) = (cx + 16, cw - 32);
+    l.stat(ID_T_PRESET, "Hardware preset", x, 70, w, 18);
+    let mut y = ROW_Y;
+    for (i, text) in std::iter::once("Automatic\n\n").chain(rows.iter().map(String::as_str)).enumerate() {
+        let style = if i == 0 { WS_TABSTOP | WS_GROUP } else { WS_TABSTOP };
+        let s = |v| l.s(v);
+        l.px("BUTTON", text, style | BS_AUTORADIOBUTTON, ID_ROW0 + i as i32, s(cx + 8), s(y), s(cw - 16), s(ROW_H));
+        y += ROW_STEP;
+    }
+    l.stat(ID_PICK, "", x, y + 2, w, 50);
+    l.stat(ID_T_APPLIED, "Settings that will be applied", x, y + 58, w, 18);
+    let frame = (x, y + 80, w, LIST_BOTTOM - (y + 80));
+    let (fx, fy, fw, fh) = frame;
+    let s = |v| l.s(v);
+    let style = WS_TABSTOP
+        | WS_GROUP
+        | WS_VSCROLL
+        | LBS_NOTIFY
+        | LBS_OWNERDRAWFIXED
+        | LBS_HASSTRINGS
+        | LBS_NOINTEGRALHEIGHT
+        | LBS_NOSEL;
+    // Whole rows only, centred in the frame (no half-cut last line).
+    let item_h = l.look.mono.height.max(l.look.small.height) + l.s(1);
+    let lb_h = (s(fh) - s(8)) / item_h * item_h;
+    let lb_y = s(fy) + (s(fh) - lb_h) / 2;
+    let lb = l.px("LISTBOX", "", style, ID_APPLIED, s(fx) + s(6), lb_y, s(fw) - s(8), lb_h);
+    let theme = wide("DarkMode_Explorer");
+    unsafe {
+        SendMessageW(lb, LB_SETITEMHEIGHT, 0, item_h as LPARAM);
+        // Dark scroll bar where Windows has the theme; fails quietly elsewhere.
+        SetWindowTheme(lb, theme.as_ptr(), null());
+    }
+    // Two lines of the small font need 34 units; ends 2 above the buttons' focus margin.
+    l.stat(ID_SKIPPED, "", x, LIST_BOTTOM + 3, w, 34);
+    l.button(ID_EDIT_MY, "Edit settings", BS_PUSHBUTTON, x, 492, 140, 30);
+    l.button(ID_OPEN_PRESETS, "Open presets folder", BS_PUSHBUTTON, x + w - 140, 492, 140, 30);
+    frame
+}
+
+/// Creation order is the Tab order: folder, Browse, console, the preset card
+/// (rows, settings list, its two buttons), the picture switches, frame rate,
+/// Open run folder, Stop, PLAY.
+fn build_controls(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
     l.stat(ID_T_GAME, "Game folder", 32, 70, 300, 18);
     let (fx, fy, fw, fh) = FIELD_BOX;
     let eh = l.look.body.height + 2;
@@ -1190,15 +1542,11 @@ fn build_controls(l: &Layout) {
     l.pills(&[(ID_S, "S"), (ID_X, "X")], 32, 200, 176, 34);
     l.stat(ID_L_CONSOLE, "S is the default", 32, 240, 176, 18);
 
-    l.stat(ID_T_MEMORY, "Memory", 252, 178, 436, 18);
-    l.pills(
-        &[(ID_MEM, "Normal"), (ID_MEM16, "16 GB RAM\nuntested"), (ID_MEM8, "8 GB card\nuntested")],
-        252,
-        200,
-        436,
-        34,
-    );
-    l.stat(ID_RAM, "", 252, 240, 436, 32);
+    l.stat(ID_T_PC, "This PC", 252, 178, 436, 18);
+    l.stat(ID_PC, "", 252, 198, 436, 40);
+    l.stat(ID_THREADS, "", 252, 240, 436, 32);
+
+    let list_box = build_preset_card(l, rows);
 
     l.stat(ID_T_PICTURE, "Picture", 32, 298, 300, 18);
     l.toggle(ID_FG, "Frame generation (2x)", 24, 320, 352, 42);
@@ -1212,11 +1560,14 @@ fn build_controls(l: &Layout) {
     l.stat(ID_RUNS, "", 16, 464, 688, 26);
     l.stat(ID_PROBLEM, "", 16, 498, 688, 34);
 
-    l.stat(ID_LAST, "Last run: none yet", 16, 552, 424, 38);
-    l.stat(ID_ERR, "", 16, 592, 424, 30);
+    let play_x = CLIENT_W - 16 - 150;
+    let stop_x = play_x - 8 - 92;
+    l.stat(ID_LAST, "Last run: none yet", 16, 552, stop_x - 32, 38);
+    l.stat(ID_ERR, "", 16, 592, stop_x - 32, 30);
     l.button(ID_OPEN, "Open run folder", BS_PUSHBUTTON, 8, 624, 136, 26);
-    l.button(ID_STOP, "Stop", BS_PUSHBUTTON, 454, 575, 92, 48);
-    l.button(ID_PLAY, "PLAY", BS_DEFPUSHBUTTON, 554, 575, 150, 48);
+    l.button(ID_STOP, "Stop", BS_PUSHBUTTON, stop_x, 575, 92, 48);
+    l.button(ID_PLAY, "PLAY", BS_DEFPUSHBUTTON, play_x, 575, 150, 48);
+    list_box
 }
 
 /// Dark title bar, rounded corners and a caption in the window's own colour.
@@ -1236,18 +1587,32 @@ struct Snap {
     state: String,
     /// Lay out for this DPI instead of the system's (to check scaling).
     dpi: Option<i32>,
+    /// Choose this preset row (`auto` or an id) before rendering.
+    preset: Option<String>,
+    /// Made-up hardware instead of this PC's (`<card GB>,<RAM GB>,<cores>,<threads>`).
+    hw: Option<String>,
 }
 
-/// `--snapshot <file>`, `--snapshot-state <state>`, `--snapshot-dpi <n>`;
-/// other words are ignored.
+/// `--snapshot <file>`, `--snapshot-state <state>`, `--snapshot-dpi <n>`,
+/// `--snapshot-preset <id>`, `--snapshot-hw <spec>`; other words are ignored.
 fn snapshot_args() -> Option<Snap> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut file = None;
     let mut state = "ready".to_string();
     let mut dpi = None;
+    let (mut preset, mut hw) = (None, None);
     let mut i = 0;
     while i < args.len() {
+        let next = || args.get(i + 1).and_then(|s| s.to_str()).map(str::to_string);
         match args[i].to_str() {
+            Some("--snapshot-preset") => {
+                preset = next();
+                i += 2;
+            }
+            Some("--snapshot-hw") => {
+                hw = next();
+                i += 2;
+            }
             Some("--snapshot") => {
                 file = args.get(i + 1).map(PathBuf::from);
                 i += 2;
@@ -1267,7 +1632,7 @@ fn snapshot_args() -> Option<Snap> {
             _ => i += 1,
         }
     }
-    file.map(|file| Snap { file, state, dpi })
+    file.map(|file| Snap { file, state, dpi, preset, hw })
 }
 
 fn main() {
@@ -1336,20 +1701,40 @@ fn main() {
     }
     dark_frame(hwnd);
 
-    let segs = {
-        let l = Layout { hwnd, look: &look, segs: RefCell::new(Vec::new()) };
-        build_controls(&l);
-        l.segs.into_inner()
-    };
-
     let play = find_play_dir();
     let release = play.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
+    let hw = snap.as_ref().and_then(|s| s.hw.as_deref()).and_then(hw::fake).unwrap_or_else(hw::detect);
+    let auto = presets::pick(&hw);
+    let all = play.as_deref().map(load_presets).unwrap_or_default();
+    let mut rows: Vec<String> = all.keys().cloned().collect();
+    presets::order(&mut rows);
+    let unlisted = rows.len().saturating_sub(MAX_SHOWN);
+    rows.truncate(MAX_SHOWN);
+    let row_texts: Vec<String> = rows.iter().map(|id| format!("{id}\n\n")).collect();
+
+    let (segs, list_box) = {
+        let l = Layout { hwnd, look: &look, segs: RefCell::new(Vec::new()) };
+        let list_box = build_controls(&l, &row_texts);
+        (l.segs.into_inner(), list_box)
+    };
+    set_text(hwnd, ID_PC, &hw.line());
+    set_text(hwnd, ID_THREADS, &presets::threads_line(hw.threads));
+
+    let my = play.as_deref().and_then(load_my);
     let app: &'static App = Box::leak(Box::new(App {
         hwnd,
         play,
         release,
         ui: Ui { look, segs, brush_bg, brush_card, brush_footer, brush_field },
-        ram: ram_gb(),
+        hw,
+        auto,
+        rows,
+        unlisted,
+        presets: RefCell::new(all),
+        my: RefCell::new(my),
+        list_lines: RefCell::new(Vec::new()),
+        list_focus: Cell::new(false),
+        list_box,
         texts: RefCell::new([None, None, None]),
         copyall_user: Cell::new(false),
         run: RefCell::new(None),
@@ -1360,6 +1745,9 @@ fn main() {
     }));
     app.reload_texts();
     app.load_settings();
+    if let Some(p) = snap.as_ref().and_then(|s| s.preset.as_deref()) {
+        app.select(p);
+    }
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *const App as isize) };
     app.show_newest();
     app.refresh();

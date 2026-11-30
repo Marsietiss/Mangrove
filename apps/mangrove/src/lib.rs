@@ -3,13 +3,17 @@
 //! saved settings, the snapshot's BMP file). The window itself is `main.rs`,
 //! its drawing `look.rs`.
 //!
-//! The `.cmd` files stay the only list of launch variables. This crate names
-//! only `VICTORY_GAME_DIR` (input the `.cmd` already keeps) and
-//! `VICTORY_STREAMLINE_DIR` (read from the `.cmd` for display).
+//! The `.cmd` files hold the launch defaults. On top of them a launch from
+//! the window applies one settings file (presets, thread counts from this
+//! CPU, the user's own lines; `presets.rs`), which each launcher reads after
+//! its own defaults. Besides that file's lines this crate names only
+//! `VICTORY_GAME_DIR` (input the `.cmd` already keeps), `VICTORY_STREAMLINE_DIR`
+//! (read from the `.cmd` for display) and the three thread-count names.
 
 pub mod bmp;
 pub mod choices;
 pub mod cmdfile;
+pub mod presets;
 pub mod runinfo;
 pub mod store;
 

@@ -360,6 +360,9 @@ pub enum Kind {
     /// Radio button drawn as one part of a pill track; the RECT is the whole
     /// track in the control's own coordinates.
     Segment(RECT),
+    /// Radio button drawn as a list row: `"title\ntag\nchip"` (tag in amber
+    /// after the title, chip right-aligned; either may be empty).
+    Choice,
 }
 
 /// `"main\nsecond"` -> ("main", Some("second")).
@@ -379,8 +382,83 @@ pub fn button(cv: &mut Canvas, l: &Look, kind: Kind, text: &str, st: State, surf
     match kind {
         Kind::Toggle => toggle(cv, l, text, st, surface),
         Kind::Segment(track) => segment(cv, l, track, text, st, surface),
+        Kind::Choice => choice(cv, l, text, st, surface),
         _ => push(cv, l, kind, text, st, surface),
     }
+}
+
+fn choice(cv: &mut Canvas, l: &Look, text: &str, st: State, surface: u32) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let live = !st.disabled;
+    let dim = |c: u32| if live { c } else { mix(surface, c, 0.42) };
+    let bg = if live && st.down {
+        Some(mix(surface, BTN, 0.35))
+    } else if live && st.hot {
+        Some(mix(surface, BTN, 0.6))
+    } else if st.checked {
+        Some(mix(surface, BTN, 0.4))
+    } else {
+        None
+    };
+    if let Some(c) = bg {
+        cv.rrect(0.0, 0.0, w, h, l.f(6.0), c);
+    }
+    if st.focus {
+        cv.ring(l.f(0.5), l.f(0.5), w - l.f(1.0), h - l.f(1.0), l.f(6.0), l.f(1.5), ACCENT);
+    }
+    // The radio mark.
+    let r = l.f(8.0);
+    let (cx, cy) = (l.f(10.0) + r, (h * 0.5).round());
+    if st.checked {
+        cv.circle(cx, cy, r, dim(ACCENT));
+        cv.circle(cx, cy, l.f(3.5), dim(ON_ACCENT));
+    } else {
+        cv.circle(cx, cy, r, dim(FIELD));
+        let ring = if live && st.hot { 0x7D8899 } else { 0x5B6574 };
+        cv.ring(cx - r, cy - r, 2.0 * r, 2.0 * r, r, l.f(1.25), dim(ring));
+    }
+    let mut parts = text.splitn(3, '\n');
+    let (main, tag, chip) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let x0 = (cx + r) as i32 + l.s(10);
+    let mut right = cv.w - l.s(8);
+    // The chip first: the title gives way to it.
+    if !chip.is_empty() {
+        let cw = cv.width(chip, &l.small) + l.s(16);
+        let ch = l.s(20);
+        let chx = right - cw;
+        let cht = (cv.h - ch) / 2;
+        let (fx, fy, fw, fh) = (chx as f32, cht as f32, cw as f32, ch as f32);
+        cv.rrect(fx, fy, fw, fh, fh * 0.5, dim(mix(surface, ACCENT, 0.14)));
+        cv.text(chip, &l.small, dim(ACCENT), rc(chx, cht, chx + cw, cht + ch), TEXT_LINE | DT_CENTER);
+        right = chx - l.s(8);
+    }
+    let font = if st.checked && live { &l.body_semi } else { &l.body };
+    let fg = if !live {
+        DIM
+    } else if st.checked || st.hot {
+        TEXT
+    } else {
+        mix(MUTED, TEXT, 0.45)
+    };
+    let gap = l.s(6);
+    let wt = if tag.is_empty() { 0 } else { cv.width(tag, &l.small) + gap };
+    let wm = cv.width(main, font).min((right - x0 - wt).max(0));
+    let top = (cv.h - font.height) / 2;
+    let flags = DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+    cv.text(main, font, fg, rc(x0, top, x0 + wm + 1, top + font.height), flags);
+    if !tag.is_empty() {
+        let tt = top + font.ascent - l.small.ascent;
+        let c = if live { mix(AMBER, MUTED, 0.3) } else { DIM };
+        cv.text(tag, &l.small, c, rc(x0 + wm + gap, tt, right, tt + l.small.height), flags);
+    }
+}
+
+/// One line of the settings list: `#` lines muted, settings as code.
+pub fn list_line(cv: &mut Canvas, l: &Look, text: &str, surface: u32) {
+    cv.clear(surface);
+    let c = if text.starts_with('#') { MUTED } else { CODE };
+    let font = if text.starts_with('#') { &l.small } else { &l.mono };
+    cv.text(text, font, c, rc(l.s(2), 0, cv.w - l.s(2), cv.h), TEXT_LINE | DT_END_ELLIPSIS);
 }
 
 fn push(cv: &mut Canvas, l: &Look, kind: Kind, text: &str, st: State, surface: u32) {
@@ -556,6 +634,10 @@ pub enum Text {
     Found,
     /// Muted, wraps.
     Note,
+    /// Body text, wraps.
+    Body,
+    /// Amber with a "!" mark; empty = nothing.
+    Warn,
     /// Plain row label.
     Label,
     /// The "Runs:" line as a code chip.
@@ -564,6 +646,17 @@ pub enum Text {
     Problem,
     Last,
     Err,
+}
+
+/// Amber text with a round "!" mark before it.
+fn warn(cv: &mut Canvas, l: &Look, text: &str) {
+    let r = l.f(7.0);
+    let cx = r + l.f(1.0);
+    let cy = l.small.height as f32 * 0.5 + l.f(1.0);
+    cv.circle(cx, cy, r, AMBER);
+    let icon = rc((cx - r) as i32, (cy - r) as i32, (cx + r).ceil() as i32, (cy + r).ceil() as i32);
+    cv.text("!", &l.title, 0x2A1B04, icon, TEXT_LINE | DT_CENTER);
+    cv.text(text, &l.small, AMBER, rc(l.s(22), l.s(1), cv.w, cv.h), TEXT_WRAP);
 }
 
 pub fn text_item(cv: &mut Canvas, l: &Look, kind: Text, text: &str, surface: u32) {
@@ -591,6 +684,12 @@ pub fn text_item(cv: &mut Canvas, l: &Look, kind: Text, text: &str, surface: u32
             );
         }
         Text::Note => cv.text(text, &l.small, MUTED, full, TEXT_WRAP),
+        Text::Body => cv.text(text, &l.body, TEXT, full, TEXT_WRAP),
+        Text::Warn => {
+            if !text.is_empty() {
+                warn(cv, l, text);
+            }
+        }
         Text::Label => cv.text(text, &l.body, TEXT, full, TEXT_LINE),
         Text::Runs => {
             let (w, h) = (cv.w as f32, cv.h as f32);
@@ -615,13 +714,7 @@ pub fn text_item(cv: &mut Canvas, l: &Look, kind: Text, text: &str, surface: u32
                 cv.text(hint, &l.small, MUTED, rc(l.s(2), l.s(1), cv.w, cv.h), TEXT_WRAP);
                 return;
             }
-            let r = l.f(7.0);
-            let cx = r + l.f(1.0);
-            let cy = l.small.height as f32 * 0.5 + l.f(1.0);
-            cv.circle(cx, cy, r, AMBER);
-            let icon = rc((cx - r) as i32, (cy - r) as i32, (cx + r).ceil() as i32, (cy + r).ceil() as i32);
-            cv.text("!", &l.title, 0x2A1B04, icon, TEXT_LINE | DT_CENTER);
-            cv.text(text, &l.small, AMBER, rc(l.s(22), l.s(1), cv.w, cv.h), TEXT_WRAP);
+            warn(cv, l, text);
         }
         // "Last run <folder>   <result>": the folder on line 1, the result under it.
         Text::Last => match text.split_once("   ") {
