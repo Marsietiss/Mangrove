@@ -27,7 +27,7 @@ use crate::watch::PAGE;
 pub(crate) struct CopiedState {
     pages: Vec<u64>,
     ranged: [(usize, usize, u64); 2],
-    /// With `range_memo` (MAX-RANGEMEMO-1, after trustno1-coder/VIctory-NVIDIA
+    /// With `range_memo` (after trustno1-coder/VIctory-NVIDIA
     /// #3818): more ranges taken whole, one slot each by the hash of the
     /// range's ends ([`memo_slot`]), [`MEMO_SLOTS`] once the first is noted.
     /// Empty with the switch off: it is dropped at the next note then.
@@ -2308,7 +2308,7 @@ fn wide_with(jobs: Vec<Job>, wake: Option<usize>) -> u64 {
         }
         return 0;
     }
-    // MAX-PREPSPLIT-1: a spread of the submitting thread's preparing, timed
+    // `prep_split`: a spread of the submitting thread's preparing, timed
     // from handing out to the last done, and each job where it runs.
     let fan = crate::prepsplit::fan_begin();
     let timed = fan.is_some();
@@ -5435,7 +5435,7 @@ impl Shadow {
             if !merge_piece(now, held, title) {
                 return 0;
             }
-            // MAX-STRETCHROUTE-1 L: what lands, before it is put.
+            // `stretch_route` L: what lands, before it is put.
             crate::stretchroute::landing_put(self.id, start + at, &was, title);
             put_changed(start + at, &was, title)
         })
@@ -5795,7 +5795,7 @@ impl Shadow {
             taken
         };
         AHEAD_STATS[3].fetch_add(taken.len() as u64, Ordering::Relaxed);
-        // MAX-STRETCHROUTE-1 L: title bytes over what the card copied in.
+        // `stretch_route` L: title bytes over what the card copied in.
         if crate::stretchroute::on() {
             for &(a, e) in &taken {
                 crate::stretchroute::gave(crate::stretchroute::RESEND, self.id, a, e, 0, crate::stretchroute::Src::Title);
@@ -5888,7 +5888,7 @@ impl Shadow {
             note_stale(0);
             return true;
         }
-        // MAX-STRETCHROUTE-1 A' and L (switch off: none, nothing looked at).
+        // `stretch_route` A' and L (switch off: none, nothing looked at).
         let route = crate::stretchroute::MergeCtx::new(self.id, from, to);
         let route = route.as_ref();
         // The declared ranges overlap (views of the title's whole heap from
@@ -6128,7 +6128,7 @@ impl Shadow {
                 if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
                     return Err(());
                 }
-                // MAX-STRETCHROUTE-1: before they go in (the CPU's side is
+                // `stretch_route`: before they go in (the CPU's side is
                 // what the copy held).
                 if let Some(route) = route {
                     route.page(lo, &runs, held, title);
@@ -6145,7 +6145,7 @@ impl Shadow {
                 return Ok(Some((runs, bytes)));
             }
             let runs = changed_runs(title, held);
-            // MAX-STRETCHROUTE-1: before they go in, against the copy's
+            // `stretch_route`: before they go in, against the copy's
             // mapping as it is now.
             if let Some(route) = route
                 && !runs.is_empty()
@@ -6168,7 +6168,7 @@ impl Shadow {
         })
     }
 
-    /// MAX-STRETCHROUTE-1 L: a refresh step of `[address, address + len)` in
+    /// `stretch_route` L: a refresh step of `[address, address + len)` in
     /// the submission `snap` stands for: what it gives the copy is title
     /// memory there, less the ranges its own flights declared (left alone by
     /// the refresh: the card's bytes). In place: nothing (the card reads
@@ -6376,7 +6376,7 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            // MAX-PREPSPLIT-1: a refresh's asking, timed by call.
+            // `prep_split`: a refresh's asking, timed by call.
             let asking = crate::prepsplit::any(crate::prepsplit::any::REFRESH_ASK);
             let asked = crate::watch::writes(from, to, true);
             drop(asking);
@@ -6472,7 +6472,7 @@ impl Shadow {
         // Read once: the runs and the note agree (`range_memo` is live).
         let memo = light && crate::perf::range_memo();
         let span = (self.start as usize, (self.start + self.len) as usize);
-        // MAX-PREPSPLIT-1: the bookkeeping, then the bytes taken.
+        // `prep_split`: the bookkeeping, then the bytes taken.
         let finding = crate::prepsplit::any(crate::prepsplit::any::STALE_RUNS);
         let (runs, again_at, memo_kept) = copied.stale_runs(span, from, to, now, written, light, memo);
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
@@ -7143,7 +7143,7 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
-        // MAX-STRETCHROUTE-1 L: what lands, before it is put.
+        // `stretch_route` L: what lands, before it is put.
         crate::stretchroute::landing_put(self.id, start + at, &was, title);
         put_changed(start + at, &was, title)
     }
@@ -7888,7 +7888,7 @@ mod land_tests {
         }
     }
 
-    /// MAX-PARBACK-1: one landing of fetched pieces, as `Host::relay_card_back`
+    /// `parallel_copy_back`: one landing of fetched pieces, as `Host::relay_card_back`
     /// lands them (`crate::land::ordered`, `crate::land::jobs`, a run per copy
     /// within a job), on `threads` threads (1: on this one alone). Two copies
     /// that hold the same title memory (`b` over the middle of `a`'s), pieces
@@ -7962,7 +7962,7 @@ mod land_tests {
         (bytes(title, LEN).to_vec(), bytes(a_data, LEN).to_vec(), bytes(b_data, B_LEN).to_vec(), landed)
     }
 
-    /// MAX-PARBACK-1: a landing leaves the same title memory and the same
+    /// `parallel_copy_back`: a landing leaves the same title memory and the same
     /// CPU sides on one thread, on the launch count (4) and on the counts
     /// `parallel_copy_back` asks for (8, 16), whatever the pieces.
     #[test]
@@ -7982,7 +7982,7 @@ mod land_tests {
         assert!(landed >= 15, "the landings changed title memory in {landed} of 20 rounds");
     }
 
-    /// MAX-PARBACK-1: what tells the title a flight is done (here a value
+    /// `parallel_copy_back`: what tells the title a flight is done (here a value
     /// stored after `crate::land::each_on` returns, as `Host::relay_land`
     /// sets fences after its landing) is never seen before every job's
     /// bytes: a thread that sees the value finds every piece in title
@@ -9821,7 +9821,7 @@ mod window_tests {
     }
 }
 
-/// MAX-RANGEMEMO-1: the memo of ranges taken whole (`range_memo`) against a
+/// `range_memo`: the memo of ranges taken whole (`range_memo`) against a
 /// model of title memory, its copy and the write journal.
 #[cfg(test)]
 mod memo_tests {
@@ -10744,7 +10744,31 @@ mod unified_back_tests {
         crate::wcnoback::forget_all_spans();
     }
 
-    /// The question of MAX-UNIFIEDBACK-1, by the real copy-back: title memory
+    /// Ray-traced lighting holds `unified_back` at 0 (`memclass::held_off`):
+    /// with the switch at `1`, nothing is looked at and the real copy-back
+    /// brings back every byte the shaders wrote, as at 0; without it the
+    /// set leaves its classes on the card.
+    #[test]
+    fn ray_traced_lighting_copies_everything_back_with_the_switch_at_1() {
+        let at = title();
+        defaults();
+        let len = PROTECT.len() * REGION;
+        crate::perf::UNIFIED_BACK.set("1").unwrap();
+        m::HELD_OFF_HERE.set(Some(true));
+        let wc = at + REGION;
+        let copy = Shadow::unbacked(wc as u64, memory(REGION) as *mut u8, REGION as u64, true);
+        assert_eq!(copy.unified_pieces(wc as u64, REGION as u64), None, "held off: declared whole");
+        assert_eq!(copy.ucls.load(Ordering::Relaxed), 0, "not even looked up");
+        let held = submit(at, len);
+        assert!(held.iter().all(|&b| b == 0x22), "held off: all the shaders wrote comes back");
+        m::HELD_OFF_HERE.set(Some(false));
+        let set = submit(at, len);
+        assert!(set.iter().any(|&b| b == 0x11), "not held: the set leaves its classes on the card");
+        m::HELD_OFF_HERE.set(None);
+        crate::perf::UNIFIED_BACK.set("0").unwrap();
+    }
+
+    /// The contract question of `unified_back`, by the real copy-back: title memory
     /// after a submission, region by region, with the switch at 0, `ro` and
     /// `1`. `ro` leaves out only GPU read-only memory (the console's GPU
     /// cannot write it; its title bytes are what the console has), so every

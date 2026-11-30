@@ -1,4 +1,4 @@
-//! MAX-BURYASIDE-1: what [`super::bury`] does on the thread that lands a
+//! `bury_aside`: what [`super::bury`] does on the thread that lands a
 //! flight (or settles, or submits synchronously) is done by a thread of
 //! its own (`bury_aside`, `VICTORY_BURY_ASIDE`, default 0: as before).
 //!

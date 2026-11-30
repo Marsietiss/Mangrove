@@ -686,7 +686,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        // MAX-PREPSPLIT-1: the kernel's call, timed.
+        // `prep_split`: the kernel's call, timed.
         let asking = crate::prepsplit::any(crate::prepsplit::any::KERNEL_ASKS);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -3627,7 +3627,7 @@ thread_local! {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
-    // MAX-PREPSPLIT-1: the guards asked and armed again, timed by call.
+    // `prep_split`: the guards asked and armed again, timed by call.
     let _guarding = crate::prepsplit::any(crate::prepsplit::any::GUARDS);
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
@@ -3642,7 +3642,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // block, kept for the looks below when nothing is asked of Windows in
     // between (and the handler is in: [`install`] asks for nothing then).
     let one = one_take();
-    // `port_guard` `skip` (MAX-PORTGUARD-1): another asking's armed blocks
+    // `port_guard` `skip`: another asking's armed blocks
     // told as written and left, not waited for.
     let skip = port_parts().0;
     let mut held: Option<Held> = None;
@@ -3958,7 +3958,7 @@ fn settled(mut g: Held, first: usize, last: usize) -> Held {
 /// ([`open`]) like any guarded block. Writes by the kernel do not fault:
 /// [`writing`] and [`kernel_writing`] wait until the arming is done.
 ///
-/// With `alias_protect_unlocked` (MAX-ALIASPROTECT-1) runs with other views
+/// With `alias_protect_unlocked` runs with other views
 /// are armed too, with the other views they make read-only (`views`, not
 /// clean): see the argument above [`ALIAS_STATS`].
 #[derive(Default)]
@@ -4076,7 +4076,7 @@ impl Arming {
             ALIAS_STATS[ALIAS_VIEWS_NS].fetch_add(changing.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let done = ArmDone { runs, views, rests_on, failed, views_failed, counted };
-        // `port_guard` `free` (MAX-PORTGUARD-1): the notes now if the lock is
+        // `port_guard` `free`: the notes now if the lock is
         // free, else by its next holder ([`Held::new`]); not waited for.
         // (But for the first arming with it, which takes the lock as before:
         // [`free_before`].)
@@ -4796,14 +4796,13 @@ fn open_alone_finish(block: usize) {
 
 // --- Opening for writing with no take of the guards' lock ----------------
 //
-// MAX-OPENUNLOCKED-1 (`open_unlocked`, `VICTORY_OPEN_UNLOCKED`, live, default
+// `open_unlocked` (`VICTORY_OPEN_UNLOCKED`, live, default
 // 0: as before). After trustno1-coder/VIctory-NVIDIA #3604 (mstrmoos): the
 // title's copies that open a guarded block before writing it
 // ([`opened_for_writing`]) waited 346 ms for the guards' lock over three
 // frames, for protection changes of 0.2 ms.
 //
-// The console's contract (GDKX 10.0.26100.9661, MAX-OPENUNLOCKED-1 section
-// 1): a store of the title's to memory the GPU reads never traps and never
+// The console's contract: a store of the title's to memory the GPU reads never traps and never
 // waits for another thread; the GPU is owed it from the next point the
 // title orders it by (a submission, or a GPU wait on a value it wrote). So
 // an opening outside the lock must keep two things: the write is never
@@ -5051,7 +5050,7 @@ pub(crate) fn guard_lock_line(frames: f64) -> String {
 
 // --- Aliased blocks: protection changes outside the guards' lock -----------
 //
-// MAX-ALIASPROTECT-1 (`alias_protect_unlocked`, `VICTORY_ALIAS_PROTECT_UNLOCKED`,
+// `alias_protect_unlocked` (`VICTORY_ALIAS_PROTECT_UNLOCKED`,
 // live, default 0: as before). After trustno1-coder/VIctory-NVIDIA #3760
 // (ScymicX): the protection changes of blocks whose page other views show
 // too (primary and other views) were all made under the guards' lock. Batch 8
@@ -5059,8 +5058,7 @@ pub(crate) fn guard_lock_line(frames: f64) -> String {
 // the 5,081 faults a frame that still opened under the lock were of such
 // blocks (the split, `open_alone`, leaves them under it).
 //
-// The console's contract (GDKX 10.0.26100.9661, `xmemmapphysicalpages.md`):
-// one physical page may show at several addresses, with the same caching; a
+// The console's contract (mapping physical pages): one physical page may show at several addresses, with the same caching; a
 // store through one is there, at once, through every other; mapping over
 // mapped pages replaces them. So what an asking tells must be true of every
 // view at once, and a protection change must never land on what the runtime
@@ -5297,7 +5295,7 @@ fn alias_note(g: &mut Guards, block: usize, rests: usize, arming: &mut Arming) -
 
 // --- What of renderer port 6 this tree lacked: `port_guard` --------------
 //
-// MAX-PORTGUARD-1 (`port_guard`, `VICTORY_PORT_GUARD`, live, default 0: as
+// `port_guard` (`VICTORY_PORT_GUARD`, live, default 0: as
 // before). After dyshay ca21195b (`VICTORY_PORT_GUARD`, trustno1-coder/
 // VIctory-NVIDIA #2415), by hand. That port makes a refresh's protection
 // changes with the guards' lock let go, each block it changes claimed by a
@@ -5315,12 +5313,11 @@ fn alias_note(g: &mut Guards, block: usize, rests: usize, arming: &mut Arming) -
 //   before it looks at anything ([`Held::new`]), where this tree's arming
 //   waited for the lock.
 //
-// The console's contract (kit 10.0.26100.9661; our kit notes MEM-5, MEM-7,
-// AL-1, AL-2): the GPU is owed every CPU store made before the
-// submission that reads it, through any view of the page; the kit has no
-// fault and no wait in a store. Both parts are host bookkeeping (which
+// The console's contract: the GPU is owed every CPU store made before the
+// submission that reads it, through any view of the page; the console has
+// no fault and no wait in a store. Both parts are host bookkeeping (which
 // thread waits, and who settles notes when), and must keep what
-// MAX-ALIASPROTECT-1 kept:
+// `alias_protect_unlocked` kept:
 // G1, no lost write: an asking that met another's armed block told it as
 // written and the caller reads it after; a write after that read and before
 // the arming's change is in the arming's own copy, which reads after the
@@ -5413,7 +5410,7 @@ static FREE_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// [`FREE_EVER`] off under the lock and not be waiting yet ([`Held::wait`],
 /// untimed), and a telling before it waits would be lost on it until the
 /// next arming. The lock is let go only by its wait, so whoever takes the
-/// lock after tells it while it waits (MAX-PREPWINS-REVIEW P1).
+/// lock after tells it while it waits (a review's finding).
 fn free_before() -> bool {
     let before = FREE_EVER.swap(true, std::sync::atomic::Ordering::SeqCst);
     #[cfg(test)]
@@ -6562,7 +6559,7 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
-        // MAX-PREPSPLIT-1: a write fault handled (our guards' opening), timed.
+        // `prep_split`: a write fault handled (our guards' opening), timed.
         let _handled = crate::prepsplit::any(crate::prepsplit::any::FAULTS);
         // `VICTORY_WRITE_TRACK_AUDIT` (read by `install` already).
         let audit = crate::wtaudit::on().then(std::time::Instant::now);
@@ -8579,7 +8576,7 @@ mod tests {
         drop_views(section, &[one, two], SIZE);
     }
 
-    /// `port_guard` `skip` (MAX-PORTGUARD-1): while an asking arms a block
+    /// `port_guard` `skip`: while an asking arms a block
     /// and another view of its page outside the lock, another asking of
     /// either view does not wait for it: both blocks are told as written and
     /// left as they are (nothing published, the armed view not covered nor
@@ -8831,7 +8828,7 @@ mod tests {
         drop_views(section, &[view], SIZE);
     }
 
-    /// `port_guard` `free`, the first time it is on (MAX-PREPWINS-REVIEW
+    /// `port_guard` `free`, the first time it is on (a review's
     /// P1): our write that waits for an arming read `free` as never on yet
     /// and holds the guards' lock, about to wait untimed, when that arming
     /// is done as the first with `free`. The arming takes the lock as before
@@ -9902,7 +9899,7 @@ mod tests {
         drop_views(section, &[guarded, other], SIZE);
     }
 
-    /// MAX-RANGEMEMO-1: a range of a copy at one view that the copy's memo
+    /// `range_memo`: a range of a copy at one view that the copy's memo
     /// alone knows as taken whole (`range_memo`) is taken again once the
     /// title writes its pages through the other view, both ways round.
     #[test]
@@ -11328,7 +11325,7 @@ mod journal_read_tests {
     }
 }
 
-/// `written_epochs` (MAX-EPOCHS-1, after trustno1-coder/VIctory-NVIDIA
+/// `written_epochs` (after trustno1-coder/VIctory-NVIDIA
 /// #3756): the journal's notes without its lock lose none, answer as the
 /// map did, and move with the switch. Run alone (`--exact`,
 /// `--test-threads=1`): they change the switch for the process.

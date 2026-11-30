@@ -1,18 +1,16 @@
 //! The title's frame waits held on the card's landings
 //! (`VICTORY_FRAME_THROTTLE`, live `frame_throttle`: `0`, `flip`, `gate`,
 //! `writer`, `writer_n`; default 0: the clock of `crate::frame`, as before).
-//! MAX-THROTTLE-1 with its refute's amendments A2-A6; MAX-PASSFRAME-1;
-//! MAX-THROTTLE-2 (`writer`, `writer_n`).
+//! Our design with its review's amendments A2-A6, with `pass_frame`; then
+//! `writer` and `writer_n`.
 //!
-//! Kit (GDKX 10.0.26100.9661): the origin wait hands out a frame only when
-//! earlier frames have finished on the card and reached the display, or
-//! while their display deadlines are still ahead; a frame that misses its
-//! deadline holds the next one until it is flipped
-//! (`id3d12device_waitframeeventx.md`, `id3d12device_setframeintervalx.md`).
-//! The flip event fires when presented planes are flipped
-//! (`d3d12xbox_frame_event_type.md`), and a present is processed in queue
-//! order behind its frame's work, so a flip of frame F means F's work is
-//! done. Ours: origin and flip are clock ticks, and with
+//! The console's rules: the origin wait hands out a frame only when earlier
+//! frames have finished on the card and reached the display, or while their
+//! display deadlines are still ahead; a frame that misses its deadline holds
+//! the next one until it is flipped (the frame-event wait and the frame
+//! interval). The flip event fires when presented planes are flipped, and a
+//! present is processed in queue order behind its frame's work, so a flip of
+//! frame F means F's work is done. Ours: origin and flip are clock ticks, and with
 //! `VICTORY_FRAME_UNCAP=max` every wait ends at once.
 //!
 //! - `flip` (A2): a flip wait returns once the oldest presented frame not
@@ -24,7 +22,7 @@
 //!   Not called yet, on another thread than the one that presents: waited
 //!   for (bounded). On the presenting thread itself, or when the planes'
 //!   tokens are not the origin's: the newest present.
-//! - `writer` (MAX-THROTTLE-1 level 3): as `gate`, but the origin handing
+//! - `writer`: as `gate`, but the origin handing
 //!   out token T waits only until frame T-1's last flight that writes title
 //!   memory has landed (copy-backs of shader writes, copies in the card's
 //!   memory fetched and merged, read-backs, texels copied back, copies done
@@ -1113,7 +1111,7 @@ mod tests {
 
     /// `writer`: the origin returns once the previous frame's last flight
     /// that writes title memory has landed, with its read-only tail and its
-    /// present still in the air (MAX-THROTTLE-1 level 3: W R W R R P).
+    /// present still in the air.
     #[test]
     fn writer_returns_after_the_last_writer_and_before_the_read_only_tail() {
         let book = Book::new();

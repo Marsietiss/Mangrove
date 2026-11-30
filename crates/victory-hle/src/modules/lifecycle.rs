@@ -330,7 +330,7 @@ extern "system" fn window_proc(
 /// `WS_EX_TOOLWINDOW`: a screen recorder's window search leaves tool windows
 /// out, and runs nobody watches are still to be recordable).
 /// Either way the window stays "shown", so the swap chain is not occluded
-/// (the probe in MAX-ABHARNESS-1.md); `victory-gpu` counts occluded presents.
+/// (our present probe); `victory-gpu` counts occluded presents.
 pub(crate) mod background {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, Ordering};

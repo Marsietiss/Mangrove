@@ -3379,7 +3379,7 @@ enum Step {
 }
 
 impl Step {
-    /// Its kind for MAX-PREPSPLIT-1 ([`crate::prepsplit::STEP_KINDS`]).
+    /// Its kind for `prep_split` ([`crate::prepsplit::STEP_KINDS`]).
     fn kind(&self) -> usize {
         use crate::prepsplit::step;
         match self {
@@ -4396,7 +4396,7 @@ fn send_line(frames: f64) {
 }
 
 /// Whether a submission sent ahead writes title memory when it lands: a
-/// writer flight of the `writer` frame throttle (MAX-THROTTLE-2). The same
+/// writer flight of the `writer` frame throttle. The same
 /// things [`card_steps::writers`] names, and the copies in the card's memory
 /// it fetches and merges:
 /// - `back`: shader writes declared into host copies, copied back or (copies
@@ -5517,7 +5517,7 @@ pub(crate) fn from_writers_held(done: u64, number: u64, from: usize, to: usize, 
     })
 }
 
-/// MAX-STRETCHROUTE-1 A': what flights in the line (with their numbers) and
+/// `stretch_route` A': what flights in the line (with their numbers) and
 /// those being landed ([`crate::stretchroute::BEING_LANDED`]) declare they
 /// write through a host copy other than `me` (0: texels copied back) in
 /// `[from, to)`. Copies whose span lies outside are passed over unread.
@@ -7225,7 +7225,7 @@ mod split_tests {
         (out, fences)
     }
 
-    /// `submit_split` (MAX-SUBMITSPLIT-1): the card runs submissions in the
+    /// `submit_split`: the card runs submissions in the
     /// order of their fence values whether they are published to the thread
     /// that sends or sent under the lock, mixed as the switch and the
     /// present's copy mix them: the trail each list leaves is the same as
@@ -8688,7 +8688,7 @@ impl Host {
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
     fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
-        // MAX-PREPSPLIT-1: the gathering and the recording, each.
+        // `prep_split`: the gathering and the recording, each.
         let gathering = crate::prepsplit::sub(crate::prepsplit::sub::CARD_GATHER);
         let (take, order) = self.card_gather(declared, picked)?;
         drop(gathering);
@@ -8742,7 +8742,7 @@ impl Host {
     /// CPU sides do not reach them. The order of the queue is let go here;
     /// the numbers are given in publishing order, which is the sender's.
     fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges) -> Option<CardTake> {
-        // MAX-PREPSPLIT-1: gathered and taken, together.
+        // `prep_split`: gathered and taken, together.
         let _taking = crate::prepsplit::sub(crate::prepsplit::sub::CARD_TAKE);
         let (mut take, order) = self.card_gather(declared, picked)?;
         // (Not under CARD_WORK's lock, which the thread that sends holds while
@@ -9767,7 +9767,7 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // MAX-STRETCHROUTE-1 L: per copy, the oldest flight of this
+                // `stretch_route` L: per copy, the oldest flight of this
                 // landing that declared it (switch off: not looked at).
                 let _route = crate::stretchroute::Landing::begin(|| {
                     flights.iter().flat_map(|f| f.back.iter().map(move |(shadow, _)| (shadow.id(), f.number))).collect::<Vec<_>>()
@@ -10174,12 +10174,12 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
-        // MAX-PREPSPLIT-1: the flight noted and what follows, beside the
+        // `prep_split`: the flight noted and what follows, beside the
         // preparing.
         let after = crate::prepsplit::since();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        // MAX-THROTTLE-2: whether it lands anything in title memory (the
+        // `frame_throttle`: whether it lands anything in title memory (the
         // `writer` throttle), and with the probe what it read when prepared.
         let (writer, prepared) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -10208,8 +10208,8 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             let most = *flying >= late_most();
             // Of the frame the title gave it in, landed at this mark
-            // (`crate::throttle`, MAX-THROTTLE-1 A6), and whether it writes
-            // title memory (MAX-THROTTLE-2).
+            // (`crate::throttle`), and whether it writes
+            // title memory.
             let mark = line.landed_items + line.taking + line.line.len() as u64;
             crate::throttle::flight(crate::passframe::entry_frame(), mark, writer != 0);
             if let Some(prepared) = prepared {
@@ -10392,7 +10392,7 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             let mark = line.landed_items + line.taking + line.line.len() as u64;
             // (The present's copy writes no title memory; anything of ours
-            // that does is a writer of the frame, MAX-THROTTLE-2.)
+            // that does is a writer of the frame.)
             if writer != 0 {
                 crate::throttle::flight(crate::passframe::entry_frame(), mark, true);
             }
@@ -10876,7 +10876,7 @@ impl Host {
         for (to, _, at, len) in &planned {
             to.card_ahead(*at, *len, done, number);
         }
-        // MAX-STRETCHROUTE-1 L: what serves the refreshed copies.
+        // `stretch_route` L: what serves the refreshed copies.
         if crate::stretchroute::on() {
             for (to, from, at, len) in &planned {
                 crate::stretchroute::served(to.id(), from.id(), *at, *at + *len);
@@ -10904,7 +10904,7 @@ impl Host {
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let _submitting = crate::watch::submitwait::submitting();
-        // MAX-PREPSPLIT-1: this submission's time cut at each stage
+        // `prep_split`: this submission's time cut at each stage
         // (`prep_split`; at 0 no clock is read).
         let mut lap = crate::prepsplit::Lap::begin();
         #[cfg(feature = "diagnostics")]
@@ -10920,7 +10920,7 @@ impl Host {
         if !publish {
             wait_sent();
         }
-        // MAX-STRETCHROUTE-1: this submission's number and what the line's
+        // `stretch_route`: this submission's number and what the line's
         // flights declare, for what its preparing gives copies (switch off:
         // not looked at). Flights join the line only under this lock.
         let _route = crate::stretchroute::Submission::begin(|| (STARTED.load(Ordering::Acquire) + 1, line().written.clone()));
@@ -13215,9 +13215,9 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        // MAX-PREPSPLIT-1: the steps counted by kind (timed at 2).
+        // `prep_split`: the steps counted by kind (timed at 2).
         let mut kinds = crate::prepsplit::Steps::begin();
-        // MAX-STRETCHROUTE-1 L: the submission's, while the switch is on.
+        // `stretch_route` L: the submission's, while the switch is on.
         let route = if crate::stretchroute::on() { crate::stretchroute::snapshot() } else { None };
         let gave = |kind: u8, reader: u64, from: usize, len: usize| {
             if let Some(snap) = &route {
@@ -14465,7 +14465,7 @@ impl Batch {
         let mut due = Vec::new();
         let textures = &mut self.textures;
         let keyed = &mut self.keyed;
-        // MAX-PREPSPLIT-1: every step of every list walked for the spans.
+        // `prep_split`: every step of every list walked for the spans.
         let gathering = crate::prepsplit::sub(crate::prepsplit::sub::FRONT_SPANS);
         let spans = collect_front_spans(runs, parts, |staging| {
             let (at, len) = staging.memory();
@@ -14581,7 +14581,7 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
-        // MAX-PREPSPLIT-1: the steps walked for the spans.
+        // `prep_split`: the steps walked for the spans.
         let gathering = crate::prepsplit::sub(crate::prepsplit::sub::FRONT_SPANS);
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
@@ -15517,7 +15517,7 @@ impl Meter {
         }
         #[cfg(feature = "diagnostics")]
         split_line(frames);
-        // MAX-PREPSPLIT-1 (`prep_split`): the preparing's stages over the
+        // `prep_split`: the preparing's stages over the
         // same frames as the frame line's preparing and copies.
         if let Some(line) = crate::prepsplit::line(frames, cpu, copy_ms, STARTED.load(Ordering::Relaxed)) {
             tracing::info!(target: "victory_gpu::host", "{line}");
@@ -15696,7 +15696,7 @@ impl Meter {
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}{memo}{spread}",
                 memo = {
-                    // MAX-RANGEMEMO-1: ranges of copies the memo alone knew as
+                    // `range_memo`: ranges of copies the memo alone knew as
                     // taken whole, and their bytes not read again (nothing
                     // said with the switch off and nothing served).
                     let [ranges, bytes] = [0, 1].map(|i| crate::shadow::MEMO_SERVED[i].swap(0, Ordering::Relaxed));
@@ -16111,7 +16111,7 @@ impl Host {
                     if flown != 0 {
                         drain::sent_ahead(frame, mark);
                         // Recorded here, before the host's present and frame
-                        // generation (MAX-THROTTLE-1 A4).
+                        // generation.
                         crate::throttle::sent(frame, mark);
                     }
                     flown

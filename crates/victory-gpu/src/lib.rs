@@ -163,6 +163,8 @@ mod wtaudit;
 mod throttle;
 #[cfg(windows)]
 mod stretchroute;
+#[cfg(all(windows, test))]
+mod release_defaults;
 
 #[cfg(windows)]
 pub use host::on_failure;

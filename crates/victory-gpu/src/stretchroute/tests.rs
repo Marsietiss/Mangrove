@@ -1,4 +1,4 @@
-//! MAX-STRETCHROUTE-1's counters without a card or a title: each route's
+//! `stretch_route`'s counters without a card or a title: each route's
 //! entry is met by a later landing over it and only by such a landing;
 //! served and own apart; the ring's bound; A' by class; the switch off
 //! writes nothing; and the cost of a frame's worth.
@@ -271,7 +271,7 @@ fn switched_off_nothing_is_written() {
 /// A frame's worth, timed: 20,000 refresh steps (2,000 of them new ranges
 /// under the line's writes), 220 merged pages of 140 runs, 120 fills on the
 /// card, 30 marks sent again, 30 copies served; then 600 landed pieces of
-/// 64 KiB, one in twenty meeting entries. MAX-STRETCHROUTE-1 asks for less
+/// 64 KiB, one in twenty meeting entries. `stretch_route` asks for less
 /// than 1 ms a frame (in a release build; a debug one only prints).
 #[test]
 fn a_frames_worth_costs_under_a_millisecond() {

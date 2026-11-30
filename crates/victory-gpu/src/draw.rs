@@ -2100,7 +2100,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        // MAX-PREPSPLIT-1 (`prep_split` 2): this draw's parts timed.
+        // `prep_split` 2: this draw's parts timed.
         let mut lap = crate::prepsplit::draw_lap();
         // Flicker counters: the epoch is 0 unless something collects (one
         // relaxed load); counting never changes what is drawn.
@@ -2260,7 +2260,7 @@ impl State {
         self.bind_timed(list, p, compute, &mut crate::prepsplit::DrawLap::none())
     }
 
-    /// [`State::bind`], its parts timed on `lap` (MAX-PREPSPLIT-1,
+    /// [`State::bind`], its parts timed on `lap` (`prep_split`,
     /// `prep_split` 2; else nothing is read).
     fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool, lap: &mut crate::prepsplit::DrawLap) -> bool {
         use crate::prepsplit::draw as part;
@@ -4139,7 +4139,7 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
-        // MAX-PREPSPLIT-1 (`prep_split` 2): this dispatch's parts timed.
+        // `prep_split` 2: this dispatch's parts timed.
         let mut lap = crate::prepsplit::draw_lap();
         // It may write the arguments a window holds clamped.
         self.window = None;

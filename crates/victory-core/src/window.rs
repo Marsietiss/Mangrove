@@ -32,7 +32,7 @@ impl Background {
     }
 }
 
-/// The default way (the present probe on this PC: see MAX-ABHARNESS-1.md).
+/// The default way (the present probe on our test PC).
 pub const DEFAULT: Background = Background::Cloak;
 
 /// `VICTORY_WINDOW`'s value.

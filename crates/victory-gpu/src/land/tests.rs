@@ -469,7 +469,7 @@ fn what_landing_costs() {
     });
 }
 
-/// MAX-PARBACK-1: a pool asked for another count of threads batch by batch
+/// `parallel_copy_back`: a pool asked for another count of threads batch by batch
 /// (more than it was made with, then fewer, from several callers) calls every
 /// number once, on no more threads than asked, and helpers made for a big
 /// batch sit out the small ones.
@@ -495,7 +495,7 @@ fn a_live_count_of_threads_calls_every_number_once() {
     assert_eq!(pool.made.load(Ordering::Relaxed), 16);
 }
 
-/// MAX-PARBACK-1: `each` returns only after the slowest call has, with the
+/// `parallel_copy_back`: `each` returns only after the slowest call has, with the
 /// launch count and with more threads.
 #[test]
 fn each_returns_after_the_slowest_call() {

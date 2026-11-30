@@ -22,16 +22,14 @@
 //!
 //! At 1 ("lane") a pass is keyed by the frame of the lists it serves, in the
 //! order the queue runs them: the frame a list belongs to is the present that
-//! ends it. Kit (GDKX 10.0.26100.9661): the frame pipeline token names a frame
-//! from its origin to its present (`d3d12xbox_frame_pipeline_token.md`);
-//! PresentX ends the stream of a frame's tokens, in order, no frame dropped or
-//! moved (`id3d12commandqueue_presentx.md`, Remarks); ExecuteCommandLists2X
-//! names the frame an execute contributes to
-//! (`id3d12commandqueue_executecommandlists2x_x.md`); a queue runs its work
-//! in the order it was given. Nothing of the console reads title memory "once
-//! a frame": the card reads it when the list runs. A pass of ours standing in
-//! for that read therefore belongs to its lists' frame, never to the origin,
-//! which only throttles the title's start (`id3d12device_waitframeeventx.md`).
+//! ends it. The console's rules: the frame pipeline token names a frame from
+//! its origin to its present; PresentX ends the stream of a frame's tokens,
+//! in order, no frame dropped or moved; ExecuteCommandLists2X names the frame
+//! an execute contributes to; a queue runs its work in the order it was
+//! given. Nothing of the console reads title memory "once a frame": the card
+//! reads it when the list runs. A pass of ours standing in for that read
+//! therefore belongs to its lists' frame, never to the origin, which only
+//! throttles the title's start (the frame-event wait).
 //! - The heap pass: the list's own frame, [`list_frame`]: one plus the
 //!   presents the title had made when it began recording the list (taken on
 //!   the title's thread at the list's reset; `list::thin` hands it to the

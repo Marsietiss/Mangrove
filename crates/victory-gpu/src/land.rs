@@ -394,7 +394,7 @@ fn take(state: &mut State) -> Option<(Work, usize)> {
 
 /// [`Pool::each`] on the threads kept for landing: as many as made at
 /// launch ([`threads`]), or as many as `parallel_copy_back` asks for
-/// (`crate::perf::parallel_copy_back`, MAX-PARBACK-1). Returns when every
+/// (`crate::perf::parallel_copy_back`). Returns when every
 /// call has: what a landing tells the title comes after.
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     let asked = crate::perf::parallel_copy_back();
@@ -714,7 +714,7 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
-    // MAX-STRETCHROUTE-1 L: what lands, before anything is put.
+    // `stretch_route` L: what lands, before anything is put.
     if !copy.is_null() && crate::stretchroute::on() {
         // SAFETY: the caller's: `now` and `held` are ours over the parts, and
         // the copy is held until this is done.

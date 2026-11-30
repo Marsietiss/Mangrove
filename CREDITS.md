@@ -77,6 +77,25 @@ upstream repositories linked below.
   (EduardoMFOliveira; neutral texture for unmade slots, the green tree tops).
   Issue #1459 (the static-sampler numbering mechanism behind the sampler-order
   fix). Vice-Tay #178/#397 (title host copies made during loading in batches).
+- In 0.4.5-dev.1 also: **trustno1-coder/VIctory-NVIDIA** PR #3838 by x86
+  (copy-back by memory class, on by default here; ported by hand), with the
+  figures of its testers ColorC, Kassadd and NebulaeTUT; #3760 (ScymicX;
+  `alias_protect_unlocked`, on); #3524 (Maverick0351a; `written_at` from
+  commit a8ef506, on, the texture keep under it from fc05a1b5, and the texture
+  read-back parts from 4ff3f85d); 426f5764a (101Leafy; `table_same`, on);
+  #1418 (Biskwit, yeedgrthfgv), #3103 (qlfu, ghptc) and #3809 (KruIN689)
+  (`submit_split`, off); #1358 (qlfu; test notes by upipibi and elsi06) and
+  #3476 (nyxctura) (`bury_aside`, off); #3951 (Colej1921; `sweep_aside`,
+  off); #3756 commit 88a0f30d (ScymicX) and #1094 commit be4e5689 (Bazovsky)
+  (`written_epochs`, off); #3905 (dyshay) and dyshay's fork commit fb8b0cc9f7
+  (`cheap_prep`, off); dyshay's port-guard commit ca21195b (#2415;
+  `port_guard`, off); #3818 (stasadance; `range_memo`, off); #3753 (ScymicX;
+  `land_free`, off); #3749 (Mikey970; `VICTORY_AUTO_TRIM`, off); #3604
+  (mstrmoos; `open_unlocked`, off); #3650 (happyrain01; a section's heap
+  opened on a view). **Marvisak/VIctory** #3878 (luciano-repetti;
+  `parallel_copy_back`, off). **DoubleGhosty/cool_fox** #183 (waldyss, after
+  KyleS98/VIctory-Neo; `VICTORY_OWN_CPUS`, on). **TaynanGT/Vice-Tay** #462
+  (`wc_no_back`, off).
 - **fever308**: Mangrove PR #7 (the NPC stretch findings) and the 64-list test
   that showed where the stretch comes from.
 - **lxcky77**: shared-memory and lock-wait counters, window and write-tracking

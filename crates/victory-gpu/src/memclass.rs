@@ -6,8 +6,8 @@
 //! `VICTORY_UNIFIED_ALIAS`), ported by hand.
 //!
 //! The title says how each processor reaches each range of its memory in
-//! the protection it passes to `XMemVirtualAlloc` (kit 10.0.26100.9661,
-//! graphics memory overview and the `XMemVirtualAlloc` page; our words):
+//! the protection it passes to `XMemVirtualAlloc` (the console's rules for
+//! graphics memory and for that call, in our words):
 //! - GPU read-only (`PAGE_GRAPHICS_READONLY`, `_EXECUTE`, `_EXECUTE_READ`):
 //!   shaders cannot write it. Nothing there is to come back: the only class
 //!   whose copy-back the console contract lets us leave out.
@@ -80,7 +80,7 @@ pub(crate) const COUNT: usize = 7;
 pub(crate) const NAMES: [&str; COUNT] = ["unknown", "gpu-ro", "wc", "coherent", "noncoherent", "cpu-only", "uncached"];
 
 /// The protection bits a commit cannot change: the CPU's cache mode is
-/// fixed when the range is reserved (kit: `XMemVirtualAlloc` remarks).
+/// fixed when the range is reserved (the console's `XMemVirtualAlloc`).
 const CACHE_BITS: u32 = 0x200 | 0x400;
 
 /// The class of a console protection.
@@ -288,11 +288,52 @@ pub(crate) enum Mode {
 }
 
 pub(crate) fn mode() -> Mode {
-    match crate::perf::UNIFIED_BACK.now_text() {
+    mode_of(crate::perf::UNIFIED_BACK.now_text(), held_off())
+}
+
+/// [`mode`] of the switch's text, and whether ray-traced lighting holds it
+/// off ([`held_off`]): then `0`, whatever the switch says.
+pub(crate) fn mode_of(text: &str, held_off: bool) -> Mode {
+    if held_off {
+        return Mode::Off;
+    }
+    match text {
         "1" => Mode::Set,
         "ro" => Mode::ReadOnly,
         _ => Mode::Off,
     }
+}
+
+/// Whether ray-traced lighting is on (`VICTORY_BVH_BUILDER=1`, the launchers'
+/// `rt`): the structure builder runs and shaders walk what it built.
+pub(crate) fn ray_traced_lighting(builder: Option<&std::ffi::OsStr>) -> bool {
+    builder.is_some_and(|v| v == "1")
+}
+
+/// `unified_back` is held at `0` for the whole run with ray-traced lighting
+/// on, whatever the switch, the mod menu or the control port say: upstream
+/// made #3838's set its default but not under hardware ray tracing, after
+/// testers saw the ray-traced lighting blink with it (the first case seen of
+/// the title reading memory the set leaves on the card). Read once.
+pub(crate) fn held_off() -> bool {
+    #[cfg(test)]
+    if let Some(here) = HELD_OFF_HERE.get() {
+        return here;
+    }
+    static HELD: OnceLock<bool> = OnceLock::new();
+    *HELD.get_or_init(|| {
+        let held = ray_traced_lighting(std::env::var_os("VICTORY_BVH_BUILDER").as_deref());
+        if held {
+            tracing::info!("unified_back is held at 0 for this run: ray-traced lighting is on (VICTORY_BVH_BUILDER=1)");
+        }
+        held
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`held_off`] for this thread, whatever the variable says.
+    pub(crate) static HELD_OFF_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The classes `1` copies back (`VICTORY_UNIFIED_BACK_CLASSES`, a comma list
@@ -534,7 +575,7 @@ static LINE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// The largest mesh-dispatch group count the title asked for in the last
 /// second (`crate::host`'s "indirect mesh dispatches" line): a few hundred
 /// here while the title's culling counts are right; tens of thousands when
-/// a count was not reset (MAX-UNIFIEDBACK-1 section 6).
+/// a count was not reset.
 static INDIRECT_LARGEST: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn indirect_largest(groups: u64) {
@@ -662,7 +703,7 @@ mod tests {
     }
 
     /// The protections this title asks for (its 'title memory asked for as
-    /// protection' lines) fall in the classes the kit gives them.
+    /// protection' lines) fall in the classes the console gives them.
     #[test]
     fn the_titles_protections_fall_in_the_kits_classes() {
         assert_eq!(of_protection(0x2404), WC, "garlic: its 1.3 GB and 1.8 GB pools");

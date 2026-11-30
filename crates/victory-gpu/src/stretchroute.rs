@@ -1,4 +1,4 @@
-//! MAX-STRETCHROUTE-1: two counters that name the route by which a frame's
+//! `stretch_route`: two counters that name the route by which a frame's
 //! preparing gives a copy bytes that an older flight, still in the air, will
 //! change when it lands (live `stretch_route`, `VICTORY_STRETCH_ROUTE`;
 //! default 0: nothing is looked at, kept or counted). Measure only: nothing

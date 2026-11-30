@@ -1,6 +1,6 @@
 //! Where the title's CPU meets the previous frame's flights
-//! (`VICTORY_THROTTLE_PROBE=1`; off by default, then one load per call).
-//! MAX-THROTTLE-2.
+//! (`VICTORY_THROTTLE_PROBE=1`; off by default, then one load per call),
+//! beside `frame_throttle`.
 //!
 //! Per frame line: the title's writes that fault on a guarded block or are
 //! done beside its guard (`crate::watch`'s handler: the block's opening, or a

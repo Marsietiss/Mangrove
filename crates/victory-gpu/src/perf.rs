@@ -795,7 +795,7 @@ pub(crate) static LAND_FREE: Live = Live::new(
     "Landing bits of host copies looked at without a lock, a word at a time (VICTORY_LAND_FREE)",
 );
 
-/// MAX-ALIASPROTECT-1: protection changes of guarded blocks whose pages other
+/// `alias_protect_unlocked`: protection changes of guarded blocks whose pages other
 /// views show too go outside the guards' lock (`VICTORY_ALIAS_PROTECT_UNLOCKED`,
 /// default 0: under it, as before). A write fault on such a block (with the
 /// split on, `guard_lock_split` or `map_decouple=3`) notes all its views under
@@ -811,7 +811,7 @@ pub(crate) static ALIAS_PROTECT_UNLOCKED: Live = Live::new(
     "Aliased blocks change protection outside the guards' lock (VICTORY_ALIAS_PROTECT_UNLOCKED)",
 );
 
-/// MAX-SUBMITSPLIT-1: a submission sent ahead is prepared by the line's
+/// `submit_split`: a submission sent ahead is prepared by the line's
 /// thread and sent by a thread of its own (`victory-send`), the next one
 /// prepared meanwhile (`VICTORY_SUBMIT_SPLIT`, default 0: one thread does
 /// both, as before). Only with the relay's second stage, its fetches on the
@@ -825,7 +825,7 @@ pub(crate) static SUBMIT_SPLIT: Live = Live::new(
     "Submissions prepared on one thread and sent by another (VICTORY_SUBMIT_SPLIT)",
 );
 
-/// MAX-SUBMITSPLIT-1: an entry of a table not made afresh, read again in a
+/// `table_same`: an entry of a table not made afresh, read again in a
 /// list for the same reader with nothing changed in the list since, is left
 /// as it is (`VICTORY_TABLE_SAME`, default 0: every entry is gone through
 /// again at every draw). Not entries read as unordered access. After
@@ -837,7 +837,7 @@ pub(crate) static TABLE_SAME: Live = Live::new(
     "Table entries a list already brought up to date are left as they are (VICTORY_TABLE_SAME)",
 );
 
-/// MAX-PASSFRAME-1: what our once-a-frame passes (the heap pass, the
+/// `pass_frame`: what our once-a-frame passes (the heap pass, the
 /// picked-view turn, the frame of `refresh_from_writers` 2's marks) take as
 /// "a frame" (`VICTORY_PASS_FRAME`, default 0: the title's origin count, as
 /// before; `1`: the frame of the lists they serve). `crate::passframe`.
@@ -851,12 +851,12 @@ pub(crate) static PASS_FRAME: Live = Live::new(
 /// [`FRAME_THROTTLE`]'s choices (also the mod menu's).
 pub(crate) const FRAME_THROTTLE_CHOICES: &[&str] = &["0", "flip", "gate", "writer", "writer_n"];
 
-/// MAX-PASSFRAME-1 (MAX-THROTTLE-1 A2/A3): the title's frame waits held on
+/// `frame_throttle`: the title's frame waits held on
 /// the card's landings (`VICTORY_FRAME_THROTTLE`, default 0: the clock, as
 /// before). `flip`: a flip wait returns once the oldest presented frame not
 /// landed yet has landed. `gate`: the origin wait that hands out token T
 /// returns once the present whose plane token was T-1 has landed.
-/// MAX-THROTTLE-2: `writer`: that origin wait returns once frame T-1's (and
+/// `frame_throttle`: `writer`: that origin wait returns once frame T-1's (and
 /// older frames') flights that write title memory have landed; `writer_n`:
 /// frame T-2's. `crate::throttle`.
 pub(crate) static FRAME_THROTTLE: Live = Live::new(
@@ -866,7 +866,7 @@ pub(crate) static FRAME_THROTTLE: Live = Live::new(
     "The title's flip (flip) or origin (gate; writer, writer_n: its title-memory writers) wait held until its frame landed (VICTORY_FRAME_THROTTLE)",
 );
 
-/// MAX-PARBACK-1 (Marvisak/VIctory #3878, luciano-repetti, by hand): how
+/// `parallel_copy_back` (Marvisak/VIctory #3878, luciano-repetti, by hand): how
 /// many threads merge a landing's pieces into title memory
 /// (`VICTORY_PARALLEL_COPY_BACK`, default 0: the landing pool's launch
 /// count, `VICTORY_LAND_THREADS`, as before). `1`: up to
@@ -885,7 +885,7 @@ pub(crate) static PARALLEL_COPY_BACK: Live = Live::new(
 /// [`PORT_GUARD`]'s: off, both parts, one part alone, both and off in turn.
 pub(crate) const PORT_GUARD_CHOICES: &[&str] = &["0", "1", "skip", "free", "alt"];
 
-/// MAX-PORTGUARD-1 (after dyshay ca21195b, trustno1-coder/VIctory-NVIDIA
+/// `port_guard` (after dyshay ca21195b, trustno1-coder/VIctory-NVIDIA
 /// #2415, `VICTORY_PORT_GUARD`, by hand): what of that port this tree lacked
 /// beside `guard_outside` and `alias_protect_unlocked`, which already make
 /// the askings' protection changes outside the guards' lock
@@ -905,7 +905,7 @@ pub(crate) static PORT_GUARD: Live = Live::new(
 /// [`PREP_SPLIT`]'s choices (also the mod menu's).
 pub(crate) const PREP_SPLIT_CHOICES: &[&str] = &["0", "1", "2"];
 
-/// MAX-PREPSPLIT-1 (measure only): where the frame line's "preparing" goes
+/// `prep_split` (measure only): where the frame line's "preparing" goes
 /// (`VICTORY_PREP_SPLIT`, default 0: no clock is read). `1`: the preparing
 /// cut into its stages, each with the copies inside it, and parts of them
 /// timed by call; `2`: also every list step by kind and each draw's parts on
@@ -917,7 +917,7 @@ pub(crate) static PREP_SPLIT: Live = Live::new(
     "Time the preparing's stages (1), and list steps and draws too (2); measure only (VICTORY_PREP_SPLIT)",
 );
 
-/// MAX-UNIFIEDBACK-1 (x86's trustno1-coder PR #3838, by hand):
+/// `unified_back` (x86's trustno1-coder PR #3838, by hand):
 /// which declared shader writes are copied back, by the memory class of
 /// their title memory (`crate::memclass`; `VICTORY_UNIFIED_BACK`, default 0:
 /// all of them, as before). `1`: #3838's measured set, whole
@@ -926,11 +926,13 @@ pub(crate) static PREP_SPLIT: Live = Live::new(
 /// [`UNIFIED_ALIAS`]); not the console's contract. `ro`: only GPU read-only
 /// memory left out, which shaders cannot write on the console. While not 0
 /// it decides for every declared write, and [`WC_NO_BACK`] is not looked at.
+/// With ray-traced lighting on it is held at 0 for the whole run
+/// (`crate::memclass::held_off`). The release launchers start it at `1`.
 pub(crate) static UNIFIED_BACK: Live = Live::new(
     "unified_back",
     "VICTORY_UNIFIED_BACK",
     UNIFIED_BACK_CHOICES,
-    "Shader writes copied back by memory class: 1 #3838's set, ro GPU read-only only (VICTORY_UNIFIED_BACK)",
+    "Shader writes copied back by memory class: 1 #3838's set, ro GPU read-only only; held at 0 with ray-traced lighting (VICTORY_UNIFIED_BACK)",
 );
 
 /// With [`UNIFIED_BACK`] on: how a card copy whose shader writes were left
@@ -938,7 +940,7 @@ pub(crate) static UNIFIED_BACK: Live = Live::new(
 /// upstream #3838's way: a page the title wrote goes up whole, over what
 /// shaders left beside it; `1`: only the dwords the title changed, which
 /// keeps those bytes but loses a reset to a value the copy held before, a
-/// counter set to 0 again: MAX-UNIFIEDBACK-1 section 6). Live: read at each
+/// counter set to 0 again). Live: read at each
 /// refresh, nothing stays switched on a copy.
 pub(crate) static UNIFIED_KEEP_STORES: Live = Live::new(
     "unified_keep_stores",
@@ -1029,7 +1031,7 @@ pub(crate) fn table_same() -> bool {
     TABLE_SAME.now_text() == "1"
 }
 
-/// MAX-RANGEMEMO-1: a host copy remembers more of the ranges it took whole
+/// `range_memo`: a host copy remembers more of the ranges it took whole
 /// than the last one and the longest (a memo of 64 slots by the hash of the
 /// range's ends, `shadow::CopiedState`), so a range the next submission
 /// asks for again is not read and compared again unless a page of it was
@@ -1048,7 +1050,7 @@ pub(crate) fn range_memo() -> bool {
     RANGE_MEMO.now_text() == "1"
 }
 
-/// MAX-CHEAPPREP-1, after trustno1-coder #3905 (dyshay's frame
+/// `cheap_prep`, after trustno1-coder #3905 (dyshay's frame
 /// profile of the submitting thread) and dyshay's fork, commit fb8b0cc9f7
 /// (`VICTORY_FANOUT_TUNED`): two pieces of the submitting thread's preparing
 /// made cheaper (`VICTORY_CHEAP_PREP`, default 0: as before).
@@ -1070,7 +1072,7 @@ pub(crate) static CHEAP_PREP: Live = Live::new(
     "Fan-outs sized by measured work; title writes find what they touch by index (VICTORY_CHEAP_PREP)",
 );
 
-/// MAX-STRETCHROUTE-1: the counters L (bytes copies were given before the
+/// `stretch_route`: the counters L (bytes copies were given before the
 /// flight that changes them landed, by route) and A' (the title's bytes put
 /// in under a copy's declared writes over another copy's), measure only
 /// (`VICTORY_STRETCH_ROUTE`, default 0: nothing is looked at, kept or
@@ -1086,7 +1088,7 @@ pub(crate) static STRETCH_ROUTE: Live = Live::new(
 /// hands a batch over, the first two in turn.
 pub(crate) const BURY_ASIDE_CHOICES: &[&str] = &["0", "1", "2", "alt"];
 
-/// MAX-BURYASIDE-1, after trustno1-coder #1358 (qlfu) and #3476 (nyxctura,
+/// `bury_aside`, after trustno1-coder #1358 (qlfu) and #3476 (nyxctura,
 /// its `VICTORY_BURY_ASIDE` half): retired host objects past their lag are
 /// taken out of their lists and dropped by a thread of their own
 /// (`VICTORY_BURY_ASIDE`, default 0: the thread that lands takes them out
@@ -1102,7 +1104,7 @@ pub(crate) static BURY_ASIDE: Live = Live::new(
     "Retired host objects taken out and dropped by a thread of their own, at most 64 buries behind (VICTORY_BURY_ASIDE)",
 );
 
-/// MAX-BURYASIDE-1, after trustno1-coder #3951 (Colej1921): the spares the
+/// `bury_aside`, after trustno1-coder #3951 (Colej1921): the spares the
 /// once-a-second sweep trims (scratch chunks, upload buffers, pool blocks,
 /// staging buffers of textures) are not dropped by the submitting thread
 /// in the sweep but listed with the retired objects, and dropped by
@@ -1227,7 +1229,7 @@ pub(crate) fn guard_lock_split() -> bool {
     GUARD_LOCK_SPLIT.now_text() == "1"
 }
 
-/// MAX-OPENUNLOCKED-1: a copy of the title's that opens a guarded block
+/// `open_unlocked`: a copy of the title's that opens a guarded block
 /// before it writes (`crate::watch::opened_for_writing`) does so with no take
 /// of the guards' lock, when the block is guarded alone (no other view of
 /// its pages, not being armed); else under the lock as before
@@ -1518,7 +1520,7 @@ pub(crate) fn wrote_parts() -> bool {
     WROTE_PARTS.now_text() == "1"
 }
 
-/// MAX-EPOCHS-1: the write journal's page notes (`crate::watch`) are kept in
+/// `written_epochs`: the write journal's page notes (`crate::watch`) are kept in
 /// a table of atomics and read and noted without the journal's lock
 /// (`VICTORY_WRITTEN_EPOCHS`, default 0: the map behind the lock, as
 /// before; `crate::epochs`). The notes move between the two when it is
@@ -1877,7 +1879,7 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// MAX-BURYASIDE-1: `bury_aside` is in the registry and the menu's
+    /// `bury_aside` is in the registry and the menu's
     /// table with the same choices, off first; `alt` goes between the old
     /// path and the posted number.
     #[test]
@@ -1895,7 +1897,7 @@ mod tests {
         assert_eq!((menu.var, menu.choices), (live.var, live.choices));
     }
 
-    /// MAX-BURYASIDE-1: `sweep_aside` is in the registry and the menu's
+    /// `sweep_aside` is in the registry and the menu's
     /// table, off first.
     #[test]
     fn sweep_aside_is_registered_and_off_at_launch() {
@@ -1909,7 +1911,7 @@ mod tests {
         assert_eq!((menu.var, menu.choices), (live.var, live.choices));
     }
 
-    /// MAX-PARBACK-1: `parallel_copy_back` is off at launch, and its
+    /// `parallel_copy_back` is off at launch, and its
     /// threads are 8 unless asked, never fewer than 2 nor more than 16.
     #[test]
     fn parallel_copy_back_threads_are_capped() {
@@ -2059,7 +2061,7 @@ mod tests {
         assert_eq!(PARALLEL_COPY_BACK.choices[0], "0", "the landing pool's launch count, as before");
         assert_eq!(PORT_GUARD.choices[0], "0", "askings wait for armings and for the lock, as before");
         assert_eq!(WRITTEN_EPOCHS.choices[0], "0", "the journal's map behind its lock, as before");
-        assert_eq!(PREP_SPLIT.choices[0], "0", "MAX-PREPSPLIT-1: nothing timed, as before");
+        assert_eq!(PREP_SPLIT.choices[0], "0", "prep_split 0: nothing timed, as before");
         assert_eq!(STRETCH_ROUTE.choices[0], "0", "measure only, off unless asked for");
         assert_eq!(BURY_ASIDE.choices[0], "0", "taken out where flights land, dropped by victory-drops, as before");
         assert_eq!(SWEEP_ASIDE.choices[0], "0", "dropped in the sweep by the submitting thread, as before");

@@ -1,4 +1,4 @@
-//! MAX-PREPSPLIT-1: where a frame's "preparing" goes, measured only (the
+//! `prep_split`: where a frame's "preparing" goes, measured only (the
 //! live switch `prep_split`, `VICTORY_PREP_SPLIT`; 0 by default: no clock
 //! is read and nothing is counted, and nothing anywhere does other work for
 //! any value).
@@ -965,7 +965,7 @@ mod tests {
         assert_eq!((l.var, l.choices), ("VICTORY_PREP_SPLIT", &["0", "1", "2"][..]));
     }
 
-    /// MAX-PREPSPLIT-1's overhead micro test: the cost of a probe off and
+    /// `prep_split`'s overhead micro test: the cost of a probe off and
     /// on, and what a frame's probes cost at level 1 against a 35 ms frame
     /// (a debug build's numbers: the release build's are lower; the line
     /// gives the clock's cost where it runs). Run with `--nocapture`.
@@ -997,7 +997,7 @@ mod tests {
         crate::perf::PREP_SPLIT.set("0").unwrap();
         refresh();
         let _ = take(1.0, 0.0, 0.0, 0);
-        // Level 1 at the heavy spot (MAX-PREPSPLIT-1.md): on the submitting
+        // Level 1 at the heavy spot (as measured): on the submitting
         // thread 35 submissions of ~22 boundaries, ~100 parts of its own,
         // ~700 parts of any thread's, ~100 spreads and ~100 jobs it runs
         // itself; on the other threads ~4,300 parts and ~800 jobs.

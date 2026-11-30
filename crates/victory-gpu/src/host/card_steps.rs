@@ -1800,7 +1800,7 @@ impl Host {
                 }
             }
         });
-        // MAX-STRETCHROUTE-1 L: what the card reads out of a host copy for
+        // `stretch_route` L: what the card reads out of a host copy for
         // them (served if that copy is the one that lands there).
         if crate::stretchroute::on() {
             for op in &ops {
