@@ -437,6 +437,35 @@ pub(crate) fn show_after() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
 }
 
+/// MAX-STREAMFIX 3 (`crate::perf::SHOW_NEW_ONLY`, live, default off): with
+/// [`show_after`], whether a slot shows the neutral texture until the upload
+/// has run, for a texture whose host copy was made in frame `made` (`None`:
+/// not made yet, so made by this upload) at frame `frame`. Only a host copy
+/// made in this frame: the losses [`show_after`] is for were page faults in
+/// a texture made and shown at once. A host copy made before is refreshed in
+/// place, and its slot shows it at once, as with [`show_after`] off.
+pub(crate) fn neutral_wanted(made: Option<u64>, frame: u64) -> bool {
+    made.is_none_or(|made| made >= frame)
+}
+
+/// [`neutral_wanted`] of the texture the record at `handle` views, now;
+/// counted for the stream trace. True for a record that views no texture
+/// object (its slot is as before).
+pub(crate) fn neutral_for_new(handle: u64) -> bool {
+    use crate::stream_trace::fix;
+    let resource = super::view(handle).and_then(|view| match placed_texture(&view).or(Some(view)) {
+        Some(View::Shader(resource, _)) => Some(resource as crate::object::This),
+        _ => None,
+    });
+    let Some(resource) = resource else {
+        return true;
+    };
+    let made = crate::resource::made_copy(resource).map(|host| host.made_frame);
+    let wanted = neutral_wanted(made, crate::frame::current());
+    fix::add(if wanted { fix::NEUTRAL_NEW } else { fix::AT_ONCE_OLD }, 1);
+    wanted
+}
+
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
@@ -2896,6 +2925,8 @@ impl HostHeap {
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
+            // `show_new_only`: and its host copy made in this frame.
+            && (!crate::perf::show_new_only() || neutral_for_new(handle))
         {
             return self.texture_slot_show_after(list, index, handle);
         }
@@ -6460,6 +6491,17 @@ mod tests {
     /// first, the oldest write first and at most the cap of their own; the
     /// rest follow in the queue's own order, up to `max` of them; a look at
     /// one ends its turn ahead.
+    /// MAX-STREAMFIX 3: the neutral texture only for a host copy made in
+    /// this frame, or made by the upload itself; one made before is shown at
+    /// once.
+    #[test]
+    fn neutral_only_for_a_host_copy_made_this_frame() {
+        assert!(neutral_wanted(None, 50), "made by this upload");
+        assert!(neutral_wanted(Some(50), 50), "made in this frame");
+        assert!(!neutral_wanted(Some(49), 50), "made a frame before: refreshed in place");
+        assert!(!neutral_wanted(Some(0), 50));
+    }
+
     #[test]
     fn streamed_slots_go_first_oldest_first_within_their_cap() {
         let mut q = TextureQueue::default();
