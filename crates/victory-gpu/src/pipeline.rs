@@ -13,7 +13,9 @@
 //! pipelines get host pipelines; mesh, tessellation and geometry stages,
 //! and the plain graphics description, keep their containers only. The 32-byte
 //! packet after the header stays zero: titles only copy it inline, which
-//! our null command-list limits keep from running.
+//! our null command-list limits keep from running. `VICTORY_PIPELINE_PACKET=1`
+//! fills it as the console does where known, and answers 0x58/0x60 by the
+//! kit's slot order ([`contract`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
@@ -89,6 +91,10 @@ pub(crate) struct Shader {
     masked: bool,
     #[cfg(windows)]
     masked_twin: OnceLock<Arc<Shader>>,
+    /// What its console programs say about the pipeline object
+    /// ([`contract::facts`]); asked when first seen with
+    /// `VICTORY_PIPELINE_PACKET` on (the container may be let go later).
+    console: OnceLock<Option<contract::Facts>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -167,6 +173,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             crate::deser::note_created(bytes);
             #[cfg(windows)]
             let compute = stage == "compute";
+            let level = contract::level();
+            let console = if level >= 2 || level == 1 && stage == "compute" {
+                OnceLock::from(contract::facts(bytes))
+            } else {
+                OnceLock::new()
+            };
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -187,6 +199,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 masked: false,
                 #[cfg(windows)]
                 masked_twin: OnceLock::new(),
+                console,
             })
         })
         .clone()
@@ -199,6 +212,12 @@ impl Shader {
         *self.builder.get_or_init(|| {
             self.stage == "compute" && spills(&self.container.lock().unwrap_or_else(|e| e.into_inner()))
         })
+    }
+
+    /// What its console programs say about the pipeline object; `None` when
+    /// the container holds none, or was let go before this was asked.
+    pub(crate) fn console_facts(&self) -> Option<contract::Facts> {
+        *self.console.get_or_init(|| contract::facts(&self.container.lock().unwrap_or_else(|e| e.into_inner())))
     }
 
     /// A copy of the container's bytes (empty once let go).
@@ -314,6 +333,8 @@ impl Shader {
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
+                    // (Only what was already asked: nothing is read here.)
+                    console: self.console.get().copied().map_or_else(OnceLock::new, OnceLock::from),
                 })
             })
             .clone()
@@ -704,6 +725,8 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// What `SetOptionX` set (`VICTORY_PIPELINE_PACKET`).
+    options: contract::Options,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1008,9 +1031,21 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    let level = contract::level();
+    let packet = if level == 0 {
+        [0; 8]
+    } else {
+        // (Graphics programs are only read for level 2's flags.)
+        let facts: Vec<_> = shaders
+            .iter()
+            .map(|s| (s.stage, (level >= 2 || s.stage == "compute").then(|| s.console_facts()).flatten()))
+            .collect();
+        contract::packet(level, &facts)
+    };
     let pipeline = Box::new(Pipeline {
-        object: Object::new(&FUNCTIONS),
-        packet: [0; 8],
+        object: if level == 0 { Object::new(&FUNCTIONS) } else { Object::new(&CONTRACT_FUNCTIONS) },
+        packet,
+        options: contract::Options::default(),
         #[cfg(windows)]
         host,
         #[cfg(windows)]
@@ -1235,6 +1270,37 @@ extern "system" fn set_option(_this: This, kind: u32, _flags: u64, size: u32, _d
     crate::object::S_OK
 }
 
+/// Slot 0x58 by the kit's order, `GetInformationX(info, extra options, out
+/// blob)` (`VICTORY_PIPELINE_PACKET`): the scratch size answered as a blob,
+/// the symbol table refused ([`contract::information`]). The title's one
+/// caller seen, the AMD upscaler (`amd_fidelityfx_upscaler_xbox.dll` call at
+/// +0x586d), passes info 0 and a zeroed out pointer, and skips a null blob.
+extern "system" fn get_information(this: This, info: u32, _extra: u64, out: *mut This) -> HRESULT {
+    if out.is_null() {
+        return crate::object::E_POINTER;
+    }
+    let facts = pipeline(this).shaders.iter().find_map(|s| s.console_facts().filter(|f| f.compute));
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!(info, "GetInformationX on a pipeline state"));
+    match contract::information(info, facts.as_ref()) {
+        Ok(bytes) => contract::hand_out_blob(bytes, out),
+        Err(hr) => {
+            // SAFETY: checked non-null; the title passes room for a pointer.
+            unsafe { out.write(std::ptr::null()) };
+            hr
+        }
+    }
+}
+
+/// Slot 0x60 by the kit's order, `SetOptionX(type, extra flags, size, data)`
+/// (`VICTORY_PIPELINE_PACKET`): recorded ([`contract::set_option`]); the LDS
+/// size is checked against the program at each dispatch.
+extern "system" fn set_option_x(this: This, kind: u32, _flags: u64, size: u32, data: *const u8) -> HRESULT {
+    let p = pipeline(this);
+    let compute = p.shaders.iter().any(|s| s.stage == "compute");
+    contract::set_option(&p.options, compute, kind, size, data)
+}
+
 /// IUnknown 3, object 4, device child 1, pipeline 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
@@ -1245,6 +1311,71 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// With `VICTORY_PIPELINE_PACKET`: the kit's order (`d3d12_xs.h`
+/// `D3D12PipelineState_Function_Table`): GetCachedBlob 0x40, GetGraphicsDesc
+/// 0x48, GetComputeDesc 0x50, GetInformationX 0x58, SetOptionX 0x60,
+/// PatchShadersX 0x68 (the getters and the patcher stay unwritten and log).
+static CONTRACT_FUNCTIONS: Table<24> = {
+    let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
+    f[0] = query as *const ();
+    f[2] = release as *const ();
+    f[7] = object::parent_device as *const (); // 0x38
+    f[11] = get_information as *const (); // 0x58
+    f[12] = set_option_x as *const (); // 0x60
+    Table(f)
+};
+
+/// At each dispatch with `VICTORY_PIPELINE_PACKET` on: what of the list's
+/// launch parameters and the pipeline's `SetOptionX` LDS size the host does
+/// not follow, and (for `DispatchX`, `flags` given) whether its W32 flag
+/// agrees with the program's wave size. Logged once per reason and counted;
+/// the dispatch runs as translated either way.
+pub(crate) fn check_dispatch(this: This, launch: Option<&contract::Launch>, flags: Option<u32>) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    let Some(facts) = p.shaders.iter().find_map(|s| s.console_facts().filter(|f| f.compute)) else {
+        return;
+    };
+    let option_lds = p.options.lds_dwords().map(|d| d.saturating_mul(4));
+    let unfollowed = contract::unfollowed(launch, option_lds, &facts);
+    if !unfollowed.is_empty() {
+        contract::UNFOLLOWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        for why in unfollowed {
+            if !seen.contains(&why) {
+                seen.push(why);
+                let hash = p.shaders.first().map(|s| s.hash.clone()).unwrap_or_default();
+                tracing::warn!(
+                    why,
+                    %hash,
+                    ?launch,
+                    ?option_lds,
+                    compiled_lds = facts.lds_bytes(),
+                    threads = ?facts.threads,
+                    "a dispatch's console launch setting is not followed by the host (first time)"
+                );
+            }
+        }
+    }
+    if let Some(flags) = flags
+        && !contract::w32_agrees(flags, facts.wave32)
+    {
+        contract::W32_DISAGREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                flags = format_args!("{flags:#x}"),
+                wave32 = facts.wave32,
+                "a DispatchX W32 flag disagrees with its program's wave size (the host runs it as translated)"
+            )
+        });
+    }
+}
+
+pub(crate) mod contract;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
@@ -1462,6 +1593,56 @@ mod tests {
         let option: extern "system" fn(This, u32, u64, u32, *const u8) -> HRESULT = slot(p, 0x58);
         assert_eq!(option(p, 1, 0, 4, std::ptr::null()), S_OK);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+    }
+
+    /// `VICTORY_PIPELINE_PACKET` (MAX-CONTRACT-1): the packet's wave-32 bit
+    /// where the title's inline `IsWave32` reads it (object +0x10, dword 4),
+    /// `GetInformationX` at 0x58 and `SetOptionX` at 0x60 as the kit orders
+    /// them; off, the packet is zero and 0x58 is the old option stub.
+    #[test]
+    fn the_packet_switch_fills_is_wave32_and_takes_the_kit_slots() {
+        use crate::object::E_NOTIMPL;
+        let null = std::ptr::null();
+        let dword4 = |p: This| {
+            // SAFETY: a pipeline object: the packet is 8 dwords at +0x10.
+            unsafe { p.cast::<u8>().add(0x10 + 16).cast::<u32>().read() }
+        };
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for wave32 in [true, false] {
+            let container = contract::test_fspx(wave32, 4 << 15);
+            let desc = ComputeHead { root: null, stage: Bytecode { code: container.as_ptr(), size: container.len() } };
+            contract::with_test_level(1, || {
+                let mut p = null;
+                assert_eq!(create_compute(null, &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+                assert_eq!(dword4(p) & contract::WAVE32 != 0, wave32);
+                assert_eq!(pipeline(p).packet[7], contract::NOP);
+                let info: extern "system" fn(This, u32, u64, *mut This) -> HRESULT = slot(p, 0x58);
+                let mut blob = null;
+                assert_eq!(info(p, 0, 0, &mut blob), S_OK);
+                let pointer = slot::<extern "system" fn(This) -> *const u8>(blob, 0x18)(blob);
+                // SAFETY: the blob holds one dword.
+                assert_eq!(unsafe { pointer.cast::<u32>().read_unaligned() }, 0);
+                assert_eq!(release(blob), 0);
+                let mut table = p;
+                assert_eq!(info(p, 1, 0, &mut table), E_NOTIMPL);
+                assert!(table.is_null());
+                let option: extern "system" fn(This, u32, u64, u32, *const u8) -> HRESULT = slot(p, 0x60);
+                let lds = 8192u32.to_le_bytes();
+                assert_eq!(option(p, 2, 0, 4, lds.as_ptr()), S_OK);
+                assert_eq!(pipeline(p).options.lds_dwords(), Some(8192));
+                // 8192 dwords are 32 KiB, above the 2 KiB compiled: logged, not followed.
+                check_dispatch(p, None, Some(if wave32 { contract::DISPATCH_W32 } else { 0 }));
+                assert_eq!(release(p), 0);
+            });
+            contract::with_test_level(0, || {
+                let mut p = null;
+                assert_eq!(create_compute(null, &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+                assert_eq!(pipeline(p).packet, [0; 8]);
+                let option: extern "system" fn(This, u32, u64, u32, *const u8) -> HRESULT = slot(p, 0x58);
+                assert_eq!(option(p, 1, 0, 4, null.cast()), S_OK);
+                assert_eq!(release(p), 0);
+            });
+        }
     }
 
     /// The stream layout the title builds (title+0x86f090): root
