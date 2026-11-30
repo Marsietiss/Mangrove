@@ -107,6 +107,8 @@ mod tile_lists;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+/// `VICTORY_STREAM_TRACE=1`: request -> refresh -> present times (log-only).
+pub mod stream_trace;
 #[cfg(windows)]
 pub mod upscale_fallback;
 mod switch;

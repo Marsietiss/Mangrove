@@ -901,6 +901,23 @@ pub(crate) mod stream_log {
     }
 }
 
+/// `VICTORY_STREAM_TRACE=1` (`victory_gpu::stream_trace`): a finished
+/// request's times and where the title sees its bytes (an address, or each
+/// address showing its destination pages), for the request -> texture
+/// refresh -> present trace. Log-only.
+fn stream_trace_done(job: &Job, started: std::time::Instant) {
+    let r = &job.request;
+    let len = r.destination_size as usize;
+    let ranges = if r.options & PAGE_DESTINATION == 0 {
+        vec![(r.destination as usize, len)]
+    } else {
+        let offset = (r.page_offset & 0xffff) as usize;
+        // (The list as it is now, with no wait: the write used it.)
+        super::xmem::shown_at(&read_list(r.destination.cast(), offset, len), offset, len)
+    };
+    victory_gpu::stream_trace::request_done(job.note.enqueued, job.note.submitted, started, &ranges);
+}
+
 /// How long a request may wait for a worker before the workers leave their
 /// low priority (`VICTORY_DSTORAGE_BOOST_MS=<ms>`, 16 is a frame; unset or 0:
 /// never, as before). Only for workers below normal
@@ -958,6 +975,9 @@ fn work(scheduler: &'static Scheduler, base: i32) {
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
+        if result.is_ok() && victory_gpu::stream_trace::on() {
+            stream_trace_done(&job, started);
+        }
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
@@ -1274,7 +1294,9 @@ struct Note {
 impl Note {
     fn enqueued(request: &Request) -> Note {
         match trace() {
-            0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
+            0 if stream_log::on() || victory_gpu::stream_trace::on() => {
+                Note { enqueued: Some(std::time::Instant::now()), ..Note::default() }
+            }
             0 => Note::default(),
             _ => Note {
                 enqueued: Some(std::time::Instant::now()),
@@ -1286,7 +1308,7 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() || boost_ms() > 0 {
+        if trace() > 0 || stream_log::on() || boost_ms() > 0 || victory_gpu::stream_trace::on() {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
