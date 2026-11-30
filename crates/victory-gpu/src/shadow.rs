@@ -2283,11 +2283,19 @@ fn workers() -> &'static Workers {
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
+    wide_with(jobs, None);
+}
+
+/// [`wide`]; with `wake` (`crate::perf::CHEAP_PREP`'s passes) only that
+/// many kept threads are woken, not all of them, and the nanoseconds this
+/// thread waited for the others after the jobs were all taken come back (0
+/// without).
+fn wide_with(jobs: Vec<Job>, wake: Option<usize>) -> u64 {
     if jobs.len() < 2 {
         for job in jobs {
             job();
         }
-        return;
+        return 0;
     }
     // `VICTORY_GUARD_SUBMIT_WAIT`: jobs of a submission are marked as such on
     // the threads that run them.
@@ -2327,7 +2335,12 @@ fn wide(jobs: Vec<Job>) {
             }));
         }
     }
-    workers.more.notify_all();
+    match wake {
+        None => workers.more.notify_all(),
+        // (A helper not woken that is free takes what is left all the same,
+        // and so does this thread, below.)
+        Some(n) => (0..n).for_each(|_| workers.more.notify_one()),
+    }
     loop {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
@@ -2338,6 +2351,7 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    let since = wake.map(|_| std::time::Instant::now());
     let waiting = || done.remaining.load(Ordering::Acquire) == 0;
     spin_for(wait_spin(), waiting);
     spin(waiting);
@@ -2347,6 +2361,7 @@ fn wide(jobs: Vec<Job>) {
             guard = done.wait.1.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
+    since.map_or(0, |since| since.elapsed().as_nanos() as u64)
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -2462,6 +2477,171 @@ fn claim(next: &std::sync::atomic::AtomicUsize, n: usize, single: usize, chunk: 
             Err(now) => from = now,
         }
     }
+}
+
+/// Where a pass of [`wide_each_at`] or [`wide_each_from_at`] comes from:
+/// each place learns its own cost of an item ([`crate::perf::CHEAP_PREP`]).
+/// Places whose items are 32 copies, not one, are places of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fanout {
+    /// A submission's refreshes in front of its steps (and its textures).
+    Front = 0,
+    /// The same, 32 copies an item.
+    FrontChunked = 1,
+    /// The copies a submission's shaders write, before its steps.
+    Ahead = 2,
+    /// Fills of upload memory, 64 an item.
+    Fills = 3,
+    /// Textures due.
+    Textures = 4,
+    /// A flush of refreshes, one copy an item.
+    Flush = 5,
+    /// The same, 32 copies an item.
+    FlushChunked = 6,
+}
+
+/// How many [`Fanout`] places there are.
+const FANOUT_PLACES: usize = 7;
+
+/// Of each [`Fanout`] place: nanoseconds of work an item, learnt from its
+/// passes while [`crate::perf::CHEAP_PREP`] is on ([`learn`]); 0 until one
+/// was measured.
+static PER_ITEM_NS: [AtomicU64; FANOUT_PLACES] = [const { AtomicU64::new(0) }; FANOUT_PLACES];
+
+/// Since the last frame line, with [`crate::perf::CHEAP_PREP`]: passes
+/// spread over helpers, passes that would have been and were done on the
+/// calling thread alone, helpers woken, and nanoseconds the calling thread
+/// waited for helpers after the last piece was taken.
+static FANOUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What a woken helper takes before it runs, in nanoseconds: 50 us and
+/// more (timeline of 2026-11-27; dyshay's profile in #3905).
+const WAKE_NS: u64 = 50_000;
+
+/// Helpers worth waking for `est_ns` of work cut into `jobs` shares, with
+/// `threads` kept: with `h` woken a pass of `E` ends at about
+/// `(E + h * WAKE) / (h + 1)`, which a helper shortens while that stays above
+/// `2 * WAKE`, so `E / WAKE - 2` of them, none under three wakes of work,
+/// never more than the shares beyond this thread's or the helpers kept.
+/// After dyshay's fork, commit fb8b0cc9f7 (`helpers_for`).
+fn helpers_for(est_ns: u64, jobs: usize, threads: usize) -> usize {
+    usize::try_from((est_ns / WAKE_NS).saturating_sub(2)).unwrap_or(usize::MAX).min(jobs.saturating_sub(1)).min(threads)
+}
+
+/// A pass of `items` items at `place` took `ns` of work in all (the
+/// threads' sum, not the time it took): the place's cost of an item moves
+/// half the way up to a dearer one and an eighth of the way down to a
+/// cheaper one, so that a pass misjudged small is not done alone again.
+fn learn(place: Fanout, ns: u64, items: usize) {
+    let per = (ns / items.max(1) as u64).max(1);
+    let cell = &PER_ITEM_NS[place as usize];
+    let was = cell.load(Ordering::Relaxed);
+    let now = if was == 0 {
+        per
+    } else if per > was {
+        was + (per - was) / 2
+    } else {
+        was - (was - per) / 8
+    };
+    cell.store(now.max(1), Ordering::Relaxed);
+}
+
+/// [`FANOUT`], taken: passes spread, passes done alone, helpers woken,
+/// nanoseconds waited for helpers.
+pub(crate) fn fanout_take() -> [u64; 4] {
+    FANOUT.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// [`wide_each`] at `place`. With [`crate::perf::CHEAP_PREP`] the pass is
+/// sized by what its work is measured to cost ([`wide_tuned`]); without,
+/// it is [`wide_each`], as before.
+pub(crate) fn wide_each_at(place: Fanout, n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if !crate::perf::CHEAP_PREP.on() {
+        return wide_each(n, work);
+    }
+    if n == 0 {
+        return;
+    }
+    // The shares as `wide_each` cuts them.
+    let max_threads = wide_threads() + 1;
+    let chunk = if n > max_threads * 4 { (n / (max_threads * 4)).clamp(1, 32) } else { 1 };
+    wide_tuned(place, n, 0, chunk, work);
+}
+
+/// [`wide_each_from`] at `place`, as [`wide_each_at`] is [`wide_each`].
+pub(crate) fn wide_each_from_at(
+    place: Fanout,
+    n: usize,
+    single: usize,
+    chunk: usize,
+    work: impl Fn(usize) + Send + Sync + 'static,
+) {
+    if !crate::perf::CHEAP_PREP.on() {
+        return wide_each_from(n, single, chunk, work);
+    }
+    let (single, chunk) = (single.min(n), chunk.max(1));
+    if chunk == 1 {
+        return wide_each_at(place, n, work);
+    }
+    if n == 0 {
+        return;
+    }
+    wide_tuned(place, n, single, chunk, work);
+}
+
+/// [`crate::perf::CHEAP_PREP`]'s pass: every number under `n` once, cut
+/// as [`claim`] cuts them (`single` one at a time, then `chunk`), the next
+/// share to whichever thread is free, as before. What is new is how many
+/// threads take part: the pass's work is estimated from the place's cost of
+/// an item ([`learn`]); under three wakes of a helper ([`helpers_for`]) it
+/// is done here, nothing woken and nothing waited for; above, only the
+/// helpers that pay are woken. A place whose cost is not known yet is
+/// spread over as many threads as before. Every pass is measured.
+///
+/// Why (#3905, a static scene): the submitting thread did 3.0 ms a
+/// frame of the passes' work itself, waited 2.1 ms for helpers that did 2.6
+/// ms between eight of them, and spent 0.6 ms waking them: 4.7 ms of work
+/// took 6.6 ms of the frame's one critical thread.
+fn wide_tuned(place: Fanout, n: usize, single: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let threads = wide_threads();
+    // The threads the pass had before (this one counted).
+    let before = (threads + 1).min(shares(n, single, chunk));
+    let per = PER_ITEM_NS[place as usize].load(Ordering::Relaxed);
+    let wake = if per == 0 {
+        before.saturating_sub(1)
+    } else {
+        helpers_for(per.saturating_mul(n as u64), before, threads)
+    };
+    if wake == 0 {
+        let began = std::time::Instant::now();
+        (0..n).for_each(&work);
+        learn(place, began.elapsed().as_nanos() as u64, n);
+        if before >= 2 {
+            FANOUT[1].fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    let next = Arc::new(AtomicUsize::new(0));
+    let spent = Arc::new(AtomicU64::new(0));
+    let work = Arc::new(work);
+    let jobs: Vec<Job> = (0..=wake)
+        .map(|_| {
+            let (next, spent, work) = (next.clone(), spent.clone(), work.clone());
+            Box::new(move || {
+                let began = std::time::Instant::now();
+                while let Some((from, to)) = claim(&next, n, single, chunk) {
+                    (from..to).for_each(|i| work(i));
+                }
+                spent.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }) as Job
+        })
+        .collect();
+    // (Every job is done, and its time added, before this returns.)
+    let waited = wide_with(jobs, Some(wake));
+    learn(place, spent.load(Ordering::Acquire), n);
+    FANOUT[0].fetch_add(1, Ordering::Relaxed);
+    FANOUT[2].fetch_add(wake as u64, Ordering::Relaxed);
+    FANOUT[3].fetch_add(waited, Ordering::Relaxed);
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -2679,6 +2859,81 @@ mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `VICTORY_CHEAP_PREP`: no helper below three wakes of work, then one
+    /// for each wake beyond two, never more than the shares beyond the
+    /// calling thread's or the helpers kept (after dyshay fb8b0cc9f7).
+    #[test]
+    fn cheap_prep_helpers_follow_the_work() {
+        use super::{WAKE_NS, helpers_for};
+        assert_eq!(helpers_for(0, 100, 8), 0);
+        assert_eq!(helpers_for(3 * WAKE_NS - 1, 100, 8), 0);
+        assert_eq!(helpers_for(3 * WAKE_NS, 100, 8), 1);
+        assert_eq!(helpers_for(6 * WAKE_NS, 100, 8), 4);
+        assert_eq!(helpers_for(100 * WAKE_NS, 100, 8), 8);
+        assert_eq!(helpers_for(100 * WAKE_NS, 3, 8), 2);
+        assert_eq!(helpers_for(100 * WAKE_NS, 1, 8), 0);
+        assert_eq!(helpers_for(u64::MAX, usize::MAX, 8), 8);
+    }
+
+    /// `VICTORY_CHEAP_PREP`'s passes, cost unknown (spread as before),
+    /// small (done here) and large (spread over the helpers that pay), with
+    /// the shares of `wide_each` and of `wide_each_from`: every number
+    /// once, from several threads at a time.
+    #[test]
+    fn cheap_prep_passes_visit_every_number_once() {
+        use super::{Fanout, PER_ITEM_NS, wide_tuned};
+        let place = Fanout::Textures;
+        for per in [0u64, 1, 1_000_000] {
+            let threads: Vec<_> = (0..4)
+                .map(|t| {
+                    std::thread::spawn(move || {
+                        for round in 0..40usize {
+                            PER_ITEM_NS[place as usize].store(per, Ordering::Relaxed);
+                            let (n, single, chunk) =
+                                [(1, 0, 1), (2, 0, 1), (9, 2, 2), (64, 0, 1), (1003, 5, 13), (300, 0, 8)][(round + t) % 6];
+                            let hits: Arc<Vec<AtomicUsize>> = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
+                            let h = hits.clone();
+                            wide_tuned(place, n, single, chunk, move |i| {
+                                h[i].fetch_add(1, Ordering::Relaxed);
+                            });
+                            for (i, slot) in hits.iter().enumerate() {
+                                assert_eq!(slot.load(Ordering::Relaxed), 1, "per={per} n={n} number {i}");
+                            }
+                        }
+                    })
+                })
+                .collect();
+            threads.into_iter().for_each(|t| t.join().unwrap());
+        }
+    }
+
+    /// `VICTORY_CHEAP_PREP`: a place's cost of an item is learnt, half the
+    /// way up at once, an eighth of the way down; a dear pass is spread
+    /// and the cost it shows is near what its items took.
+    #[test]
+    fn cheap_prep_learns_what_an_item_costs() {
+        use super::{Fanout, PER_ITEM_NS, learn, wide_tuned};
+        let place = Fanout::Fills;
+        let cell = &PER_ITEM_NS[place as usize];
+        cell.store(0, Ordering::Relaxed);
+        learn(place, 8_000, 8);
+        assert_eq!(cell.load(Ordering::Relaxed), 1_000);
+        learn(place, 3_000 * 8, 8);
+        assert_eq!(cell.load(Ordering::Relaxed), 2_000);
+        learn(place, 0, 8);
+        assert_eq!(cell.load(Ordering::Relaxed), 2_000 - 1_999 / 8);
+        cell.store(0, Ordering::Relaxed);
+        let spin = |us: u64| {
+            let began = std::time::Instant::now();
+            while began.elapsed().as_micros() < u128::from(us) {
+                std::hint::spin_loop();
+            }
+        };
+        wide_tuned(place, 64, 0, 1, move |_| spin(200));
+        let per = cell.load(Ordering::Relaxed);
+        assert!((150_000..2_000_000).contains(&per), "{per} ns an item");
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
