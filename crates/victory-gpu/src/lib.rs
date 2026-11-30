@@ -40,6 +40,8 @@ mod faultbook;
 mod cores;
 #[cfg(windows)]
 mod oomrec;
+#[cfg(windows)]
+mod othercount;
 pub mod descriptor;
 pub mod device;
 mod deser;

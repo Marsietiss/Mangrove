@@ -2132,6 +2132,20 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
+    // `VICTORY_GUARD_SUBMIT_WAIT`: jobs of a submission are marked as such on
+    // the threads that run them.
+    let jobs: Vec<Job> = if crate::watch::submitwait::in_submission() {
+        jobs.into_iter()
+            .map(|job| {
+                Box::new(move || {
+                    let _helping = crate::watch::submitwait::helping();
+                    job()
+                }) as Job
+            })
+            .collect()
+    } else {
+        jobs
+    };
     struct Done {
         remaining: AtomicUsize,
         wait: (Mutex<()>, std::sync::Condvar),

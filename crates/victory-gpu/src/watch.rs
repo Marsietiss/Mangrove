@@ -2225,6 +2225,7 @@ fn guards() -> Held {
         let g = waited(3, || take_spinning(&GUARDS, lock_spin()));
         drop(waiting);
         split_note(SPLIT_WAITS, began);
+        submitwait::note(began);
         return Held::new(g, None).noted(site);
     }
     let asked = std::time::Instant::now();
@@ -2235,6 +2236,7 @@ fn guards() -> Held {
             let g = waited(3, || take_spinning(&GUARDS, lock_spin()));
             drop(waiting);
             split_note(SPLIT_WAITS, asked);
+            submitwait::note(asked);
             (g, true)
         }
     };
@@ -4124,6 +4126,7 @@ fn wait_opening(first: usize, last: usize) -> bool {
         }
     }
     split_note(SPLIT_OPENING_WAITS, began);
+    submitwait::note_opening(began);
     true
 }
 
@@ -5069,6 +5072,9 @@ pub struct Remapping {
     holder: crate::holders::Token,
 }
 mod mapping;
+
+/// `VICTORY_GUARD_SUBMIT_WAIT`: the guards' lock waits split by who waited.
+pub(crate) mod submitwait;
 pub use mapping::{MappingRanges, mapping_stripes};
 pub(crate) use mapping::take_waits as take_mapping_waits;
 

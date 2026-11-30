@@ -167,6 +167,11 @@ pub(crate) fn log_memory_line() {
             card
         )
     );
+    // `VICTORY_OTHER_COUNT=1`: our live buffers in the shared memory, by who
+    // asked, beside the use above.
+    if let Some(line) = crate::othercount::line(host().is_some().then_some(card[3])) {
+        tracing::info!("{line}");
+    }
 }
 
 /// The memory line: the process's private bytes and working set, the PC's
@@ -9244,6 +9249,8 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // `VICTORY_GUARD_SUBMIT_WAIT`: this thread submits.
+        let _submitting = crate::watch::submitwait::submitting();
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         let _ = self.submit(runs, &[], false, None);
@@ -9274,6 +9281,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        let _submitting = crate::watch::submitwait::submitting();
         late_threads();
         let mut free = None;
         let preplan = {
@@ -9903,6 +9911,7 @@ impl Host {
         late: bool,
         preplan: Option<card_steps::Preplan>,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        let _submitting = crate::watch::submitwait::submitting();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -13736,7 +13745,8 @@ impl Host {
     #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         use crate::oomrec::{Retry, Stage, Staged};
-        crate::bufpool::made(std::panic::Location::caller(), "upload");
+        let caller = std::panic::Location::caller();
+        crate::bufpool::made(caller, "upload");
         if self.shared_backed_off(size) {
             let record = self.alloc_failed("upload buffer", UPLOAD_HEAP, size, Staged::ours(Stage::RefusedBackoff));
             self.alloc_finished(record, None, Retry::NotTried);
@@ -13745,6 +13755,7 @@ impl Host {
         let first = match self.upload_buffer_once(size, true) {
             Ok(pair) => {
                 crate::shared::forgiven(size);
+                crate::othercount::made(&self.device, &pair.0, caller, size);
                 return Some(pair);
             }
             Err(first) => first,
@@ -13761,6 +13772,9 @@ impl Host {
             Err(st) => Err(st),
         }) {
             crate::shared::forgiven(size);
+            if let Some((buffer, _)) = &again {
+                crate::othercount::made(&self.device, buffer, caller, size);
+            }
             return again;
         }
         crate::shared::refused(size);
@@ -14039,6 +14053,9 @@ impl Meter {
             tracing::info!("{line}");
         }
         tracing::info!("{}", crate::watch::guard_lock_line(frames));
+        if let Some(line) = crate::watch::submitwait::line(frames) {
+            tracing::info!("{line}");
+        }
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
@@ -14973,9 +14990,10 @@ impl Host {
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         use crate::oomrec::{Retry, Stage, Staged};
-        crate::bufpool::made(std::panic::Location::caller(), "shared");
+        let caller = std::panic::Location::caller();
+        crate::bufpool::made(caller, "shared");
         // (`entry_burst`: the residency waits' lines name this caller.)
-        let _for = entry_burst::making_for(std::panic::Location::caller());
+        let _for = entry_burst::making_for(caller);
         if self.shared_backed_off(size) {
             let record = self.alloc_failed("shared buffer", SHARED_HEAP, size, Staged::ours(Stage::RefusedBackoff));
             self.alloc_finished(record, None, Retry::NotTried);
@@ -14984,6 +15002,7 @@ impl Host {
         let first = match self.shared_buffer_once(size) {
             Ok(pair) => {
                 crate::shared::forgiven(size);
+                crate::othercount::made(&self.device, &pair.0, caller, size);
                 return Some(pair);
             }
             Err(first) => first,
@@ -15002,6 +15021,9 @@ impl Host {
                 Err(st) => Err(st),
             }) {
                 crate::shared::forgiven(size);
+                if let Some((buffer, _)) = &again {
+                    crate::othercount::made(&self.device, buffer, caller, size);
+                }
                 return again;
             }
             crate::shared::refused(size);
@@ -15057,6 +15079,10 @@ impl Host {
         let Some(record) = record else { return };
         let after = matches!(retry, crate::oomrec::Retry::Failed { .. }).then(|| crate::oomrec::take(Some(self)));
         crate::oomrec::emit(&record.into_record(trimmed, retry, after));
+        // `VICTORY_OTHER_COUNT=1`: who holds the non-local memory just now.
+        if let Some(line) = crate::othercount::line(self.video_memory_raw()[1].map(|m| m[1])) {
+            tracing::info!("{line}");
+        }
     }
 
     /// (budget, in use) of the card's own memory and of the PC's shared with it, each read on its

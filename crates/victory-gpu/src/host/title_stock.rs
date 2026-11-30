@@ -175,7 +175,12 @@ impl Host {
         super::mapped(&self.device)?;
         buffers
             .into_iter()
-            .map(|b| self.map_shared_buffer(b).map(|(b, p)| Fresh(b, p)))
+            .map(|b| {
+                self.map_shared_buffer(b).map(|(b, p)| {
+                    crate::othercount::made_as(&self.device, &b, crate::othercount::Class::TitleBuffers, BYTES);
+                    Fresh(b, p)
+                })
+            })
             .collect()
     }
 
