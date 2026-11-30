@@ -634,13 +634,6 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    // `host_caches`: what rests over the smaller limits goes now, not only
-    // when something is next given back.
-    if crate::perf::small_host_caches() {
-        trim_spare_to(spare_most());
-        send::trim_kept();
-        crate::shadow::trim_exact_pool();
-    }
     trim_upload_pool(upload_pool_budget());
     let host = host();
     let memory = host.and_then(|h| h.video_memory());
@@ -2583,8 +2576,7 @@ fn spare_most() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
     });
-    let most = spare_limit(asked, keep_freed(), crate::residency::limited_host_ram(), crate::perf::list_pool_big());
-    if crate::perf::small_host_caches() { most.min(SPARE_MOST) } else { most }
+    spare_limit(asked, keep_freed(), crate::residency::limited_host_ram(), crate::perf::list_pool_big())
 }
 
 /// `VICTORY_WINDOW_AUDIT`: (buffers, bytes) of submission sends kept.
@@ -3335,7 +3327,7 @@ static UPLOAD_POOL: Mutex<UploadPool> = Mutex::new(UploadPool { kept: Vec::new()
 fn upload_pool_budget() -> u64 {
     if !crate::perf::upload_pool() || crate::residency::critical_commit() {
         0
-    } else if crate::residency::pressured() || crate::perf::small_host_caches() {
+    } else if crate::residency::pressured() {
         64 << 20
     } else if crate::perf::list_pool_big() || !crate::residency::limited_host_ram() {
         256 << 20

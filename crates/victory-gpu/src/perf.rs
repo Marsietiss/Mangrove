@@ -1302,16 +1302,14 @@ pub(crate) static WINDOW_BUDGET: Live = Live::new(
     "Windows of title memory over N MB go, coldest first (VICTORY_WINDOW_BUDGET_MB)",
 );
 
-/// Less host memory kept ready while idle (`VICTORY_HOST_CACHES=1`; default
-/// 0, as before): one empty block of staging instead of up to eight (64 MiB
-/// each), 64 MB of submission sends instead of 768, 128 MB of list scratch
-/// instead of 128 MB to 1 GB, 64 MB of list uploads and of view-byte buffers
-/// instead of 256.
-pub(crate) static HOST_CACHES: Live = Live::new(
-    "host_caches",
-    "VICTORY_HOST_CACHES",
+/// One empty 64 MiB block of staging memory is kept instead of up to eight
+/// (`VICTORY_STAGING_TRIM=1`; default 0, as before): in the PC's memory, and
+/// cold between texture uploads.
+pub(crate) static STAGING_TRIM: Live = Live::new(
+    "staging_trim",
+    "VICTORY_STAGING_TRIM",
     &["0", "1"],
-    "Keep less idle host memory ready: staging, sends, scratch, uploads (VICTORY_HOST_CACHES)",
+    "Keep one empty staging block instead of up to eight (VICTORY_STAGING_TRIM)",
 );
 
 /// [`WINDOW_IDLE`] in effect now, in milliseconds; `None`: the usual rule.
@@ -1324,9 +1322,9 @@ pub(crate) fn window_budget_bytes() -> Option<u64> {
     WINDOW_BUDGET.now_text().parse::<u64>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20)
 }
 
-/// [`HOST_CACHES`] in effect now.
-pub(crate) fn small_host_caches() -> bool {
-    HOST_CACHES.on()
+/// [`STAGING_TRIM`] in effect now.
+pub(crate) fn staging_trim() -> bool {
+    STAGING_TRIM.on()
 }
 
 /// Every live switch of this module, in the menu's order.
@@ -1396,7 +1394,7 @@ pub(crate) static ALL: [&Live; 66] = [
     &ALIAS_PROTECT_UNLOCKED,
     &WINDOW_IDLE,
     &WINDOW_BUDGET,
-    &HOST_CACHES,
+    &STAGING_TRIM,
 ];
 
 /// The switch named `name`.

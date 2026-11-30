@@ -513,7 +513,7 @@ pub(crate) const SWITCHES: [Switch; 86] = [
     Switch { name: "alias_protect_unlocked", var: "VICTORY_ALIAS_PROTECT_UNLOCKED", choices: crate::perf::ALIAS_PROTECT_CHOICES },
     Switch { name: "window_idle_s", var: "VICTORY_WINDOW_IDLE_S", choices: &["0", "30", "10", "5", "2"] },
     Switch { name: "window_budget_mb", var: "VICTORY_WINDOW_BUDGET_MB", choices: &["0", "4096", "3072", "2048", "1024"] },
-    Switch { name: "host_caches", var: "VICTORY_HOST_CACHES", choices: &["0", "1"] },
+    Switch { name: "staging_trim", var: "VICTORY_STAGING_TRIM", choices: &["0", "1"] },
 ];
 
 /// Where `now` (a [`switch_value`]) stands in `choices`: the choice itself,

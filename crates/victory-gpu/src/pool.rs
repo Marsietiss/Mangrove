@@ -48,7 +48,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(limit, Ordering::Relaxed);
     let staging_limit = if crate::residency::critical_commit() {
         0
-    } else if pressure || crate::perf::small_host_caches() {
+    } else if pressure || crate::perf::staging_trim() {
         1
     } else {
         limit

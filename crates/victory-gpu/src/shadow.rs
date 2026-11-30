@@ -8680,47 +8680,6 @@ const EXACT_POOL_MIN: u64 = 64 << 10;
 const EXACT_POOL_MAX: u64 = 64 << 20;
 const EXACT_POOL_BUCKETS: usize = 11;
 const EXACT_POOL_CAP_BYTES: u64 = 256 << 20;
-/// The same with `host_caches`.
-const EXACT_POOL_SMALL_BYTES: u64 = 64 << 20;
-
-fn exact_pool_cap() -> u64 {
-    if crate::perf::small_host_caches() { EXACT_POOL_SMALL_BYTES } else { EXACT_POOL_CAP_BYTES }
-}
-
-/// `host_caches`: lets go of resting view buffers over the smaller cap, those
-/// whose flights have landed, a front one of each size at a time.
-pub(crate) fn trim_exact_pool() {
-    let landed = crate::host::landed_ticket();
-    let mut gone = Vec::new();
-    {
-        let mut pool = EXACT_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        let cap = exact_pool_cap();
-        loop {
-            let before = pool.bytes;
-            if before <= cap {
-                break;
-            }
-            let pool = &mut *pool;
-            for (bucket, q) in pool.buckets.iter_mut().enumerate() {
-                if pool.bytes > cap && q.front().is_some_and(|(ticket, _, _)| *ticket <= landed) {
-                    gone.extend(q.pop_front());
-                    pool.bytes = pool.bytes.saturating_sub(EXACT_POOL_MIN << bucket);
-                }
-            }
-            for (&size, q) in pool.small.iter_mut() {
-                if pool.bytes > cap && q.front().is_some_and(|(ticket, _, _)| *ticket <= landed) {
-                    gone.extend(q.pop_front());
-                    pool.bytes = pool.bytes.saturating_sub(size);
-                }
-            }
-            if pool.bytes == before {
-                // The rest is still in the air.
-                break;
-            }
-        }
-    }
-    drop(gone);
-}
 
 fn exact_bucket_size(len: u64) -> Option<(usize, u64)> {
     let min_bytes = len.checked_next_multiple_of(256)?;
@@ -8764,7 +8723,7 @@ impl ExactPool {
     }
 
     fn give(&mut self, bucket: usize, size: u64, ticket: u64, buffer: ID3D12Resource, data: *mut u8) {
-        if self.bytes + size > exact_pool_cap() {
+        if self.bytes + size > EXACT_POOL_CAP_BYTES {
             return;
         }
         self.bytes += size;
@@ -8928,7 +8887,7 @@ mod window_tests {
     /// The memory switches: numbers, off first.
     #[test]
     fn the_window_switches_start_off_and_take_numbers() {
-        for live in [&crate::perf::WINDOW_IDLE, &crate::perf::WINDOW_BUDGET, &crate::perf::HOST_CACHES] {
+        for live in [&crate::perf::WINDOW_IDLE, &crate::perf::WINDOW_BUDGET, &crate::perf::STAGING_TRIM] {
             assert_eq!(live.choices[0], "0", "{}", live.name);
             assert!(live.choices.iter().all(|c| c.parse::<u64>().is_ok()), "{}", live.name);
         }
