@@ -78,6 +78,187 @@ impl Mode {
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
         output.map(|v| (v as f32 * self.scale()) as u32)
     }
+
+    /// The name the live switch `dlss_mode` gives it (one of [`DLSS_MODE_CHOICES`]).
+    pub fn live_name(self) -> &'static str {
+        match self {
+            Mode::UltraPerformance => "ultra_performance",
+            other => other.name(),
+        }
+    }
+}
+
+/// How frame generation is asked for at launch (`VICTORY_FRAMEGEN`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramegenAsk {
+    /// Not asked: no DLSS and no `VICTORY_FRAMEGEN=1` (as before).
+    Off,
+    /// `VICTORY_FRAMEGEN=0`: off, whatever else is on.
+    ForcedOff,
+    /// `VICTORY_FRAMEGEN=1`.
+    Asked,
+    /// On because DLSS is (`VICTORY_DLSS=1`) and `VICTORY_FRAMEGEN` is unset:
+    /// it runs where Streamline, the GPU and the driver offer it, and is off
+    /// with one log line saying why where not.
+    Default,
+}
+
+impl FramegenAsk {
+    pub fn wanted(self) -> bool {
+        matches!(self, FramegenAsk::Asked | FramegenAsk::Default)
+    }
+}
+
+/// The launch rule for frame generation: `VICTORY_FRAMEGEN=0` forces it off,
+/// `=1` asks for it; unset (or anything else), it is on by default with DLSS
+/// and off without (a launch without DLSS is as before).
+pub fn framegen_ask(framegen: Option<&str>, dlss: bool) -> FramegenAsk {
+    match framegen.map(str::trim) {
+        Some("0") => FramegenAsk::ForcedOff,
+        Some("1") => FramegenAsk::Asked,
+        _ if dlss => FramegenAsk::Default,
+        _ => FramegenAsk::Off,
+    }
+}
+
+/// The files of the Streamline folder frame generation needs besides the
+/// interposer: its plugin, Reflex and PC latency (its markers), and NGX's
+/// frame generation model. Get-DLSS puts all of them there.
+pub const FRAMEGEN_FILES: [&str; 4] = ["sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"];
+
+/// Which of [`FRAMEGEN_FILES`] are not in `dir`.
+pub fn framegen_files_missing(dir: &std::path::Path) -> Vec<&'static str> {
+    FRAMEGEN_FILES.iter().copied().filter(|f| !dir.join(f).is_file()).collect()
+}
+
+/// The live switch `dlss_mode`: what DLSS is asked for from the next
+/// upscaling on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveMode {
+    /// As launched: the mode whose optimal size holds the title's render
+    /// size ([`pick_mode`]); quality for the Series S scene of 1280x720 in
+    /// 1920x1080.
+    Auto,
+    /// No DLSS: the title's own FidelityFX upscaling runs.
+    Off,
+    /// This mode, where its render range holds the title's render size.
+    Mode(Mode),
+}
+
+/// The choices of `dlss_mode`, in the menu's order (`dlaa` is parsed, and
+/// refused on Series S).
+pub const DLSS_MODE_CHOICES: [&str; 6] = ["auto", "off", "quality", "balanced", "performance", "ultra_performance"];
+
+impl LiveMode {
+    /// As its choice reads.
+    pub fn text(self) -> &'static str {
+        match self {
+            LiveMode::Auto => "auto",
+            LiveMode::Off => "off",
+            LiveMode::Mode(m) => m.live_name(),
+        }
+    }
+
+    pub fn encode(self) -> u8 {
+        match self {
+            LiveMode::Auto => 0,
+            LiveMode::Off => 1,
+            LiveMode::Mode(m) => 2 + m.ffx_mode(),
+        }
+    }
+
+    pub fn decode(v: u8) -> Self {
+        match v {
+            1 => LiveMode::Off,
+            2 => LiveMode::Mode(Mode::Dlaa),
+            3 => LiveMode::Mode(Mode::Quality),
+            4 => LiveMode::Mode(Mode::Balanced),
+            5 => LiveMode::Mode(Mode::Performance),
+            6 => LiveMode::Mode(Mode::UltraPerformance),
+            _ => LiveMode::Auto,
+        }
+    }
+}
+
+/// `dlss_mode`'s value: auto (also `launch`), off (also `0`), or a mode name.
+pub fn parse_dlss_mode(value: &str) -> Result<LiveMode, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" | "launch" => Ok(LiveMode::Auto),
+        "off" | "0" => Ok(LiveMode::Off),
+        other => Mode::from_name(other).map(LiveMode::Mode).ok_or_else(|| {
+            format!("dlss_mode: {value:?} is not one of auto, off, quality, balanced, performance, ultra_performance")
+        }),
+    }
+}
+
+/// Why `dlss_mode` refuses `mode` now, if it does. `ready`: DLSS runs in
+/// this launch; `series_s`: the console is Series S; `clamped`: a title
+/// upscaler context was made smaller than asked (its own FidelityFX cannot
+/// run at the size asked); `seen`: the last render and output sizes and, if
+/// DLSS answered them, the mode's optimal, minimum and maximum render sizes
+/// for that output.
+pub fn refuse_dlss_mode(
+    mode: LiveMode,
+    ready: bool,
+    series_s: bool,
+    clamped: bool,
+    seen: Option<([u32; 2], [u32; 2], Option<[[u32; 2]; 3]>)>,
+) -> Option<String> {
+    match mode {
+        LiveMode::Auto => None,
+        _ if !ready => Some(
+            "dlss_mode: DLSS does not run in this launch (VICTORY_DLSS=1 and the NVIDIA files from Get-DLSS.cmd)".into(),
+        ),
+        LiveMode::Off if clamped => Some(
+            "dlss_mode: off refused: the title's own FidelityFX cannot run on its upscaler at this output size (a bilinear picture would stand in)".into(),
+        ),
+        LiveMode::Off => None,
+        LiveMode::Mode(Mode::Dlaa) if series_s => Some(
+            "dlss_mode: DLAA is refused in Series S mode (it needs the scene at the output's size; the Series S scene is 1280x720 for 1920x1080, and a 1080p scene stops the title at its start)".into(),
+        ),
+        LiveMode::Mode(m) => match seen {
+            Some((render, output, _)) if m == Mode::Dlaa && render != output => {
+                Some(format!("dlss_mode: DLAA needs the scene at the output's size ({render:?} for {output:?})"))
+            }
+            Some((render, output, Some(sizes))) if !range_holds(render, sizes) => Some(format!(
+                "dlss_mode: {} does not take the title's {render:?} scene for {output:?} (its render range is {:?} to {:?}); the scene's size is the title's",
+                m.live_name(),
+                sizes[1],
+                sizes[2]
+            )),
+            _ => None,
+        },
+    }
+}
+
+/// Whether a mode whose optimal, minimum and maximum render sizes are
+/// `sizes` takes a `render` scene: inside the range (dynamic resolution),
+/// or, where DLSS answered no range (zeros), no larger than the optimal.
+pub fn range_holds(render: [u32; 2], [optimal, min, max]: [[u32; 2]; 3]) -> bool {
+    if max[0] == 0 || max[1] == 0 {
+        return render[0] <= optimal[0] && render[1] <= optimal[1];
+    }
+    (0..2).all(|i| min[i] <= render[i] && render[i] <= max[i])
+}
+
+/// Why the live switch `framegen` refuses `times` frames shown for each one
+/// rendered (0 off, 2..6), if it does: `live` frame generation was made
+/// ready at launch; `generate_max` the most frames this card and driver
+/// generate for one rendered, if frame generation said so yet.
+pub fn refuse_framegen(times: u32, live: bool, generate_max: Option<u32>) -> Option<String> {
+    if !live {
+        return Some(
+            "framegen: not ready in this launch (it is on by default with VICTORY_DLSS=1 where supported, or VICTORY_FRAMEGEN=1; needs VICTORY_THIN=1 and the NVIDIA files from Get-DLSS.cmd)".into(),
+        );
+    }
+    match generate_max {
+        Some(most) if times > 2 && times - 1 > most => Some(format!(
+            "framegen: {times}x refused: this card and driver generate at most {} frame(s) for each one rendered ({}x)",
+            most,
+            most + 1
+        )),
+        _ => None,
+    }
 }
 
 /// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`).
@@ -502,6 +683,98 @@ mod tests {
         assert_eq!(endless.planes_in_order(), endless);
         (endless.near, endless.far) = (0.15, 0.0);
         assert_eq!(endless.planes_in_order(), endless);
+    }
+
+    /// Frame generation at launch: on by default with DLSS, `0` forces it
+    /// off, `1` asks for it, and a launch without DLSS is as before.
+    #[test]
+    fn frame_generation_is_on_by_default_with_dlss_only() {
+        assert_eq!(framegen_ask(None, true), FramegenAsk::Default);
+        assert_eq!(framegen_ask(Some("0"), true), FramegenAsk::ForcedOff);
+        assert_eq!(framegen_ask(Some(" 0 "), true), FramegenAsk::ForcedOff);
+        assert_eq!(framegen_ask(Some("1"), true), FramegenAsk::Asked);
+        assert_eq!(framegen_ask(None, false), FramegenAsk::Off);
+        assert_eq!(framegen_ask(Some("1"), false), FramegenAsk::Asked);
+        assert_eq!(framegen_ask(Some("0"), false), FramegenAsk::ForcedOff);
+        // Anything else is as unset.
+        assert_eq!(framegen_ask(Some("yes"), false), FramegenAsk::Off);
+        assert_eq!(framegen_ask(Some(""), true), FramegenAsk::Default);
+        assert!(FramegenAsk::Default.wanted() && FramegenAsk::Asked.wanted());
+        assert!(!FramegenAsk::Off.wanted() && !FramegenAsk::ForcedOff.wanted());
+        // A folder without the files: all of them named.
+        let none = std::path::Path::new(r"Z:\no such folder\for victory tests");
+        assert_eq!(framegen_files_missing(none), FRAMEGEN_FILES.to_vec());
+    }
+
+    #[test]
+    fn dlss_mode_choices_parse_and_round_trip() {
+        assert_eq!(parse_dlss_mode("auto"), Ok(LiveMode::Auto));
+        assert_eq!(parse_dlss_mode("launch"), Ok(LiveMode::Auto));
+        assert_eq!(parse_dlss_mode(" OFF "), Ok(LiveMode::Off));
+        assert_eq!(parse_dlss_mode("ultra_performance"), Ok(LiveMode::Mode(Mode::UltraPerformance)));
+        assert_eq!(parse_dlss_mode("dlaa"), Ok(LiveMode::Mode(Mode::Dlaa)));
+        assert!(parse_dlss_mode("fast").is_err() && parse_dlss_mode("").is_err());
+        for c in DLSS_MODE_CHOICES {
+            let m = parse_dlss_mode(c).unwrap();
+            assert_eq!(LiveMode::decode(m.encode()), m, "{c}");
+            assert_eq!(m.text(), c);
+            if let LiveMode::Mode(mode) = m {
+                assert_eq!(mode.live_name(), c);
+            }
+        }
+        assert_eq!(LiveMode::decode(LiveMode::Mode(Mode::Dlaa).encode()), LiveMode::Mode(Mode::Dlaa));
+        assert_eq!(LiveMode::decode(200), LiveMode::Auto);
+    }
+
+    #[test]
+    fn dlss_mode_refusals() {
+        let q = LiveMode::Mode(Mode::Quality);
+        let dlaa = LiveMode::Mode(Mode::Dlaa);
+        // Auto is always taken; nothing else without DLSS running.
+        assert_eq!(refuse_dlss_mode(LiveMode::Auto, false, true, true, None), None);
+        assert!(refuse_dlss_mode(q, false, true, false, None).unwrap().contains("does not run"));
+        assert!(refuse_dlss_mode(LiveMode::Off, false, true, false, None).is_some());
+        // DLAA: never on Series S; elsewhere only with the scene at the output's size.
+        assert!(refuse_dlss_mode(dlaa, true, true, false, None).unwrap().contains("Series S"));
+        assert!(refuse_dlss_mode(dlaa, true, false, false, Some(([1280, 720], [1920, 1080], None))).is_some());
+        assert_eq!(refuse_dlss_mode(dlaa, true, false, false, Some(([2560, 1440], [2560, 1440], None))), None);
+        // Off: not where the title's context was made smaller than asked.
+        assert_eq!(refuse_dlss_mode(LiveMode::Off, true, true, false, None), None);
+        assert!(refuse_dlss_mode(LiveMode::Off, true, true, true, None).is_some());
+        // A mode whose range does not hold the scene is refused; unknown range: taken.
+        let perf = LiveMode::Mode(Mode::Performance);
+        let narrow = [[960, 540], [640, 360], [960, 540]];
+        let wide = [[960, 540], [640, 360], [1920, 1080]];
+        let seen = |sizes| Some(([1280, 720], [1920, 1080], Some(sizes)));
+        assert!(refuse_dlss_mode(perf, true, true, false, seen(narrow)).unwrap().contains("performance"));
+        assert_eq!(refuse_dlss_mode(perf, true, true, false, seen(wide)), None);
+        assert_eq!(refuse_dlss_mode(perf, true, true, false, Some(([1280, 720], [1920, 1080], None))), None);
+        assert_eq!(refuse_dlss_mode(q, true, true, false, None), None);
+    }
+
+    #[test]
+    fn render_ranges() {
+        assert!(range_holds([1280, 720], [[1280, 720], [640, 360], [1920, 1080]]));
+        assert!(!range_holds([1280, 720], [[960, 540], [640, 360], [960, 540]]));
+        assert!(!range_holds([600, 720], [[1280, 720], [640, 360], [1920, 1080]]));
+        // No range answered: the optimal size is the most.
+        assert!(range_holds([1280, 720], [[1280, 720], [0, 0], [0, 0]]));
+        assert!(!range_holds([1280, 720], [[960, 540], [0, 0], [0, 0]]));
+    }
+
+    #[test]
+    fn framegen_refusals() {
+        assert!(refuse_framegen(2, false, None).unwrap().contains("not ready"));
+        assert!(refuse_framegen(0, false, Some(3)).is_some());
+        assert_eq!(refuse_framegen(0, true, None), None);
+        assert_eq!(refuse_framegen(2, true, Some(1)), None);
+        // 3x and 4x only where the card and driver generate that many.
+        assert!(refuse_framegen(3, true, Some(1)).unwrap().contains("at most 1"));
+        assert!(refuse_framegen(4, true, Some(2)).is_some());
+        assert_eq!(refuse_framegen(4, true, Some(3)), None);
+        assert_eq!(refuse_framegen(3, true, Some(5)), None);
+        // Not known yet (frame generation not asked its state): taken, the present caps it.
+        assert_eq!(refuse_framegen(4, true, None), None);
     }
 
     #[test]

@@ -419,7 +419,7 @@ pub(crate) struct Switch {
     pub choices: &'static [&'static str],
 }
 
-pub(crate) const SWITCHES: [Switch; 67] = [
+pub(crate) const SWITCHES: [Switch; 68] = [
     Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
     Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
     Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
@@ -429,6 +429,7 @@ pub(crate) const SWITCHES: [Switch; 67] = [
     Switch { name: "dump_next_frame", var: "VICTORY_CAPTURE", choices: &["1"] },
     Switch { name: "framegen", var: "VICTORY_FRAMEGEN_X", choices: &crate::streamline::LIVE_CHOICES },
     Switch { name: "framegen_ui", var: "VICTORY_FRAMEGEN_UI", choices: &crate::streamline::UI_CHOICES },
+    Switch { name: "dlss_mode", var: "VICTORY_DLSS_MODE", choices: &crate::streamline::plan::DLSS_MODE_CHOICES },
     Switch { name: "time_of_day", var: "(title clock)", choices: &["0", "6", "12", "18", "22"] },
     Switch { name: "time_scale", var: "(title time scale)", choices: &["0.1", "0.25", "0.5", "1", "1.5", "2"] },
     Switch { name: "reflection_miss", var: "VICTORY_REFLECTION", choices: &crate::reflection::LIVE_CHOICES },
@@ -543,6 +544,7 @@ pub(crate) fn switch_value(name: &str) -> Option<String> {
         "ambient" => crate::ambient::live_text(),
         "framegen" => crate::streamline::live_text(),
         "framegen_ui" => crate::streamline::ui_text().to_string(),
+        "dlss_mode" => crate::streamline::dlss_mode_text(),
         "dump_next_frame" => {
             #[cfg(feature = "diagnostics")]
             let asked = crate::capture::dump_asked();
@@ -579,6 +581,8 @@ pub(crate) enum Change {
     Framegen(u32),
     /// What a two-plane present tags as the interface (`VICTORY_FRAMEGEN_UI`).
     FramegenUi(crate::streamline::UiMode),
+    /// DLSS from the next upscaling on (`dlss_mode`): auto, off or a mode.
+    DlssMode(crate::streamline::plan::LiveMode),
     Time(u32, Option<u32>),
     Scale(f32),
     Reflection(crate::reflection::Live),
@@ -617,6 +621,7 @@ pub(crate) fn parse_change(name: &str, value: &str) -> Result<Change, String> {
         "ambient" => crate::ambient::parse_live(value).map(Change::Ambient),
         "framegen" => crate::streamline::parse_live(value).map(Change::Framegen),
         "framegen_ui" => crate::streamline::parse_ui(value).map(Change::FramegenUi),
+        "dlss_mode" => crate::streamline::plan::parse_dlss_mode(value).map(Change::DlssMode),
         "dump_next_frame" => match value.trim() {
             "1" | "on" | "true" => Ok(Change::DumpNext),
             other => Err(format!("dump_next_frame: {other:?} is not 1")),
@@ -670,7 +675,7 @@ pub(crate) fn parse_change(name: &str, value: &str) -> Result<Change, String> {
                 })
             }
             None => Err(format!(
-                "{other:?} is not a live switch (late_wait_lists, guard_tells_textures, frame_cap, pause_log_stats, bvh_no_hit, ambient, framegen, framegen_ui, dump_next_frame, time_of_day, time_scale, reflection_miss, indirect_batch, indirect_window, refresh_waits_writers, cascade_alpha, water_inscatter, water_scatter, {})",
+                "{other:?} is not a live switch (late_wait_lists, guard_tells_textures, frame_cap, pause_log_stats, bvh_no_hit, ambient, framegen, framegen_ui, dlss_mode, dump_next_frame, time_of_day, time_scale, reflection_miss, indirect_batch, indirect_window, refresh_waits_writers, cascade_alpha, water_inscatter, water_scatter, {})",
                 crate::perf::ALL.iter().map(|l| l.name).collect::<Vec<_>>().join(", ")
             )),
         },
@@ -778,12 +783,8 @@ pub(crate) fn apply(change: Change) -> Result<(), String> {
         Change::Paused(on) => PAUSED.store(on, Ordering::Relaxed),
         Change::NoHit(on) => crate::pipeline::set_no_hit(on),
         Change::Ambient(choice) => crate::ambient::set_live(choice),
-        Change::Framegen(times) => {
-            if !crate::streamline::framegen_live() {
-                return Err("framegen: not ready (launch with VICTORY_FRAMEGEN=1 and the NVIDIA files from Get-DLSS.cmd)".into());
-            }
-            crate::streamline::set_framegen(times);
-        }
+        Change::Framegen(times) => crate::streamline::switch_framegen(times)?,
+        Change::DlssMode(mode) => crate::streamline::set_dlss_mode(mode)?,
         Change::DumpNext => {
             #[cfg(feature = "diagnostics")]
             let asked = crate::capture::dump_next();
@@ -1122,6 +1123,12 @@ mod tests {
         assert_eq!(parse_change("framegen", "4"), Ok(Change::Framegen(4)));
         assert_eq!(parse_change("framegen", "3x"), Ok(Change::Framegen(3)));
         assert!(parse_change("framegen", "1").is_err() && parse_change("framegen", "7").is_err());
+        assert_eq!(parse_change("framegen", "on"), Ok(Change::Framegen(2)));
+        use crate::streamline::plan::{LiveMode, Mode};
+        assert_eq!(parse_change("dlss_mode", "performance"), Ok(Change::DlssMode(LiveMode::Mode(Mode::Performance))));
+        assert_eq!(parse_change("dlss_mode", "off"), Ok(Change::DlssMode(LiveMode::Off)));
+        assert_eq!(parse_change("dlss_mode", "auto"), Ok(Change::DlssMode(LiveMode::Auto)));
+        assert!(parse_change("dlss_mode", "fastest").is_err());
         assert_eq!(parse_change("time_of_day", "22"), Ok(Change::Time(22, None)));
         assert_eq!(parse_change("time_of_day", "5:45"), Ok(Change::Time(5, Some(45))));
         assert!(parse_change("time_of_day", "25").is_err());
@@ -1320,6 +1327,15 @@ mod tests {
         // Frame generation is refused without the launch having made it ready.
         if !crate::streamline::framegen_live() {
             assert!(apply(Change::Framegen(2)).is_err());
+            assert!(apply(Change::Framegen(0)).is_err());
+        }
+        // DLSS modes are refused without DLSS running; auto is always taken.
+        if !crate::streamline::dlss_ready() {
+            use crate::streamline::plan::{LiveMode, Mode};
+            assert!(apply(Change::DlssMode(LiveMode::Mode(Mode::Quality))).is_err());
+            assert!(apply(Change::DlssMode(LiveMode::Off)).is_err());
+            assert!(apply(Change::DlssMode(LiveMode::Auto)).is_ok());
+            assert!(switch_value("dlss_mode").unwrap().starts_with("not running"));
         }
         assert!(shown("late_wait_lists") && shown("bvh_no_hit") && shown("ambient"));
         if !memory::write_on() {

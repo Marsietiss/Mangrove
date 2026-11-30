@@ -273,6 +273,8 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         "FidelityFX: the title made its upscaler"
     );
     contexts(|c| c.insert(handle, created));
+    // (`dlss_mode=off` is refused where the title's own upscaler cannot run.)
+    streamline::context_made(clamped);
     code
 }
 

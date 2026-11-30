@@ -61,6 +61,9 @@ const VIEWPORT_FG: u32 = 0;
 pub struct Asked {
     pub dlss: bool,
     pub framegen: bool,
+    /// How `framegen` came about ([`plan::framegen_ask`]: on by default with
+    /// DLSS, `VICTORY_FRAMEGEN=0` off, `=1` asked).
+    pub framegen_ask: plan::FramegenAsk,
     pub mode: Mode,
     pub preset: u32,
     pub dir: PathBuf,
@@ -86,7 +89,8 @@ impl Asked {
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
-        let framegen = on("VICTORY_FRAMEGEN");
+        let framegen_ask = plan::framegen_ask(var("VICTORY_FRAMEGEN").as_deref(), on("VICTORY_DLSS"));
+        let framegen = framegen_ask.wanted();
         let mode = match var("VICTORY_DLSS_MODE") {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
                 format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
@@ -103,6 +107,7 @@ impl Asked {
         Ok(Asked {
             dlss: on("VICTORY_DLSS"),
             framegen,
+            framegen_ask,
             mode,
             preset,
             dir: var("VICTORY_STREAMLINE_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
@@ -266,6 +271,15 @@ struct Calls {
     framegen_on: bool,
     framegen_times: u32,
     simulating: Option<u32>,
+    /// The live switch `dlss_mode` as last taken up ([`DLSS_LIVE_GEN`]): each
+    /// change moves DLSS to a viewport of its own ([`dlss_viewport`]), so its
+    /// feature is made anew at the next upscaling, with no history.
+    turn: u32,
+    /// DLSS evaluated on the viewport of `turn`.
+    used: bool,
+    /// Viewports left by a change, and the upscaling count ([`UPSCALES`])
+    /// when they were: let go of once the card is surely past them.
+    retired: Vec<(u32, u64)>,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -274,7 +288,73 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     framegen_on: false,
     framegen_times: 0,
     simulating: None,
+    turn: 0,
+    used: false,
+    retired: Vec::new(),
 });
+
+/// The `sl::DLSSMode` of the last upscaling DLSS recorded (`u32::MAX`: none
+/// yet), for the switch's text and the per-second line.
+static LAST_SL_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Takes up a change of `dlss_mode` (between two upscalings: `now` is
+/// [`UPSCALES`]): DLSS moves to the next viewport, whose feature Streamline
+/// makes at its first upscaling (the history starts anew); the viewport left
+/// is let go of [`RETIRE_AFTER`] upscalings later, when no list that names
+/// it can still be on the card, so nothing waits for the card. Whether it
+/// changed.
+fn take_up_switch(calls: &mut Calls, now: u64) -> bool {
+    let turn = DLSS_LIVE_GEN.load(Acquire);
+    let switched = calls.turn != turn;
+    if switched {
+        if calls.used {
+            calls.retired.push((dlss_viewport(calls.turn), now));
+        }
+        calls.turn = turn;
+        calls.used = false;
+        calls.last = None;
+        tracing::info!(
+            dlss_mode = plan::LiveMode::decode(DLSS_LIVE.load(Relaxed)).text(),
+            viewport = dlss_viewport(turn),
+            "DLSS: dlss_mode taken up between two upscalings: a new DLSS feature at the next one (history reset); the last one is let go of {RETIRE_AFTER} upscalings later"
+        );
+    }
+    if let Some(sl) = SL.get() {
+        calls.retired.retain(|&(viewport, at)| {
+            if now < at + RETIRE_AFTER {
+                return true;
+            }
+            let handle = abi::ViewportHandle::new(viewport);
+            // SAFETY: a viewport of ours that no list in flight names.
+            let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &handle) };
+            tracing::info!(viewport, code, result = abi::result_name(code), "DLSS: the feature of an earlier dlss_mode let go of");
+            false
+        });
+    }
+    switched
+}
+
+/// `dlss_mode` ([`plan::LiveMode`], encoded) and how many times it was set.
+static DLSS_LIVE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static DLSS_LIVE_GEN: AtomicU32 = AtomicU32::new(0);
+/// Upscale dispatches the title made (taken or not): the clock that lets
+/// go of retired viewports.
+static UPSCALES: AtomicU64 = AtomicU64::new(0);
+/// Upscalings after which a retired DLSS viewport is let go of: the title's
+/// lists run far less than this many frames behind.
+const RETIRE_AFTER: u64 = 16;
+/// A title upscaler context was made smaller than asked (its own FidelityFX
+/// cannot run at the size asked): `dlss_mode=off` is refused then.
+static CLAMPED: AtomicBool = AtomicBool::new(false);
+/// One more than the most frames frame generation said this card and
+/// driver generate for one rendered (0: not said yet).
+static FG_GENERATE_MAX: AtomicU32 = AtomicU32::new(0);
+
+/// The DLSS viewport of `dlss_mode`'s `turn`th setting (the first is
+/// [`VIEWPORT_DLSS`], as before the switch).
+fn dlss_viewport(turn: u32) -> u32 {
+    VIEWPORT_DLSS + turn
+}
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
     CALLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -340,12 +420,22 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let log_wide = asked.log_dir.as_deref().map(wide);
     // Frame generation presents from the line's thread, in order with the
     // submissions: without the line it is not loaded at all.
-    let framegen_asked = asked.framegen && (!require_line || line_asked());
-    if asked.framegen && !framegen_asked {
-        tracing::warn!(
-            "DLSS Frame Generation needs the line of submissions (VICTORY_THIN=1 or VICTORY_ASYNC_SUBMIT=1): frame generation stays off"
-        );
+    // Why frame generation is off for this launch although it was wanted
+    // (asked, or on by default with DLSS): one line says so at the end.
+    let mut framegen_why: Option<String> = None;
+    if asked.framegen && require_line && !line_asked() {
+        framegen_why = Some("it needs the line of submissions (VICTORY_THIN=1 or VICTORY_ASYNC_SUBMIT=1)".into());
     }
+    if asked.framegen && framegen_why.is_none() {
+        let missing = plan::framegen_files_missing(&asked.dir);
+        if !missing.is_empty() {
+            framegen_why = Some(format!(
+                "the Streamline folder lacks {} (run Get-DLSS.cmd)",
+                missing.join(", ")
+            ));
+        }
+    }
+    let framegen_asked = asked.framegen && framegen_why.is_none();
     let mut features = Vec::new();
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
@@ -400,6 +490,10 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let framegen = framegen_asked
         && report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl)
         && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl);
+    if framegen_asked && !framegen {
+        framegen_why = Some("this GPU or driver does not offer DLSS Frame Generation or Reflex (see the line above)".into());
+    }
+    framegen_line(asked.framegen_ask, framegen_why.as_deref());
     tracing::info!(
         library = %path.display(),
         sdk = "2.14.16",
@@ -439,6 +533,23 @@ fn report(name: &str, feature: u32, supported: Result<(), String>, sl: &Sl) -> b
             tracing::warn!(requirements = needs.as_deref().unwrap_or("?"), "Streamline: {name} is not supported here: {why}");
             false
         }
+    }
+}
+
+/// The one line on frame generation at launch: on, off and why, or forced off.
+/// (Later steps, the device hand-over and the swap chain, say so if they fail.)
+fn framegen_line(ask: plan::FramegenAsk, why: Option<&str>) {
+    use plan::FramegenAsk::*;
+    match (ask, why) {
+        (Default, None) => tracing::info!(
+            "DLSS Frame Generation: on by default with DLSS (2x; live switch framegen; VICTORY_FRAMEGEN=0 keeps it off at launch)"
+        ),
+        (Default, Some(why)) => tracing::warn!(
+            "DLSS Frame Generation: off for this launch, though on by default with DLSS: {why}"
+        ),
+        (Asked, Some(why)) => tracing::warn!("DLSS Frame Generation (VICTORY_FRAMEGEN=1) stays off: {why}"),
+        (ForcedOff, _) => tracing::info!("DLSS Frame Generation: off (VICTORY_FRAMEGEN=0)"),
+        _ => {}
     }
 }
 
@@ -795,9 +906,20 @@ pub fn upscale(up: &Upscale) -> Taken {
     let Some(plan) = PLAN.get() else {
         return Taken::No("Streamline is not loaded");
     };
-    let dlss = plan.dlss && DLSS_READY.load(Acquire);
+    let seen = UPSCALES.fetch_add(1, Relaxed) + 1;
+    let ready = plan.dlss && DLSS_READY.load(Acquire);
+    // (`dlss_mode` is taken up once an upscaling, never inside one.)
+    let dlss = ready && dlss_live() != plan::LiveMode::Off;
     let framegen = plan.framegen && FG_READY.load(Acquire);
+    if ready && !dlss {
+        // Switched off: what DLSS held is let go of while it is off.
+        let mut calls = calls();
+        take_up_switch(&mut calls, seen);
+    }
     if !dlss && !framegen {
+        if ready {
+            return Taken::No("DLSS is switched off (dlss_mode=off)");
+        }
         return Taken::No("Streamline has no device yet, or its features did not start");
     }
     if [COLOUR, DEPTH, MOTION, OUTPUT].iter().any(|&i| up.resources[i].0.is_null()) {
@@ -961,10 +1083,14 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
+    let timed = gpu_stamp(host, id, 0);
     let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    if timed {
+        gpu_stamp(host, id, 1);
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
@@ -1013,6 +1139,88 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             evaluations = all,
             "DLSS: upscaling recorded in place of the title's FidelityFX"
         );
+    }
+    true
+}
+
+/// DLSS's time on the card: a timestamp before and after each upscaling,
+/// in the title's list, resolved into a mapped buffer; read [`STAMP_LAG`]
+/// upscalings later, when that list has long run. A ring of [`STAMP_SLOTS`].
+struct Stamps {
+    heap: ID3D12QueryHeap,
+    buffer: ID3D12Resource,
+    mapped: usize,
+    ticks_per_ms: f64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the mapping is only read.
+unsafe impl Send for Stamps {}
+// SAFETY: as above.
+unsafe impl Sync for Stamps {}
+
+const STAMP_SLOTS: u64 = 64;
+const STAMP_LAG: u64 = 32;
+static STAMPS: OnceLock<Option<Stamps>> = OnceLock::new();
+/// Microseconds of DLSS on the card, and upscalings timed, since the last
+/// frame-rate line.
+static GPU_US: AtomicU64 = AtomicU64::new(0);
+static GPU_TIMED: AtomicU64 = AtomicU64::new(0);
+
+fn stamps() -> Option<&'static Stamps> {
+    STAMPS
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let frequency = host.timestamp_frequency();
+            let (buffer, mapped) = host.shared_buffer(STAMP_SLOTS * 16)?;
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            // SAFETY: a fresh mapping of that size; plain heap creation.
+            let made = unsafe {
+                std::ptr::write_bytes(mapped, 0, (STAMP_SLOTS * 16) as usize);
+                host.device.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: (STAMP_SLOTS * 2) as u32, NodeMask: 0 },
+                    &mut heap,
+                )
+            };
+            match (made, heap) {
+                (Ok(()), Some(heap)) if frequency > 0 => {
+                    Some(Stamps { heap, buffer, mapped: mapped as usize, ticks_per_ms: frequency as f64 / 1000.0 })
+                }
+                (made, _) => {
+                    tracing::warn!(error = ?made.err(), frequency, "DLSS: no timestamps for its time on the card");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Records timestamp `end` (0 before, 1 after) of upscaling `id` into
+/// `host`'s list and, after it, reads the one of [`STAMP_LAG`] upscalings
+/// ago. Whether it was recorded.
+fn gpu_stamp(host: &crate::host::HostList, id: u64, end: u32) -> bool {
+    let Some(s) = stamps() else { return false };
+    let slot = id % STAMP_SLOTS;
+    let at = (slot * 2) as u32 + end;
+    // SAFETY: an open list of the host queue; a query of our heap, resolved
+    // into our buffer at its own place (8-byte aligned).
+    unsafe {
+        host.list.EndQuery(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
+        if end == 1 {
+            host.list.ResolveQueryData(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, at - 1, 2, &s.buffer, slot * 16);
+        }
+    }
+    if end == 1 && id > STAMP_LAG {
+        let old = (id - STAMP_LAG) % STAMP_SLOTS;
+        // SAFETY: two tick counts of the mapping, written by the card a long while ago.
+        let (from, to) = unsafe {
+            let p = (s.mapped as *const u64).add((old * 2) as usize);
+            (std::ptr::read_volatile(p), std::ptr::read_volatile(p.add(1)))
+        };
+        let ms = to.saturating_sub(from) as f64 / s.ticks_per_ms;
+        if from != 0 && to > from && ms < 200.0 {
+            GPU_US.fetch_add((ms * 1000.0) as u64, Relaxed);
+            GPU_TIMED.fetch_add(1, Relaxed);
+        }
     }
     true
 }
@@ -1084,6 +1292,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     if let Some(began) = began {
         spent(T_UPSCALE_LOCK, began);
     }
+    let switched = take_up_switch(&mut calls, UPSCALES.load(Relaxed));
     let output = camera.output;
     let answered = |calls: &mut Calls, mode: u32| -> Option<[[u32; 2]; 3]> {
         if let Some(&(_, _, sizes)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
@@ -1138,13 +1347,38 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     };
     let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
-    let mode = plan::pick_mode(camera.render, output, optimal_of_mode)
-        .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
+    let auto = || {
+        plan::pick_mode(camera.render, output, optimal_of_mode)
+            .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))
+    };
+    // `dlss_mode` set to a mode: that one, where its render range holds the
+    // title's scene (the scene's size is the title's); otherwise as launched.
+    let mode = match dlss_live() {
+        plan::LiveMode::Mode(m) => {
+            let wanted = m.sl_mode();
+            if answered(&mut calls, wanted).is_some_and(|s| plan::range_holds(render, s)) {
+                wanted
+            } else {
+                let fallback = auto()?;
+                if switched {
+                    tracing::warn!(
+                        asked = m.live_name(),
+                        ?render,
+                        ?output,
+                        given = plan::sl_mode_name(fallback),
+                        "DLSS: dlss_mode does not take the title's scene at this size; the mode it fits is used"
+                    );
+                }
+                fallback
+            }
+        }
+        _ => auto()?,
+    };
     let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
-    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
+    let viewport = abi::ViewportHandle::new(dlss_viewport(calls.turn));
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
     if code != 0 {
@@ -1153,7 +1387,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    if switched {
+        // A new feature after a dlss_mode change: no history to blend.
+        constants.reset = abi::TRUE;
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -1184,6 +1422,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let Some(over_budget) = evaluated(code) else {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     };
+    calls.used = true;
+    LAST_SL_MODE.store(mode, Relaxed);
+    *lock(&LAST_SIZES) = Some((camera.render, output));
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
@@ -1203,11 +1444,17 @@ pub fn upscaler_destroyed(context: usize) {
     let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
     let _ = context;
     crate::external::finish_submitted();
-    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     let mut calls = calls();
+    let viewport = abi::ViewportHandle::new(dlss_viewport(calls.turn));
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
+    // (Those of earlier dlss_mode settings too: all submitted work has run.)
+    for (old, _) in std::mem::take(&mut calls.retired) {
+        // SAFETY: as above.
+        unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &abi::ViewportHandle::new(old)) };
+    }
     calls.last = None;
+    calls.used = false;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 
@@ -1322,7 +1569,15 @@ pub(crate) fn ui_mode() -> UiMode {
     if at < 4 {
         return [UiMode::Premul, UiMode::Straight, UiMode::Scaled, UiMode::Off][at as usize];
     }
-    let m = std::env::var("VICTORY_FRAMEGEN_UI").ok().and_then(|v| parse_ui(&v).ok()).unwrap_or(UiMode::Premul);
+    // Frame generation on by default (with DLSS): the interface plane scaled to
+    // the back buffer, which the user judged the better HUD (mod14fg2, live
+    // framegen_ui=scaled). Asked with VICTORY_FRAMEGEN=1: as before.
+    let default = if PLAN.get().is_some_and(|p| p.asked.framegen_ask == plan::FramegenAsk::Default) {
+        UiMode::Scaled
+    } else {
+        UiMode::Premul
+    };
+    let m = std::env::var("VICTORY_FRAMEGEN_UI").ok().and_then(|v| parse_ui(&v).ok()).unwrap_or(default);
     set_ui_mode(m);
     m
 }
@@ -1783,6 +2038,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             // SAFETY: a structure to fill, no options.
             let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
             let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
+            if code == 0 {
+                FG_GENERATE_MAX.store(most + 1, Relaxed);
+            }
             if generated > most {
                 tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
                 generated = most;
@@ -1916,29 +2174,116 @@ pub(crate) fn set_framegen(times: u32) {
     tracing::info!(times, "DLSS Frame Generation: asked from the settings menu");
 }
 
-/// The F8 menu's choices for frame generation (`modmenu`, switch `framegen`).
-pub(crate) const LIVE_CHOICES: [&str; 4] = ["off", "2", "3", "4"];
+/// The F8 menu's choices for frame generation (`modmenu`, switch `framegen`): off, on (2x),
+/// and 3x / 4x where this card and driver generate that many.
+pub(crate) const LIVE_CHOICES: [&str; 4] = ["off", "on", "3", "4"];
 
 /// What the F8 menu shows: off, or the frames shown for each one rendered; says so when the
 /// launch did not make frame generation ready.
 pub(crate) fn live_text() -> String {
     if !framegen_live() {
-        return "not ready (VICTORY_FRAMEGEN=1 at launch)".into();
+        return "not ready (on by default with VICTORY_DLSS=1 where supported)".into();
     }
     match framegen_wanted() {
         0 => "off".into(),
+        2 => "on (2x frames)".into(),
         n => format!("{n} ({n}x frames)"),
     }
 }
 
-/// `off`, `2`..`6` (also `2x`): 0 for off, else the frames shown for each one rendered.
+/// `off`, `on` (2x), `2`..`6` (also `2x`): 0 for off, else the frames shown for each one
+/// rendered.
 pub(crate) fn parse_live(value: &str) -> Result<u32, String> {
     match value.trim().trim_end_matches(['x', 'X']) {
         "off" | "0" => Ok(0),
+        "on" => Ok(2),
         v => match v.parse::<u32>() {
             Ok(n @ 2..=6) => Ok(n),
-            _ => Err(format!("framegen: {value:?} is not off or 2 to 6 (menu: off, 2, 3, 4)")),
+            _ => Err(format!("framegen: {value:?} is not off, on (2x) or 2 to 6 (menu: off, on, 3, 4)")),
         },
+    }
+}
+
+/// The live switch `framegen` set to `times` (0 off, 2..6), or why not: frame generation was
+/// not made ready at launch, or this card and driver generate fewer frames (3x and 4x only
+/// where they do; not known before frame generation first ran, then the present gives the
+/// most there is).
+pub(crate) fn switch_framegen(times: u32) -> Result<(), String> {
+    let most = FG_GENERATE_MAX.load(Relaxed).checked_sub(1);
+    if let Some(why) = plan::refuse_framegen(times, framegen_live(), most) {
+        tracing::warn!("{why}");
+        return Err(why);
+    }
+    set_framegen(times);
+    Ok(())
+}
+
+/// `dlss_mode` now.
+pub(crate) fn dlss_live() -> plan::LiveMode {
+    plan::LiveMode::decode(DLSS_LIVE.load(Relaxed))
+}
+
+/// DLSS takes the title's upscalings in this launch (whatever `dlss_mode` says).
+pub(crate) fn dlss_ready() -> bool {
+    PLAN.get().is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire)
+}
+
+/// The render and output sizes of the last upscaling DLSS recorded.
+static LAST_SIZES: Mutex<Option<([u32; 2], [u32; 2])>> = Mutex::new(None);
+
+/// The live switch `dlss_mode` set to `mode` from the next upscaling on, or why not
+/// ([`plan::refuse_dlss_mode`]: DLSS not running; DLAA in Series S mode or with a scene
+/// smaller than the output; off where the title's own upscaler cannot run; a mode whose render
+/// range does not hold the title's scene). Said in the log either way.
+pub(crate) fn set_dlss_mode(mode: plan::LiveMode) -> Result<(), String> {
+    let seen = *lock(&LAST_SIZES);
+    let seen = seen.map(|(render, output)| {
+        let sizes = match mode {
+            plan::LiveMode::Mode(m) => calls()
+                .optimal
+                .iter()
+                .find(|(o, s, _)| *o == output && *s == m.sl_mode())
+                .and_then(|&(_, _, sizes)| sizes),
+            _ => None,
+        };
+        (render, output, sizes)
+    });
+    let series_s = crate::console::current() == crate::console::Console::SeriesS;
+    if let Some(why) = plan::refuse_dlss_mode(mode, dlss_ready(), series_s, CLAMPED.load(Relaxed), seen) {
+        tracing::warn!("{why}");
+        return Err(why);
+    }
+    let before = DLSS_LIVE.swap(mode.encode(), Relaxed);
+    if before != mode.encode() {
+        DLSS_LIVE_GEN.fetch_add(1, Release);
+    }
+    tracing::info!(
+        dlss_mode = mode.text(),
+        was = plan::LiveMode::decode(before).text(),
+        "DLSS: dlss_mode set (taken up at the next upscaling)"
+    );
+    Ok(())
+}
+
+/// What the switch `dlss_mode` shows: the choice, with the mode DLSS last used for `auto`.
+pub(crate) fn dlss_mode_text() -> String {
+    if !dlss_ready() {
+        return "not running (VICTORY_DLSS=1 at launch)".into();
+    }
+    match dlss_live() {
+        plan::LiveMode::Auto => match LAST_SL_MODE.load(Relaxed) {
+            u32::MAX => "auto".into(),
+            m => format!("auto (now {})", plan::sl_mode_name(m)),
+        },
+        other => other.text().into(),
+    }
+}
+
+/// The title made an upscaler context (`victory_hle::modules::fidelityfx`), smaller than it
+/// asked for (`clamped`, its own FidelityFX cannot run at the size asked) or not.
+pub fn context_made(clamped: bool) {
+    if clamped {
+        CLAMPED.store(true, Relaxed);
     }
 }
 
@@ -1987,6 +2332,9 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
         if code == 0 {
+            if state.num_frames_to_generate_max > 0 {
+                FG_GENERATE_MAX.store(state.num_frames_to_generate_max + 1, Relaxed);
+            }
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -2298,6 +2646,40 @@ pub(crate) fn line(frames: f64) {
             EVALUATED_ALL.load(Relaxed),
             past_budget(over_budget, frames),
             no_jitter(still, frames)
+        );
+    }
+    // Per second: frames the title rendered and frames frame generation made,
+    // the DLSS mode, and DLSS's time on the card.
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let seconds = {
+        let mut last = lock(&LAST);
+        let now = std::time::Instant::now();
+        let seconds = last.map_or(0.0, |l| now.duration_since(l).as_secs_f64());
+        *last = Some(now);
+        seconds
+    };
+    let [gpu_us, timed] = [&GPU_US, &GPU_TIMED].map(|c| c.swap(0, Relaxed));
+    if seconds > 0.0 && (plan.dlss || plan.framegen) {
+        let fg = FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed);
+        let real = if fg { (on + off) as f64 } else { frames };
+        let generated = shown.saturating_sub(on) as f64;
+        let mode = match (dlss_ready(), dlss_live(), LAST_SL_MODE.load(Relaxed)) {
+            (false, _, _) => "not running".to_string(),
+            (true, plan::LiveMode::Off, _) => "off (the title's FidelityFX)".to_string(),
+            (true, live, u32::MAX) => format!("{} (none recorded yet)", live.text()),
+            (true, live, m) => format!("{} (DLSS {})", live.text(), plan::sl_mode_name(m)),
+        };
+        let gpu = if timed > 0 {
+            format!("{:.2} ms on the card per upscaling ({timed} timed)", gpu_us as f64 / 1000.0 / timed as f64)
+        } else {
+            "no upscaling timed on the card".to_string()
+        };
+        tracing::info!(
+            "DLSS per second: {:.1} frames rendered by the title, {:.1} generated by frame generation ({}), {:.1} shown; dlss_mode {mode}; DLSS {gpu}; frame generation's own card time is not reported by Streamline",
+            real / seconds,
+            generated / seconds,
+            if fg { live_text() } else { "not running".to_string() },
+            (real + generated) / seconds,
         );
     }
     if plan.framegen {
