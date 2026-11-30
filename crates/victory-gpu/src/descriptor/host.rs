@@ -485,7 +485,30 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
+/// For `VICTORY_NEUTRAL_COUNT`: why a slot that showed `shown` (the view
+/// `old`) is given the stand-in for `new`.
+fn stand_in_why(shown: u64, old: Option<&View>, new: &View) -> crate::neutral::Why {
+    use crate::neutral::Why;
+    match old.filter(|_| shown != 0).map(|old| kin(old, new)) {
+        None => Why::Nothing,
+        Some(Kin::Moved | Kin::Same) => Why::Moved,
+        Some(Kin::Sized) => Why::Sized,
+        Some(Kin::Other) => Why::Another,
+        Some(Kin::None) => Why::Unlike,
+    }
+}
+
+/// The DXGI format a texture view names (0: none).
+fn view_format(view: &View) -> u32 {
+    match view {
+        View::Shader(_, Some(desc)) => desc[0],
+        View::Placed(false, _, desc) => desc[0],
+        _ => 0,
+    }
+}
+
+/// A 1x1 gray texture (`crate::neutral::texel`), in the place of one that is
+/// not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
     TEXTURE
@@ -496,7 +519,10 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                let texel = crate::neutral::texel();
+                for i in 0..64 {
+                    std::ptr::copy_nonoverlapping(texel.as_ptr(), data.add(4 * i), 4);
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -2880,16 +2906,22 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| keep_old_view(&old, &view, kin(&old, &view)));
+            let kept = old.as_ref().is_some_and(|old| keep_old_view(old, &view, kin(old, &view)));
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
+                let why = crate::neutral::counting().then(|| stand_in_why(shown, old.as_ref(), &view));
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
+                if let Some(why) = why
+                    && kept.is_some()
+                {
+                    crate::neutral::placed(why, view_format(&view));
+                }
                 self.keep(index, kept);
             }
             stale

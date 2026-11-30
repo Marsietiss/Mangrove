@@ -135,6 +135,11 @@ mod wcnoback;
 mod texback;
 #[cfg(windows)]
 mod title_raise;
+#[cfg(windows)]
+mod cardheaps;
+#[cfg(windows)]
+mod neutral;
+#[cfg(windows)]
 mod winaudit;
 #[cfg(windows)]
 mod wtaudit;

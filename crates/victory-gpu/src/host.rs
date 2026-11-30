@@ -396,6 +396,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         drop(aside);
         entry_burst::note(entry_burst::Kind::Mapped, std::panic::Location::caller(), us, entry_burst::last_size());
     }
+    crate::winaudit::thread_spent(crate::winaudit::In::Mapped, us);
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
@@ -496,6 +497,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
         let size = objects[0].as_ref().and_then(|o| pageable_bytes(device, o));
         entry_burst::note(entry_burst::Kind::Resident, std::panic::Location::caller(), us, size);
     }
+    crate::winaudit::thread_spent(crate::winaudit::In::Resident, us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -649,6 +651,7 @@ fn sweep() {
         entry_burst::tick();
     }
     crate::pool::room(memory);
+    crate::cardheaps::trim();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -15425,6 +15428,7 @@ impl Host {
     #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let _for = entry_burst::making_for(std::panic::Location::caller());
+        let _timed = crate::winaudit::creating();
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -15445,6 +15449,14 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        // `VICTORY_CARD_BUFFER_HEAPS`: a small one lies in a heap of ours,
+        // resident and mapped already.
+        // SAFETY: a buffer's description.
+        if let Some(placed) = unsafe { crate::cardheaps::buffer(&self.device, &desc, D3D12_RESOURCE_STATE_COMMON) } {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&placed, || "an unordered access buffer in a heap".into());
+            return Some(placed);
+        }
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {

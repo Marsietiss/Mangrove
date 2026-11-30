@@ -145,6 +145,41 @@ pub(crate) fn window_gone(start: u64, len: u64, why: Gone) {
     }
 }
 
+/// What a thread did since the last frame began, microseconds: buffer
+/// creation, `MakeResident`, mapping waits.
+#[derive(Clone, Copy)]
+pub(crate) enum In {
+    Creating,
+    Resident,
+    Mapped,
+}
+
+static BY_THREAD: Mutex<Option<HashMap<String, [u64; 3]>>> = Mutex::new(None);
+
+/// This thread spent `us` microseconds in `what`.
+pub(crate) fn thread_spent(what: In, us: u64) {
+    if !on() {
+        return;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().map_or_else(|| format!("{:?}", thread.id()), str::to_string);
+    let mut by = BY_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    by.get_or_insert_with(Default::default).entry(name).or_default()[what as usize] += us;
+}
+
+/// The threads that spent most, for the line of a long frame.
+fn busiest(by: HashMap<String, [u64; 3]>) -> String {
+    let mut by: Vec<(String, [u64; 3])> = by.into_iter().collect();
+    by.sort_by_key(|(name, t)| (std::cmp::Reverse(t[0].max(t[1] + t[2])), name.clone()));
+    let ms = |us: u64| us as f64 / 1000.0;
+    let parts: Vec<String> = by
+        .iter()
+        .take(4)
+        .map(|(name, t)| format!("{name} {:.0} ms creating buffers, {:.0} ms in MakeResident, {:.0} ms in mapping waits", ms(t[0]), ms(t[1]), ms(t[2])))
+        .collect();
+    if parts.is_empty() { "none".to_string() } else { parts.join("; ") }
+}
+
 /// Times a buffer creation; counted when dropped. `None` with the audit off.
 pub(crate) fn creating() -> Option<Creating> {
     on().then(|| Creating(Instant::now()))
@@ -154,7 +189,9 @@ pub(crate) struct Creating(Instant);
 
 impl Drop for Creating {
     fn drop(&mut self) {
-        CREATE_US.fetch_add(self.0.elapsed().as_micros() as u64, Relaxed);
+        let us = self.0.elapsed().as_micros() as u64;
+        CREATE_US.fetch_add(us, Relaxed);
+        thread_spent(In::Creating, us);
     }
 }
 
@@ -299,7 +336,8 @@ impl Totals {
     fn text(&self) -> String {
         format!(
             "{} windows ({} MB), {} shared buffers ({} MB), {} upload buffers ({} MB), {} card buffers ({} MB), {} texture copies; \
-             in buffer creation {:.0} ms, of it waiting for MakeResident {:.0} ms and for {} mapping waits {:.0} ms (all threads)",
+             all threads: {:.0} ms creating buffers (residency and mapping waits included), {:.0} ms in MakeResident and {} mapping waits of {:.0} ms \
+             (these two for every kind of memory, the buffers' among them)",
             self.windows,
             self.window_bytes / MB,
             self.shared,
@@ -380,6 +418,10 @@ fn probes() -> Probes {
 const HEAVY: u64 = 50;
 /// Samples under [`HEAVY`] in a row that end a burst.
 const QUIET: u32 = 10;
+/// A burst is said only if it made this many objects, or had a frame this
+/// long: play makes a few dozen at a time all along.
+const SAY_OBJECTS: u64 = 1_000;
+const SAY_FRAME_MS: u64 = 500;
 
 struct Burst {
     began_ms: u64,
@@ -387,7 +429,6 @@ struct Burst {
     from: Totals,
     to: Totals,
     quiet: u32,
-    heavy_samples: u32,
     longest_frame_ms: u64,
     start: Probes,
     most: Probes,
@@ -423,7 +464,6 @@ impl Detector {
                 from: before,
                 to: totals,
                 quiet: 0,
-                heavy_samples: 0,
                 longest_frame_ms: 0,
                 start: before_probes,
                 most: before_probes,
@@ -438,7 +478,6 @@ impl Detector {
         burst.least_free_ram_mb = burst.least_free_ram_mb.min(probes.free_ram_mb);
         if heavy {
             (burst.last_heavy_ms, burst.to, burst.quiet) = (now_ms, totals, 0);
-            burst.heavy_samples += 1;
             return None;
         }
         burst.quiet += 1;
@@ -446,8 +485,7 @@ impl Detector {
             return None;
         }
         let burst = self.burst.take()?;
-        // (One heavy sample alone is no burst.)
-        (burst.heavy_samples >= 1).then(|| Over {
+        (burst.to.since(&burst.from).objects() >= SAY_OBJECTS || burst.longest_frame_ms >= SAY_FRAME_MS).then(|| Over {
             ms: burst.last_heavy_ms - burst.began_ms,
             made: burst.to.since(&burst.from),
             longest_frame_ms: burst.longest_frame_ms,
@@ -478,6 +516,7 @@ pub(crate) fn frame_begun() {
     let now = Instant::now();
     let totals = totals();
     let before = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, totals));
+    let by_thread = BY_THREAD.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some((began, then)) = before else { return };
     let us = now.duration_since(began).as_micros() as u64;
     LONGEST_US.fetch_max(us, Relaxed);
@@ -486,9 +525,10 @@ pub(crate) fn frame_begun() {
         let p = probes();
         tracing::info!(
             frame = crate::frame::current(),
-            "window audit: a frame took {:.0} ms; made during it: {}; at its end: shared memory in use {} MB, free RAM {} MB, private {} MB",
+            "window audit: a frame took {:.0} ms; made during it: {}; the threads busiest at it: {}; at its end: shared memory in use {} MB, free RAM {} MB, private {} MB",
             us as f64 / 1000.0,
             totals.since(&then).text(),
+            busiest(by_thread.unwrap_or_default()),
             p.shared_mb,
             p.free_ram_mb,
             p.private_mb,
@@ -661,6 +701,21 @@ mod tests {
         assert_eq!(over.longest_frame_ms, 3_400);
         assert_eq!((over.start.shared_mb, over.most.shared_mb, over.least_free_ram_mb), (110, 400, 300));
         assert!(d.burst.is_none());
+        // A small one with short frames is not said.
+        for i in 0..=u64::from(QUIET) + 1 {
+            let objects = if i == 0 { 12 + 3 * HEAVY } else { 12 + 4 * HEAVY };
+            assert!(d.sample(5_000 + 100 * i, made(objects, 20 + i), probes(380, 600), 30).is_none());
+        }
+        assert!(d.burst.is_none());
+    }
+
+    #[test]
+    fn the_busiest_threads_come_first() {
+        let by = HashMap::from([("a".to_string(), [1_000, 0, 0]), ("b".to_string(), [0, 3_000, 2_000]), ("c".to_string(), [4_000, 0, 0])]);
+        let text = busiest(by);
+        assert!(text.starts_with("b 0 ms creating buffers, 3 ms in MakeResident, 2 ms in mapping waits; c 4 ms"), "{text}");
+        assert!(text.contains("; a 1 ms"), "{text}");
+        assert_eq!(busiest(HashMap::new()), "none");
     }
 
     #[test]
