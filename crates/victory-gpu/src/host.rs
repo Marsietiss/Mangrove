@@ -14045,7 +14045,9 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
-        crate::wcnoback::line(frames);
+        if let Some(line) = crate::wcnoback::line(frames) {
+            tracing::info!("{line}");
+        }
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {

@@ -231,15 +231,16 @@ pub(crate) fn memory_gone(at: usize, end: usize) {
     spoil(at, end, 0, 2);
 }
 
-/// The frame line, if the switch is on or something was counted.
-pub(crate) fn line(frames: f64) {
+/// The frame line, if the switch is on or something was counted (logged
+/// by `crate::host`, whose lines the launchers' log keeps).
+pub(crate) fn line(frames: f64) -> Option<String> {
     let [left, bytes, below, refused, changed] = LINE.each_ref().map(|n| n.swap(0, Relaxed));
     if !on() && left + below + refused + changed == 0 {
-        return;
+        return None;
     }
     let t = TOTAL.each_ref().map(|n| n.load(Relaxed));
     let per = |n: u64| n as f64 / frames.max(1.0);
-    tracing::info!(
+    Some(format!(
         "write-combined copies per frame (wc_no_back={}, VICTORY_WC_NO_BACK_MIN_KB={}): {:.1} ranges skipped, {:.1} MB not copied \
          back, {:.1} ranges below MIN_KB copied back, {:.1} ranges refused copied back, {:.1} runs the title changed in them; \
          since the start {} copies left on the card ({} MB), refused {} kind / {} unwatched / {} views / {} shared, \
@@ -260,7 +261,7 @@ pub(crate) fn line(frames: f64) {
         t[SPOILED_BY],
         t[SPOILED_BY + 1],
         t[SPOILED_BY + 2],
-    );
+    ))
 }
 
 #[cfg(test)]
