@@ -8013,10 +8013,59 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    read_backs_but(list, &[]);
+}
+
+/// The texture read-backs of `lists`, landing in this order, that can be
+/// left out ([`crate::texback::dropped`], live `texback_dedupe`): per list,
+/// one flag per read-back. `told_after(list)`: whether something the title
+/// may look at (a bottom-of-pipe write, a fence's value) is put after that
+/// list's read-backs land and before the next list's; none is dropped
+/// across such a point. `None`: all land, as before.
+fn texback_plan(lists: &[&HostList], told_after: impl Fn(&HostList) -> bool) -> Option<Vec<Vec<bool>>> {
+    if !crate::perf::texback_dedupe() {
+        return None;
+    }
+    let mut shapes = Vec::new();
+    let mut counts = Vec::with_capacity(lists.len());
+    for list in lists {
+        let deferred = list.deferred();
+        counts.push(deferred.texture_backs.len());
+        shapes.extend(deferred.texture_backs.iter().map(|back| Some(back.shape())));
+        drop(deferred);
+        if told_after(list) {
+            shapes.push(None);
+        }
+    }
+    if counts.iter().sum::<usize>() < 2 {
+        return None;
+    }
+    let flags = crate::texback::dropped(&shapes);
+    let mut flags = shapes.iter().zip(flags).filter_map(|(shape, d)| shape.as_ref().map(|_| d));
+    Some(counts.into_iter().map(|n| flags.by_ref().take(n).collect()).collect())
+}
+
+/// The read-backs of a flight's lists in `order` ([`read_backs`] each): the
+/// flight's bottom-of-pipe writes and fence values are put after all of
+/// them, so with `texback_dedupe` a texture read-back a later one in the
+/// flight overwrites is left out.
+fn read_backs_flight(lists: &[crate::list::Detached], order: &[usize]) {
+    let hosts: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+    let plan = texback_plan(&hosts, |_| false);
+    for (n, list) in hosts.into_iter().enumerate() {
+        read_backs_but(list, plan.as_ref().map_or(&[][..], |p| &p[n][..]));
+    }
+}
+
+/// [`read_backs`], leaving out the texture read-backs flagged in `dropped`
+/// (none past its end).
+fn read_backs_but(list: &HostList, dropped: &[bool]) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    for (i, back) in list.deferred().texture_backs.iter().enumerate() {
+        if !dropped.get(i).copied().unwrap_or(false) {
+            crate::texback::land(back);
+        }
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
@@ -9571,9 +9620,7 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
-                    }
+                    read_backs_flight(&flight.lists, &flight.order);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -10251,9 +10298,7 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
-                        for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
-                        }
+                        read_backs_flight(&flight.lists, &flight.order);
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
@@ -11217,10 +11262,12 @@ impl Host {
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
-        for list in runs {
+        // (`texback_dedupe`: not across a list whose values are written.)
+        let plan = texback_plan(runs, |list| !list.deferred().writes.is_empty());
+        for (n, list) in runs.iter().enumerate() {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
-            read_backs(list);
+            read_backs_but(list, plan.as_ref().map_or(&[][..], |p| &p[n][..]));
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
             }
@@ -14791,6 +14838,9 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        // Texture read-backs landed ([`crate::texback::frame_note`]): the
+        // "copying back" part's, beside (not in) its own ms and MB.
+        let texback = crate::texback::frame_note(frames);
         crate::perf::set_prep(crate::perf::prep::COPIES_MS, &[copy_ms, copy_mb, texture_ms, texture_mb, back_ms, back_mb]);
         let [wait_ms, fetch_mb] = [0, 1].map(|i| COPY_BACK_WAIT[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
         crate::perf::set_prep(crate::perf::prep::COPY_BACK_WAIT_MS, &[wait_ms, fetch_mb]);
@@ -15027,6 +15077,10 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            // The copying back's texture read-backs, on a line of their own
+            // right after it (the frame line's parsers read its "copying
+            // back ... MB)" as it is).
+            tracing::info!("copying back, per frame: {texback}");
             crate::pipeline::gate_line();
             {
                 let [aliased, flushed, kept] = WRITTEN_AT.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
