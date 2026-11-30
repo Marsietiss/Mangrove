@@ -336,6 +336,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
+    // MAX-GATE3: draws per frame, to tell a loading screen from the world.
+    if crate::perf::gate_always() >= 3 {
+        note_lookup(crate::frame::current());
+    }
     if p.made.get().is_none() {
         let frame = crate::frame::current();
         start(p, REQUESTED);
@@ -842,6 +846,10 @@ fn wait_inner(p: &Arc<Pending>, frame: u64, once: bool) {
     // MAX-GATE `gate_always`: holes wait at any time, blends never.
     let always = if screen { 0 } else { crate::perf::gate_always() };
     if always != 0 {
+        // MAX-GATE3 level 3: no frame budget at a load transition.
+        if always >= 3 && wait_hold(p, frame, gate) {
+            return;
+        }
         wait_always(p, frame, gate, always, always_budget(), [POOL_DRAWS, POOL_SLOW]);
         return;
     }
@@ -2011,7 +2019,8 @@ fn slow_limit_choice(prefetch: Option<usize>, before_world: bool, base: usize) -
 
 fn slow_limit_now() -> usize {
     let before_world = WORLD_AT.load(Ordering::Relaxed) == 0 && GATE_OPENED.load(Ordering::Relaxed) == 0;
-    slow_limit_choice(prefetch_slow(), before_world, slow_limit())
+    // MAX-GATE3: every later loading screen too, at level 3.
+    slow_limit_choice(prefetch_slow(), before_world || loading_now(), slow_limit())
 }
 
 /// [`now_us`] at world entry (0: not yet), the frame being counted and its
@@ -2243,7 +2252,7 @@ fn note_always(class: usize, waited_us: Option<u64>, made: bool, dropped: bool) 
     if SCENE_ON.load(Ordering::Relaxed) {
         add(&SCENE_WAITS[class]);
         let now = now_us();
-        if now.saturating_sub(SCENE_AT.load(Ordering::Relaxed)) >= SCENE_WINDOW_US {
+        if scene_due(now) {
             scene_close(now, "its seconds");
         }
     }
@@ -2311,6 +2320,8 @@ static SCENE_FRAME: AtomicU64 = AtomicU64::new(0);
 static SCENE_FIRSTS_IN: AtomicU64 = AtomicU64::new(0);
 /// Taken while a scene opens or closes.
 static SCENE_LOCK: Mutex<()> = Mutex::new(());
+/// Whether the open scene began under a load hold (`gate_always=3`).
+static SCENE_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Whether the `n`th first request of a frame starts a scene, `since_us`
 /// after the last one began (`None`: none yet).
@@ -2333,6 +2344,16 @@ fn note_scene_first(frame: u64) {
     } else {
         SCENE_FIRST[1].fetch_add(1, Ordering::Relaxed) + 1
     };
+    // MAX-GATE3: the frame's first new pipeline after a loading screen opens
+    // the hold before any of its draws waits.
+    if crate::perf::gate_always() >= 3 {
+        if n == 1 {
+            hold_try_open(frame);
+        }
+        if HOLD_ON.load(Ordering::Relaxed) {
+            hold_lock().firsts += 1;
+        }
+    }
     if n == SCENE_FIRSTS {
         scene_open(frame, now_us());
     }
@@ -2350,7 +2371,15 @@ fn scene_open(frame: u64, now: u64) {
     SCENE_AT.store(now, Ordering::Relaxed);
     SCENE_FRAME.store(frame, Ordering::Relaxed);
     SCENE_FIRSTS_IN.store(SCENE_FIRSTS, Ordering::Relaxed);
+    SCENE_HELD.store(HOLD_ON.load(Ordering::Relaxed), Ordering::Relaxed);
     SCENE_ON.store(true, Ordering::Relaxed);
+}
+
+/// Whether the open scene's window has passed at `now`; one that began under
+/// a load hold stays open while the hold does (its line then has it all).
+fn scene_due(now: u64) -> bool {
+    now.saturating_sub(SCENE_AT.load(Ordering::Relaxed)) >= SCENE_WINDOW_US
+        && !(SCENE_HELD.load(Ordering::Relaxed) && HOLD_ON.load(Ordering::Relaxed))
 }
 
 fn scene_close(now: u64, why: &str) {
@@ -2400,6 +2429,7 @@ fn scene_line(now: u64, why: &str) {
         made = holes[2],
         by_class = %by_class,
         queued = WAITING.load(Ordering::Relaxed),
+        load_hold = SCENE_HELD.load(Ordering::Relaxed),
         why,
         "scene start: {} hole draws waited {} ms, {blend_dropped} dropped (non-hole); {} hole draws dropped past the budget (VICTORY_GATE_ALWAYS)",
         holes[0],
@@ -2412,7 +2442,8 @@ fn scene_line(now: u64, why: &str) {
 /// class since the last line, if any; closes a scene whose window has passed.
 pub(crate) fn gate_tick() {
     let now = now_us();
-    if SCENE_ON.load(Ordering::Relaxed) && now.saturating_sub(SCENE_AT.load(Ordering::Relaxed)) >= SCENE_WINDOW_US {
+    hold_tick(now);
+    if SCENE_ON.load(Ordering::Relaxed) && scene_due(now) {
         scene_close(now, "its seconds");
     }
     let (by_class, each) = class_text(&ALWAYS);
@@ -2435,6 +2466,393 @@ pub(crate) fn gate_tick() {
         queued = WAITING.load(Ordering::Relaxed),
         "hole draws waited for their pipelines since the last line (VICTORY_GATE_ALWAYS; class waits/ms): {by_class}"
     );
+}
+
+// MAX-GATE3 (`gate_always=3`): the load hold. The console never shows a
+// draw without its pipeline: a pipeline the title created is usable at its
+// first draw, and a slow driver compile pauses the game instead of skipping
+// the draw (MAX-GATE3-1 section 1, GDKX 10.0.26100.9661). Within a 250 ms
+// frame budget a cold world entry still dropped ~3,000 hole draws (missing
+// heads and shadows). Level 3 holds the first frames after a load transition
+// (the player still sees the loading or fade screen) until every hole draw
+// has its pipeline: no frame budget, only safety limits.
+//
+// - A load transition: the first draw that asks for a new pipeline on a frame
+//   that follows at least `quiet_us` of frames with at most `quiet_draws`
+//   pipeline lookups each (a loading screen draws 4-10 a frame, the world
+//   2,000-8,000). A camera or cutscene cut in the world has busy frames just
+//   before it: it stays at level 2 (budgeted), so the picture never freezes
+//   in play.
+// - Limits. The kit sets no GPU or hang time-out for a GDK title, but the
+//   title has its own: a frame over 30 s ended a run (decision 0007), and
+//   certification fails a static screen over 20 s. So one continuous stall
+//   (waits with less than `gap_us` of free running between them) is cut at
+//   `stall_us` (20 s): the frame goes out with what is missing, the title
+//   runs `rest_us` at level 2, then holds again. The wait is on the CPU before
+//   the draw is recorded: no GPU work is outstanding while we wait, so neither
+//   the host's TDR nor a GPU fence time-out can trip. A hold ends `tail_us`
+//   after its last wait, or at `cap_us` (60 s) after it began, which falls
+//   back to level 2 until the world has drawn a busy frame again.
+
+/// The load hold's settings ([`hold_cfg`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct HoldCfg {
+    /// `VICTORY_GATE_MAX_S` (60, 1 to 600): the most a hold lasts.
+    cap_us: u64,
+    /// `VICTORY_GATE_HOLD_FRAME_S` (20, 1 to 25): the longest stall.
+    stall_us: u64,
+    /// After a stall cut, this long at level 2 before holding again.
+    rest_us: u64,
+    /// Free running between two waits that starts a new stall.
+    gap_us: u64,
+    /// `VICTORY_GATE_HOLD_TAIL_S` (2, 0 to 30): a hold ends this long after
+    /// its last wait.
+    tail_us: u64,
+    /// `VICTORY_GATE_LOAD_DRAWS` (500): a frame with at most this many
+    /// pipeline lookups is quiet.
+    quiet_draws: u64,
+    /// `VICTORY_GATE_LOAD_QUIET_MS` (1000): quiet frames for this long make
+    /// the next new pipeline a load transition.
+    quiet_us: u64,
+}
+
+fn hold_cfg_from(var: impl Fn(&str) -> Option<String>) -> HoldCfg {
+    let num = |name: &str, unset: u64, lo: u64, hi: u64| {
+        var(name).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset).clamp(lo, hi)
+    };
+    HoldCfg {
+        cap_us: num("VICTORY_GATE_MAX_S", 60, 1, 600) * 1_000_000,
+        stall_us: num("VICTORY_GATE_HOLD_FRAME_S", 20, 1, 25) * 1_000_000,
+        rest_us: 1_000_000,
+        gap_us: 250_000,
+        tail_us: num("VICTORY_GATE_HOLD_TAIL_S", 2, 0, 30) * 1_000_000,
+        quiet_draws: num("VICTORY_GATE_LOAD_DRAWS", 500, 0, 1_000_000),
+        quiet_us: num("VICTORY_GATE_LOAD_QUIET_MS", 1000, 100, 60_000) * 1000,
+    }
+}
+
+fn hold_cfg() -> HoldCfg {
+    static CFG: OnceLock<HoldCfg> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        let c = hold_cfg_from(|name| std::env::var(name).ok());
+        tracing::info!(
+            cap_s = c.cap_us / 1_000_000,
+            stall_s = c.stall_us / 1_000_000,
+            tail_s = c.tail_us / 1_000_000,
+            quiet_draws = c.quiet_draws,
+            quiet_ms = c.quiet_us / 1000,
+            "load hold armed: after a loading or fade screen hole draws wait for their pipelines with no frame budget (VICTORY_GATE_ALWAYS=3)"
+        );
+        c
+    })
+}
+
+/// Pipeline lookups (draws and dispatches) per frame ([`note_lookup`]): the
+/// frame being counted and its count; the count of the last frame finished;
+/// [`now_us`] of the last busy frame finished (0: none yet).
+static LOOK: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
+static LOOK_LAST: AtomicU64 = AtomicU64::new(0);
+static LOOK_BUSY_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A pipeline lookup on `frame` (level 3 only).
+fn note_lookup(frame: u64) {
+    let at = LOOK[0].load(Ordering::Relaxed);
+    if at != frame && LOOK[0].compare_exchange(at, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let n = LOOK[1].swap(1, Ordering::Relaxed);
+        let now = now_us();
+        // The first count (at launch, or the switch just set live): no
+        // history yet, so quiet has to be seen from now on.
+        let _ = LOOK_BUSY_AT.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        if at != u64::MAX {
+            LOOK_LAST.store(n, Ordering::Relaxed);
+            if n > hold_cfg().quiet_draws {
+                LOOK_BUSY_AT.store(now, Ordering::Relaxed);
+                HOLD_REARM.store(true, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
+    LOOK[1].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether the title is at a load transition at `now`: the last frame it
+/// finished was quiet and no busy one finished for `quiet_us`.
+fn quiet_at(last_count: u64, busy_at: u64, now: u64, cfg: &HoldCfg) -> bool {
+    busy_at != 0 && last_count <= cfg.quiet_draws && now.saturating_sub(busy_at) >= cfg.quiet_us
+}
+
+fn quiet_now(now: u64) -> bool {
+    quiet_at(LOOK_LAST.load(Ordering::Relaxed), LOOK_BUSY_AT.load(Ordering::Relaxed), now, &hold_cfg())
+}
+
+/// What a hole draw does under the load hold ([`Hold::begin`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Begin {
+    /// No hold: level 2.
+    Off,
+    /// Wait until the pipeline is made or until this [`now_us`].
+    Wait(u64),
+    /// Resting after a stall cut: level 2 for now.
+    Budget,
+    /// The hold ends here (why): level 2.
+    Closed(&'static str),
+}
+
+/// The load hold's state and counts; under [`HOLD`].
+#[derive(Debug)]
+struct Hold {
+    on: bool,
+    /// [`now_us`] when it opened; its frame; the quiet before it.
+    at: u64,
+    frame: u64,
+    quiet_us: u64,
+    /// [`JOBS_DONE`] when it opened.
+    jobs_at: u64,
+    /// The current stall's start (0: none), the end of a rest, the end of
+    /// the last wait, waits in progress.
+    stall_at: u64,
+    rest_until: u64,
+    last_end: u64,
+    active: u32,
+    /// Hole draws that waited, µs waited (summed over threads), those whose
+    /// pipeline was made, those dropped at a limit; stalls cut; waits sent
+    /// to level 2 while resting; first requests while on.
+    waits: u64,
+    waited_us: u64,
+    made: u64,
+    dropped: u64,
+    cuts: u64,
+    budgeted: u64,
+    firsts: u64,
+    /// The frame whose waits are being spanned, from its first wait; the
+    /// longest such span.
+    span_frame: u64,
+    span_from: u64,
+    longest_us: u64,
+    cap_hit: bool,
+}
+
+impl Hold {
+    const IDLE: Hold = Hold {
+        on: false,
+        at: 0,
+        frame: 0,
+        quiet_us: 0,
+        jobs_at: 0,
+        stall_at: 0,
+        rest_until: 0,
+        last_end: 0,
+        active: 0,
+        waits: 0,
+        waited_us: 0,
+        made: 0,
+        dropped: 0,
+        cuts: 0,
+        budgeted: 0,
+        firsts: 0,
+        span_frame: 0,
+        span_from: 0,
+        longest_us: 0,
+        cap_hit: false,
+    };
+
+    fn open(&mut self, now: u64, frame: u64, quiet_us: u64, jobs: u64) {
+        *self = Hold { on: true, at: now, frame, quiet_us, jobs_at: jobs, ..Hold::IDLE };
+    }
+
+    fn begin(&mut self, now: u64, cfg: &HoldCfg) -> Begin {
+        if !self.on {
+            return Begin::Off;
+        }
+        if now >= self.at.saturating_add(cfg.cap_us) {
+            self.cap_hit = true;
+            return Begin::Closed("its cap (VICTORY_GATE_MAX_S)");
+        }
+        if let Some(why) = self.idle(now, cfg) {
+            return Begin::Closed(why);
+        }
+        if now < self.rest_until {
+            self.budgeted += 1;
+            return Begin::Budget;
+        }
+        if self.stall_at == 0 || (self.active == 0 && now.saturating_sub(self.last_end) >= cfg.gap_us) {
+            self.stall_at = now;
+        }
+        let stall_end = self.stall_at.saturating_add(cfg.stall_us);
+        if now >= stall_end {
+            self.stall_at = 0;
+            self.rest_until = now + cfg.rest_us;
+            self.cuts += 1;
+            self.budgeted += 1;
+            return Begin::Budget;
+        }
+        self.active += 1;
+        self.waits += 1;
+        Begin::Wait(stall_end.min(self.at.saturating_add(cfg.cap_us)))
+    }
+
+    fn end(&mut self, now: u64, began: u64, frame: u64, made: bool) {
+        self.active = self.active.saturating_sub(1);
+        self.last_end = self.last_end.max(now);
+        self.waited_us += now.saturating_sub(began);
+        self.made += u64::from(made);
+        self.dropped += u64::from(!made);
+        if frame != self.span_frame || self.span_from == 0 {
+            self.span_frame = frame;
+            self.span_from = began;
+        }
+        self.span_from = self.span_from.min(began);
+        self.longest_us = self.longest_us.max(now.saturating_sub(self.span_from));
+    }
+
+    /// At a frame line: whether it is to end (why), with no wait in progress.
+    fn idle(&mut self, now: u64, cfg: &HoldCfg) -> Option<&'static str> {
+        if !self.on || self.active != 0 {
+            return None;
+        }
+        if now >= self.at.saturating_add(cfg.cap_us) {
+            self.cap_hit = true;
+            return Some("its cap (VICTORY_GATE_MAX_S)");
+        }
+        (now.saturating_sub(self.last_end.max(self.at)) >= cfg.tail_us).then_some("no hole draw waited for its tail")
+    }
+}
+
+static HOLD: Mutex<Hold> = Mutex::new(Hold::IDLE);
+/// [`Hold::on`], read without the lock.
+static HOLD_ON: AtomicBool = AtomicBool::new(false);
+/// False after a hold reached its cap, until a busy frame was drawn: no new
+/// hold meanwhile.
+static HOLD_REARM: AtomicBool = AtomicBool::new(true);
+/// Holds that ended with nothing to say (no wait), since the last line.
+static HOLD_SMALL: AtomicU64 = AtomicU64::new(0);
+
+fn hold_lock() -> std::sync::MutexGuard<'static, Hold> {
+    HOLD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Level 3, the first draw of `frame` that asks for a new pipeline: opens a
+/// hold if the frames before it were a loading or fade screen.
+fn hold_try_open(frame: u64) {
+    let now = now_us();
+    if HOLD_ON.load(Ordering::Relaxed) || !HOLD_REARM.load(Ordering::Relaxed) || !quiet_now(now) {
+        return;
+    }
+    let mut h = hold_lock();
+    if h.on {
+        return;
+    }
+    let quiet = now.saturating_sub(LOOK_BUSY_AT.load(Ordering::Relaxed));
+    h.open(now, frame, quiet, JOBS_DONE.load(Ordering::Relaxed));
+    HOLD_ON.store(true, Ordering::Relaxed);
+}
+
+/// Ends the hold (under its lock) with its line, if anything waited.
+fn hold_close(h: &mut Hold, now: u64, why: &str) {
+    if !h.on {
+        return;
+    }
+    h.on = false;
+    HOLD_ON.store(false, Ordering::Relaxed);
+    if h.cap_hit {
+        HOLD_REARM.store(false, Ordering::Relaxed);
+    }
+    if h.waits == 0 && h.budgeted == 0 {
+        HOLD_SMALL.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    tracing::info!(
+        frame = h.frame,
+        quiet_before_ms = h.quiet_us / 1000,
+        first_requests = h.firsts,
+        held_ms = h.last_end.saturating_sub(h.at) / 1000,
+        open_ms = now.saturating_sub(h.at) / 1000,
+        waits_made = h.made,
+        stalls_cut = h.cuts,
+        level2_waits = h.budgeted,
+        holds_without_waits = HOLD_SMALL.swap(0, Ordering::Relaxed),
+        queued = WAITING.load(Ordering::Relaxed),
+        why,
+        "load hold: {} hole draws waited {} ms with no frame budget, {} pipelines made meanwhile, longest frame {} ms, {} hole draws dropped, cap hit: {} (VICTORY_GATE_ALWAYS=3)",
+        h.waits,
+        h.waited_us / 1000,
+        JOBS_DONE.load(Ordering::Relaxed).saturating_sub(h.jobs_at),
+        h.longest_us / 1000,
+        h.dropped,
+        if h.cap_hit { "yes" } else { "no" }
+    );
+}
+
+/// Level 3: waits for `p` under the load hold. False: no hold (or resting
+/// or just ended): the caller waits as level 2.
+fn wait_hold(p: &Arc<Pending>, frame: u64, gate: Option<Duration>) -> bool {
+    if !HOLD_ON.load(Ordering::Relaxed) {
+        return false;
+    }
+    let class = usize::from(p.hole).min(HOLES - 1);
+    if class == Hole::Blend as usize {
+        return false;
+    }
+    let cfg = hold_cfg();
+    let began = now_us();
+    let until = {
+        let mut h = hold_lock();
+        match h.begin(began, &cfg) {
+            Begin::Wait(until) => until,
+            Begin::Off | Begin::Budget => return false,
+            Begin::Closed(why) => {
+                hold_close(&mut h, began, why);
+                return false;
+            }
+        }
+    };
+    hole_first(p);
+    wait_until(p, until);
+    let end = now_us();
+    let made = p.made.get().is_some();
+    hold_lock().end(end, began, frame, made);
+    let us = end.saturating_sub(began);
+    note_always(class, Some(us), made, !made);
+    if gate.is_some() {
+        GATE[0].fetch_add(1, Ordering::Relaxed);
+        GATE[1].fetch_add(u64::from(made), Ordering::Relaxed);
+        GATE[2].fetch_add(us, Ordering::Relaxed);
+        note_gate_wait(p, us);
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, us);
+    true
+}
+
+/// Waits until `p` is made or [`now_us`] reaches `until`.
+fn wait_until(p: &Pending, until: u64) {
+    let (lock, done) = wakes(p);
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let rest = until.saturating_sub(now_us());
+        if rest == 0 {
+            break;
+        }
+        held = done.wait_timeout(held, Duration::from_micros(rest)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// At a frame line: ends a hold whose tail or cap has passed.
+fn hold_tick(now: u64) {
+    if !HOLD_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let cfg = hold_cfg();
+    let mut h = hold_lock();
+    if let Some(why) = h.idle(now, &cfg) {
+        hold_close(&mut h, now, why);
+    }
+}
+
+/// Level 3 while the title shows a loading screen (no hold): the slow
+/// prewarm runs as before world entry (`VICTORY_PREFETCH_SLOW`).
+fn loading_now() -> bool {
+    crate::perf::gate_always() >= 3 && !HOLD_ON.load(Ordering::Relaxed) && quiet_now(now_us())
 }
 
 #[cfg(test)]
@@ -3252,5 +3670,162 @@ mod tests {
         assert!(!scene_starts(SCENE_FIRSTS + 1, None), "once a frame");
         assert!(!scene_starts(SCENE_FIRSTS, Some(SCENE_GAP_US - 1)));
         assert!(scene_starts(SCENE_FIRSTS, Some(SCENE_GAP_US)));
+    }
+
+    /// MAX-GATE3: the hold's settings, their defaults and bounds; level 3 is
+    /// a choice of the live switch.
+    #[test]
+    fn the_load_hold_settings_default_and_stay_in_bounds() {
+        let c = hold_cfg_from(|_| None);
+        assert_eq!(
+            c,
+            HoldCfg {
+                cap_us: 60_000_000,
+                stall_us: 20_000_000,
+                rest_us: 1_000_000,
+                gap_us: 250_000,
+                tail_us: 2_000_000,
+                quiet_draws: 500,
+                quiet_us: 1_000_000,
+            }
+        );
+        let set = |pairs: &'static [(&'static str, &'static str)]| {
+            hold_cfg_from(move |name| pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned()))
+        };
+        let c = set(&[("VICTORY_GATE_MAX_S", "90"), ("VICTORY_GATE_HOLD_FRAME_S", "5"), ("VICTORY_GATE_LOAD_DRAWS", "200")]);
+        assert_eq!((c.cap_us, c.stall_us, c.quiet_draws), (90_000_000, 5_000_000, 200));
+        // Below the title's 30 s watchdog whatever is asked; never no cap.
+        let c = set(&[("VICTORY_GATE_HOLD_FRAME_S", "99"), ("VICTORY_GATE_MAX_S", "0"), ("VICTORY_GATE_LOAD_QUIET_MS", "x")]);
+        assert_eq!((c.stall_us, c.cap_us, c.quiet_us), (25_000_000, 1_000_000, 1_000_000));
+        assert_eq!(crate::perf::GATE_ALWAYS_CHOICES, ["0", "1", "2", "3"]);
+    }
+
+    /// MAX-GATE3: a load transition is a new pipeline after quiet frames (a
+    /// loading screen draws 4-10 a frame); a cut in the world, whose frames
+    /// just before were busy, is not.
+    #[test]
+    fn a_load_transition_follows_quiet_frames_only() {
+        let c = hold_cfg_from(|_| None);
+        let s = 1_000_000;
+        assert!(!quiet_at(5, 0, 100 * s, &c), "no history: not yet");
+        assert!(quiet_at(5, 10 * s, 11 * s, &c), "a second of loading screen");
+        assert!(!quiet_at(5, 10 * s, 10 * s + 999_999, &c), "under a second");
+        assert!(!quiet_at(7_500, 10 * s, 60 * s, &c), "the last frame drew the world (a long in-game frame)");
+        assert!(quiet_at(500, 10 * s, 12 * s, &c));
+        assert!(!quiet_at(501, 10 * s, 12 * s, &c));
+    }
+
+    /// MAX-GATE3: the hold's level logic on a clock of its own: a wait has
+    /// no frame budget (only the stall bound and the cap), a stall is cut at
+    /// its bound and rests at level 2, a hold ends after its tail, and at its
+    /// cap it falls back to level 2 for good.
+    #[test]
+    fn the_load_hold_waits_unbudgeted_within_its_stall_and_cap() {
+        let c = hold_cfg_from(|_| None);
+        let s = 1_000_000;
+        let mut h = Hold::IDLE;
+        assert_eq!(h.begin(5 * s, &c), Begin::Off, "no hold: level 2");
+        let t0 = 10 * s;
+        h.open(t0, 7, 3 * s, 100);
+        // The first wait: until the stall's bound (20 s), far past 250 ms.
+        assert_eq!(h.begin(t0, &c), Begin::Wait(t0 + 20 * s));
+        // A second thread waits beside it in the same stall.
+        assert_eq!(h.begin(t0 + 100, &c), Begin::Wait(t0 + 20 * s));
+        h.end(t0 + 8 * s, t0, 7, true);
+        h.end(t0 + 8 * s, t0 + 100, 7, true);
+        assert_eq!(h.longest_us, 8 * s);
+        // The next frame's waits come within the gap: the same stall.
+        assert_eq!(h.begin(t0 + 8 * s + 100_000, &c), Begin::Wait(t0 + 20 * s));
+        h.end(t0 + 20 * s, t0 + 8 * s + 100_000, 8, false);
+        // Its bound is reached: cut, rest at level 2, then hold again.
+        assert_eq!(h.begin(t0 + 20 * s + 10, &c), Begin::Budget);
+        assert_eq!(h.cuts, 1);
+        assert_eq!(h.begin(t0 + 20 * s + 500_000, &c), Begin::Budget, "resting");
+        assert_eq!(h.begin(t0 + 21 * s + 20, &c), Begin::Wait(t0 + 41 * s + 20), "a new stall");
+        h.end(t0 + 21 * s + 30, t0 + 21 * s + 20, 9, true);
+        // After a pause longer than the gap, a new stall begins.
+        assert_eq!(h.begin(t0 + 22 * s, &c), Begin::Wait(t0 + 42 * s));
+        h.end(t0 + 22 * s + 10, t0 + 22 * s, 10, true);
+        assert_eq!((h.waits, h.made, h.dropped, h.budgeted), (5, 4, 1, 2));
+        // Nothing waited for its tail: the hold ends.
+        assert_eq!(h.idle(t0 + 23 * s, &c), None);
+        let mut tail = Hold::IDLE;
+        tail.open(t0, 7, 0, 0);
+        assert_eq!(tail.idle(t0 + 2 * s, &c), Some("no hole draw waited for its tail"));
+        assert!(!tail.cap_hit);
+        // The cap: a wait never runs past it, and at it the hold ends.
+        let mut cap = Hold::IDLE;
+        cap.open(t0, 7, 0, 0);
+        let mut at = t0;
+        for frame in 0..3 {
+            match cap.begin(at, &c) {
+                Begin::Wait(until) => {
+                    assert!(until <= t0 + 60 * s);
+                    cap.end(until, at, frame, false);
+                    at = until + 1;
+                }
+                Begin::Budget => at += 1_000_001,
+                other => panic!("{other:?}"),
+            }
+        }
+        let late = t0 + 60 * s;
+        assert_eq!(cap.begin(late, &c), Begin::Closed("its cap (VICTORY_GATE_MAX_S)"));
+        assert!(cap.cap_hit);
+        // While a wait is in progress the frame line leaves it be.
+        let mut busy = Hold::IDLE;
+        busy.open(t0, 7, 0, 0);
+        assert!(matches!(busy.begin(t0, &c), Begin::Wait(_)));
+        assert_eq!(busy.idle(t0 + 70 * s, &c), None);
+    }
+
+    /// MAX-GATE3: under a hold a hole draw waits past the level-2 budget
+    /// until its pipeline is made; a blend and no hold go to level 2; a
+    /// deadline ends a wait for one never made. Timing: run alone (`--exact`).
+    #[test]
+    fn a_held_hole_draw_waits_for_its_pipeline_past_the_budget() {
+        let new = |blend: bool| {
+            let colour = Some(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM);
+            let p = Pending::new(Vec::new(), Some(Box::new(state(colour, blend, false, 0))));
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            Arc::new(p)
+        };
+        let slow = new(false);
+        assert!(!wait_hold(&slow, 9_100_001, None), "no hold: level 2");
+        {
+            let mut h = hold_lock();
+            h.open(now_us(), 9_100_001, 2_000_000, JOBS_DONE.load(Ordering::Relaxed));
+            HOLD_ON.store(true, Ordering::Relaxed);
+        }
+        let maker = {
+            let slow = slow.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                slow.make();
+            })
+        };
+        let began = Instant::now();
+        assert!(wait_hold(&slow, 9_100_001, None));
+        let waited = began.elapsed();
+        maker.join().unwrap();
+        assert!(slow.made.get().is_some());
+        assert!(waited >= Duration::from_millis(550) && waited < Duration::from_secs(5), "{waited:?}");
+        let blend = new(true);
+        let began = Instant::now();
+        assert!(!wait_hold(&blend, 9_100_001, None), "a blend goes to level 2 (dropped there)");
+        assert!(began.elapsed() < Duration::from_millis(50));
+        {
+            let h = hold_lock();
+            assert_eq!((h.waits, h.made, h.dropped, h.active), (1, 1, 0, 0));
+            assert!(h.longest_us >= 550_000);
+        }
+        // A deadline ends the wait of one never made.
+        let never = new(false);
+        let began = Instant::now();
+        wait_until(&never, now_us() + 120_000);
+        let waited = began.elapsed();
+        assert!(waited >= Duration::from_millis(110) && waited < Duration::from_secs(2), "{waited:?}");
+        let mut h = hold_lock();
+        hold_close(&mut h, now_us(), "test");
+        assert!(!HOLD_ON.load(Ordering::Relaxed));
     }
 }
