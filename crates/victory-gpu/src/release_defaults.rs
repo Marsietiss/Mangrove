@@ -172,6 +172,33 @@ fn the_release_launchers_start_with_the_release_defaults() {
     }
 }
 
+/// Each release launcher takes its helper thread counts from the CPU (the
+/// 16-core figures were fixed before: 8 wide helpers and 8 extra pipeline
+/// workers on a 6-core CPU too), keeps 1,536 MB of the card for Series S's
+/// targets (not the Series X figure), and the 16 GB one names who holds the
+/// memory shared with the card (`VICTORY_OTHER_COUNT=1`).
+#[test]
+fn the_launchers_fit_the_cpu_and_the_console() {
+    let values = |l: &Launch, cond: &str, key: &str| l.under(cond, key).into_iter().map(|(v, _)| v.to_owned()).collect::<Vec<_>>();
+    for name in LAUNCHERS {
+        let l = Launch::read(name);
+        assert_eq!(l.value("VICTORY_WIDE_THREADS"), None, "{name}: wide helpers not fixed");
+        assert_eq!(values(&l, "if not defined VICTORY_WIDE_THREADS", "VICTORY_WIDE_THREADS"), ["%WT%"], "{name}");
+        assert_eq!(l.value("VICTORY_THIN_THREADS"), Some("%TT%"), "{name}");
+        // 8 from 24 logical processors on, 4 from 12, else 0: each a menu choice.
+        assert_eq!(l.value("VICTORY_PSO_EXTRA_WORKERS"), Some("8"), "{name}");
+        assert_eq!(values(&l, "if %NUMBER_OF_PROCESSORS% lss 24", "VICTORY_PSO_EXTRA_WORKERS"), ["4"], "{name}");
+        assert_eq!(values(&l, "if %NUMBER_OF_PROCESSORS% lss 12", "VICTORY_PSO_EXTRA_WORKERS"), ["0"], "{name}");
+        for v in ["8", "4", "0"] {
+            assert!(crate::perf::PSO_EXTRA_WORKERS.choices.contains(&v), "{v}");
+        }
+        assert_eq!(l.value("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), None, "{name}: the exe's figure on Series X");
+        assert_eq!(values(&l, r#"if "%CONSOLE%"=="series-s""#, "VICTORY_CARD_ROOM_FOR_TARGETS_MB"), ["1536"], "{name}");
+        let other = (name == "Play-mangrove-16gb.cmd").then_some("1");
+        assert_eq!(l.value("VICTORY_OTHER_COUNT"), other, "{name}: VICTORY_OTHER_COUNT");
+    }
+}
+
 /// Copy-back by memory class is off under ray-traced lighting: each release
 /// launcher's `rt` sets it to 0 after it was set to 1 (and turns the
 /// structure builder on), `copyall` sets it to 0 the same way, both take the

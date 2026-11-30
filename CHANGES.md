@@ -50,6 +50,28 @@ one PC (RTX 5080 16 GB, Series S mode, 1080p output): treat them as rough.
   is missing, nothing changes. The log says which runtime runs:
   `d3d12 runtime core=... core_version=... sdk_asked=... beside=...`.
 
+### Smaller PCs (from testers' logs)
+
+- The launchers take their helper thread counts from the CPU: wide helpers a
+  quarter of the logical processors (2 to 8), list translation threads half
+  (2 to 8), extra pipeline workers 8 from 24 logical processors, 4 from 12,
+  else none. On a 32-thread CPU nothing changes.
+- Series S keeps 1,536 MB of the card for its render targets, not the
+  Series X figure of 3,072 MB (on an 8 GB card that left textures waiting).
+- 16 GB launcher: `VICTORY_OTHER_COUNT=1`, so the log says who holds the
+  memory shared with the card.
+- After the shared memory ran out, the last trim lets go windows idle for one
+  frame also with `VICTORY_LOW_RAM` (it waited four and freed nothing);
+  `VICTORY_LOW_RAM_ROOM_FRAMES=4` is the old rule.
+- Logs: GPU upload heaps (`yes` / `no`) in every memory line and in the
+  out-of-memory report, and the "card memory the CPU maps" line at every
+  start; the CPU sides of title buffers' card copies named in the shared
+  memory's parts (no longer in "other"); the card-copy cap line in every log,
+  and how many copies it turned down; a list that does not close for want of
+  memory now says so instead of "invalid command".
+- `Report-Log.cmd` prints the Windows build, the Direct3D 12 runtime line, the
+  upload heap lines and the card-copy cap.
+
 ### What stays on
 
 As 0.4.5-dev.1: `table_same`, 256 lists in the air, copy-back by memory class

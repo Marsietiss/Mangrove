@@ -1,5 +1,5 @@
 @echo off
-rem Mangrove 0.4.5-dev.2 launcher for PCs with 16 GB of RAM (as Play-mangrove.cmd, plus low-RAM shedding and smaller host-memory pools; never run on a 16 GB PC, and not run at all on this build). Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); copyall in any place = copy-back by memory class off and 32 lists in the air (as 0.4.0-dev.1; rt does the same); fast = accepted, changes nothing (its settings are the default now).
+rem Mangrove 0.4.5-dev.2 launcher for PCs with 16 GB of RAM (as Play-mangrove.cmd, plus low-RAM shedding and smaller host-memory pools; a tester's 16 GB PC still ran out of memory at world entry with it on 0.4.5-dev.1; not run by us on this build). Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); copyall in any place = copy-back by memory class off and 32 lists in the air (as 0.4.0-dev.1; rt does the same); fast = accepted, changes nothing (its settings are the default now).
 rem Layout: this file sits in play-coolfox\ next to victory.exe; the title goes in game\ beside play-coolfox\; saves, caches and logs go to bvh-runs\ beside it.
 setlocal
 set "W=%~dp0.."
@@ -97,7 +97,10 @@ set "VICTORY_STREAMLINE_PRESENT=1"
 set "VICTORY_STREAMLINE_DIR=%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64"
 if not exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" echo DLSS files not found in "%VICTORY_STREAMLINE_DIR%": the title's own upscaling is used. For DLSS run Get-DLSS.cmd once ^(it downloads from NVIDIA; nothing from NVIDIA is shipped here^).
 set "VICTORY_PSO_DEMAND_FIRST=1"
+rem extra workers for pipelines draws asked for: about a third of this CPU's logical processors, as one of the F8 menu's choices (24 or more: 8; 12 to 23: 4; fewer: 0)
 set "VICTORY_PSO_EXTRA_WORKERS=8"
+if %NUMBER_OF_PROCESSORS% lss 24 set "VICTORY_PSO_EXTRA_WORKERS=4"
+if %NUMBER_OF_PROCESSORS% lss 12 set "VICTORY_PSO_EXTRA_WORKERS=0"
 set "VICTORY_PSO_BOOST=1"
 set "VICTORY_PSO_DEMAND_MOST=1"
 set "VICTORY_PSO_DEDUPE=1"
@@ -114,6 +117,8 @@ set "VICTORY_AMBIENT_HUE=1"
 set "VICTORY_LIBRARY_STORE_LATER=1"
 set "VICTORY_LIBRARY_SAVE_S=300"
 set "VICTORY_TARGETS_ROOM_SETTLED=1"
+rem Series S renders smaller targets (1,299 MB of them measured, about 3,000 MB on Series X): the texture queue keeps 1,536 MB of the card for them, not the exe's 3,072
+if "%CONSOLE%"=="series-s" set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536"
 set "VICTORY_TARGET_PRIORITY=1"
 rem cool_fox's Play-VIctory.cmd pareto-residency settings
 set "VICTORY_AMBIENT_AIR=1.5"
@@ -126,7 +131,15 @@ set "VICTORY_RELAY_COPY=1"
 set "VICTORY_CARD_STEPS=2"
 set "VICTORY_INDIRECT_BATCH=2"
 set "VICTORY_MAP_THREADS=1"
-if not defined VICTORY_WIDE_THREADS set "VICTORY_WIDE_THREADS=8"
+rem helper threads from this CPU's logical processors: wide work a quarter of them (2 to 8, the exe's own rule; 8 on 32), list translation half of them (2 to 8; the exe's own default is 8 whatever the CPU)
+set /a "WT=%NUMBER_OF_PROCESSORS%/4"
+if %WT% gtr 8 set "WT=8"
+if %WT% lss 2 set "WT=2"
+if not defined VICTORY_WIDE_THREADS set "VICTORY_WIDE_THREADS=%WT%"
+set /a "TT=%NUMBER_OF_PROCESSORS%/2"
+if %TT% gtr 8 set "TT=8"
+if %TT% lss 2 set "TT=2"
+set "VICTORY_THIN_THREADS=%TT%"
 set "VICTORY_SHOW_AFTER=1"
 set "VICTORY_AMBIENT=0.8"
 set "VICTORY_THIN=1"
@@ -166,7 +179,7 @@ set "VICTORY_LAZY_LAND=1"
 rem mod40 swap buffers: triple buffering explicitly ON (exe default=2)
 set "VICTORY_SWAP_BUFFERS=3"
 rem PIPE-SPEED-1: cold-start pipeline speed, all four items ON (each its own switch; all unset = the old code)
-rem 1 workers: the count adapts to this CPU (logical processors - 4, or two thirds of them if more; 4 to 20), known-slow compiles at once half of that (up to 10); the 8 extra workers prewarm too (live: pso_extra_prewarm)
+rem 1 workers: the count adapts to this CPU (logical processors - 4, or two thirds of them if more; 4 to 20), known-slow compiles at once half of that (up to 10); the extra workers prewarm too (live: pso_extra_prewarm)
 set /a "PW=%NUMBER_OF_PROCESSORS%-4"
 set /a "PW2=%NUMBER_OF_PROCESSORS%*2/3"
 if %PW2% gtr %PW% set "PW=%PW2%"
@@ -267,6 +280,8 @@ rem fast: accepted and changes nothing in this version (256 lists in the air, wr
 rem --- 16 GB RAM (as Mangrove 0.3.0-dev.1 Play-mangrove-16gb.cmd) ---
 rem low-RAM shedding: under 1536 MB free RAM, idle host copies (title memory windows, texture copies) go, least lately used first, up to 256 MB a second, until free RAM is 512 MB above that floor (VICTORY_LOW_RAM_FLOOR_MB / _TARGET_MB / _SHED_MB / _WINDOWS_MB / _TEXTURES_MB; _PIPELINES=1 also slows pipeline making, off)
 set "VICTORY_LOW_RAM=1"
+rem after every memory line: our live buffers in the memory shared with the card, by who asked, against what the system counts there, and the rest unexplained (a few calls per new buffer; neutral on frame time in our runs). Says what fills that memory on a PC that runs out.
+set "VICTORY_OTHER_COUNT=1"
 rem 16 GB RAM preset: smaller host-memory pools so the game does not page; also frees unmapped placed copies
 set "VICTORY_LIST_POOL_BIG=0"
 set "VICTORY_MAPPED_CACHE=0"

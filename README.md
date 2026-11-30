@@ -86,7 +86,9 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   start. More known issues are listed in CHANGES.md.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
 - PCs with 16 GB of RAM can run out of memory. Use `Play-mangrove-16gb.cmd`
-  (never tried on a 16 GB PC, and not run at all on 0.4.5-dev.2).
+  (a tester's 16 GB PC still ran out of memory at world entry with it on
+  0.4.5-dev.1; not run by us on 0.4.5-dev.2). Its log now names what fills the
+  memory shared with the card (`VICTORY_OTHER_COUNT=1`).
 - Behaviour is judged on one machine; expect rough edges elsewhere.
 
 ## Requirements and tested hardware
