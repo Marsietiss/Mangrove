@@ -51,6 +51,8 @@ const TIME_PRESETS: [(u32, &str); 4] = [
 const SPEED_PRESETS: [(u8, &str); 2] = [(50, "Half speed  ·  0.50×"), (100, "Normal speed  ·  1.00×")];
 
 mod drive_timer;
+#[cfg(test)]
+mod golden;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
