@@ -56,18 +56,51 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   in the air there), 256 lists in the air, and the batch switches judged on
   our PC (`written_at`, `wrote_parts`, `fence_narrow`,
   `alias_protect_unlocked`, own CPUs, `table_same`). `copyall` (and `rt`)
-  turn copy-back by memory class off with 32 lists in the air. See the known
-  risks in [CHANGES.md](CHANGES.md).
+  turn copy-back by memory class off with 32 lists in the air (since
+  0.4.5-dev.2 that is the default and `fastcopy` turns the fast mode on). See
+  the known risks in [CHANGES.md](CHANGES.md).
+- **0.4.5-dev.2** (development pre-release): fixes the dark patch over faces
+  and blocky shadows in close-ups from the second launch on. Cause: a pipeline
+  library stored by a first launch with the frame generation plugin loaded.
+  The samplers are now made in a fixed order before the plugin gets the
+  device. The launchers now start with the safe pair, 32 lists in the air and
+  everything copied back (correct faces); the faster pair (256 lists, copy-back
+  by memory class) stretched faces on every launch in our runs and is opt-in
+  with `fastcopy`. Old caches are rebuilt once: the first launch is slow, like a new
+  install. Everything else of 0.4.5-dev.1 stays on, `table_same` included.
+  New: Microsoft's newer Direct3D 12 runtime in `play-coolfox\D3D12\`, used
+  only where Windows' own is older (Windows 11 23H2 and older, Windows 10);
+  it brings GPU upload heaps there. Microsoft's licence for it is in
+  `LICENSE-D3D12Core.txt`. The bundled `D3D12Core.dll` is Microsoft's, is covered by the terms in `LICENSE-D3D12Core.txt`, and by using this package you accept those terms for that file.
+  New: a launcher window, `Mangrove.exe` (release zip, beside
+  `play-coolfox\`): console mode, ray-traced lighting, 30 fps cap, frame
+  generation and Fast copy (off by default; faster, known to stretch
+  faces), hardware presets in `play-coolfox\presets\` ("8 GB card" and
+  "16 GB RAM" untested), your own settings lines, and **Warm up first**
+  when the chosen lighting has made no pipelines with this cache yet. Also
+  new, off by default or counting only: `VICTORY_LATE_WAIT_LISTS` unset
+  means 32; `VICTORY_DROP_REASONS=1` prints why draws were dropped; live
+  switch `tabled_keep`.
 
 ## Known issues
 
-- Copy-back by memory class (on by default since 0.4.5-dev.1) is not how the
+- Copy-back by memory class (opt-in with `fastcopy` since 0.4.5-dev.2; it was
+  on by default in 0.4.5-dev.1) stretches faces and people in our runs, even
+  after switching it off in the F8 menu. It is not how the
   console works: the game can see older bytes where it reads memory the mode
   leaves out. It is off with `rt`. Broken pictures at 1440p and ultrawide were
-  reported upstream on a build with it on (cause not known). Start with
-  `copyall` to turn it off.
+  reported upstream on a build with it on (cause not known). Without
+  `fastcopy` it is off.
 - People and cars stretch with more than 32 lists in the air when copy-back
-  by memory class is off; `copyall` and `rt` go back to 32.
+  by memory class is off; the launchers keep 32 (`rt` forces it).
+- Trees can flash white for a moment.
+- Shadows can show stair-step edges at the start of a scene.
+- The first start with ray-traced lighting (`rt`) on a cache filled without
+  it makes those pipelines then and stutters for some minutes; the launcher
+  window's **Warm up first** makes them beforehand (whether that shortens
+  the start was not measured yet).
+- In X mode with ray-traced lighting the frame rate is low: about 10 fps on
+  a 16 GB high-end card (our RTX 5080).
 - One car model's rear hatch is not drawn.
 - Some textures can still take seconds to refresh after loading.
 - Hair colour can be wrong; haze in some interiors.
@@ -76,7 +109,9 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   start. More known issues are listed in CHANGES.md.
 - Ground flicker with `VICTORY_WATCH_LARGE_XMEM=1` (hence off by default).
 - PCs with 16 GB of RAM can run out of memory. Use `Play-mangrove-16gb.cmd`
-  (never tried on a 16 GB PC, and not run at all on 0.4.5-dev.1).
+  (a tester's 16 GB PC still ran out of memory at world entry with it on
+  0.4.5-dev.1; not run by us on 0.4.5-dev.2). Its log now names what fills the
+  memory shared with the card (`VICTORY_OTHER_COUNT=1`).
 - Behaviour is judged on one machine; expect rough edges elsewhere.
 
 ## Requirements and tested hardware
@@ -95,9 +130,16 @@ cargo build --locked --release -p victory
 ```
 
 Release zips are built this way (lean). `--features diagnostics` adds frame
-capture and more timing lines, at about 2 ms a frame.
+capture and more timing lines, at about 2 ms a frame. The launcher window is
+`cargo build --locked --release -p mangrove` (release zips build it with
+`RUSTFLAGS=-C target-feature=+crt-static`, so it needs no C++ runtime, and
+ship it as `Mangrove.exe`).
 
 ## Run
+
+From a release zip: unzip it, put your own copy of the title in `game\`
+beside `play-coolfox\` (or choose its folder in the window), and start
+`Mangrove.exe`. The `.cmd` launchers below still work by hand.
 
 Point the launcher at your own dump (`VICTORY_GAME_DIR`, or `CF_GAME_DIR` for
 the scripts in `scripts/coolfox-play`). The ready-made launchers are in
@@ -108,13 +150,15 @@ generation on from the start) and `-rt` (ray tracing) are variants. Run
 `Get-DLSS.cmd` once for DLSS (it downloads NVIDIA's files; none ship here).
 Frame generation is off by default: switch it on in the F8 menu (Graphics,
 Frame generation) or pass `fg`.
-Since 0.4.5-dev.1 the launchers start with 256 lists in the air and copy-back
-by memory class on; `copyall` anywhere in the arguments turns that mode off
-and goes back to 32 lists in the air (`rt` does the same). `fast` is still
-accepted and changes nothing.
+Since 0.4.5-dev.2 the launchers start with 32 lists in the air and everything
+copied back (correct faces). `fastcopy` anywhere in the arguments turns on 256
+lists in the air and copy-back by memory class: faster, but known to stretch
+faces and people (the 16 GB launcher keeps 32 lists; `rt` always forces the
+safe pair). `copyall` and `fast` are still accepted and change nothing.
 The early list, the first-use order and the blocks the title was seen reading
-(`early-seed-0.2.0.bin`, `first-use-0.2.0.txt`, `unified-read-blocks.txt`)
-are in the release ZIP, not in this repository.
+(`early-seed-0.4.5.bin`, `first-use-0.4.5.txt`, `unified-read-blocks.txt`)
+are in the release ZIP, not in this repository. One seed and one order serve
+both console modes.
 `Warm-mangrove.cmd all` builds the shader cache once (with the switches of
 `Play-mangrove.cmd`). scripts/coolfox-play
 holds the base launcher and test rig ([README](scripts/coolfox-play/README.md)). Nothing from the game is

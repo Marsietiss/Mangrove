@@ -700,6 +700,10 @@ pub fn upscaling() -> bool {
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let plan = PLAN.get()?;
     let sl = SL.get()?;
+    // Its plugins make objects of their own on the device from now on, never
+    // through the sampler list: a static sampler new after this is not
+    // stored in the pipeline library (`VICTORY_SAMPLER_SEED`).
+    crate::pipeline::plugin_handed_device();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {

@@ -133,6 +133,21 @@ pub(crate) fn hresult_text(h: i32) -> String {
     format!("0x{:08X}{}", h as u32, name)
 }
 
+/// The fatal message when a host command list does not close, by what the
+/// code says: out of memory is the driver's memory running out while the list
+/// was recorded, not an invalid command (a 16 GB PC's log said "invalid" for
+/// 0x8007000E).
+pub(crate) fn close_failed_text(h: i32) -> String {
+    let why = match h as u32 {
+        0x8007000E => "the driver ran out of memory while it was recorded (the PC's memory shared with the card, or the card's own); \
+                       not an invalid command",
+        0x80070057 => "a command recorded into it was invalid",
+        0x887A0005..=0x887A0007 => "the device was lost",
+        _ => "the driver refused it",
+    };
+    format!("a host command list did not close ({}): {why}", hresult_text(h))
+}
+
 /// What `GetDeviceRemovedReason` said, where it applies.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Removed {
@@ -181,6 +196,9 @@ pub(crate) struct Snapshot {
     /// `VICTORY_SHARED_BUDGET_MB`, if set.
     pub(crate) cap: Option<u64>,
     pub(crate) windows: Option<(u64, u64)>,
+    /// The CPU's sides of title buffers' copies that have a card side
+    /// (`crate::shadow::card_cpu_side_bytes`), in the shared memory.
+    pub(crate) card_cpu: Option<u64>,
     pub(crate) stock: Option<u64>,
     pub(crate) scratch: Option<u64>,
     pub(crate) spare: Option<u64>,
@@ -193,6 +211,8 @@ pub(crate) struct Snapshot {
     /// `VICTORY_LOW_RAM`: (on, shedding now, free RAM as it sees it,
     /// [`crate::residency::LOW_RAM_COUNTS`]).
     pub(crate) low: Option<(bool, bool, u64, [u64; crate::residency::LOW_RAM_N])>,
+    /// Whether the card offers GPU upload heaps (`crate::host::upload_heaps`).
+    pub(crate) upload_heaps: Option<bool>,
 }
 
 fn mb(v: Option<u64>) -> String {
@@ -214,7 +234,7 @@ impl Snapshot {
     /// What the shared memory holds that is not one of the named parts; `None` if any part is unknown.
     pub(crate) fn other(&self) -> Option<u64> {
         let used = self.nonlocal?[1];
-        let named = self.windows?.1 + self.stock? + self.scratch? + self.staging? + self.pools?;
+        let named = self.windows?.1 + self.card_cpu? + self.stock? + self.scratch? + self.staging? + self.pools?;
         Some(used.saturating_sub(named))
     }
 
@@ -225,8 +245,8 @@ impl Snapshot {
         };
         format!(
             "RAM {} MB total, {} MB free, load {}%; commit {} MB used of {} MB limit ({} MB left); process private {} MB, working set {} MB; \
-             DXGI local (card) {}; DXGI non-local (shared) {}{}; shared parts: windows {} MB ({} alive), title stock {} MB, list scratch {} MB ({} spare), staging {} MB, upload pools {} MB, other {} MB; \
-             pipelines {} compiling now, {} queued; host texture copies {} MB ({} alive); low RAM: {}",
+             DXGI local (card) {}; DXGI non-local (shared) {}{}; shared parts: windows {} MB ({} alive), CPU sides of card copies {} MB, title stock {} MB, list scratch {} MB ({} spare), staging {} MB, upload pools {} MB, other {} MB; \
+             pipelines {} compiling now, {} queued; host texture copies {} MB ({} alive); low RAM: {}; GPU upload heaps {}",
             mb(self.phys_total),
             mb(self.phys_free),
             self.load.map_or_else(|| "unknown".to_string(), |l| l.to_string()),
@@ -243,6 +263,7 @@ impl Snapshot {
             },
             mb(self.windows.map(|w| w.1)),
             count(self.windows.map(|w| w.0)),
+            mb(self.card_cpu),
             mb(self.stock),
             mb(self.scratch),
             mb(self.spare),
@@ -266,6 +287,7 @@ impl Snapshot {
                     crate::residency::counts_text(&c)
                 ),
             },
+            crate::host::upload_heaps_text(self.upload_heaps),
         )
     }
 }
@@ -545,6 +567,7 @@ pub(crate) fn take(host: Option<&crate::host::Host>) -> Snapshot {
         working,
         cap: crate::shared::cap(),
         windows: crate::shadow::windows_try(),
+        card_cpu: Some(crate::shadow::card_cpu_side_bytes()),
         scratch: Some(crate::host::ALIVE[2].load(Ordering::Relaxed)),
         spare: Some(crate::host::ALIVE[4].load(Ordering::Relaxed)),
         staging: Some(crate::texture::live_staging_bytes()),
@@ -561,6 +584,7 @@ pub(crate) fn take(host: Option<&crate::host::Host>) -> Snapshot {
             crate::residency::memory_status().map_or(0, |m| m.ullAvailPhys),
             crate::residency::low_ram_counts(),
         )),
+        upload_heaps: crate::host::upload_heaps(),
         ..Snapshot::default()
     };
     if let Some(h) = host {
@@ -613,6 +637,16 @@ mod tests {
         assert_eq!(hresult_text(E_OUTOFMEMORY), "0x8007000E (E_OUTOFMEMORY)");
         assert_eq!(hresult_text(0x887A0005u32 as i32), "0x887A0005 (DXGI_ERROR_DEVICE_REMOVED)");
         assert_eq!(hresult_text(0x12345678), "0x12345678");
+    }
+
+    #[test]
+    fn a_list_that_did_not_close_is_named_by_its_code() {
+        let oom = close_failed_text(E_OUTOFMEMORY);
+        assert!(oom.starts_with("a host command list did not close (0x8007000E (E_OUTOFMEMORY)): the driver ran out of memory"), "{oom}");
+        assert!(!oom.contains("was invalid"), "{oom}");
+        assert!(close_failed_text(0x80070057u32 as i32).ends_with("a command recorded into it was invalid"));
+        assert!(close_failed_text(0x887A0005u32 as i32).ends_with("the device was lost"));
+        assert!(close_failed_text(0x80004005u32 as i32).ends_with("the driver refused it"));
     }
 
     #[test]
@@ -713,6 +747,7 @@ mod tests {
             nonlocal: Some([7451 * MIB, 6600 * MIB]),
             cap: Some(7451 * MIB),
             windows: Some((585, 2464 * MIB)),
+            card_cpu: Some(990 * MIB),
             stock: Some(0),
             scratch: Some(100 * MIB),
             spare: Some(0),
@@ -722,6 +757,7 @@ mod tests {
             queued: Some(736),
             textures: Some((22329, 1841 * MIB)),
             low: Some((true, true, 83 * MIB, [12, 48 * MIB, 0, 3, 1, 5, 20 * MIB, 0, 7, 2])),
+            upload_heaps: Some(false),
         };
         let text = s.text();
         for want in [
@@ -731,8 +767,12 @@ mod tests {
         ] {
             assert!(text.contains(want), "missing {want:?} in {text}");
         }
-        assert!(Snapshot::default().text().contains("host texture copies unknown MB (unknown alive); low RAM: unknown"));
-        assert_eq!(s.other(), Some((6600 - 2464 - 100 - 36) * MIB));
+        assert!(Snapshot::default().text().contains("host texture copies unknown MB (unknown alive); low RAM: unknown; GPU upload heaps unknown"));
+        // The CPU sides of card copies are named, not in "other".
+        assert_eq!(s.other(), Some((6600 - 2464 - 990 - 100 - 36) * MIB));
+        assert!(text.contains("windows 2464 MB (585 alive), CPU sides of card copies 990 MB, title stock 0 MB"), "{text}");
+        assert!(text.ends_with("; GPU upload heaps no"), "{text}");
+        assert_eq!(Snapshot { card_cpu: None, ..s }.other(), None);
         for want in [
             "RAM 16384 MB total, 386 MB free, load 98%",
             "commit 20480 MB used of 61440 MB limit (40960 MB left)",

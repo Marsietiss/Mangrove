@@ -84,6 +84,11 @@ pub(crate) struct Pending {
     in_holes: AtomicBool,
 }
 
+/// [`left_out`]'s reasons (also told apart by [`why_none`]).
+const LEFT_OUT_RT_RESOLVE: &str = "shades ray-tracing hits without BVH, left out";
+const LEFT_OUT_WATER: &str = "water transmission left out (VICTORY_WATER_TRANSMISSION=0)";
+const LEFT_OUT_ACTIVATE_RAYS: &str = "ray activation shader left out (VICTORY_ACTIVATE_RAYS=0)";
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -96,7 +101,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
     });
     if skip_rt && shaders.iter().any(|s| s.is_rt_resolve) {
-        return Some("shades ray-tracing hits without BVH, left out");
+        return Some(LEFT_OUT_RT_RESOLVE);
     }
     // water_shading:CS_Transmission (cad2edef5ecea3ba) lights the water from
     // below in 16x16 tiles; here its result is far too bright (light turquoise
@@ -109,13 +114,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     let skip_transmission = *SKIP_TRANSMISSION
         .get_or_init(|| std::env::var_os("VICTORY_WATER_TRANSMISSION").is_some_and(|v| v == "0"));
     if skip_transmission && shaders.iter().any(|s| s.hash == "cad2edef5ecea3ba") {
-        return Some("water transmission left out (VICTORY_WATER_TRANSMISSION=0)");
+        return Some(LEFT_OUT_WATER);
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS
         .get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
     if skip_activate && shaders.iter().any(|s| s.is_activate_rays) {
-        return Some("ray activation shader left out (VICTORY_ACTIVATE_RAYS=0)");
+        return Some(LEFT_OUT_ACTIVATE_RAYS);
     }
     None
 }
@@ -267,6 +272,24 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 failed.join(" + ")
             })
         }
+    }
+}
+
+/// Why `p` has no host pipeline, looked at after a draw or dispatch found
+/// none ([`ready`] returned `None`): left out on purpose (and which),
+/// refused, or still being made. One made since counts as being made: it
+/// was not there when asked. Starts and waits for nothing.
+pub(crate) fn why_none(p: &Pending) -> crate::dropwhy::Why {
+    use crate::dropwhy::Why;
+    match p.left_out {
+        Some(LEFT_OUT_RT_RESOLVE) => Why::LeftOutRtResolve,
+        Some(LEFT_OUT_WATER) => Why::LeftOutWater,
+        Some(LEFT_OUT_ACTIVATE_RAYS) => Why::LeftOutActivateRays,
+        Some(_) => Why::LeftOutOther,
+        None => match p.made.get() {
+            Some(None) => Why::Refused,
+            _ => Why::Pending,
+        },
     }
 }
 

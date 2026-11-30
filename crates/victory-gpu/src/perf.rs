@@ -837,6 +837,18 @@ pub(crate) static TABLE_SAME: Live = Live::new(
     "Table entries a list already brought up to date are left as they are (VICTORY_TABLE_SAME)",
 );
 
+/// `tabled_keep`: a slot whose texture memory was remapped or streamed, that
+/// a draw read through a table in the last frames, is not dropped from the
+/// slots made due: it is queued, due after the grace for such slots, so a
+/// later read of it picked by index gets the new texels (`VICTORY_TABLED_KEEP`,
+/// default 0: such a slot is left out for good).
+pub(crate) static TABLED_KEEP: Live = Live::new(
+    "tabled_keep",
+    "VICTORY_TABLED_KEEP",
+    ON_OFF_ALT,
+    "Slots remapped or streamed that a table read lately are queued after the grace, not dropped (VICTORY_TABLED_KEEP)",
+);
+
 /// `pass_frame`: what our once-a-frame passes (the heap pass, the
 /// picked-view turn, the frame of `refresh_from_writers` 2's marks) take as
 /// "a frame" (`VICTORY_PASS_FRAME`, default 0: the title's origin count, as
@@ -1705,7 +1717,7 @@ pub(crate) fn staging_trim() -> bool {
 }
 
 /// Every live switch of this module, in the menu's order.
-pub(crate) static ALL: [&Live; 86] = [
+pub(crate) static ALL: [&Live; 87] = [
     &TABLED_FRAMES,
     &READBACK_PENDING,
     &LIST_COPY_BATCH,
@@ -1791,6 +1803,7 @@ pub(crate) static ALL: [&Live; 86] = [
     &WC_PIECES,
     &UNIFIED_ALIAS,
     &UNIFIED_KEEP_STORES,
+    &TABLED_KEEP,
     &UNIFIED_NONCOHERENT,
 ];
 

@@ -41,6 +41,12 @@ $cores = (Get-CimInstance Win32_Processor | Measure-Object NumberOfLogicalProces
 $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
 $gpus = Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) (driver $($_.DriverVersion))" }
 $pf = Get-CimInstance Win32_PageFileUsage | ForEach-Object { "$(Split-Path -Leaf $_.Name) $($_.AllocatedBaseSize) MB" }
+# Windows build (11 from build 22000 on; the product name in the registry says 10 on 11 too)
+$nt = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$winver = if ($nt.CurrentBuild) {
+    "Windows " + $(if ([int]$nt.CurrentBuild -ge 22000) { "11" } else { "10" }) + " build $($nt.CurrentBuild)" + $(if ($nt.UBR) { ".$($nt.UBR)" } else { "" }) + $(if ($nt.DisplayVersion) { " ($($nt.DisplayVersion))" } else { "" })
+} else { "unknown (" + [Environment]::OSVersion.VersionString + ")" }
+Add "Windows: $winver"
 Add "CPU: $cpu ($cores logical processors)"
 Add "RAM: $ram GB"
 Add ("GPU: " + ($gpus -join "; "))
@@ -50,6 +56,16 @@ Add ""
 foreach ($pat in @('^build ', '^console ', '^frame rate:', 'host pipeline library loaded', 'pipelines known from earlier runs', 'upscaling ')) {
     $m = $lines | Where-Object { $_ -match $pat } | Select-Object -First 1
     if ($m) { Add (Body $m) }
+}
+# Direct3D 12 runtime, GPU upload heaps (Resizable BAR / Smart Access Memory) and the card-copy cap: one line each
+foreach ($p in @(
+        @('d3d12 runtime ', 'D3D12 runtime: no line (an exe older than 0.4.5-dev.2)'),
+        @('host capabilities ', 'host capabilities (upload_heaps): no line'),
+        @('card memory the CPU maps ', 'card memory the CPU maps: no line (an exe older than 0.4.5-dev.2)'),
+        @('card buffer limits ', 'card buffer limits: no line (no card copies, or an exe older than 0.4.5-dev.2)'))) {
+    $m = $lines | Where-Object { $_ -match $p[0] } | Select-Object -First 1
+    # (which runtime: Windows' own or the one beside the exe; the folder path itself is cut below)
+    if ($m) { Add ((Body $m) -replace '(?i)core=.*?\\system32\\d3d12core\.dll', 'core=System32\D3D12Core.dll' -replace '(?i)core=.*?\\D3D12\\D3D12Core\.dll', 'core=D3D12\D3D12Core.dll(beside the exe)') } else { Add $p[1] }
 }
 $envf = Join-Path $RunDir "env.txt"
 $envs = @{}

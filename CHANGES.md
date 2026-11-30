@@ -1,5 +1,181 @@
 # Changes
 
+## 0.4.5-dev.2 (since 0.4.5-dev.1)
+
+Development pre-release, a fix of 0.4.5-dev.1. Numbers are from our own runs on
+one PC (RTX 5080 16 GB, Series S mode, 1080p output): treat them as rough.
+
+### Start it: the launcher window, Mangrove.exe
+
+- New: `Mangrove.exe` at the top of the release folder, beside
+  `play-coolfox\`. Unzip, put your own copy of the title in `game\` beside
+  `play-coolfox\` (or choose its folder in the window), and start
+  `Mangrove.exe`. It picks the Play launcher and its words (console mode S
+  or X, ray-traced lighting, 30 fps cap, frame generation, Fast copy) and
+  starts that launcher hidden; the game window opens as before. The `.cmd`
+  launchers still work by hand, as in 0.4.5-dev.1. The window needs no
+  Visual C++ runtime. It is not signed, so Windows may warn once before it
+  starts.
+- **Fast copy** (the word `fastcopy`) is off by default. It is faster but
+  known to stretch faces and people (see "Changed default: the safe pair"
+  below); ray-traced lighting turns it off.
+- Hardware presets in `play-coolfox\presets\`: "16 GB card (default)"
+  (the launchers' own defaults, as tested on our PC; it sets nothing),
+  "8 GB card" and "16 GB RAM" (both untested; each names its launcher and
+  a few settings, explained in the file). Automatic picks them from this
+  PC's card memory and RAM. The window also sets the helper thread counts
+  from this PC's CPU by the launchers' own rule (tested on 32 threads
+  only). Your own lines go in `play-coolfox\my-settings.txt` ("Edit
+  settings"). At PLAY the window writes the list it shows to
+  `bvh-runs\launcher-applied-settings.txt`, and the launcher applies its
+  `VICTORY_NAME=value` lines after its own defaults (plain values only;
+  other lines are skipped and counted). A launcher started by hand reads no
+  such file.
+- **Warm up first**: see "Starting in X, or with ray-traced lighting" below.
+
+### Fixed
+
+- **Dark patch over faces and blocky shadows in close-ups, from the second
+  launch on.** Cause: the pipeline library stored by a first launch with the
+  frame generation plugin loaded (it is loaded whenever frame generation is
+  ready, also when it is switched off). The plugin makes objects of its own on
+  the graphics device before the title's samplers, so the pipelines stored in
+  that launch name the samplers by other numbers than a later launch gives
+  them. In our runs every bad launch loaded a library stored with the plugin
+  loaded, and every fine one a library stored without it. `table_same` is not
+  the cause (the fault showed with it off), so it stays on as in 0.4.5-dev.1.
+- The fix: a fixed set of 26 static samplers is made first in every launch,
+  before the plugin gets the device (after lxcky77's canonical seed), then the
+  cache's list. A pipeline with a static sampler first made after the plugin
+  got the device is not stored; the next launch makes that sampler first and
+  stores it. Root signatures carry the sampler slot tag by default
+  (`VICTORY_SAMPLER_SLOT_TAG=0` turns it off). `VICTORY_SAMPLER_SEED=0` gives
+  the order of 0.4.5-dev.1, for comparison only: as the first launch of this
+  version it would keep an old, possibly bad library.
+
+### The first launch rebuilds
+
+- Old caches are rebuilt once. The first launch of 0.4.5-dev.2 lets the stored
+  pipeline library go and makes every pipeline again, so it starts like a new
+  install: longer waits and more missing draws at world entry. Nothing in an
+  old cache says whether the plugin was loaded when it was stored, so fine
+  caches are rebuilt too. The translated shaders and the early list are kept.
+- Known risk of that cold launch: in two of our cold launches at the defaults
+  (256 lists in the air, copy-back by memory class) faces in close-ups
+  stretched, and stayed so. One cold launch with `copyall` showed clean faces.
+  Warm launches at the defaults were fine. Later measurements showed the
+  stretch on warm launches too; the defaults are now the safe pair (above).
+
+### Newer Direct3D 12 runtime beside the exe
+
+- The release carries Microsoft's DirectX 12 Agility SDK runtime 1.614.1
+  (`play-coolfox\D3D12\D3D12Core.dll`, from the NuGet package
+  Microsoft.Direct3D.D3D12, under Microsoft's licence in
+  `LICENSE-D3D12Core.txt`, not the project's). Windows uses it only where its
+  own runtime is older (Windows 11 23H2 and older, Windows 10); there it brings
+  GPU upload heaps, which `VICTORY_WINDOWS_BAR_MB` and `VICTORY_SEND_BAR` need
+  (the card must also have Resizable BAR / Smart Access Memory on). Where
+  Windows' own is the same or newer (Windows 11 24H2 and later), or the folder
+  is missing, nothing changes. The log says which runtime runs:
+  `d3d12 runtime core=... core_version=... sdk_asked=... beside=...`.
+
+### Smaller PCs (from testers' logs)
+
+- The launchers take their helper thread counts from the CPU: wide helpers a
+  quarter of the logical processors (2 to 8), list translation threads half
+  (2 to 8), extra pipeline workers 8 from 24 logical processors, 4 from 12,
+  else none. On a 32-thread CPU nothing changes.
+- Series S keeps 1,536 MB of the card for its render targets, not the
+  Series X figure of 3,072 MB (on an 8 GB card that left textures waiting).
+- 16 GB launcher: `VICTORY_OTHER_COUNT=1`, so the log says who holds the
+  memory shared with the card.
+- After the shared memory ran out, the last trim lets go windows idle for one
+  frame also with `VICTORY_LOW_RAM` (it waited four and freed nothing);
+  `VICTORY_LOW_RAM_ROOM_FRAMES=4` is the old rule.
+- Logs: GPU upload heaps (`yes` / `no`) in every memory line and in the
+  out-of-memory report, and the "card memory the CPU maps" line at every
+  start; the CPU sides of title buffers' card copies named in the shared
+  memory's parts (no longer in "other"); the card-copy cap line in every log,
+  and how many copies it turned down; a list that does not close for want of
+  memory now says so instead of "invalid command".
+- `Report-Log.cmd` prints the Windows build, the Direct3D 12 runtime line, the
+  upload heap lines and the card-copy cap.
+
+### Starting in X, or with ray-traced lighting
+
+- One pipeline seed and one first-use order for both console modes:
+  `early-seed-0.4.5.bin` and `first-use-0.4.5.txt` (hash-only as before: keys,
+  compile times, shader hashes, no shader code) replace the 0.2.0 pair. They
+  are made from this version's runs in S and one in X with ray-traced
+  lighting. A run in X asks for the same pipelines as runs in S: in our X run,
+  2,247 of the 2,281 pipelines first drawn were already named by the 0.2.0
+  seed (the new one names all 2,281), and X added 11 pipelines to the cache's
+  book. A second pair for X would hold the same keys.
+- What made our first start in X slow was ray-traced lighting, not X. Runs
+  without `rt` never make the ray-tracing resolve and structure-builder
+  programs, so the first start with `rt` on a cache filled without it made
+  453 pipelines on the driver (441 of them those), held frames up to 20 s and
+  finished them about 3 minutes after the world came up (one run, one PC).
+  The new seed carries their compile times, so they are started as slow ones.
+- Launcher window: when the chosen lighting has not yet reached the world with
+  this cache (read from the run folders in `bvh-runs\`), an amber line under
+  the Runs line says its first start makes pipelines and stutters for some
+  minutes, with **Warm up first**: it runs `Warm-mangrove.cmd` with the same
+  words, which makes every pipeline earlier runs asked for, the ray-tracing
+  resolve ones included, without a game window (into the graphics driver's
+  own cache; whether that shortens the next start was not measured yet). An
+  empty cache has nothing to warm up yet: the line says so, without the
+  button.
+- `Warm-mangrove.cmd` writes `exit.txt` in its run folder, as the Play
+  launchers do.
+
+### Changed default: the safe pair
+
+The launchers start with 32 lists in the air and copy-back by memory class off
+(everything the graphics card writes is copied back: correct faces). The fast
+pair (256 lists, copy-back by memory class), 0.4.5-dev.1's default, stretched
+faces on every launch, cold or warm, in our measurements, and switching it off
+live did not heal it. It is now opt-in: `fastcopy` anywhere in the arguments
+(the 16 GB launcher keeps 32 lists; `rt` always forces the safe pair).
+`copyall` is still accepted and changes nothing.
+
+### What stays on
+
+As 0.4.5-dev.1: `table_same`, `written_at`,
+`wrote_parts`, `fence_narrow`, `alias_protect_unlocked`,
+`VICTORY_OWN_CPUS=auto`. The known risks and known issues of 0.4.5-dev.1 below
+still apply. The cache folder is still `bvh-runs\cache-0.4.5`.
+
+### Also in the code (off by default, or counting only)
+
+- `VICTORY_LATE_WAIT_LISTS` unset now means 32 lists in the air (it meant
+  256), so `victory.exe` started without a launcher gets the safe pair too.
+- Drops by reason, counting only: every draw, mesh dispatch and dispatch
+  the frame line counts as dropped is also counted by kind and reason
+  (pipeline not set, left out, refused, still pending after the wait, wrong
+  kind, binding failed, and more). `VICTORY_DROP_REASONS=1` (read at
+  launch, off by default) prints one line of them after each frame line and
+  a few samples. Nothing the title sees changes.
+- Live switch `tabled_keep` (off by default): a texture slot that a
+  descriptor table read lately and that remapped or streamed memory made
+  due is queued for a few frames instead of being left out for good. Not
+  judged yet.
+
+### Known issues of 0.4.5-dev.2
+
+- Trees can flash white for a moment.
+- Shadows can show stair-step edges at the start of a scene.
+- Fast copy (`fastcopy`, opt-in) stretches faces and people, and switching
+  it off live in the F8 menu does not heal it. Leave it off unless you are
+  measuring speed.
+- The first start with ray-traced lighting (`rt`) on a cache filled
+  without it makes those pipelines then: it stutters and holds frames for
+  some minutes. In the launcher window use **Warm up first** (whether it
+  shortens that start was not measured yet).
+- In X mode with ray-traced lighting the frame rate is low: about 10 fps on
+  a 16 GB high-end card (our RTX 5080).
+- The known risks and known issues of 0.4.5-dev.1 below still apply.
+
 ## 0.4.5-dev.1 (since 0.4.0-dev.1)
 
 Development pre-release, shipped as is for testing. Every number below is from

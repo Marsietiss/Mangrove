@@ -889,10 +889,11 @@ fn shared_breakdown(memory: Option<[u64; 4]>) -> String {
     let spare = crate::host::ALIVE[4].load(Relaxed);
     let staging = crate::texture::live_staging_bytes();
     let pools = crate::host::upload_pool_bytes();
-    let named = window_bytes + stock + scratch + staging + pools;
+    let card_cpu = crate::shadow::card_cpu_side_bytes();
+    let named = window_bytes + card_cpu + stock + scratch + staging + pools;
     let made = crate::shared::made_by();
     format!(
-        "the PC's shared memory {} of {} MB ({} MB left, reserve {}{}): windows {} MB ({} alive), title stock {} MB, list scratch {} MB ({} spare), staging {} MB, upload pools {} MB, other {} MB; made since the start (MB): windows {}, stock {}, scratch {}, staging blocks {}, upload pools {}, other {}; ran out {} times; {}",
+        "the PC's shared memory {} of {} MB ({} MB left, reserve {}{}): windows {} MB ({} alive), CPU sides of card copies {} MB, title stock {} MB, list scratch {} MB ({} spare), staging {} MB, upload pools {} MB, other {} MB; made since the start (MB): windows {}, stock {}, scratch {}, staging blocks {}, upload pools {}, other {}; ran out {} times; {}",
         mb(used),
         mb(budget),
         mb(budget.saturating_sub(used)),
@@ -900,6 +901,7 @@ fn shared_breakdown(memory: Option<[u64; 4]>) -> String {
         if crate::shared::is_low() { ", LOW" } else { "" },
         mb(window_bytes),
         windows,
+        mb(card_cpu),
         mb(stock),
         mb(scratch),
         mb(spare),
