@@ -1,5 +1,5 @@
 @echo off
-rem Mangrove 0.4.5-dev.2 launcher for 8 GB graphics cards (as Play-mangrove.cmd, plus a sweep that frees unmapped placed copies; untested on an 8 GB card, and not run on this build). Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); copyall in any place = copy-back by memory class off and 32 lists in the air (as 0.4.0-dev.1; rt does the same); fast = accepted, changes nothing (its settings are the default now).
+rem Mangrove 0.4.5-dev.2 launcher for 8 GB graphics cards (as Play-mangrove.cmd, plus a sweep that frees unmapped placed copies; untested on an 8 GB card, and not run on this build). Arguments: 1st = s or x (console; default s = Series S), 2nd = rt (ray-traced lighting) or cap (frame capture) or -, 3rd = 30 (capped at 30 fps; default uncapped 60), 4th = auto (scripted menu keys); fg in any place = frame generation on from the start (it is off by default: switch it on in the F8 menu, Graphics, Frame generation); by default everything shaders write is copied back (correct faces); copyall in any place = accepted, changes nothing (that is the default); fastcopy in any place = 256 lists in the air and copy-back by memory class on (faster, but known to stretch faces and people; rt turns it off again); fast = accepted, changes nothing (its settings are the default now).
 rem Layout: this file sits in play-coolfox\ next to victory.exe; the title goes in game\ beside play-coolfox\; saves, caches and logs go to bvh-runs\ beside it.
 setlocal
 set "W=%~dp0.."
@@ -72,10 +72,10 @@ rem mod16cr: Chezzuss/VIctory#7 refresh_from_writers (live 0=off / 1=PR #7 / 2=P
 set "VICTORY_REFRESH_FROM_WRITERS=1"
 rem the title keeps seeing itself as the active window (f8f94cd1; part of the tested baseline)
 set "VICTORY_KEEP_ACTIVE=1"
-rem shipped mem10 (rtx5080/native c4e952d3): placed padding, guards tell the texture pass; 256 lists in the air (0.4.5-dev.1 default, was 32; with copy-back by memory class on, below, no stretch was seen at 256)
+rem shipped mem10 (rtx5080/native c4e952d3): placed padding, guards tell the texture pass; 32 lists in the air (the safe default; the argument fastcopy raises it to 256, below)
 set "VICTORY_PLACED_PADDING=1"
 set "VICTORY_GUARD_TELLS_TEXTURES=1"
-set "VICTORY_LATE_WAIT_LISTS=256"
+set "VICTORY_LATE_WAIT_LISTS=32"
 set "VICTORY_HOST_TEXTURE_SCOPE=1"
 rem mem11b: AVZ #376 differ off (relay landing 13.5 -> 29.9 ms with it on in 045534)
 set "VICTORY_CPU2_DIFFER=0"
@@ -258,20 +258,22 @@ rem pages other views show too change protection outside the guards' lock (alias
 set "VICTORY_ALIAS_PROTECT_UNLOCKED=1"
 rem copy-back by memory class (after x86, trustno1-coder #3838): shader writes into memory the game reads back rarely stay on the graphics card instead of being copied back to the game's memory every frame.
 rem    NOT how the console works: the game may read some of that memory and then sees older bytes. Off with ray-traced lighting (rt), where upstream testers saw the lighting blink; held off in the exe too.
-rem    With it off (rt or copyall) the lists in the air go back to 32, as in 0.4.0-dev.1: at 256 without it people and cars stretch.
-rem    To switch it off: the argument copyall, or in the F8 menu Performance, Advanced, "Shader writes copied back by memory class" to 0 (live switch unified_back).
+rem    DEFAULT: off (0) with 32 lists in the air = everything shaders write is copied back to the game's memory, as the console does: correct faces.
+rem    FASTCOPY (opt-in): copy-back by memory class on (live switch unified_back) with 256 lists in the air. Faster, but measured to stretch faces and people on every launch, and switching it off in the F8 menu afterwards does not heal it. rt always forces the safe pair; copyall is accepted and changes nothing.
 rem    unified_keep_stores 0 = a page the game wrote goes up whole; wc_pieces 2 and unified_alias 1 = the measured set; the read blocks: memory the game was seen reading is always copied back
-set "VICTORY_UNIFIED_BACK=1"
+set "VICTORY_UNIFIED_BACK=0"
 set "VICTORY_UNIFIED_KEEP_STORES=0"
 set "VICTORY_UNIFIED_NONCOHERENT=0"
 set "VICTORY_WC_PIECES=2"
 set "VICTORY_UNIFIED_ALIAS=1"
 set "VICTORY_UNIFIED_READ_BLOCKS=%~dp0unified-read-blocks.txt"
 set "VICTORY_LOG=%VICTORY_LOG%,victory_gpu::memclass=info"
+rem copyall: accepted, changes nothing (the default already copies everything back)
+for %%a in (%*) do if /i "%%~a"=="fastcopy" set "VICTORY_UNIFIED_BACK=1"
+for %%a in (%*) do if /i "%%~a"=="fastcopy" set "VICTORY_LATE_WAIT_LISTS=256"
+rem rt comes last: ray-traced lighting always gets the safe pair, even with fastcopy
 if /i "%~2"=="rt" set "VICTORY_UNIFIED_BACK=0"
 if /i "%~2"=="rt" set "VICTORY_LATE_WAIT_LISTS=32"
-for %%a in (%*) do if /i "%%~a"=="copyall" set "VICTORY_UNIFIED_BACK=0"
-for %%a in (%*) do if /i "%%~a"=="copyall" set "VICTORY_LATE_WAIT_LISTS=32"
 rem left unset (off, the old path): port_guard, cheap_prep, written_epochs, bury_aside, sweep_aside, prep_split, stretch_route, submit_split, pass_frame, frame_throttle, range_memo, parallel_copy_back, texback_whole, texback_dedupe, open_unlocked, wc_no_back, land_free; and the test-run variables VICTORY_START_*, VICTORY_CUTSCENE_WATCH, VICTORY_CAMERA_KEEP, VICTORY_WINDOW
 rem fast: accepted and changes nothing in this version (256 lists in the air, wrote_parts and fence_narrow are the default now). The F8 lists row offers only 16 and 32, never 512; stepping it moves off 256 until the next launch.
 rem 8 GB cards: placed copies no longer mapped are freed

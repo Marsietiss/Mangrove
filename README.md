@@ -56,13 +56,17 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   in the air there), 256 lists in the air, and the batch switches judged on
   our PC (`written_at`, `wrote_parts`, `fence_narrow`,
   `alias_protect_unlocked`, own CPUs, `table_same`). `copyall` (and `rt`)
-  turn copy-back by memory class off with 32 lists in the air. See the known
-  risks in [CHANGES.md](CHANGES.md).
+  turn copy-back by memory class off with 32 lists in the air (since
+  0.4.5-dev.2 that is the default and `fastcopy` turns the fast mode on). See
+  the known risks in [CHANGES.md](CHANGES.md).
 - **0.4.5-dev.2** (development pre-release): fixes the dark patch over faces
   and blocky shadows in close-ups from the second launch on. Cause: a pipeline
   library stored by a first launch with the frame generation plugin loaded.
   The samplers are now made in a fixed order before the plugin gets the
-  device. Old caches are rebuilt once: the first launch is slow, like a new
+  device. The launchers now start with the safe pair, 32 lists in the air and
+  everything copied back (correct faces); the faster pair (256 lists, copy-back
+  by memory class) stretched faces on every launch in our runs and is opt-in
+  with `fastcopy`. Old caches are rebuilt once: the first launch is slow, like a new
   install. Everything else of 0.4.5-dev.1 stays on, `table_same` included.
   New: Microsoft's newer Direct3D 12 runtime in `play-coolfox\D3D12\`, used
   only where Windows' own is older (Windows 11 23H2 and older, Windows 10);
@@ -71,13 +75,15 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
 
 ## Known issues
 
-- Copy-back by memory class (on by default since 0.4.5-dev.1) is not how the
+- Copy-back by memory class (opt-in with `fastcopy` since 0.4.5-dev.2; it was
+  on by default in 0.4.5-dev.1) stretches faces and people in our runs, even
+  after switching it off in the F8 menu. It is not how the
   console works: the game can see older bytes where it reads memory the mode
   leaves out. It is off with `rt`. Broken pictures at 1440p and ultrawide were
-  reported upstream on a build with it on (cause not known). Start with
-  `copyall` to turn it off.
+  reported upstream on a build with it on (cause not known). Without
+  `fastcopy` it is off.
 - People and cars stretch with more than 32 lists in the air when copy-back
-  by memory class is off; `copyall` and `rt` go back to 32.
+  by memory class is off; the launchers keep 32 (`rt` forces it).
 - One car model's rear hatch is not drawn.
 - Some textures can still take seconds to refresh after loading.
 - Hair colour can be wrong; haze in some interiors.
@@ -120,10 +126,11 @@ generation on from the start) and `-rt` (ray tracing) are variants. Run
 `Get-DLSS.cmd` once for DLSS (it downloads NVIDIA's files; none ship here).
 Frame generation is off by default: switch it on in the F8 menu (Graphics,
 Frame generation) or pass `fg`.
-Since 0.4.5-dev.1 the launchers start with 256 lists in the air and copy-back
-by memory class on; `copyall` anywhere in the arguments turns that mode off
-and goes back to 32 lists in the air (`rt` does the same). `fast` is still
-accepted and changes nothing.
+Since 0.4.5-dev.2 the launchers start with 32 lists in the air and everything
+copied back (correct faces). `fastcopy` anywhere in the arguments turns on 256
+lists in the air and copy-back by memory class: faster, but known to stretch
+faces and people (the 16 GB launcher keeps 32 lists; `rt` always forces the
+safe pair). `copyall` and `fast` are still accepted and change nothing.
 The early list, the first-use order and the blocks the title was seen reading
 (`early-seed-0.2.0.bin`, `first-use-0.2.0.txt`, `unified-read-blocks.txt`)
 are in the release ZIP, not in this repository.

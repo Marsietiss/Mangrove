@@ -35,7 +35,8 @@ one PC (RTX 5080 16 GB, Series S mode, 1080p output): treat them as rough.
 - Known risk of that cold launch: in two of our cold launches at the defaults
   (256 lists in the air, copy-back by memory class) faces in close-ups
   stretched, and stayed so. One cold launch with `copyall` showed clean faces.
-  Warm launches at the defaults were fine.
+  Warm launches at the defaults were fine. Later measurements showed the
+  stretch on warm launches too; the defaults are now the safe pair (above).
 
 ### Newer Direct3D 12 runtime beside the exe
 
@@ -72,10 +73,19 @@ one PC (RTX 5080 16 GB, Series S mode, 1080p output): treat them as rough.
 - `Report-Log.cmd` prints the Windows build, the Direct3D 12 runtime line, the
   upload heap lines and the card-copy cap.
 
+### Changed default: the safe pair
+
+The launchers start with 32 lists in the air and copy-back by memory class off
+(everything the graphics card writes is copied back: correct faces). The fast
+pair (256 lists, copy-back by memory class), 0.4.5-dev.1's default, stretched
+faces on every launch, cold or warm, in our measurements, and switching it off
+live did not heal it. It is now opt-in: `fastcopy` anywhere in the arguments
+(the 16 GB launcher keeps 32 lists; `rt` always forces the safe pair).
+`copyall` is still accepted and changes nothing.
+
 ### What stays on
 
-As 0.4.5-dev.1: `table_same`, 256 lists in the air, copy-back by memory class
-(held off with ray-traced lighting, `copyall` turns it off), `written_at`,
+As 0.4.5-dev.1: `table_same`, `written_at`,
 `wrote_parts`, `fence_narrow`, `alias_protect_unlocked`,
 `VICTORY_OWN_CPUS=auto`. The known risks and known issues of 0.4.5-dev.1 below
 still apply. The cache folder is still `bvh-runs\cache-0.4.5`.
