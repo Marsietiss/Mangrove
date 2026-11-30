@@ -3022,6 +3022,11 @@ fn hold_tick(now: u64) {
     }
 }
 
+/// [`crate::pipeline::held_or_loading`].
+pub(super) fn held_or_loading() -> bool {
+    HOLD_ON.load(Ordering::Relaxed) || (world_line().is_some() && WORLD_AT.load(Ordering::Relaxed) == 0) || loading_now()
+}
+
 /// Level 3 while the title shows a loading screen (no hold): the slow
 /// prewarm runs as before world entry (`VICTORY_PREFETCH_SLOW`).
 fn loading_now() -> bool {

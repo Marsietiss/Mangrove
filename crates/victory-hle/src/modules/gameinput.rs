@@ -1694,6 +1694,11 @@ mod host {
     /// on a thread and message-only window of its own. Counted only while the
     /// cursor is captured in the focused title window.
     pub(super) fn raw_mouse(counts: Arc<Counts>) {
+        if victory_core::window::background().is_some() {
+            // A background run never takes the desktop's mouse.
+            tracing::info!("raw mouse input off (VICTORY_WINDOW=background)");
+            return;
+        }
         let spawned = std::thread::Builder::new()
             .name("victory-mouse".into())
             .spawn(move || {
@@ -1809,6 +1814,12 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // A background run (`VICTORY_WINDOW=background`) never takes the
+            // user's controller: no pad, so the stand-in pad of the keys
+            // (the control port's included) is the title's.
+            if victory_core::window::background().is_some() {
+                return None;
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1897,6 +1908,9 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            if victory_core::window::background().is_some() {
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,

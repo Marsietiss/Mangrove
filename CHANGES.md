@@ -1,5 +1,114 @@
 # Changes
 
+## 0.4.5-dev.1 (since 0.4.0-dev.1)
+
+Development pre-release, shipped as is for testing. Every number below is from
+our own runs on one PC (RTX 5080 16 GB, Ryzen 9 9950X3D, 32 GB, Series S
+mode, 1080p output), one or two sessions each: treat them as rough.
+
+### Run it
+
+As 0.4.0-dev.1: your own copy of the title in `game\` next to
+`play-coolfox\` (or `VICTORY_GAME_DIR`), then `play-coolfox\Play-mangrove.cmd`
+(`s` / `x`, `rt`, `30`, `auto`, `fg` as before). New: `copyall` anywhere in
+the arguments turns copy-back by memory class off and goes back to 32 lists in
+the air, as 0.4.0-dev.1 ran (`rt` does the same). `fast` is still accepted but
+changes nothing: what it set is the default now. This version keeps its own
+cache (`bvh-runs\cache-0.4.5`), so the first start makes every pipeline again
+and is slow. `Get-DLSS.cmd` and frame generation are as in 0.4.0-dev.1
+(frame generation off by default).
+
+### New defaults
+
+- **Copy-back by memory class, on** (live switch `unified_back`, after x86's
+  trustno1-coder/VIctory-NVIDIA PR #3838, ported by hand). What the graphics
+  card writes into memory the game reads back rarely (write-combined memory
+  in copies of 1 KB or more, and cached non-coherent memory) stays on the
+  card instead of being copied back to the game's memory every frame. Memory
+  the game was seen reading, smaller copies, memory another of our copies
+  holds, and uncached memory are still copied back, and a page the game
+  writes goes up whole. Measured at 256 lists in the air, one launch, eight interleaved
+  phases at matched draw counts (about 5,200 draws): **34.8 ms a frame off
+  against 29.7 ms on, 5.2 ms (14.8%) faster**, 95% range 3.9-6.3 ms. With it
+  on we saw no stretched people or cars at 256 lists in the air; in the same
+  run they stretched in the phases with it off. See Known risks: this is not
+  how the console works.
+- **256 lists in the air** (was 32; 0.4.0-dev.1's `fast`). The F8 menu's
+  lists row offers 16 and 32 only, never 512; stepping it moves off 256 until
+  the next launch. In our measured runs 256 was set after world entry; here it
+  is used from the first frame, loading included.
+- **Also on by default now**, each judged in one session on the same PC:
+  - `written_at`: our own writes of title memory flush only what reads the
+    written bytes (after trustno1-coder #3524, Maverick0351a): about 2.5%
+    faster per draw.
+  - `wrote_parts` and `fence_narrow` (after trustno1-coder #3500, SackDipo;
+    0.4.0-dev.1's `fast`).
+  - `alias_protect_unlocked`: pages that other views show too change
+    protection outside the guards' lock (after ScymicX, trustno1-coder #3760):
+    lock waits 15.4 ms down to 5.0 ms a frame, about 5% faster per draw.
+  - `VICTORY_OWN_CPUS=auto`: our helper threads run on the processors whose
+    last-level cache is not the title's (two-die processors such as the
+    9950X3D; nothing changes on one die; after DoubleGhosty/cool_fox #183,
+    waldyss): about 5% faster per draw.
+  - `table_same`: descriptor table entries a list already brought up to date
+    are left as they are (after trustno1-coder 426f5764a, 101Leafy): about
+    1.7% faster per draw; its picture was not judged on its own.
+- Texture read-backs of the 256x256 tiled layout copy 16-byte chunks with a
+  cheaper address walk (`VICTORY_DETILE_FAST`, on; from trustno1-coder #3524,
+  Maverick0351a).
+
+### In the code, off (the old path)
+
+`port_guard` (after dyshay's port-guard commit ca21195b, trustno1-coder
+#2415), `cheap_prep` (after trustno1-coder #3905 and dyshay fb8b0cc9f7),
+`written_epochs` (after trustno1-coder #3756 88a0f30d, ScymicX; #1094
+be4e5689, Bazovsky), `bury_aside` (after trustno1-coder #1358, qlfu; #3476,
+nyxctura), `sweep_aside` (after trustno1-coder #3951, Colej1921), `prep_split`
+and `stretch_route` (measuring only; their lines stay quiet), `submit_split`
+(after trustno1-coder #1418, #3103, #3809), `pass_frame`, `frame_throttle`,
+`range_memo` (after trustno1-coder #3818, stasadance), `parallel_copy_back`
+(after Marvisak/VIctory #3878, luciano-repetti), `texback_whole` and
+`texback_dedupe` (after trustno1-coder #3524), `open_unlocked` (after
+trustno1 #3604, mstrmoos), `wc_no_back` (after Vice-Tay #462), `land_free`
+(after trustno1-coder #3753, ScymicX), `VICTORY_AUTO_TRIM` (after
+trustno1-coder #3749, Mikey970), and lxcky77's counters, audits, buffer heaps,
+staging trim and sampler slot tags. A launch-time start state for measured
+runs (`VICTORY_START_*`, `VICTORY_CUTSCENE_WATCH`, `VICTORY_CAMERA_KEEP`,
+`VICTORY_WINDOW`) does nothing unless one of its variables is given; the
+launchers give none.
+
+### Known risks of copy-back by memory class
+
+- It leaves out copying back memory the game may read. That is not how the
+  console works: where the game does read it, it sees older bytes. We guard
+  the places we have seen it read, but not every place.
+- It is off with ray-traced lighting (`rt`, and held off inside the exe
+  whenever the structure builder is on): upstream testers saw the ray-traced
+  lighting blink with it.
+- On an upstream build where it is the default, testers report broken
+  pictures at 1440p and on ultrawide screens (missing or see-through
+  characters, bright surfaces). The cause is not established, and one tester
+  there reproduced it with this mode fully switched off, so it is probably
+  not this mode. Not tested here at 1440p or on ultrawide.
+- One upstream tester saw a whole-system freeze once with it on (an RTX
+  3060 Laptop); it did not come back.
+- Here it has only run at 1080p output, at one place in town, for minutes at
+  a time. Water, reflections, night, other places and
+  long sessions are not judged.
+- To switch it off: start with `copyall`, or in the F8 menu open Performance,
+  Advanced (testing only), and set "Shader writes copied back by memory class"
+  to 0 (live switch `unified_back`). With it off, 256 lists in the air stretch
+  people and cars again: set "Lists in the air" to 32 as well (`copyall` does
+  both).
+- PCs with 16 GB of RAM are untested on this build. `Play-mangrove-16gb.cmd`
+  carries the same defaults and has never been run on a 16 GB PC.
+
+### Known issues
+
+As 0.4.0-dev.1 (below), except that people and cars no longer stretched at
+256 lists in the air with copy-back by memory class on, in our runs. With it
+off (`copyall`, `rt`, or the F8 switch at 0) keep 32 lists in the air.
+
 ## 0.4.0-dev.1 (since 0.3.0-dev.1)
 
 Pre-release. Every number below is from our own runs on one PC (RTX 5080

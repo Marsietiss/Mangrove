@@ -546,8 +546,8 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let mut table = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = table.as_mut() else {
         return;
     };
     if map.is_empty() {
@@ -558,6 +558,10 @@ pub(crate) fn let_go_idle() {
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
+    // With `sweep_aside`: taken out here, dropped after the table's lock
+    // and apart (`crate::host::sweep_spares`); else dropped in the walk.
+    let aside = crate::perf::sweep_aside();
+    let mut gone: Vec<Arc<Staging>> = Vec::new();
     map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
@@ -566,12 +570,17 @@ pub(crate) fn let_go_idle() {
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
+            if aside {
+                gone.push(s.clone());
+            }
         }
         keep
     });
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
+    drop(table);
+    crate::host::sweep_spares(crate::host::swept::STAGING, went as usize, gone);
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
@@ -1329,6 +1338,11 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
+        // A texture over memory whose shader writes stay on the card would
+        // read title memory without them (`crate::wcnoback`).
+        if crate::wcnoback::any() {
+            crate::wcnoback::texture_reads(self.memory as usize, self.read);
+        }
         let read = self.refresh_now(mapping);
         // `VICTORY_STREAM_TRACE=1`: streamed bytes there reach the host copy.
         if read > 0 && crate::stream_trace::on() {
