@@ -16,6 +16,9 @@ struct Bindings {
     size: usize,
     symbols: BTreeMap<String, usize>,
     values: BTreeMap<String, usize>,
+    /// Lines whose bytes the running image does not have: rva, expected and
+    /// found bytes (hex; "unreadable" when the page could not be read).
+    mismatched: BTreeMap<String, (usize, String, String)>,
 }
 static BINDINGS: OnceLock<Bindings> = OnceLock::new();
 
@@ -39,6 +42,7 @@ fn parse_symbols(
     if !matches_build {
         return Bindings::default();
     }
+    let mut mismatched = BTreeMap::new();
     let symbols = lines().filter_map(|mut fields| {
         let (Some("menu-symbol"), Some(name), Some(rva), Some(bytes), None) =
             (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) else { return None };
@@ -54,14 +58,20 @@ fn parse_symbols(
         }
         let mut actual = vec![0u8; expected.len()];
         let address = base.checked_add(rva)?;
-        (read(address, &mut actual) && actual == expected).then_some((name.to_string(), address))
+        let readable = read(address, &mut actual);
+        if !readable || actual != expected {
+            let found = if readable { actual.iter().map(|b| format!("{b:02x}")).collect() } else { "unreadable".into() };
+            mismatched.insert(name.to_string(), (rva, bytes.to_ascii_lowercase(), found));
+            return None;
+        }
+        Some((name.to_string(), address))
     }).collect();
     let values = lines().filter_map(|mut fields| {
         let (Some("menu-value"), Some(key), Some(value), None) =
             (fields.next(), fields.next(), fields.next(), fields.next()) else { return None };
         Some((key.to_string(), hex(value)?))
     }).collect();
-    Bindings { base, size, symbols, values }
+    Bindings { base, size, symbols, values, mismatched }
 }
 
 pub(super) fn read(address: usize, bytes: &mut [u8]) -> bool {
@@ -107,7 +117,16 @@ pub(super) fn configure(base: usize, size: usize, cash_verified: bool) {
             }
         }
     }
-    tracing::info!(checked = bindings.symbols.len(), "mod menu: local gameplay bindings");
+    tracing::info!(checked = bindings.symbols.len(), mismatched = bindings.mismatched.len(), "mod menu: local gameplay bindings");
+    for (name, (rva, expected, found)) in &bindings.mismatched {
+        tracing::warn!(
+            name,
+            at = format_args!("image+{rva:#x}"),
+            expected,
+            found,
+            "local address line does not match the running title (patched by us, or another build): left out"
+        );
+    }
     let _ = BINDINGS.set(bindings);
 }
 
@@ -207,5 +226,10 @@ mod tests {
         assert_eq!(found.symbols.len(), 1);
         assert_eq!(found.symbols["valid"], 8);
         assert!(parse_symbols(profile, 0, image.len(), 0x1235, read_fixture).symbols.is_empty());
+        // The mismatch is kept with what was found.
+        assert_eq!(
+            found.mismatched["mismatch"],
+            (8, "0000000000000000".to_string(), "415a425943584457".to_string())
+        );
     }
 }

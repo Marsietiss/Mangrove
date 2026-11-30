@@ -119,6 +119,8 @@ mod tile_lists;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+#[cfg(windows)]
+mod picture;
 /// `VICTORY_STREAM_TRACE=1`: request -> refresh -> present times (log-only).
 pub mod stream_trace;
 #[cfg(windows)]

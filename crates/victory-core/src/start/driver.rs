@@ -42,6 +42,15 @@ pub struct Cut {
     pub was_skipped: bool,
     /// The script camera director: `Some(true)` while it shows the picture.
     pub script_camera: Option<bool>,
+    /// Final rendered vs gameplay camera, metres (`None`: not readable).
+    pub camera_gap: Option<f32>,
+}
+
+impl Cut {
+    fn cinematic(&self) -> bool {
+        self.known && !self.camera && self.script_camera != Some(true)
+            && self.camera_gap.is_some_and(|g| g > super::scene::CAMERA_GAP_M)
+    }
 }
 
 /// The title's clock, as far as it can be seen.
@@ -82,6 +91,10 @@ pub enum Action {
     PressLeave,
     Teleport { spot: Spot, hold_frames: u32 },
     ReleaseCamera,
+    /// Press the keep-alive key now: a cinematic (idle) camera shows the picture.
+    HandBack,
+    /// Press the keep-alive key at its cadence.
+    KeepAlive,
     SetClock(u32, u32),
     Reached(Report),
     GaveUp(Report),
@@ -151,6 +164,8 @@ pub struct Driver {
     count: [u32; 5],
     follow_seen: Option<(u64, u64)>,
     report: Option<Report>,
+    /// Since when the frames have drawn less than `min_draws`.
+    low_since: Option<u64>,
 }
 
 fn dist(a: (f32, f32, f32), s: Spot) -> f32 {
@@ -170,6 +185,7 @@ impl Driver {
             count: [0; 5],
             follow_seen: None,
             report: None,
+            low_since: None,
         }
     }
 
@@ -198,6 +214,8 @@ impl Driver {
         match o.cut {
             Some(c) if c.known && c.camera => "cutscene",
             Some(c) if c.known && c.script_camera == Some(true) => "script",
+            Some(c) if c.cinematic() => "cinematic",
+            Some(c) if c.known && c.camera_gap.is_some() => "follow",
             _ if self.follow_seen.is_some_and(|(_, at)| o.now_ms.saturating_sub(at) <= FOLLOW_FRESH_MS) => "follow",
             _ => "unverified",
         }
@@ -279,7 +297,8 @@ impl Driver {
         let d = cfg.spot.and_then(|s| o.player.map(|p| dist(p, s)));
         let pos_ok = cfg.spot.is_none() || d.is_some_and(|d| d <= cfg.radius);
         let script_cam = cut.is_some_and(|c| c.script_camera == Some(true));
-        let cam_ok = !cfg.gameplay_camera || (cut.is_none_or(|c| !c.camera) && !script_cam);
+        let cinematic = cut.is_some_and(|c| c.cinematic());
+        let cam_ok = !cfg.gameplay_camera || (cut.is_none_or(|c| !c.camera) && !script_cam && !cinematic);
         let clock_ok = match (cfg.clock, o.clock) {
             (None, _) | (Some(_), Clock::NoControl | Clock::Unreadable) => true,
             (Some((h, _)), Clock::At(ch, _)) => self.count[CLOCK] > 0 && ch == h,
@@ -315,8 +334,31 @@ impl Driver {
         if !live {
             self.live_since = None;
             self.phase = Phase::Waiting;
+            // At the title's menu (or a loading screen): few draws. Past the
+            // last scripted key plus `menu_ms`, nothing will start the game.
+            if o.draws < cfg.min_draws {
+                let low = *self.low_since.get_or_insert(now);
+                let after_keys = start + cfg.keys_end_ms.unwrap_or(0);
+                if now >= low.max(after_keys) + cfg.menu_ms {
+                    let why = format!(
+                        "still at the title menu (draws < {} for {} s, player {}){}",
+                        cfg.min_draws,
+                        now.saturating_sub(low) / 1000,
+                        if o.player.is_some() { "seen" } else { "not seen" },
+                        if cfg.keys_end_ms.is_none() {
+                            "; no scripted menu keys (the launcher's 4th argument auto)"
+                        } else {
+                            ""
+                        },
+                    );
+                    return self.give_up(o, why);
+                }
+            } else {
+                self.low_since = None;
+            }
             return Vec::new();
         }
+        self.low_since = None;
         let since = *self.live_since.get_or_insert(now);
         self.first_live.get_or_insert(now);
         if now.saturating_sub(since) < LIVE_HOLD_MS {
@@ -386,6 +428,9 @@ impl Driver {
             if script_cam && self.count[RELEASE] < tries && self.due(RELEASE, now) {
                 return vec![Action::ReleaseCamera];
             }
+            if cinematic && self.count[RELEASE] < tries && self.due(RELEASE, now) {
+                return vec![Action::HandBack];
+            }
             return Vec::new();
         }
         // 5. The clock.
@@ -400,6 +445,45 @@ impl Driver {
             }
         }
         Vec::new()
+    }
+}
+
+/// After the start state: keeps the gameplay camera for the whole run
+/// (`VICTORY_START_CAMERA=gameplay`). The keep-alive key at its fixed
+/// cadence (the title's idle camera never starts); at once when a cinematic
+/// camera shows anyway (at most every 2 s); a script camera handed back.
+pub struct Holder {
+    period_ms: u64,
+    last_keep: Option<u64>,
+    last_hand: Option<u64>,
+    last_release: Option<u64>,
+}
+
+impl Holder {
+    pub fn new(period_ms: u64) -> Self {
+        Self { period_ms, last_keep: None, last_hand: None, last_release: None }
+    }
+
+    pub fn step(&mut self, o: &Observation) -> Vec<Action> {
+        let now = o.now_ms;
+        let mut out = Vec::new();
+        let cut = o.cut.filter(|c| c.known);
+        if cut.is_some_and(|c| c.script_camera == Some(true) && !c.camera)
+            && self.last_release.is_none_or(|t| now.saturating_sub(t) >= 1500)
+        {
+            self.last_release = Some(now);
+            out.push(Action::ReleaseCamera);
+        }
+        if cut.is_some_and(|c| c.cinematic()) && self.last_hand.is_none_or(|t| now.saturating_sub(t) >= 2000) {
+            self.last_hand = Some(now);
+            // The cadence counts from here: the same spacing of presses.
+            self.last_keep = Some(now);
+            out.push(Action::HandBack);
+        } else if self.last_keep.is_none_or(|t| now.saturating_sub(t) >= self.period_ms) {
+            self.last_keep = Some(now);
+            out.push(Action::KeepAlive);
+        }
+        out
     }
 }
 
@@ -482,6 +566,11 @@ mod tests {
                     }
                 }
                 Action::SetClock(h, m) => self.o.clock = Clock::At(*h, *m),
+                Action::HandBack | Action::KeepAlive => {
+                    if let Some(c) = self.o.cut.as_mut() {
+                        c.camera_gap = Some(0.0);
+                    }
+                }
                 Action::Reached(_) | Action::GaveUp(_) => {}
             }
         }
@@ -526,6 +615,8 @@ mod tests {
                 Action::Teleport { .. } => "tp",
                 Action::ReleaseCamera => "cam",
                 Action::SetClock(..) => "clock",
+                Action::HandBack => "hand back",
+                Action::KeepAlive => "keep",
                 Action::Reached(_) => "reached",
                 Action::GaveUp(_) => "gave up",
             })
@@ -577,6 +668,71 @@ mod tests {
         let all = run(&mut d, &mut t, 10_000);
         assert_eq!(all.len(), 1);
         reached(&all);
+    }
+
+    #[test]
+    fn sitting_at_the_title_menu_gives_up_after_menu_ms() {
+        // No scripted keys: 120 s of menu frames from the first frame line.
+        let mut t = Title::new();
+        t.o.player = None;
+        t.o.draws = 11.0;
+        let mut d = Driver::new(cfg());
+        let all = run(&mut d, &mut t, 400_000);
+        match all.as_slice() {
+            [Action::GaveUp(r)] => {
+                assert!(r.why.starts_with("still at the title menu (draws < 1000 for 120 s, player not seen)"), "{}", r.why);
+                assert!(r.why.contains("4th argument auto"), "{}", r.why);
+                assert_eq!(r.launch_ms, 120_000);
+            }
+            other => panic!("{other:?}"),
+        }
+        // With keys up to 120 s: 240 s; a loading screen that ends in time is fine.
+        let mut t = Title::new();
+        t.o.player = None;
+        t.o.draws = 11.0;
+        let mut d = Driver::new(Config { keys_end_ms: Some(120_000), ..cfg() });
+        assert!(run(&mut d, &mut t, 200_000).is_empty());
+        t.o.player = Some((0.0, 0.0, 0.0));
+        t.o.draws = 4000.0;
+        t.o.read.as_mut().unwrap().seat = Seat::None;
+        let all = run(&mut d, &mut t, 400_000);
+        assert!(matches!(all.last(), Some(Action::Reached(_))), "{all:?}");
+    }
+
+    #[test]
+    fn a_cinematic_camera_is_handed_back_before_reached() {
+        let mut t = Title::new();
+        t.o.read.as_mut().unwrap().seat = Seat::None;
+        t.o.cut.as_mut().unwrap().camera_gap = Some(6.0);
+        let mut d = Driver::new(Config { clock: None, ..cfg() });
+        let all = run(&mut d, &mut t, 60_000);
+        assert!(all.contains(&Action::HandBack), "{all:?}");
+        assert_eq!(reached(&all).camera, "follow");
+    }
+
+    #[test]
+    fn the_holder_keeps_the_cadence_and_hands_back_at_once() {
+        let mut h = Holder::new(8000);
+        let mut o = Title::new().o;
+        o.cut.as_mut().unwrap().camera_gap = Some(0.0);
+        let mut presses = Vec::new();
+        for ms in (0..=30_000).step_by(100) {
+            o.now_ms = ms;
+            if ms == 12_000 {
+                o.cut.as_mut().unwrap().camera_gap = Some(5.0);
+            }
+            if ms == 12_500 {
+                o.cut.as_mut().unwrap().camera_gap = Some(0.0);
+            }
+            for a in h.step(&o) {
+                presses.push((ms, a));
+            }
+        }
+        let at: Vec<(u64, &str)> = presses
+            .iter()
+            .map(|(ms, a)| (*ms, if *a == Action::HandBack { "hand" } else { "keep" }))
+            .collect();
+        assert_eq!(at, [(0, "keep"), (8000, "keep"), (12_000, "hand"), (20_000, "keep"), (28_000, "keep")]);
     }
 
     #[test]

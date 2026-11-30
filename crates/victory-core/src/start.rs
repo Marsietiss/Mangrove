@@ -14,8 +14,15 @@
 //!   `VICTORY_START_RADIUS` m, 2); heading in radians, as `teleport` takes;
 //! - `VICTORY_START_CLOCK=hh[:mm]`: the title's clock;
 //! - `VICTORY_START_ONFOOT=1`: out of any vehicle (F, as a player gets out);
-//! - `VICTORY_START_CAMERA=gameplay`: no cutscene or script camera shows the
-//!   picture (a script camera left on is handed back);
+//! - `VICTORY_START_CAMERA=gameplay`: the gameplay camera shows the picture,
+//!   and keeps showing it for the whole run: no cutscene camera, no script
+//!   camera (handed back), no cinematic or idle camera (the title's final
+//!   rendered camera away from its gameplay camera: the keep-alive key is
+//!   pressed at once), and the keep-alive key every few seconds so the
+//!   title's idle camera never starts (`VICTORY_CAMERA_KEEP`);
+//! - `VICTORY_CAMERA_KEEP=<key>:<seconds>` (`LShift:8`; `off`): that key,
+//!   held 100 ms, at a fixed cadence from the start state on (the same in
+//!   every phase of an A/B);
 //! - `VICTORY_START_SKIP_CUTSCENE=1`: a cutscene playing is skipped the way
 //!   the game's own skip does it (`2`: also when its script has not offered
 //!   the skip yet);
@@ -24,7 +31,11 @@
 //! - `VICTORY_START_SETTLE_MS` (2000): how long it must hold;
 //! - `VICTORY_START_TIMEOUT_S` (300): from the first frame line;
 //! - `VICTORY_START_MIN_DRAWS` (1000): draws a frame before the world counts
-//!   as shown (the loading screen draws far fewer).
+//!   as shown (the loading screen draws far fewer);
+//! - `VICTORY_START_MENU_S` (120): still below those draws this long after
+//!   the last scripted menu key (`VICTORY_KEYS`, the launcher's 4th argument
+//!   `auto`; from the first frame line without them): the title sits at its
+//!   menu, nothing will start the game, give up and say so.
 
 pub mod driver;
 pub mod scene;
@@ -68,6 +79,12 @@ pub struct Config {
     pub timeout_ms: u64,
     pub min_draws: f64,
     pub radius: f32,
+    /// Below `min_draws` this long (after the last scripted key): at the menu.
+    pub menu_ms: u64,
+    /// The last scripted menu key (`VICTORY_KEYS`), ms after input starts.
+    pub keys_end_ms: Option<u64>,
+    /// The keep-alive key and its period (ms), with the gameplay camera.
+    pub keep: Option<(String, u64)>,
 }
 
 impl Default for Config {
@@ -83,6 +100,9 @@ impl Default for Config {
             timeout_ms: 300_000,
             min_draws: 1000.0,
             radius: 2.0,
+            menu_ms: 120_000,
+            keys_end_ms: None,
+            keep: None,
         }
     }
 }
@@ -162,9 +182,36 @@ impl Config {
             }
             c.radius = r;
         }
+        if let Some(v) = get("VICTORY_START_MENU_S") {
+            c.menu_ms = number::<u64>("VICTORY_START_MENU_S", &v)?.clamp(10, 3600) * 1000;
+        }
+        c.keys_end_ms = get("VICTORY_KEYS").and_then(|v| keys_end_ms(&v));
+        if c.gameplay_camera {
+            c.keep = match get("VICTORY_CAMERA_KEEP").as_deref().map(str::trim) {
+                Some("off") | Some("0") => None,
+                None => Some(("LShift".into(), 8000)),
+                Some(v) => {
+                    let (key, secs) = v.split_once(':').ok_or(format!("VICTORY_CAMERA_KEEP={v:?}: <key>:<seconds> or off"))?;
+                    let secs: f64 = number("VICTORY_CAMERA_KEEP", secs)?;
+                    if key.trim().is_empty() || !(1.0..=120.0).contains(&secs) {
+                        return Err(format!("VICTORY_CAMERA_KEEP={v:?}: a key and 1-120 seconds"));
+                    }
+                    Some((key.trim().to_string(), (secs * 1000.0) as u64))
+                }
+            };
+        }
         let asked = c.spot.is_some() || c.clock.is_some() || c.on_foot || c.gameplay_camera || c.skip != Skip::Off;
         Ok(asked.then_some(c))
     }
+}
+
+/// The last time in a `VICTORY_KEYS` list (`30:Enter,50.65:Enter,...`, seconds).
+pub fn keys_end_ms(keys: &str) -> Option<u64> {
+    keys.split(',')
+        .filter_map(|k| k.split_once(':').and_then(|(t, _)| t.trim().parse::<f64>().ok()))
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))))
+        .map(|t| (t * 1000.0) as u64)
 }
 
 fn read_config() -> &'static Result<Option<Config>, String> {
@@ -253,6 +300,19 @@ static RELEASE_ASKED: AtomicBool = AtomicBool::new(false);
 static SKIPS: AtomicU32 = AtomicU32::new(0);
 static SKIP_ASKS: AtomicU32 = AtomicU32::new(0);
 static RELEASES: AtomicU32 = AtomicU32::new(0);
+/// Keep-alive presses at the cadence, and presses because a cinematic camera showed.
+static KEEPALIVES: AtomicU32 = AtomicU32::new(0);
+static HAND_BACKS: AtomicU32 = AtomicU32::new(0);
+
+/// For the driving thread: a keep-alive press (`hand_back`: because a cinematic camera showed).
+pub fn note_keep(hand_back: bool) {
+    if hand_back { &HAND_BACKS } else { &KEEPALIVES }.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Keep-alive presses, cinematic hand-backs.
+pub fn keep_counts() -> (u32, u32) {
+    (KEEPALIVES.load(Ordering::Relaxed), HAND_BACKS.load(Ordering::Relaxed))
+}
 
 /// Asks the tick to skip the cutscene playing.
 pub fn request_skip(force: bool) {
@@ -393,6 +453,38 @@ mod tests {
         assert_eq!(c.tries, 50);
         assert_eq!(c.timeout_ms, 10_000);
         assert_eq!(c.skip, Skip::Force);
+    }
+
+    #[test]
+    fn menu_keys_and_wait() {
+        assert_eq!(keys_end_ms("30:Enter,35:Enter,50:Right,50.65:Enter,65:Enter,90:Enter,120:Enter"), Some(120_000));
+        assert_eq!(keys_end_ms("x"), None);
+        let c = Config::from_vars(vars(&[
+            ("VICTORY_START_ONFOOT", "1"),
+            ("VICTORY_KEYS", "30:Enter,120.5:Enter"),
+            ("VICTORY_START_MENU_S", "60"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!((c.keys_end_ms, c.menu_ms), (Some(120_500), 60_000));
+        assert_eq!(Config::from_vars(vars(&[("VICTORY_START_ONFOOT", "1")])).unwrap().unwrap().keys_end_ms, None);
+    }
+
+    #[test]
+    fn camera_keep_alive() {
+        let on = |extra: &'static [(&'static str, &'static str)]| {
+            let mut v = vec![("VICTORY_START_CAMERA", "gameplay")];
+            v.extend_from_slice(extra);
+            let list: &'static [(&'static str, &'static str)] = Box::leak(v.into_boxed_slice());
+            Config::from_vars(vars(list))
+        };
+        assert_eq!(on(&[]).unwrap().unwrap().keep, Some(("LShift".into(), 8000)));
+        assert_eq!(on(&[("VICTORY_CAMERA_KEEP", "R:5")]).unwrap().unwrap().keep, Some(("R".into(), 5000)));
+        assert_eq!(on(&[("VICTORY_CAMERA_KEEP", "off")]).unwrap().unwrap().keep, None);
+        assert!(on(&[("VICTORY_CAMERA_KEEP", "R")]).is_err());
+        assert!(on(&[("VICTORY_CAMERA_KEEP", "R:0")]).is_err());
+        // Without the gameplay camera: no keep-alive.
+        assert_eq!(Config::from_vars(vars(&[("VICTORY_START_ONFOOT", "1")])).unwrap().unwrap().keep, None);
     }
 
     #[test]

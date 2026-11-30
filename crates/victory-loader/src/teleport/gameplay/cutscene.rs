@@ -18,7 +18,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::{bindings, read, symbol, value};
+use super::{bindings, native, read, symbol, value};
 use victory_core::start::scene::{self, Event, Read, Scene};
 
 /// The keys this needs (all of them, or the watch stays unknown).
@@ -57,6 +57,15 @@ pub(super) const KEYS: [&str; 30] = [
 
 /// Also needed: the director's suspended byte.
 const SUSPENDED: &str = "camera_suspended";
+
+/// The camera check (optional): the title's gameplay-camera and
+/// final-rendered-camera position commands, each with its own hash store
+/// (`*_id`, the handler's `movabs rcx, <hash>`) checked too. When the two
+/// positions part, another camera (cinematic, idle, script, cutscene) draws.
+pub(super) const CAMERA_KEYS: [&str; 4] = ["cam_gameplay_coord", "cam_gameplay_coord_id", "cam_rendered_coord", "cam_rendered_coord_id"];
+static CAMERA_READY: AtomicBool = AtomicBool::new(false);
+/// The camera gap is read every this many ticks.
+const CAMERA_EVERY: u32 = 5;
 
 static READY: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicU32 = AtomicU32::new(0);
@@ -117,9 +126,20 @@ pub(in crate::teleport) fn configure() {
     }
     let missing: Vec<&str> = KEYS.iter().chain([&SUSPENDED]).copied().filter(|k| bindings().is_ok_and(|b| !b.has(k))).collect();
     if !missing.is_empty() || bindings().is_err() {
+        // Each missing key: not in the file, or what the running image has
+        // there (bytes our loader patches, e.g. its `gs:[0x58]` rewrite,
+        // differ from the file's: the line must check only bytes before them).
+        let why: Vec<String> = missing
+            .iter()
+            .map(|k| match bindings().ok().and_then(|b| b.mismatched.get(*k)) {
+                Some((rva, expected, found)) => format!("{k} at image+{rva:#x}: expected {expected}, found {found}"),
+                None => format!("{k}: no line in the local address file"),
+            })
+            .collect();
         tracing::warn!(
             missing = missing.len(),
             first = missing.first().copied().unwrap_or("all (no local bindings)"),
+            details = %why.join("; "),
             "cutscene watch: local address lines missing or not this build: cutscenes cannot be seen or skipped"
         );
         return;
@@ -129,6 +149,20 @@ pub(in crate::teleport) fn configure() {
             let _ = SITES.set(s);
             READY.store(true, Ordering::Release);
             tracing::info!("cutscene watch: scene manager, camera directors and the skip command found");
+            let camera_missing: Vec<String> = CAMERA_KEYS
+                .iter()
+                .filter(|k| bindings().is_ok_and(|b| !b.has(k)))
+                .map(|k| match bindings().ok().and_then(|b| b.mismatched.get(*k)) {
+                    Some((rva, expected, found)) => format!("{k} at image+{rva:#x}: expected {expected}, found {found}"),
+                    None => format!("{k}: no line"),
+                })
+                .collect();
+            if camera_missing.is_empty() {
+                CAMERA_READY.store(true, Ordering::Release);
+                tracing::info!("camera check: the gameplay and final rendered camera commands found");
+            } else {
+                tracing::warn!(details = %camera_missing.join("; "), "camera check: not available (cinematic camera not seen)");
+            }
         }
         Err(e) => tracing::warn!(error = %e, "cutscene watch: not this build: cutscenes cannot be seen or skipped"),
     }
@@ -338,6 +372,27 @@ unsafe fn release_camera(s: &Sites) -> bool {
     true
 }
 
+/// A position command's answer (`() -> Vec3`, two result slots).
+///
+/// # Safety
+/// The title thread; `key` a checked no-argument position command.
+unsafe fn position(key: &str) -> Option<[f32; 3]> {
+    // SAFETY: the caller's promise.
+    let r = unsafe { native(key, &mut [], 2) }.ok()?;
+    let v = [f32::from_bits(r[0] as u32), f32::from_bits((r[0] >> 32) as u32), f32::from_bits(r[1] as u32)];
+    v.iter().all(|x| x.is_finite()).then_some(v)
+}
+
+/// Metres between the final rendered camera and the gameplay camera.
+///
+/// # Safety
+/// The title thread, with the camera keys checked.
+unsafe fn camera_gap() -> Option<f32> {
+    // SAFETY: the caller's promise.
+    let (g, f) = unsafe { (position("cam_gameplay_coord")?, position("cam_rendered_coord")?) };
+    Some(((g[0] - f[0]).powi(2) + (g[1] - f[1]).powi(2) + (g[2] - f[2]).powi(2)).sqrt())
+}
+
 fn hash(scene: Option<Scene>) -> String {
     scene.map_or("-".into(), |s| format!("{:08x}", s.name_hash))
 }
@@ -365,7 +420,9 @@ pub(in crate::teleport) unsafe fn tick() {
     let walk = camera || skip_asked.is_some() || n % WALK_EVERY == 0;
     // SAFETY: the caller's promise.
     let scenes = walk.then(|| unsafe { cutscene(s) });
-    let event = scene::publish(Read { camera, scenes, script_camera }, now);
+    // SAFETY: the caller's promise; the keys were checked at configure.
+    let gap = (CAMERA_READY.load(Ordering::Acquire) && n % CAMERA_EVERY == 0).then(|| unsafe { camera_gap() }).flatten();
+    let event = scene::publish(Read { camera, scenes, script_camera, camera_gap: gap }, now);
     match event {
         Some(Event::Started { scene, camera }) => tracing::info!(
             scene = %hash(scene),
@@ -402,6 +459,7 @@ mod tests {
     fn keys_are_distinct_and_plausible_is_strict() {
         let mut k: Vec<&str> = KEYS.to_vec();
         k.push(SUSPENDED);
+        k.extend(CAMERA_KEYS);
         let n = k.len();
         k.sort_unstable();
         k.dedup();

@@ -903,6 +903,8 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    // The run's resolution for `get_stats` (`crate::picture`).
+    crate::picture::upscaled(up.camera.render, up.camera.output);
     let Some(plan) = PLAN.get() else {
         return Taken::No("Streamline is not loaded");
     };

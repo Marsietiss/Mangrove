@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use victory_core::start::driver::{Action, Clock, Cut, Driver, Observation};
+use victory_core::start::driver::{Action, Clock, Cut, Driver, Holder, Observation};
 use victory_core::start::{self, Status};
 
 use super::json::{Value, n, s};
@@ -44,7 +44,18 @@ pub(super) fn spawn() {
         "start state asked for"
     );
     let cfg = cfg.clone();
-    if let Err(e) = std::thread::Builder::new().name("victory-start".into()).spawn(move || run(Driver::new(cfg))) {
+    // The keep-alive key (`VICTORY_CAMERA_KEEP`, with the gameplay camera): its code and period.
+    let keep = cfg.keep.as_ref().and_then(|(name, period)| match super::key_code(name) {
+        Some(vk) => {
+            tracing::info!(key = %name, period_s = *period as f64 / 1000.0, "start state: the gameplay camera is kept for the whole run (keep-alive key, hand-back on a cinematic camera)");
+            Some((vk, *period))
+        }
+        None => {
+            tracing::warn!(key = %name, "start state: VICTORY_CAMERA_KEEP names no known key: the camera is not kept");
+            None
+        }
+    });
+    if let Err(e) = std::thread::Builder::new().name("victory-start".into()).spawn(move || run(Driver::new(cfg), keep)) {
         tracing::warn!(error = %e, "start state: no thread");
     }
 }
@@ -56,6 +67,7 @@ fn observe() -> Observation {
         camera: w.camera,
         was_skipped: w.scene.is_some_and(|s| s.was_skipped),
         script_camera: w.script_camera,
+        camera_gap: w.camera_gap,
     });
     let follow = Some(victory_core::camera::observed().seq).filter(|&n| n > 0);
     let clock = if super::clock::hour_at().is_none() {
@@ -78,8 +90,21 @@ fn observe() -> Observation {
     }
 }
 
-fn act(action: Action, o: &Observation) {
+fn act(action: Action, o: &Observation, keep: Option<(u8, u64)>) {
     match action {
+        Action::HandBack | Action::KeepAlive => {
+            let hand_back = action == Action::HandBack;
+            if let Some((vk, _)) = keep {
+                super::press(&[vk], Duration::from_millis(100), Duration::ZERO);
+                start::note_keep(hand_back);
+                if hand_back {
+                    let gap = start::scene::now().and_then(|w| w.camera_gap).unwrap_or(f32::NAN);
+                    tracing::info!(gap_m = gap, "start state: a cinematic camera shows the picture: keep-alive key pressed");
+                }
+            } else if hand_back {
+                tracing::warn!("start state: a cinematic camera shows the picture and no keep-alive key is set (VICTORY_CAMERA_KEEP)");
+            }
+        }
         Action::Skip { force } => {
             start::request_skip(force);
             tracing::info!(force, "start state: a cutscene plays: skip asked");
@@ -101,16 +126,16 @@ fn act(action: Action, o: &Observation) {
             Ok(()) => tracing::info!("start state: clock set to {h:02}:{m:02}"),
             Err(e) => tracing::warn!(error = %e, "start state: clock not set"),
         },
-        Action::Reached(r) => tracing::info!("start state reached {}", r.text()),
-        Action::GaveUp(r) => tracing::warn!("start state NOT reached {}: {}", r.text(), r.why),
+        Action::Reached(r) => tracing::info!("start state reached {}; {}", r.text(), crate::picture::now().text()),
+        Action::GaveUp(r) => tracing::warn!("start state NOT reached {}: {}; {}", r.text(), r.why, crate::picture::now().text()),
     }
 }
 
-fn run(mut d: Driver) {
+fn run(mut d: Driver, keep: Option<(u8, u64)>) {
     loop {
         let o = observe();
         for a in d.step(&o) {
-            act(a, &o);
+            act(a, &o, keep);
         }
         let mut status = Status { state: d.state(), camera: d.camera(&o), ..Status::default() };
         if let Some(r) = d.report() {
@@ -119,9 +144,31 @@ fn run(mut d: Driver) {
             status.tries = r.tries();
             status.detail = if r.why.is_empty() { r.text() } else { format!("{}: {}", r.why, r.text()) };
         }
-        start::set_status(status);
+        start::set_status(status.clone());
         if d.done() {
+            if d.state() == "reached"
+                && let Some((_, period)) = keep
+            {
+                hold(Holder::new(period), status, keep);
+            }
             return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// After reached: the gameplay camera for the whole run (`Holder`); the
+/// status's camera kept current.
+fn hold(mut h: Holder, mut status: Status, keep: Option<(u8, u64)>) {
+    loop {
+        let o = observe();
+        for a in h.step(&o) {
+            act(a, &o, keep);
+        }
+        let kind = start::scene::now().map_or("unverified", |w| w.camera_kind());
+        if status.camera != kind {
+            status.camera = kind;
+            start::set_status(status.clone());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -134,6 +181,19 @@ fn round(v: f64, by: f64) -> f64 {
 /// `get_stats`' start state, cutscene and seat members (none of them when
 /// nothing of it is on).
 pub(super) fn members(out: &mut Vec<(&'static str, Value)>) {
+    // The run's resolution (`crate::picture`), always.
+    let p = crate::picture::now();
+    let size = |v: Option<[u32; 2]>| v.map_or(Value::Null, |[w, h]| s(format!("{w}x{h}")));
+    out.extend([
+        ("render_size", size(p.render)),
+        ("upscaled_size", size(p.upscaled)),
+        ("swap_chain_size", size(p.swap_chain)),
+        ("render_scale", p.scale.map_or(Value::Null, |v| n(round(v, 1000.0)))),
+        ("console", s(p.console)),
+        ("dlss_mode", s(p.dlss.clone())),
+        ("framegen_shown_per_frame", n(p.framegen_shown)),
+        ("framegen_asked", n(p.framegen_asked)),
+    ]);
     if let Some(st) = start::status() {
         out.push(("start_state", s(st.state)));
         if let Some(ms) = st.ms {
@@ -153,13 +213,17 @@ pub(super) fn members(out: &mut Vec<(&'static str, Value)>) {
         && let Some(w) = start::scene::now()
     {
         let (skips, asks, releases) = start::counts();
+        let (keepalives, hand_backs) = start::keep_counts();
         out.extend([
             ("cutscene_known", Value::Bool(w.known)),
             ("cutscene", n(u8::from(w.playing))),
             ("cutscenes_seen", n(w.seen)),
             ("cutscene_skips", n(skips)),
             ("cutscene_skip_asks", n(asks)),
-            ("camera_hand_backs", n(releases)),
+            ("camera_hand_backs", n(releases + hand_backs)),
+            ("camera_keepalive_presses", n(keepalives)),
+            ("camera", s(w.camera_kind())),
+            ("camera_gap_m", w.camera_gap.map_or(Value::Null, |g| n(round(f64::from(g), 100.0)))),
             ("script_camera", w.script_camera.map_or(Value::Null, |b| n(u8::from(b)))),
         ]);
         if w.playing

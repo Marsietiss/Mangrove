@@ -39,7 +39,14 @@ pub struct Read {
     /// The script camera director: `Some(true)` while it shows the picture
     /// (or blends in or out).
     pub script_camera: Option<bool>,
+    /// Metres between the title's final rendered camera and its gameplay
+    /// camera, when read this tick (`None`: not read).
+    pub camera_gap: Option<f32>,
 }
+
+/// Further than this (m) between the final rendered and the gameplay
+/// camera: another camera (cinematic, idle, script, cutscene) draws the frame.
+pub const CAMERA_GAP_M: f32 = 0.5;
 
 /// The watch's view now.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -55,6 +62,30 @@ pub struct Now {
     pub since_ms: u64,
     /// Cutscenes seen since launch.
     pub seen: u32,
+    /// The last camera gap read (m).
+    pub camera_gap: Option<f32>,
+}
+
+impl Now {
+    /// Which camera draws the frame: `cutscene`, `script`, `cinematic`
+    /// (another camera: the title's final rendered camera away from its
+    /// gameplay camera), `follow`, or `unverified` (not readable).
+    pub fn camera_kind(&self) -> &'static str {
+        if !self.known {
+            return "unverified";
+        }
+        if self.camera {
+            return "cutscene";
+        }
+        if self.script_camera == Some(true) {
+            return "script";
+        }
+        match self.camera_gap {
+            Some(g) if g > CAMERA_GAP_M => "cinematic",
+            Some(_) => "follow",
+            None => "unverified",
+        }
+    }
 }
 
 /// A change worth a log line.
@@ -81,6 +112,9 @@ impl Watch {
         }
         self.now.camera = read.camera;
         self.now.script_camera = read.script_camera;
+        if read.camera_gap.is_some() {
+            self.now.camera_gap = read.camera_gap;
+        }
         self.now.scene = self.last_scene;
         let sign = read.camera || self.last_scene.is_some();
         if self.last_scene.is_some_and(|s| s.was_skipped) {
@@ -178,6 +212,23 @@ mod tests {
         assert!(matches!(w.update(Read { camera: true, ..Read::default() }, 5000), Some(Event::Started { .. })));
         assert_eq!(w.now().seen, 2);
         assert_eq!(w.now().since_ms, 5000);
+    }
+
+    #[test]
+    fn camera_kinds() {
+        let mut w = Watch::default();
+        assert_eq!(w.now().camera_kind(), "unverified");
+        w.update(Read { camera_gap: Some(0.0), ..Read::default() }, 0);
+        assert_eq!(w.now().camera_kind(), "follow");
+        // A tick without a camera read keeps the last.
+        w.update(Read::default(), 10);
+        assert_eq!(w.now().camera_kind(), "follow");
+        w.update(Read { camera_gap: Some(4.2), ..Read::default() }, 20);
+        assert_eq!(w.now().camera_kind(), "cinematic");
+        w.update(Read { camera_gap: Some(4.2), script_camera: Some(true), ..Read::default() }, 30);
+        assert_eq!(w.now().camera_kind(), "script");
+        w.update(Read { camera: true, camera_gap: Some(9.0), ..Read::default() }, 40);
+        assert_eq!(w.now().camera_kind(), "cutscene");
     }
 
     #[test]

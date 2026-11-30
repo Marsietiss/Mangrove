@@ -323,17 +323,23 @@ extern "system" fn window_proc(
 }
 
 /// `VICTORY_WINDOW=background` (`victory_core::window`): the title's
-/// top-level windows are made with no activation and no taskbar button,
-/// never topmost, and kept out of sight: cloaked by the compositor where
-/// they would be, or shown beyond the right edge of the virtual screen.
+/// top-level windows are made with no activation, never topmost, and kept
+/// out of sight: cloaked by the compositor where they would be, or shown
+/// beyond the right edge of the virtual screen. Their taskbar button is
+/// taken away with the shell's own `ITaskbarList::DeleteTab` (not
+/// `WS_EX_TOOLWINDOW`: a screen recorder's window search leaves tool windows
+/// out, and runs nobody watches are still to be recordable).
 /// Either way the window stays "shown", so the swap chain is not occluded
 /// (the probe in MAX-ABHARNESS-1.md); `victory-gpu` counts occluded presents.
 pub(crate) mod background {
+    use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use victory_core::window::Background;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+    use windows_sys::core::GUID;
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     /// Times a background window was activated anyway.
@@ -352,7 +358,7 @@ pub(crate) mod background {
     /// The extended style and place of a top-level window about to be made.
     pub(crate) fn place(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i32, i32) {
         let Some(mode) = mode().filter(|_| parent.is_null()) else { return (ex_style, x, y) };
-        let ex = (ex_style | wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW) & !(wm::WS_EX_TOPMOST | wm::WS_EX_APPWINDOW);
+        let ex = (ex_style | wm::WS_EX_NOACTIVATE) & !(wm::WS_EX_TOPMOST | wm::WS_EX_APPWINDOW);
         match mode {
             Background::OffScreen => (ex, off_x(), 0),
             Background::Cloak => (ex, x, y),
@@ -371,8 +377,70 @@ pub(crate) mod background {
             mode = mode.name(),
             cloaked,
             hwnd = format_args!("{:#x}", hwnd as usize),
-            "window mode background: no activation, not topmost, no taskbar button, out of sight; no raw mouse, no cursor clip; audio muted"
+            "window mode background: no activation, not topmost, out of sight, taskbar button taken away; no raw mouse, no controller, no cursor clip; audio muted"
         );
+        hide_tab(hwnd, &[0, 500, 2000, 5000, 15_000, 60_000]);
+    }
+
+    /// The shell's taskbar list (`CLSID_TaskbarList`, `IID_ITaskbarList`).
+    const CLSID_TASKBAR_LIST: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+    const IID_TASKBAR_LIST: GUID = GUID::from_u128(0x56fdf342_fd6d_11d0_958a_006097c9a090);
+
+    /// `ITaskbarList::HrInit` then `DeleteTab(hwnd)` (vtable slots 3 and 5
+    /// after IUnknown's three), on a COM thread of ours. The HRESULT.
+    ///
+    /// # Safety
+    /// A thread of ours (COM is set up on it here).
+    pub(crate) unsafe fn delete_tab(hwnd: HWND) -> i32 {
+        type Method = unsafe extern "system" fn(*mut c_void) -> i32;
+        type Delete = unsafe extern "system" fn(*mut c_void, HWND) -> i32;
+        // SAFETY: plain COM calls on an object made here; the slots are the
+        // interface's published order.
+        unsafe {
+            let _ = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+            let mut list: *mut c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(&CLSID_TASKBAR_LIST, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_TASKBAR_LIST, &mut list);
+            if hr < 0 || list.is_null() {
+                return hr;
+            }
+            let vtbl = *(list as *const *const usize);
+            let init: Method = std::mem::transmute(*vtbl.add(3));
+            let delete: Delete = std::mem::transmute(*vtbl.add(5));
+            let release: Method = std::mem::transmute(*vtbl.add(2));
+            let mut hr = init(list);
+            if hr >= 0 {
+                hr = delete(list, hwnd);
+            }
+            release(list);
+            hr
+        }
+    }
+
+    /// Takes the taskbar button away after each delay (ms): the shell adds it
+    /// again when the title shows the window.
+    fn hide_tab(hwnd: HWND, delays: &'static [u64]) {
+        let at = hwnd as usize;
+        let spawned = std::thread::Builder::new().name("victory-taskbar".into()).spawn(move || {
+            let mut said = false;
+            let mut waited = 0;
+            for &d in delays {
+                std::thread::sleep(std::time::Duration::from_millis(d.saturating_sub(waited)));
+                waited = d;
+                // SAFETY: our thread; a window handle (a gone window fails the call).
+                let hr = unsafe { delete_tab(at as HWND) };
+                if !said {
+                    said = true;
+                    if hr >= 0 {
+                        tracing::info!("window mode background: taskbar button taken away (ITaskbarList::DeleteTab)");
+                    } else {
+                        tracing::warn!(hr = format_args!("{hr:#010x}"), "window mode background: taskbar button not taken away");
+                    }
+                }
+            }
+        });
+        if spawned.is_err() {
+            tracing::warn!("window mode background: no thread for the taskbar button");
+        }
     }
 
     /// The window procedure's part: `Some` answers the message.
@@ -380,6 +448,13 @@ pub(crate) mod background {
         let mode = mode()?;
         match message {
             wm::WM_MOUSEACTIVATE => Some(wm::MA_NOACTIVATE as LRESULT),
+            wm::WM_SHOWWINDOW if wparam != 0 => {
+                // SAFETY: plain query on our window.
+                if unsafe { wm::GetParent(hwnd) }.is_null() {
+                    hide_tab(hwnd, &[50, 500, 2000]);
+                }
+                None
+            }
             wm::WM_WINDOWPOSCHANGING if lparam != 0 => {
                 // SAFETY: the system's WINDOWPOS for this message.
                 let pos = unsafe { &mut *(lparam as *mut wm::WINDOWPOS) };
@@ -676,6 +751,23 @@ mod tests {
             "2147483648x1080",
         ] {
             assert_eq!(parse_window_limit(bad), None, "{bad}");
+        }
+    }
+
+    /// The taskbar list answers for a window of ours (never shown: no
+    /// button appears, the call must still succeed).
+    #[test]
+    fn the_taskbar_button_can_be_taken_away() {
+        let null = std::ptr::null_mut();
+        // SAFETY: a plain hidden window of this thread, destroyed after.
+        unsafe {
+            let hwnd = wm::CreateWindowExW(0, w!("STATIC"), w!("tab"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
+            assert!(!hwnd.is_null());
+            let h = hwnd as usize;
+            // SAFETY: a thread of the test's own.
+            let hr = std::thread::spawn(move || unsafe { background::delete_tab(h as HWND) } as u32).join().unwrap();
+            assert_eq!(hr, 0, "{hr:#010x}");
+            wm::DestroyWindow(hwnd);
         }
     }
 
