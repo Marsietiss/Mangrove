@@ -813,6 +813,8 @@ extern "system" fn copy_texture_region_x(
 //   and only with `VICTORY_THIN_PEEPHOLE_COPIES=1` (where a copy goes,
 //   `place_copy` / `late_size_copy`, depends on its size).
 
+victory_core::launch_var!("VICTORY_THIN_PEEPHOLE", "0", "The peephole between actions leaves out list calls that change nothing and empty barriers (1; off: every call made)");
+
 /// Whether [`translate`] runs the peephole (`VICTORY_THIN_PEEPHOLE=1`; with
 /// `VICTORY_AB` naming it, on and off while the title runs).
 pub(crate) fn peep_on() -> bool {
@@ -832,6 +834,8 @@ pub(crate) fn peep_on() -> bool {
         Err(_) => false,
     }
 }
+
+victory_core::launch_var!("VICTORY_THIN_PEEPHOLE_COPIES", "0", "With the peephole, contiguous buffer copies in one window join into one (1; off: copies not joined)");
 
 /// Whether contiguous copies may join (`VICTORY_THIN_PEEPHOLE_COPIES=1`).
 fn peep_copies() -> bool {

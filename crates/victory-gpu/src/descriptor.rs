@@ -795,6 +795,8 @@ pub(crate) fn sync_line(frames: f64) {
     );
 }
 
+victory_core::launch_var!("VICTORY_DESC_MIRROR_CAP", "0", "The heap sync asks for the changed pages of the slots with host counterparts only, the rest left to a later ask (1; off: the whole heap, as before)");
+
 /// Whether [`sync_heaps`] asks for the changed pages of the slots that have host
 /// counterparts only (`VICTORY_DESC_MIRROR_CAP=1`, launch only; off by default: the
 /// whole heap, as before). The pages past them stay unseen in the heap's

@@ -4903,6 +4903,8 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// The fourth: list views whose twin was not made ([`skip_unread_twins`]).
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+victory_core::launch_var!("VICTORY_SKIP_UNREAD_TWINS", "0", "A list view's raw twin is left unmade where nothing reads it (1; off: made as before)");
+
 /// Whether a list view's raw twin is left unmade where nothing reads it
 /// (`VICTORY_SKIP_UNREAD_TWINS=1`, launch only; off by default: made as before).
 /// A heap without twins (`raw_views() == 0`: a capped one, 1,000,000 views on
