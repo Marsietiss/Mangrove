@@ -46,7 +46,7 @@ trademarks or logos.
 | Bug | Seen with, or since |
 |---|---|
 | Surfaces flash white for a moment, then come back (ground, a streak in a shadow); cause not known | the safe default too |
-| Trees and their shadows vanish for one to three frames, then come back; once the whole picture went dark for a frame; cause not known | seen in 0.4.5-exp with its option off and on |
+| Trees and their shadows vanish for one to three frames, then come back; once the whole picture went dark for a frame; cause not known | seen in 0.4.5-exp with its option off, and in later test builds with it on |
 | Under water: black blocks in 16-pixel steps | test builds, 2026-12-01 |
 | Heads missing or speckled in a crowded indoor scene: their textures never arrive | fast copy on. At the safe default the heads were there in one warm run of the 0.4.5-dev.2 build (recording, 2026-11-30); one run is not a fix |
 | People and cars stretch with more than 32 lists in the air | fast copy off (why the default is 32) |
