@@ -47,7 +47,31 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
 
+    build_commit();
     switch_index(&here);
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The commit this build was made from (`VICTORY_GPU_BUILD_COMMIT`, empty
+/// without git), for the build number the menu in the frame shows. As
+/// `apps/victory/build.rs` does: a worktree keeps HEAD in its own git
+/// directory and the branches in the shared one.
+fn build_commit() {
+    let commit = git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_default();
+    println!("cargo:rustc-env=VICTORY_GPU_BUILD_COMMIT={commit}");
+    let dirs = git(&["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).unwrap_or_default();
+    for dir in dirs.lines() {
+        for name in ["HEAD", "refs/heads", "packed-refs"] {
+            let path = Path::new(dir).join(name);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
 }
 
 /// `items` (name, anything) in the frozen order of `section`, the others

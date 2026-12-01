@@ -1,17 +1,157 @@
-size 3840x2160 scale 4 panel 24 24 468 264
-R 24 24 468 264 #181821ff
-R 24 24 468 28 #2c5075ff
-T 34 30 #edf3f9ff "VICTORY  /  MOD8"
-T 34 59 #bbc5d7ff "60.0 fps   16.7 ms/frame   (0.4 s old)"
-T 34 77 #bbc5d7ff "preparing 2.1 ms   waiting for the GPU 0.3 ms"
-T 34 95 #bbc5d7ff "VRAM 6100 / 14000 MB budget, 120 MB shared"
-R 34 118 448 100 #251f30ff
-T 42 120 #edf3f9ff "Game  ›"
-T 42 140 #edf3f9ff "Graphics  ›"
-R 34 158 448 20 #2c5075ff
-T 42 160 #edf3f9ff "Performance  ›"
-T 42 180 #edf3f9ff "Dev  ›"
-T 42 200 #edf3f9ff "Controls  ›"
-T 34 225 #bbc5d7ff "Setting updated."
-T 34 243 #bbc5d7ff "Up Down Move Enter Select Backspace Back F8 Close F6"
-T 34 261 #bbc5d7ff "Keep shown"
+size 3840x2160 scale 4 panel 24 24 380 254
+R 24 24 380 28 #100e16f0
+R 39 30 1 1 #ffdd8833
+R 40 30 1 1 #ffdd8877
+R 41 30 2 1 #ffdd8899
+R 43 30 1 1 #ffdd8877
+R 44 30 1 1 #ffdd8833
+R 37 31 1 1 #ffdd8822
+R 38 31 1 1 #ffdd88bb
+R 39 31 6 1 #ffdd88ff
+R 45 31 1 1 #ffdd88bb
+R 46 31 1 1 #ffdd8822
+R 36 32 1 1 #ffcc7744
+R 37 32 3 1 #ffcc77ff
+R 40 32 1 1 #bb8855ff
+R 41 32 2 1 #886655ff
+R 43 32 1 1 #bb8855ff
+R 44 32 3 1 #ffcc77ff
+R 47 32 1 1 #ffcc7744
+R 35 33 1 1 #ffbb6622
+R 36 33 2 1 #ffbb66ff
+R 38 33 1 1 #eebb66ff
+R 39 33 1 1 #553333ff
+R 40 33 4 1 #221122ff
+R 44 33 1 1 #553333ff
+R 45 33 1 1 #eebb66ff
+R 46 33 2 1 #ffbb66ff
+R 48 33 1 1 #ffbb6622
+R 35 34 1 1 #ffbb66bb
+R 36 34 1 1 #ffbb66ff
+R 37 34 1 1 #aa7744ff
+R 38 34 1 1 #775533ff
+R 39 34 6 1 #221122ff
+R 45 34 1 1 #775533ff
+R 46 34 1 1 #aa7744ff
+R 47 34 1 1 #ffbb66ff
+R 48 34 1 1 #ffbb66bb
+R 34 35 1 1 #ffaa5533
+R 35 35 1 1 #ffaa55ff
+R 36 35 1 1 #886644ff
+R 37 35 10 1 #221122ff
+R 47 35 1 1 #886644ff
+R 48 35 1 1 #ffaa55ff
+R 49 35 1 1 #ffaa5533
+R 34 36 1 1 #ffaa5577
+R 35 36 1 1 #ffaa55ff
+R 36 36 1 1 #774433ff
+R 37 36 10 1 #221122ff
+R 47 36 1 1 #774433ff
+R 48 36 1 1 #ffaa55ff
+R 49 36 1 1 #ffaa5577
+R 34 37 1 1 #ff995599
+R 35 37 1 1 #ff9955ff
+R 36 37 1 1 #ee8855ff
+R 37 37 1 1 #884433ff
+R 38 37 1 1 #553333ff
+R 39 37 2 1 #663333ff
+R 41 37 2 1 #553333ff
+R 43 37 2 1 #663333ff
+R 45 37 1 1 #553333ff
+R 46 37 1 1 #884433ff
+R 47 37 1 1 #ee8855ff
+R 48 37 1 1 #ff9955ff
+R 49 37 1 1 #ff995599
+R 34 38 1 1 #ff885599
+R 35 38 2 1 #ff8855ff
+R 37 38 1 1 #dd7744ff
+R 38 38 1 1 #331122ff
+R 39 38 1 1 #774433ff
+R 40 38 1 1 #995544ff
+R 41 38 2 1 #553333ff
+R 43 38 1 1 #995544ff
+R 44 38 1 1 #774433ff
+R 45 38 1 1 #331122ff
+R 46 38 1 1 #dd7744ff
+R 47 38 2 1 #ff8855ff
+R 49 38 1 1 #ff885599
+R 34 39 1 1 #ff775577
+R 35 39 2 1 #ff7755ff
+R 37 39 1 1 #884433ff
+R 38 39 1 1 #773333ff
+R 39 39 2 1 #ff7755ff
+R 41 39 2 1 #553333ff
+R 43 39 2 1 #ff7755ff
+R 45 39 1 1 #773333ff
+R 46 39 1 1 #884433ff
+R 47 39 2 1 #ff7755ff
+R 49 39 1 1 #ff775577
+R 34 40 1 1 #ee665533
+R 35 40 2 1 #ee6655ff
+R 37 40 1 1 #552233ff
+R 38 40 1 1 #bb5544ff
+R 39 40 2 1 #ee6655ff
+R 41 40 2 1 #552233ff
+R 43 40 2 1 #ee6655ff
+R 45 40 1 1 #bb5544ff
+R 46 40 1 1 #552233ff
+R 47 40 2 1 #ee6655ff
+R 49 40 1 1 #ee665533
+R 35 41 1 1 #552255bb
+R 36 41 1 1 #552255ff
+R 37 41 1 1 #331133ff
+R 38 41 1 1 #552244ff
+R 39 41 2 1 #552255ff
+R 41 41 2 1 #441133ff
+R 43 41 2 1 #552255ff
+R 45 41 1 1 #552244ff
+R 46 41 1 1 #331133ff
+R 47 41 1 1 #552255ff
+R 48 41 1 1 #552255bb
+R 35 42 1 1 #55224422
+R 36 42 12 1 #552244ff
+R 48 42 1 1 #55224422
+R 36 43 1 1 #44114444
+R 37 43 10 1 #441144ff
+R 47 43 1 1 #44114444
+R 37 44 1 1 #33113322
+R 38 44 1 1 #331133bb
+R 39 44 6 1 #331133ff
+R 45 44 1 1 #331133bb
+R 46 44 1 1 #33113322
+R 39 45 1 1 #33113333
+R 40 45 1 1 #33113377
+R 41 45 2 1 #33113399
+R 43 45 1 1 #33113377
+R 44 45 1 1 #33113333
+T 56 30 #efeaf2ff "Mangrove"
+R 126 31 1 14 #2b2736ff
+T 133 30 #b5adc0ff "Main"
+R 24 52 380 1 #ffb85eff
+R 24 53 380 1 #ff8550ff
+R 24 54 380 1 #f0604fff
+R 24 55 380 60 #100e16f0
+T 34 56 #efeaf2ff "60.0 fps   16.7 ms/frame   (0.4 s old)"
+T 34 74 #b5adc0ff "preparing 2.1 ms   waiting for the GPU 0.3 ms"
+T 34 92 #b5adc0ff "VRAM 6100 / 14000 MB budget, 120 MB shared"
+R 24 115 380 100 #14121be6
+T 42 117 #efeaf2ff "Game"
+T 378 117 #b5adc0ff "›"
+T 42 137 #efeaf2ff "Graphics"
+T 378 137 #b5adc0ff "›"
+R 24 155 380 20 #ff8b55ff
+T 42 157 #2a1006ff "Performance"
+T 378 157 #2a1006ff "›"
+T 42 177 #efeaf2ff "Dev"
+T 378 177 #b5adc0ff "›"
+T 42 197 #efeaf2ff "Controls"
+T 378 197 #b5adc0ff "›"
+R 24 215 380 63 #100e16f0
+T 34 222 #b5adc0ff "Setting updated."
+T 34 240 #b5adc0ff "Up Down Move Enter Select Backspace Back F8"
+T 34 258 #b5adc0ff "Close F6 Keep shown"
+T 274 258 #b5adc0ff "build 0a6ff4275"
+R 24 24 380 1 #6e6580ff
+R 24 277 380 1 #6e6580ff
+R 24 24 1 254 #6e6580ff
+R 403 24 1 254 #6e6580ff

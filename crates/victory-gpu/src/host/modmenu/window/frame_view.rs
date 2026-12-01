@@ -36,12 +36,30 @@ fn view(hwnd: HWND) -> View {
     let selected = unsafe { SendMessageW(item(hwnd, ID_ROWS), LB_GETCURSEL, 0, 0) }.max(0) as usize;
     View {
         title,
-        stats: STATS.with(|s| s.borrow().clone()),
+        stats: with_shown_fps(STATS.with(|s| s.borrow().clone()), crate::streamline::rates()),
         rows,
         selected,
         status: text_of(hwnd, ID_STATUS),
         editor: controls::editor_text(hwnd),
+        build: frame::build_label(),
     }
+}
+
+/// The stats' first line (`60.0 fps   16.7 ms/frame   (0.4 s old)`) as the
+/// frame rate the player sees: with frame generation running, frames shown
+/// first and then rendered, from the "DLSS per second" counters (`rates`);
+/// otherwise the one number the line had. The other lines stay.
+pub(super) fn with_shown_fps(mut stats: Vec<String>, rates: Option<(f64, f64)>) -> Vec<String> {
+    let number = stats.first().and_then(|l| l.split_once(" fps")).and_then(|(n, _)| n.trim().parse::<f64>().ok());
+    if let Some(text) = frame::fps_text(number, rates) {
+        match stats.first_mut() {
+            Some(first) if number.is_some() => *first = text,
+            // "no frame line yet": the counters alone can still say it.
+            Some(first) if rates.is_some() => *first = text,
+            _ => {}
+        }
+    }
+    stats
 }
 
 /// Hands the presenter the current picture; nothing unless the menu is
@@ -68,6 +86,7 @@ mod tests {
             selected,
             status: "Setting updated.".into(),
             editor: None,
+            build: "0a6ff4275".into(),
         }
     }
 
@@ -95,6 +114,21 @@ mod tests {
         }
     }
 
+    /// The stats' first line says what the player sees: both counters with frame
+    /// generation, one number without, and is left alone when there is nothing to say.
+    #[test]
+    fn the_first_stats_line_is_the_frame_rate_the_player_sees() {
+        let line = |fps: &str| vec![format!("{fps} fps   16.7 ms/frame   (0.4 s old)"), "VRAM 1 / 2 MB".to_string()];
+        assert_eq!(with_shown_fps(line("59.4"), Some((59.2, 118.4)))[0], "118 fps shown / 59 rendered");
+        assert_eq!(with_shown_fps(line("59.6"), None)[0], "60 fps");
+        assert_eq!(with_shown_fps(line("59.6"), Some((0.0, 0.0)))[0], "60 fps");
+        assert_eq!(with_shown_fps(line("59.6"), None)[1], "VRAM 1 / 2 MB");
+        let none = vec!["no frame line yet".to_string()];
+        assert_eq!(with_shown_fps(none.clone(), None), none);
+        assert_eq!(with_shown_fps(none, Some((50.0, 100.0)))[0], "100 fps shown / 50 rendered");
+        assert!(with_shown_fps(Vec::new(), Some((50.0, 100.0))).is_empty());
+    }
+
     /// Every row of the page model is in the draw list, by its own text.
     #[test]
     fn every_row_of_the_model_is_drawn() {
@@ -102,8 +136,13 @@ mod tests {
             let v = sample(page, 0);
             let l = layout(&v, true, (1920, 1080));
             let drawn: Vec<&str> = l.items.iter().filter_map(|i| if let frame::Item::Text { text, .. } = i { Some(text.as_str()) } else { None }).collect();
-            for row in v.rows.iter().take(8).filter(|r| r.chars().count() <= 54) {
-                assert!(drawn.contains(&row.as_str()), "{row:?} on {page:?}");
+            // A row is its label and its value, each by its own text.
+            for row in v.rows.iter().take(8).filter(|r| r.chars().count() <= 43) {
+                let (label, value) = frame::fit_row(row, 43);
+                assert!(drawn.contains(&label.as_str()), "{row:?} on {page:?}");
+                if let Some(value) = value {
+                    assert!(drawn.contains(&value.as_str()), "{row:?} on {page:?}");
+                }
             }
         }
     }

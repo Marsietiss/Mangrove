@@ -23,6 +23,7 @@ use super::input::{self, Kind, Mode};
 
 pub(crate) mod drawer;
 pub(crate) mod font;
+pub(crate) mod mark;
 pub(crate) mod paint;
 
 victory_core::launch_var!("VICTORY_MENU_FRAME", "0", "The mod menu drawn inside the presented frame, before Present, on our own command list (1, needs VICTORY_MENU_INPUT=1 or 2: the window is then never shown); 0: the window, as before");
@@ -56,6 +57,27 @@ pub(crate) struct View {
     pub status: String,
     /// The number editor's text while it is open.
     pub editor: Option<String>,
+    /// The build number for the hints line (empty: none shown).
+    pub build: String,
+}
+
+/// The build the menu names in its hints line: the commit this crate was
+/// built from (empty without git).
+pub(crate) fn build_label() -> String {
+    env!("VICTORY_GPU_BUILD_COMMIT").to_owned()
+}
+
+/// The status line's frame rate, as the player sees it. With frame generation
+/// running (`rates`: frames rendered and frames shown a second, as the
+/// "DLSS per second" line has them) the frames shown come first, then the
+/// frames rendered; without it, or with no number from it, the one number
+/// the frame line has (`frame_fps`). `None` when there is neither.
+pub(crate) fn fps_text(frame_fps: Option<f64>, rates: Option<(f64, f64)>) -> Option<String> {
+    match (rates, frame_fps) {
+        (Some((rendered, shown)), _) if rendered > 0.0 && shown > 0.0 => Some(format!("{shown:.0} fps shown / {rendered:.0} rendered")),
+        (_, Some(fps)) => Some(format!("{fps:.0} fps")),
+        _ => None,
+    }
 }
 
 static MODE: AtomicU8 = AtomicU8::new(0);
@@ -117,27 +139,53 @@ impl Rgba {
     }
 }
 
-/// The window's colours (its GDI values are blue-green-red).
-const BACKGROUND: Rgba = Rgba(0x18, 0x18, 0x21, 0xFF);
-const PANEL: Rgba = Rgba(0x25, 0x1f, 0x30, 0xFF);
-const ACCENT: Rgba = Rgba(0x2c, 0x50, 0x75, 0xFF);
-const TEXT: Rgba = Rgba(0xed, 0xf3, 0xf9, 0xFF);
-const MUTED: Rgba = Rgba(0xbb, 0xc5, 0xd7, 0xFF);
+/// How much of the scene the panel hides: one named number (the user has
+/// not answered whether 0.90 is right; it is the lowest that keeps the
+/// secondary text readable over a white scene without plates behind it).
+pub(crate) const PANEL_ALPHA: f32 = 0.90;
+/// The strips (header, stats, status and hints) a little denser.
+pub(crate) const STRIP_ALPHA: f32 = 0.94;
+
+const fn alpha(a: f32) -> u8 {
+    (a * 255.0 + 0.5) as u8
+}
+
+/// The launcher's dusk look (`apps/mangrove/src/look.rs`, `art.rs`), as the
+/// spec has it (docs/menu-look/SPEC.md, section 4).
+const BACKGROUND: Rgba = Rgba(0x14, 0x12, 0x1B, alpha(PANEL_ALPHA));
+const STRIP: Rgba = Rgba(0x10, 0x0E, 0x16, alpha(STRIP_ALPHA));
+const FIELD: Rgba = Rgba(0x1D, 0x1A, 0x26, 0xFF);
+const EDGE: Rgba = Rgba(0x6E, 0x65, 0x80, 0xFF);
+const RULE: Rgba = Rgba(0x2B, 0x27, 0x36, 0xFF);
+const ACCENT: Rgba = Rgba(0xFF, 0x8B, 0x55, 0xFF);
+/// Text on the accent.
+const INK: Rgba = Rgba(0x2A, 0x10, 0x06, 0xFF);
+const TEXT: Rgba = Rgba(0xEF, 0xEA, 0xF2, 0xFF);
+const MUTED: Rgba = Rgba(0xB5, 0xAD, 0xC0, 0xFF);
+/// The dusk strip's bands, from the launcher's sky ramp (`art.rs`).
+const DUSK: [Rgba; 3] = [Rgba(0xFF, 0xB8, 0x5E, 0xFF), Rgba(0xFF, 0x85, 0x50, 0xFF), Rgba(0xF0, 0x60, 0x4F, 0xFF)];
 
 /// A character cell, in pixels at scale 1: the atlas has the same cells.
 pub(crate) const CELL: (u32, u32) = (8, 16);
-/// The panel's distance from the screen's edges, its padding, the title
-/// bar, a line of stats and status, a row of the list, a gap.
+/// The panel's distance from the screen's edges, its padding, the header, the
+/// dusk strip under it, a line of stats and status, a row of the list, a gap.
 const MARGIN: u32 = 24;
 const PAD: u32 = 10;
-const TITLE_H: u32 = 28;
+const HEAD_H: u32 = 28;
+const DUSK_H: u32 = 3;
 const LINE: u32 = 18;
 const ROW: u32 = 20;
 const GAP: u32 = 6;
-/// Characters in a line at most, and rows shown at most.
-const COLUMNS: u32 = 56;
-const ROWS: usize = 16;
+/// The mark's side, and the gap after it.
+const MARK_SIDE: u32 = 16;
+/// Characters in a line at most (the panel is 380 units wide: 760 px at
+/// 1080p, where the scale is 2), and rows shown at most.
+const COLUMNS: u32 = 45;
+const ROWS: usize = 10;
 const STATS: usize = 5;
+
+/// The value of a row after its label (`Label  ·  value`).
+const VALUE_AT: &str = "  \u{b7}  ";
 
 const HELP_INTERACTIVE: &str = "Up Down  Move    Enter  Select    Backspace  Back    F8  Close    F6  Keep shown";
 const HELP_PASSIVE: &str = "Passive: the game keeps every key.    F8  Use the menu    F6  Hide";
@@ -198,6 +246,58 @@ fn first_row(selected: usize, count: usize, shown: usize) -> usize {
     selected.saturating_sub(shown / 2).min(count.saturating_sub(shown))
 }
 
+/// A row as its label on the left and its value on the right, in `avail`
+/// characters. The value is never the part that is cut: the label gives way
+/// (a value longer than two thirds of the room is cut as the last resort).
+/// A row that ends in the arrow of a page (`Game  ›`) has the arrow as its
+/// value.
+pub(crate) fn fit_row(row: &str, avail: usize) -> (String, Option<String>) {
+    let (label, value) = match row.rsplit_once(VALUE_AT) {
+        Some((label, value)) if !value.is_empty() => (label, value.to_owned()),
+        _ => match row.strip_suffix('\u{203a}') {
+            Some(label) => (label.trim_end(), "\u{203a}".to_owned()),
+            None => return (cut(row, avail), None),
+        },
+    };
+    let value = cut(&value, (avail * 2 / 3).max(1));
+    let room = avail.saturating_sub(value.chars().count() + 2);
+    (cut(label, room.max(1)), Some(value))
+}
+
+/// The page's name for the header, from the window's title (`MOD8  /  GAME`
+/// is Game; the main page is Main).
+pub(crate) fn page_name(title: &str) -> String {
+    let last = title.rsplit('/').next().unwrap_or(title).trim();
+    if last.eq_ignore_ascii_case("MOD8") || last.is_empty() {
+        return "Main".into();
+    }
+    let mut chars = last.chars();
+    let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    first + &chars.as_str().to_lowercase()
+}
+
+/// The mark as rectangles: `mark::GRID` squares a side, equal neighbours in a
+/// row joined, at (`x`, `y`), each square `MARK_SIDE / GRID` units.
+fn mark_items(x: u32, y: u32, out: &mut Vec<Item>) {
+    let n = mark::GRID as u32;
+    let unit = (MARK_SIDE / n).max(1);
+    for (row, line) in mark::PIXELS.chunks(mark::GRID).enumerate() {
+        let mut col = 0;
+        while col < line.len() {
+            let c = line[col];
+            let mut end = col + 1;
+            while end < line.len() && line[end] == c {
+                end += 1;
+            }
+            if c >> 24 != 0 {
+                let color = Rgba((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8);
+                out.push(Item::Rect { x: x + col as u32 * unit, y: y + row as u32 * unit, w: (end - col) as u32 * unit, h: unit, color });
+            }
+            col = end;
+        }
+    }
+}
+
 /// The panel for `view` on a `size` back buffer.
 pub(crate) fn layout(view: &View, interactive: bool, (width, height): (u32, u32)) -> Layout {
     let top_scale = (height / 540).max(1);
@@ -220,66 +320,108 @@ fn plan(view: &View, interactive: bool, (width, _): (u32, u32), scale: u32, show
     let cols = room.clamp(16, COLUMNS) as usize;
     let stats: Vec<String> = view.stats.iter().filter(|l| !l.trim().is_empty()).take(STATS).map(|l| cut(l.trim(), cols)).collect();
     let status = wrap(&view.status, cols, 2);
-    let help = wrap(if interactive { HELP_INTERACTIVE } else { HELP_PASSIVE }, cols, 2);
+    let mut help = wrap(if interactive { HELP_INTERACTIVE } else { HELP_PASSIVE }, cols, 2);
+    // The build number: at the right of the hints' last line, or on a line of its own.
+    let build = (!view.build.is_empty()).then(|| format!("build {}", view.build));
+    let build_on_last = build.as_ref().is_some_and(|b| help.last().is_some_and(|l| l.chars().count() + 2 + b.chars().count() <= cols));
+    if build.is_some() && !build_on_last {
+        help.push(String::new());
+    }
     let editor = view.editor.is_some();
     let count = view.rows.len();
     let shown = shown.min(count);
     let first = first_row(view.selected.min(count.saturating_sub(1)), count, shown);
 
     let w = 2 * PAD + cols as u32 * CELL.0;
-    let mut h = TITLE_H + GAP;
+    let mut h = HEAD_H + DUSK_H;
     if !stats.is_empty() {
         h += stats.len() as u32 * LINE + GAP;
     }
-    h += shown.max(1) as u32 * ROW + GAP;
-    h += status.len() as u32 * LINE + u32::from(editor) * ROW + help.len() as u32 * LINE + PAD;
+    let list_h = shown.max(1) as u32 * ROW;
+    h += list_h;
+    let foot_h = GAP + status.len() as u32 * LINE + u32::from(editor) * ROW + help.len() as u32 * LINE + GAP / 2;
+    h += foot_h;
 
     let (x0, y0) = (MARGIN, MARGIN);
-    let mut items = vec![
-        Item::Rect { x: x0, y: y0, w, h, color: BACKGROUND },
-        Item::Rect { x: x0, y: y0, w, h: TITLE_H, color: ACCENT },
-    ];
     let text_x = x0 + PAD;
-    let mut y = y0;
+    let mut items = Vec::new();
+    // The header, with the mark, the one name and the page's.
+    items.push(Item::Rect { x: x0, y: y0, w, h: HEAD_H, color: STRIP });
+    mark_items(text_x, y0 + (HEAD_H - MARK_SIDE) / 2, &mut items);
+    let ty = y0 + (HEAD_H - CELL.1) / 2;
+    let name_x = text_x + MARK_SIDE + 6;
+    items.push(Item::Text { x: name_x, y: ty, color: TEXT, text: "Mangrove".into() });
+    let divider = name_x + 8 * CELL.0 + 6;
+    items.push(Item::Rect { x: divider, y: y0 + (HEAD_H - 14) / 2, w: 1, h: 14, color: RULE });
+    let page_x = divider + 7;
     let tag = if count > shown { format!("{}/{}", view.selected.min(count.saturating_sub(1)) + 1, count) } else { String::new() };
-    let title_cols = cols.saturating_sub(tag.chars().count() + 1);
-    items.push(Item::Text { x: text_x, y: y + (TITLE_H - CELL.1) / 2, color: TEXT, text: cut(&view.title, title_cols) });
+    let tag_w = if tag.is_empty() { 0 } else { (tag.chars().count() as u32 + 1) * CELL.0 };
+    let page_cols = ((x0 + w - PAD).saturating_sub(tag_w).saturating_sub(page_x) / CELL.0) as usize;
+    items.push(Item::Text { x: page_x, y: ty, color: MUTED, text: cut(&page_name(&view.title), page_cols) });
     if !tag.is_empty() {
         let x = x0 + w - PAD - tag.chars().count() as u32 * CELL.0;
-        items.push(Item::Text { x, y: y + (TITLE_H - CELL.1) / 2, color: MUTED, text: tag });
+        items.push(Item::Text { x, y: ty, color: MUTED, text: tag });
     }
-    y += TITLE_H + GAP;
+    // The dusk strip: plain bands, no words.
+    for (i, color) in DUSK.iter().enumerate() {
+        items.push(Item::Rect { x: x0, y: y0 + HEAD_H + i as u32, w, h: 1, color: *color });
+    }
+    let mut y = y0 + HEAD_H + DUSK_H;
     if !stats.is_empty() {
-        for line in stats {
-            items.push(Item::Text { x: text_x, y: y + (LINE - CELL.1) / 2, color: MUTED, text: line });
+        items.push(Item::Rect { x: x0, y, w, h: stats.len() as u32 * LINE + GAP, color: STRIP });
+        for (i, line) in stats.into_iter().enumerate() {
+            items.push(Item::Text { x: text_x, y: y + (LINE - CELL.1) / 2, color: if i == 0 { TEXT } else { MUTED }, text: line });
             y += LINE;
         }
         y += GAP;
     }
-    let list_h = shown.max(1) as u32 * ROW;
-    items.push(Item::Rect { x: text_x, y, w: w - 2 * PAD, h: list_h, color: PANEL });
+    items.push(Item::Rect { x: x0, y, w, h: list_h, color: BACKGROUND });
+    let avail = cols - 2;
     for (n, row) in view.rows.iter().enumerate().skip(first).take(shown) {
         let ry = y + (n - first) as u32 * ROW;
-        if interactive && n == view.selected {
-            items.push(Item::Rect { x: text_x, y: ry, w: w - 2 * PAD, h: ROW, color: ACCENT });
+        let on = interactive && n == view.selected;
+        if on {
+            items.push(Item::Rect { x: x0, y: ry, w, h: ROW, color: ACCENT });
         }
-        items.push(Item::Text { x: text_x + 8, y: ry + (ROW - CELL.1) / 2, color: TEXT, text: cut(row, cols - 2) });
+        let (label, value) = fit_row(row, avail);
+        let (label_color, value_color) = if on { (INK, INK) } else { (TEXT, MUTED) };
+        items.push(Item::Text { x: text_x + 8, y: ry + (ROW - CELL.1) / 2, color: label_color, text: label });
+        if let Some(value) = value {
+            let x = text_x + (cols as u32 - 1 - value.chars().count() as u32) * CELL.0;
+            items.push(Item::Text { x, y: ry + (ROW - CELL.1) / 2, color: value_color, text: value });
+        }
     }
-    y += list_h + GAP;
+    y += list_h;
+    // The status, the number editor and the hints.
+    items.push(Item::Rect { x: x0, y, w, h: foot_h, color: STRIP });
+    y += GAP;
     for line in status {
         items.push(Item::Text { x: text_x, y: y + (LINE - CELL.1) / 2, color: MUTED, text: line });
         y += LINE;
     }
     if let Some(edit) = &view.editor {
-        items.push(Item::Rect { x: text_x, y, w: w - 2 * PAD, h: ROW, color: PANEL });
+        items.push(Item::Rect { x: text_x, y, w: w - 2 * PAD, h: ROW, color: FIELD });
         items.push(Item::Text { x: text_x + 8, y: y + (ROW - CELL.1) / 2, color: TEXT, text: cut(&format!("> {edit}_"), cols - 2) });
         y += ROW;
     }
-    for line in help {
-        items.push(Item::Text { x: text_x, y: y + (LINE - CELL.1) / 2, color: MUTED, text: line });
+    let lines = help.len();
+    for (i, line) in help.into_iter().enumerate() {
+        if !line.is_empty() {
+            items.push(Item::Text { x: text_x, y: y + (LINE - CELL.1) / 2, color: MUTED, text: line });
+        }
+        if i + 1 == lines {
+            if let Some(build) = &build {
+                let x = text_x + (cols as u32 - build.chars().count() as u32) * CELL.0;
+                items.push(Item::Text { x, y: y + (LINE - CELL.1) / 2, color: MUTED, text: build.clone() });
+            }
+        }
         y += LINE;
     }
-    debug_assert_eq!(y + PAD, y0 + h);
+    debug_assert_eq!(y + GAP / 2, y0 + h);
+    // The edge, a line all round.
+    for (x, y, w, h) in [(x0, y0, w, 1), (x0, y0 + h - 1, w, 1), (x0, y0, 1, h), (x0 + w - 1, y0, 1, h)] {
+        items.push(Item::Rect { x, y, w, h, color: EDGE });
+    }
     Layout { scale, panel: [x0, y0, w, h], items }
 }
 
@@ -391,3 +533,5 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 mod tests;
 #[cfg(test)]
 mod warp;
+#[cfg(test)]
+mod pngout;
