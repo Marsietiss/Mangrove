@@ -983,6 +983,16 @@ pub(crate) static UNIFIED_NONCOHERENT: Live = Live::new(
     "With unified_back=1: cached non-coherent memory copied back too (VICTORY_UNIFIED_NONCOHERENT)",
 );
 
+/// The refresh-from-writers plan made again (`crate::replan`): `replan_count`
+/// counts what happens to plans made again, behind the frame line, and
+/// changes nothing. Off first: today's behaviour.
+pub(crate) static REPLAN_COUNT: Live = Live::new(
+    "replan_count",
+    "VICTORY_REPLAN_COUNT",
+    ON_OFF_ALT,
+    "Count plans made again by outcome and what a landing the journal never heard of leaves exposed; no change (VICTORY_REPLAN_COUNT)",
+);
+
 /// [`UNIFIED_BACK`]'s choices: `alt` takes `0` and `1` in turn.
 pub(crate) const UNIFIED_BACK_CHOICES: &[&str] = &["0", "1", "ro", "alt"];
 
@@ -2010,6 +2020,7 @@ mod tests {
         assert_eq!(UNIFIED_ALIAS.choices[0], "1");
         assert_eq!(UNIFIED_KEEP_STORES.choices[0], "0", "upstream's whole-page sends");
         assert_eq!(UNIFIED_NONCOHERENT.choices[0], "0", "the class list as given");
+        assert_eq!(REPLAN_COUNT.choices[0], "0");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

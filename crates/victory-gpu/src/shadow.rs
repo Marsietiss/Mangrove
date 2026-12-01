@@ -5742,8 +5742,9 @@ impl Shadow {
         }
         let mut title = vec![0u8; n];
         // As `merge_under_writes`: what lands or goes in under shader writes
-        // waits until the compare is done.
-        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+        // waits until the compare is done. (Inside a check being counted,
+        // `VICTORY_REPLAN_COUNT`, the time it stands behind a landing is kept.)
+        let _merging = crate::replan::lock_write(&self.merging);
         let before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         if !crate::host::read_into(from as *const u8, &mut title) {
             return None;

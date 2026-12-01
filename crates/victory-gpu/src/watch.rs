@@ -1064,6 +1064,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
+    if crate::replan::counting() {
+        crate::replan::GLOBAL.asked();
+    }
     ask_ahead(ranges);
     ask_rest(ranges);
 }
@@ -3348,6 +3351,10 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    // `VICTORY_REPLAN_COUNT`: told to the count, which the journal is not.
+    if crate::replan::counting() {
+        crate::replan::GLOBAL.landed(at, len);
+    }
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);

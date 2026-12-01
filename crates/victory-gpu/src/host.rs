@@ -5418,8 +5418,11 @@ fn line_moves() -> u64 {
     LINE_MOVES.load(Ordering::Acquire)
 }
 
-fn line_moved() {
+fn line_moved(kind: crate::replan::Bump) {
     LINE_MOVES.fetch_add(1, Ordering::AcqRel);
+    if crate::replan::counting() {
+        crate::replan::GLOBAL.bumped(kind);
+    }
 }
 
 /// With [`refresh_from_writers`]: the host fence's completed value as the
@@ -6902,7 +6905,7 @@ fn relay_worker() {
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.taking = n as u64;
-                line_moved();
+                line_moved(crate::replan::Bump::Take);
                 landing_from(&items);
                 line.in_hand = items
                     .iter()
@@ -7159,6 +7162,7 @@ fn late_line(frames: f64) {
     crate::picked::log(frames);
     log_under_others(frames);
     log_from_writers(frames);
+    crate::replan::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
     if late_exact() {
@@ -9961,7 +9965,7 @@ impl Host {
             // What is still in the air, from the flights that are.
             written.clear();
             by_copy.clear();
-            line_moved();
+            line_moved(crate::replan::Bump::Rebuild);
             landing_done();
             narrow.clear();
             *lists = 0;
@@ -10523,7 +10527,7 @@ impl Host {
                 line.settling = true;
                 line.written.clear();
                 line.by_copy.clear();
-                line_moved();
+                line_moved(crate::replan::Bump::Settle);
                 line.narrow.clear();
                 line.lists = 0;
                 let items = std::mem::take(&mut line.line);
@@ -10749,6 +10753,9 @@ impl Host {
             }
             // (Under the lock that changes it.)
             let moves = line_moves();
+            if crate::replan::counting() {
+                crate::replan::GLOBAL.plan_made();
+            }
             let mut writers: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
             for item in &line.line {
                 if let Late::Run(flight) = item {
@@ -10846,15 +10853,41 @@ impl Host {
     /// from what is in the air now (nothing under others any more: neither
     /// copies nor a wait). Waits where it does not hold.
     fn from_writers_checked(&self, submitted: &mut u64, runs: &[&HostList], parts: &[usize], plan: FromWriters) -> Option<FromWriters> {
+        use std::cell::{Cell, RefCell};
+        // `VICTORY_REPLAN_COUNT`: the first plan's pieces when it is made
+        // again, and what the line had moved by when it was made.
+        let counting = crate::replan::counting();
+        let seen_at_plan = crate::replan::GLOBAL.plan_seen();
+        let first: RefCell<Option<Vec<crate::replan::Piece>>> = RefCell::new(None);
+        let made_again = Cell::new(false);
         let flow = checked_flow(
             plan,
-            |plan| plan_holds(plan.3, line_moves, || Self::from_writers_stale(&plan.0)),
+            |plan| {
+                let _timed = crate::replan::CheckTimer::begin();
+                plan_holds(plan.3, line_moves, || Self::from_writers_stale(&plan.0))
+            },
             || self.plan_from_writers(runs, parts),
-            from_writers_unused,
+            |plan| {
+                if counting && first.borrow().is_none() {
+                    *first.borrow_mut() = Some(plan.0.iter().map(|(to, _, at, len)| (to.id(), *at, *len)).collect());
+                }
+                from_writers_unused(plan)
+            },
             || {
+                made_again.set(true);
                 FROM_WRITERS[4 + NotOnCard::ALL.len()].fetch_add(1, Ordering::Relaxed);
             },
         );
+        if counting && made_again.get() {
+            use crate::replan::Again;
+            let before = first.take().unwrap_or_default();
+            let (end, after) = match &flow {
+                Checked::Send(p) => (Again::Send, p.0.iter().map(|(to, _, at, len)| (to.id(), *at, *len)).collect()),
+                Checked::Nothing => (Again::Nothing, Vec::new()),
+                Checked::Wait(_) => (Again::Wait, Vec::new()),
+            };
+            crate::replan::GLOBAL.again_ended(end, seen_at_plan, &before, &after);
+        }
         match flow {
             Checked::Send(plan) => return Some(plan),
             Checked::Nothing => {

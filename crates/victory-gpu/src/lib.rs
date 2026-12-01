@@ -149,6 +149,8 @@ mod epochs;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod replan;
+#[cfg(windows)]
 mod wcnoback;
 #[cfg(windows)]
 mod memclass;
