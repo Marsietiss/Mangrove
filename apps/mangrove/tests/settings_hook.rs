@@ -447,7 +447,7 @@ fn exp_copy_back_sets_exactly_four_variables_and_off_none() {
         let header = ["Mangrove launcher window: test".to_string()];
         let run = |on: bool, rt: bool, fast: bool, tag: &str| {
             let mut m = presets::merge(&sources, console);
-            m.skip_copy_back(on, rt, fast);
+            m.skip_copy_back(on, rt, fast, false);
             let dir = hostile_dir(&format!("{name}{tag}"));
             let file = dir.join(presets::APPLIED_FILE);
             std::fs::write(&file, m.file_text(&header, &[])).unwrap();

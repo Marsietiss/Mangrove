@@ -395,10 +395,19 @@ pub const EXP_COPY_BACK: [(&str, &str); 4] = [
     ("VICTORY_UNIFIED_BACK", "0"),
 ];
 pub const EXP_LABEL: &str = "Experimental: skip large copy-back";
+pub const EXP_REFUSED_RAM: &str = "Off: this option needs more than 16 GB of RAM; with 16 GB or less it can run the PC out of memory.";
 pub const EXP_REFUSED_RT: &str = "Off: ray-traced lighting needs the safe copy-back, so nothing is skipped.";
 pub const EXP_REFUSED_FASTCOPY: &str = "Off: Fast copy is on and already changes the copy-back; use one of the two.";
 /// Shown while the option is in effect.
 pub const EXP_HINT: &str = "Skip large copy-back is on: faster on the test PC, but textures can flicker and brightness can be wrong. Not the console's behaviour. If the picture breaks, turn it off; to report a problem, send the log.";
+
+/// Whether the "Experimental: skip large copy-back" option is refused for
+/// this RAM class: the 16 GB RAM launcher is the one chosen (by preset), or
+/// the PC itself has [`RAM16_MAX_GB`] GB of RAM or less (so 8 GB too). An
+/// unknown RAM size (0) does not refuse by itself.
+pub fn low_ram(hw: &Hw, memory: Memory) -> bool {
+    memory == Memory::Ram16 || (hw.ram_mb > 0 && gb(hw.ram_mb) <= RAM16_MAX_GB)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Merged {
@@ -441,10 +450,10 @@ mod exp_copy_back_tests {
                 let base = merge(&[Source { label: id.clone(), settings: f.settings.clone() }], console);
                 for (rt, fast) in [(false, false), (true, false), (false, true), (true, true)] {
                     let mut m = base.clone();
-                    assert_eq!(m.skip_copy_back(false, rt, fast), None);
+                    assert_eq!(m.skip_copy_back(false, rt, fast, false), None);
                     assert_eq!(m, base, "{id} {console:?} off must not touch the merge");
                     let mut m = base.clone();
-                    let refused = m.skip_copy_back(true, rt, fast);
+                    let refused = m.skip_copy_back(true, rt, fast, false);
                     if rt || fast {
                         assert!(refused.is_some());
                         assert_eq!(m, base, "refused leaves the merge alone");
@@ -465,9 +474,42 @@ mod exp_copy_back_tests {
     }
 
     #[test]
+    fn low_ram_refuses_and_a_big_pc_does_not() {
+        let hw = |ram_gb: u64| Hw { ram_mb: ram_gb * 1024 - 300, ..Default::default() };
+        // Control: 32 GB and 24 GB RAM on the normal launcher are not refused; unknown RAM is not either.
+        assert!(!low_ram(&hw(32), Memory::Normal));
+        assert!(!low_ram(&hw(24), Memory::Card8));
+        assert!(!low_ram(&Hw::default(), Memory::Normal));
+        // Must fail without the rule: 16 GB and 8 GB RAM, and the 16 GB launcher on any PC.
+        assert!(low_ram(&hw(16), Memory::Normal));
+        assert!(low_ram(&hw(8), Memory::Normal));
+        assert!(low_ram(&hw(32), Memory::Ram16));
+        for (big, memory) in [(true, Memory::Normal), (false, Memory::Normal), (true, Memory::Ram16)] {
+            let mut m = merge(&src(&[("VICTORY_OTHER_COUNT", "1")]), Console::S);
+            let base = m.clone();
+            let refused = m.skip_copy_back(true, false, false, !big || memory == Memory::Ram16);
+            if !big || memory == Memory::Ram16 {
+                assert_eq!(refused, Some(EXP_REFUSED_RAM));
+                assert_eq!(m, base, "refused: nothing set");
+                assert!(m.lines().iter().all(|(n, _)| !is_exp(n)));
+            }
+        }
+        // Control: the same call on a big PC sets the four lines.
+        let mut m = merge(&src(&[]), Console::S);
+        assert_eq!(m.skip_copy_back(true, false, false, low_ram(&hw(32), Memory::Normal)), None);
+        assert!(EXP_COPY_BACK.iter().all(|(n, v)| m.lines().contains(&(*n, *v))));
+        // Off stays off, whatever the RAM.
+        let mut m = merge(&src(&[]), Console::S);
+        let base = m.clone();
+        assert_eq!(m.skip_copy_back(false, false, false, true), None);
+        assert_eq!(m, base);
+        assert!(EXP_REFUSED_RAM.len() < 120 && !EXP_REFUSED_RAM.contains(char::from(10)), "one plain line");
+    }
+
+    #[test]
     fn on_sets_exactly_four_lines() {
         let mut m = merge(&src(&[("VICTORY_OTHER_COUNT", "1")]), Console::S);
-        assert_eq!(m.skip_copy_back(true, false, false), None);
+        assert_eq!(m.skip_copy_back(true, false, false, false), None);
         assert_eq!(
             m.lines(),
             [
@@ -483,7 +525,7 @@ mod exp_copy_back_tests {
     #[test]
     fn on_wins_over_a_preset_line_of_the_same_name_once() {
         let mut m = merge(&src(&[("VICTORY_WC_NO_BACK", "1"), ("VICTORY_LATE_WAIT_LISTS", "32")]), Console::X);
-        assert_eq!(m.skip_copy_back(true, false, false), None);
+        assert_eq!(m.skip_copy_back(true, false, false, false), None);
         assert_eq!(m.lines().iter().filter(|(n, _)| *n == "VICTORY_WC_NO_BACK").count(), 1);
         assert!(m.lines().contains(&("VICTORY_WC_NO_BACK", "2")));
         assert!(m.lines().contains(&("VICTORY_LATE_WAIT_LISTS", "256")));
@@ -495,7 +537,7 @@ mod exp_copy_back_tests {
         for (rt, fast, why) in [(true, false, EXP_REFUSED_RT), (false, true, EXP_REFUSED_FASTCOPY), (true, true, EXP_REFUSED_RT)] {
             let mut m = merge(&src(&[("VICTORY_WC_NO_BACK", "1")]), Console::S);
             let before = m.clone();
-            assert_eq!(m.skip_copy_back(true, rt, fast), Some(why));
+            assert_eq!(m.skip_copy_back(true, rt, fast, false), Some(why));
             assert_eq!(m, before);
         }
     }
@@ -505,12 +547,12 @@ mod exp_copy_back_tests {
         let a = src(&[("VICTORY_OTHER_COUNT", "1")]);
         let b = src(&[("VICTORY_CARD_BUFFERS_MB", "1024")]);
         let mut m = merge(&a, Console::S);
-        assert_eq!(m.skip_copy_back(true, false, false), None);
+        assert_eq!(m.skip_copy_back(true, false, false, false), None);
         let m2 = merge(&b, Console::S);
         assert!(m2.lines().iter().all(|(n, _)| !is_exp(n)));
         for on in [true, false, true] {
             let mut m = merge(&a, Console::S);
-            m.skip_copy_back(on, false, false);
+            m.skip_copy_back(on, false, false, false);
             assert_eq!(m.lines().len(), if on { 5 } else { 1 });
         }
     }
@@ -518,7 +560,7 @@ mod exp_copy_back_tests {
     #[test]
     fn file_text_lines_pass_check() {
         let mut m = merge(&src(&[]), Console::S);
-        m.skip_copy_back(true, false, false);
+        m.skip_copy_back(true, false, false, false);
         for l in m.display().into_iter().filter(|l| !l.starts_with('#')) {
             assert!(check(&l).is_ok(), "{l}");
         }
@@ -684,11 +726,15 @@ impl Merged {
     /// this launch, like [`Merged::motion_blur`]. Off touches nothing. On sets
     /// exactly [`EXP_COPY_BACK`] (a line of the same name from a preset or
     /// my-settings is dropped, so each name is set once) in a group of its own,
-    /// except with ray-traced lighting or Fast copy: then nothing is set and the
+    /// except on a 16 GB or 8 GB RAM setup (`low_ram`, see [`low_ram`]), with
+    /// ray-traced lighting or with Fast copy: then nothing is set and the
     /// reason comes back.
-    pub fn skip_copy_back(&mut self, on: bool, rt: bool, fastcopy: bool) -> Option<&'static str> {
+    pub fn skip_copy_back(&mut self, on: bool, rt: bool, fastcopy: bool, low_ram: bool) -> Option<&'static str> {
         if !on {
             return None;
+        }
+        if low_ram {
+            return Some(EXP_REFUSED_RAM);
         }
         if rt {
             return Some(EXP_REFUSED_RT);

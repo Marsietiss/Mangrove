@@ -241,6 +241,7 @@ const RT_TEXT: &str = "Ray-traced lighting\nturns fast copy off";
 const FASTCOPY_TEXT: &str = "Fast copy\nexperimental, faster, known to stretch faces";
 const FASTCOPY_RT_TEXT: &str = "Fast copy\noff: ray-traced lighting keeps the safe copy";
 const EXP_TEXT: &str = "Experimental: skip large copy-back\nfaster on the test PC, can flicker; off by default";
+const EXP_RAM_TEXT: &str = "Experimental: skip large copy-back\noff: needs more than 16 GB of RAM";
 const EXP_RT_TEXT: &str = "Experimental: skip large copy-back\noff: ray-traced lighting keeps the safe copy";
 const EXP_FASTCOPY_TEXT: &str = "Experimental: skip large copy-back\noff: Fast copy is on; use one of the two";
 
@@ -688,7 +689,7 @@ impl App {
         let mut merged = presets::merge(&sources, console);
         let blur_warning = merged.motion_blur(checked(self.hwnd, ID_MOTION_BLUR));
         let want = self.exp_user.get();
-        let exp_refused = merged.skip_copy_back(want, checked(self.hwnd, ID_RT), checked(self.hwnd, ID_FASTCOPY));
+        let exp_refused = merged.skip_copy_back(want, checked(self.hwnd, ID_RT), checked(self.hwnd, ID_FASTCOPY), presets::low_ram(&self.hw, memory));
         let exp_on = want && exp_refused.is_none();
         Effective { ids, memory, merged, skipped, missing, blur_warning, exp_refused, exp_on }
     }
@@ -826,7 +827,7 @@ impl App {
         // The experimental option: unticked and locked while rt or Fast copy is on (its choice is kept).
         set_check(h, ID_EXP_COPY_BACK, eff.exp_on);
         enable(h, ID_EXP_COPY_BACK, eff.exp_refused.is_none() && !running && !c.rt && !c.fastcopy);
-        set_text(h, ID_EXP_COPY_BACK, if c.rt { EXP_RT_TEXT } else if c.fastcopy { EXP_FASTCOPY_TEXT } else { EXP_TEXT });
+        set_text(h, ID_EXP_COPY_BACK, if eff.exp_refused == Some(presets::EXP_REFUSED_RAM) { EXP_RAM_TEXT } else if c.rt { EXP_RT_TEXT } else if c.fastcopy { EXP_FASTCOPY_TEXT } else { EXP_TEXT });
         set_text(h, ID_BLUR_NOTE, eff.blur_warning.unwrap_or(BLUR_STATUS));
         self.show_presets(&eff);
         set_text(h, ID_RUNS, &format!("Runs: {}  + {} settings", c.command_line(), eff.merged.count()));
