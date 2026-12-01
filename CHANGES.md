@@ -2,9 +2,14 @@
 
 ## 0.4.5-exp (since 0.4.5-dev.2)
 
-Experimental pre-release: 0.4.5-dev.2 plus one option that is **off by default**.
-With it off, every launcher, preset and setting starts exactly as in
-0.4.5-dev.2.
+Experimental pre-release: 0.4.5-dev.2 plus a new F8 menu and one option that is
+**off by default**. With the option off, every launcher, preset and setting
+starts as in 0.4.5-dev.2, apart from the menu.
+
+- New F8 menu, drawn inside the picture: it never takes the keyboard from the
+  title, has categories and a search, remembers favourites, and shows the build
+  number, frame rate and memory numbers on a small plate. It does nothing until
+  you open it with F8 (F6 shows or hides the plate).
 
 - New in the launcher window (`Mangrove.exe`): **Experimental: skip large
   copy-back**, off by default and remembered, for console modes S and X. On, it
@@ -13,7 +18,8 @@ With it off, every launcher, preset and setting starts exactly as in
   `VICTORY_UNIFIED_BACK=0`; a line of the same name in a preset or in
   my-settings.txt is replaced, and the window's settings list says so. Off, it
   adds nothing. It is greyed out and not applied while ray-traced lighting or
-  Fast copy is on, and it never changes a preset file. It is faster on the test
+  Fast copy is on, and on a PC with 16 GB of RAM or less or with the 16 GB RAM
+  launcher chosen (the window says why), and it never changes a preset file. It is faster on the test
   PC, but textures can flicker and brightness can be wrong; it is not how the
   console behaves. If the picture breaks, turn it off; to report a problem, send
   the log (`Report-Log.cmd`). The `.cmd` launchers by hand are unchanged.
@@ -44,7 +50,9 @@ With it off, every launcher, preset and setting starts exactly as in
   switch. It is older than this release; it shows now that Lucia's model is drawn.
 - Fast copy still stretches faces and people (the option is refused while Fast
   copy is on).
-- Untested: the option on the 16 GB RAM and 8 GB card launchers, and in X mode.
+- Untested: the option on the 8 GB card launcher, and in X mode.
+- Turn off NVIDIA Smooth Motion (NVIDIA App) before reporting one-frame glitches:
+  it draws in-between pictures that can smear the picture and the menu.
 - The known issues of 0.4.5-dev.2 below still apply.
 
 ## 0.4.5-dev.2 (since 0.4.5-dev.1)
