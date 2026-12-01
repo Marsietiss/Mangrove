@@ -223,6 +223,8 @@ const ID_T_APPLIED: i32 = 138;
 /// "Warm up first", beside the note that this setup has made no pipelines yet.
 const ID_WARM: i32 = 139;
 const ID_MOTION_BLUR: i32 = 140;
+const ID_BLUR_NOTE: i32 = 141;
+const BLUR_STATUS: &str = "X tested. S: same shader, visuals untested.";
 /// Preset rows (one radio group): Automatic, then one per listed preset file.
 const ID_ROW0: i32 = 150;
 const ID_ROW_LAST: i32 = ID_ROW0 + MAX_SHOWN as i32;
@@ -283,7 +285,7 @@ struct Running {
 
 /// What PLAY applies on top of the chosen .cmd, from the preset choice.
 struct Effective {
-    blur_conflict: Option<&'static str>,
+    blur_warning: Option<&'static str>,
     /// The presets applied, in order.
     ids: Vec<String>,
     memory: Memory,
@@ -673,8 +675,8 @@ impl App {
         }
         let memory = presets::launcher(used);
         let mut merged = presets::merge(&sources, console);
-        let blur_conflict = merged.motion_blur(checked(self.hwnd, ID_MOTION_BLUR)).err();
-        Effective { ids, memory, merged, skipped, missing, blur_conflict }
+        let blur_warning = merged.motion_blur(checked(self.hwnd, ID_MOTION_BLUR));
+        Effective { ids, memory, merged, skipped, missing, blur_warning }
     }
 
     /// Read the preset files and my-settings.txt again (they may have been edited).
@@ -726,7 +728,6 @@ impl App {
 
     /// Why PLAY cannot run now (first reason), or None.
     fn problem(&self, c: &Choices) -> Option<String> {
-        if let Some(problem) = self.effective(c.console).blur_conflict { return Some(problem.into()); }
         let Some(play) = &self.play else {
             return Some(
                 r"play-coolfox\ was not found beside the launcher: keep Mangrove.exe in the unpacked release folder."
@@ -808,6 +809,7 @@ impl App {
 
         let c = self.choices();
         let eff = self.effective(c.console);
+        set_text(h, ID_BLUR_NOTE, eff.blur_warning.unwrap_or(BLUR_STATUS));
         self.show_presets(&eff);
         set_text(h, ID_RUNS, &format!("Runs: {}  + {} settings", c.command_line(), eff.merged.count()));
         let title = text.as_deref().and_then(cmdfile::title_exe).unwrap_or("the title");
@@ -1777,8 +1779,9 @@ fn build_controls(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
     let list_box = build_preset_card(l, rows);
 
     let py = CARD_PICTURE.1;
-    l.stat(ID_T_PICTURE, "Picture", 32, py + 10, 300, 18);
-    l.toggle(ID_MOTION_BLUR, "Motion blur", 400, py + 1, 288, 30);
+    l.stat(ID_T_PICTURE, "Picture", 32, py + 10, 100, 18);
+    l.toggle(ID_MOTION_BLUR, "Motion blur", 144, py + 1, 196, 30);
+    l.stat(ID_BLUR_NOTE, BLUR_STATUS, 350, py + 2, 338, 28);
     l.toggle(ID_FG, "Frame generation (2x)", 24, py + 30, 352, 40);
     l.toggle(ID_RT, RT_TEXT, 24, py + 70, 352, 40);
     l.toggle(ID_FASTCOPY, FASTCOPY_TEXT, 24, py + 110, 352, 40);
