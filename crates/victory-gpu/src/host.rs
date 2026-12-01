@@ -5761,7 +5761,7 @@ enum Checked<P> {
 /// [`plan_holds`] says of a plan, `again` makes one from the line as it is,
 /// `unused` takes one that is not sent; `replanned` counts each new plan;
 /// `reask` asks the write watch again (`VICTORY_REPLAN_ASK`, [`reask_after_again`]).
-/// The order (REPLAN-REVIEW-2 P0-1): `moves` is read first (m0), then the
+/// The order: `moves` is read first (m0), then the
 /// old plan is given back and the asking made, then the new plan is made.
 /// A landing rebuilt after m0 moves the line, and is then either in the new
 /// plan's `moves_of` (made after it: not in the asking, and its bytes are
@@ -7710,7 +7710,7 @@ mod late_tests {
         assert_eq!(run(vec![PlanHolds::Stale], Ok(Some(2))), (Checked::Wait(NotOnCard::TitleWrote), vec![1], 0));
     }
 
-    /// T3 and E1 (HACKS1-REFUTE-REPLAN): with `replan_take` the relay's take
+    /// T3 and E1: with `replan_take` the relay's take
     /// does not move the line, its rebuild and a settle without the relay do.
     /// A plan made before a take and checked after the rebuild is made again
     /// (never sent across the landing); the rebuild's bump is what does it.
@@ -7778,7 +7778,7 @@ mod late_tests {
         assert_eq!(counter.load(Ordering::Acquire), 3);
     }
 
-    /// `SENT_UNDER_N[10]` (REPLAN-REVIEW-2 P2-3): a take alone, which
+    /// `SENT_UNDER_N[10]`: a take alone, which
     /// `replan_take` leaves out of the line's moves, is still counted as
     /// "flights taken since the decision". Must fail without [`LINE_TAKEN`]:
     /// the moves are equal then and the slot reads 0.
@@ -7807,7 +7807,7 @@ mod late_tests {
         assert_eq!(n(), counted + 1, "and still counted as flights taken since the decision");
     }
 
-    /// T2 (HACKS1-REFUTE-REPLAN, rewritten after REPLAN-REVIEW-2 P0-1): the
+    /// T2: the
     /// order is `holds, unused, replanned, m0, ask, plan`, and if the new
     /// plan's moves are not m0 (a landing rebuilt between m0 and the plan's
     /// look at the line: in neither the asking nor the plan) one more `ask`
@@ -18742,7 +18742,7 @@ mod refresh_tests {
     }
 
     /// Where the relay's landing of W1's bytes, A, is planted in the flow of
-    /// [`flow_with_a_landing`] (REPLAN-REVIEW-2 P0-1).
+    /// [`flow_with_a_landing`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Plant {
         /// T1: before the asking of the plan made again (the old hole).
@@ -18884,7 +18884,7 @@ mod refresh_tests {
         the_landed_bytes_are_taken(true, Plant::InHolds, First::Once);
     }
 
-    /// T6 (REPLAN-REVIEW-2 P0-1, narrower): T1 with the landing after the
+    /// T6 (narrower): T1 with the landing after the
     /// asking of the plan made again and before that plan is made (so it is
     /// in neither the asking nor the new plan). The new plan's `moves` is not
     /// the m0 read before the asking, so the asking is made once more.
@@ -18947,7 +18947,7 @@ mod refresh_tests {
         assert_eq!(flow_with_a_landing(false, Plant::InHolds, First::Once).copied, 0, "today: the standing asking's journal knows nothing of the landing");
     }
 
-    /// Count 2, planted (REPLAN-REVIEW-2 section 1, P1-1): the compare of
+    /// Count 2, planted: the compare of
     /// the reader's CPU side with title memory, by bytes, after the last
     /// refresh. With `replan_ask` 0 it must show stale bytes (A, a page), in
     /// the class "none of the others"; with 1 none. With the hook removed

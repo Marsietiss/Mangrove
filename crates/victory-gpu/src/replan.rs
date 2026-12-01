@@ -1,11 +1,11 @@
-//! Plans made again (HACKS1-REFUTE-REPLAN): what the count of
+//! Plans made again: what the count of
 //! `VICTORY_REPLAN_COUNT` keeps, and the switches' one place.
 //!
 //! A submission's plan of [`crate::host`]'s `refresh_from_writers` is made
 //! again once when the line moved after it (`LINE_MOVES`). The count says,
 //! per frame, what became of those plans (sent, nothing under others any
 //! more, waited), how many of the sent ones followed a rebuild of the line,
-//! and for those the exposure of refute finding P0-1: bytes the first plan
+//! and for those the exposure: bytes the first plan
 //! gave the refreshed copy that the second one no longer does, of which the
 //! ones a landing wrote into title memory *after the submission's standing
 //! write-watch asking began*, through the title's own address, so that the
@@ -622,7 +622,7 @@ mod tests {
         assert!(own.log.lock().unwrap().is_empty());
     }
 
-    /// The clear in `watch::ask_once` (REPLAN-REVIEW-2 P1-2): a landing noted
+    /// The clear in `watch::ask_once`: a landing noted
     /// before the asking is in its journal, not exposed; the asking clears
     /// the log. Must fail with the clear out of `ask_once`: the planted
     /// landing is still in the log after the asking.
