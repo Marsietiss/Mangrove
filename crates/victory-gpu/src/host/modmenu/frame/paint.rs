@@ -1,7 +1,7 @@
 //! The card side of the menu in the frame: what draws [`Quad`]s onto a back
 //! buffer, with nothing of the title's and nothing of the host's shared
 //! state: its own root signature and pipeline, its own descriptor heaps (one
-//! for the atlas, one render target view), its own atlas texture and quad
+//! for the atlases, one render target view), its own atlas textures and quad
 //! buffers, its own timestamp queries. The caller gives it an open command
 //! list of its own and the slot (a list that has finished) to use.
 //!
@@ -16,19 +16,20 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{PCSTR, s};
 
 use crate::host::transition;
+use super::font::Baked;
 use super::{COST, GPU_N, GPU_NS, Quad};
-use super::font;
 
 /// Quads in a picture at most, and lists that may be in the air at once.
 pub(crate) const MAX_QUADS: usize = 2048;
 pub(crate) const MAX_SLOTS: usize = 16;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0, visibility=SHADER_VISIBILITY_VERTEX), SRV(t1, visibility=SHADER_VISIBILITY_VERTEX), DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, visibility=SHADER_VISIBILITY_PIXEL)"
+#define RS "RootConstants(num32BitConstants=2, b0, visibility=SHADER_VISIBILITY_VERTEX), SRV(t1, visibility=SHADER_VISIBILITY_VERTEX), DescriptorTable(SRV(t0), SRV(t2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, visibility=SHADER_VISIBILITY_PIXEL)"
 struct Q { float4 r; float4 uv; float4 c; };
 StructuredBuffer<Q> quads : register(t1);
 cbuffer C : register(b0) { float2 screen; };
 Texture2D<float> atlas : register(t0);
+Texture2D<float4> art : register(t2);
 SamplerState point_ : register(s0);
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; float4 c : COLOR0; };
 [RootSignature(RS)]
@@ -45,7 +46,11 @@ V vs(uint id : SV_VertexID) {
 }
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
-    return float4(v.c.rgb, v.c.a * atlas.SampleLevel(point_, v.uv, 0));
+    if (v.c.r < 0) return art.SampleLevel(point_, v.uv, 0);
+    // Light letters a little stronger, dark ones plain, as a browser's text is.
+    float a = atlas.SampleLevel(point_, v.uv, 0);
+    float k = 1.15 * dot(v.c.rgb, float3(0.2126, 0.7152, 0.0722)) - 0.15;
+    return float4(v.c.rgb, v.c.a * (a + k * a * (1 - a)));
 }
 "#;
 
@@ -58,13 +63,20 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     code.ok_or_else(windows::core::Error::empty)
 }
 
-struct Atlas {
-    scale: u32,
+/// A texture of the atlas, and the buffer it is filled from.
+struct Sheet {
+    format: DXGI_FORMAT,
     texture: ID3D12Resource,
     /// Kept: the first list that uses the atlas copies from it.
     upload: ID3D12Resource,
     pitch: u32,
     size: (u32, u32),
+}
+
+struct Atlas {
+    quarters: u32,
+    /// Coverage, then colour.
+    sheets: [Sheet; 2],
     /// Not copied to the card yet.
     pending: bool,
 }
@@ -98,10 +110,10 @@ pub(crate) struct Painter {
     atlas: Option<Atlas>,
     slots: Vec<Option<Slot>>,
     stamps: Option<Stamps>,
-    /// Retired atlas textures (texture, upload), with the newest submission
-    /// that a list of ours was sent as when they were retired: they go when
-    /// that submission has finished.
-    retired: Vec<(u64, (ID3D12Resource, ID3D12Resource))>,
+    /// Retired atlases, with the newest submission that a list of ours was
+    /// sent as when they were retired: they go when that submission has
+    /// finished.
+    retired: Vec<(u64, Atlas)>,
     /// The newest submission of ours in the air, as of the record being made.
     newest_flown: u64,
     pub(super) records: u64,
@@ -187,7 +199,7 @@ impl Painter {
             let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: MAX_SLOTS as u32,
+                NumDescriptors: 2 * MAX_SLOTS as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -229,24 +241,24 @@ impl Painter {
         usize::from(self.atlas.is_some()) + self.slots.iter().flatten().count()
     }
 
-    fn make_atlas(&mut self, scale: u32) -> Result<(), String> {
-        let built = font::build(scale).ok_or("no font for the menu's atlas")?;
-        let pitch = built.width.next_multiple_of(256);
-        let bytes = u64::from(pitch) * u64::from(built.height);
+    fn make_sheet(&self, format: DXGI_FORMAT, bytes_a_pixel: u32, (width, height): (u32, u32), pixels: &[u8]) -> Result<Sheet, String> {
+        let row = (width * bytes_a_pixel) as usize;
+        let pitch = (row as u32).next_multiple_of(256);
+        let bytes = u64::from(pitch) * u64::from(height);
         let (upload, ptr) = mapped_buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, bytes).map_err(|e| e.to_string())?;
         // SAFETY: a mapped buffer of `bytes`, written row by row within it.
         unsafe {
-            for (y, row) in built.pixels.chunks_exact(built.width as usize).enumerate() {
-                std::ptr::copy_nonoverlapping(row.as_ptr(), ptr.add(y * pitch as usize), row.len());
+            for (y, line) in pixels.chunks_exact(row).take(height as usize).enumerate() {
+                std::ptr::copy_nonoverlapping(line.as_ptr(), ptr.add(y * pitch as usize), row);
             }
         }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(built.width),
-            Height: built.height,
+            Width: u64::from(width),
+            Height: height,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT_R8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
@@ -257,12 +269,22 @@ impl Painter {
                 .CreateCommittedResource(&heap_of(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
                 .map_err(|e| e.to_string())?;
         }
-        let texture = texture.ok_or("no atlas texture")?;
+        Ok(Sheet { format, texture: texture.ok_or("no atlas texture")?, upload, pitch, size: (width, height) })
+    }
+
+    fn make_atlas(&mut self, baked: &Baked) -> Result<(), String> {
+        let sheets = [
+            self.make_sheet(DXGI_FORMAT_R8_UNORM, 1, (baked.width, baked.height), &baked.pixels)?,
+            self.make_sheet(DXGI_FORMAT_R8G8B8A8_UNORM, 4, (baked.art_width, baked.art_height), &baked.art)?,
+        ];
         if let Some(old) = self.atlas.take() {
-            self.retired.push((self.newest_flown, (old.texture, old.upload)));
+            self.retired.push((self.newest_flown, old));
         }
-        tracing::info!(scale, face = %built.face, "mod menu in the frame: atlas made");
-        self.atlas = Some(Atlas { scale, texture, upload, pitch, size: (built.width, built.height), pending: true });
+        tracing::info!(
+            scale = f64::from(baked.quarters) / 4.0, faces = %baked.family, coverage = ?(baked.width, baked.height), colour = ?(baked.art_width, baked.art_height),
+            made_in_ms = baked.took_ms, "mod menu in the frame: atlas made"
+        );
+        self.atlas = Some(Atlas { quarters: baked.quarters, sheets, pending: true });
         self.atlases += 1;
         Ok(())
     }
@@ -283,8 +305,8 @@ impl Painter {
 
     /// Records the picture of `quads` (slot generation `generation`: it must
     /// change whenever the quads do) onto `back`,
-    /// a buffer of `size` in the PRESENT state, at the integer `scale` of
-    /// the atlas the quads were laid out for. `slot`: below [`MAX_SLOTS`], a
+    /// a buffer of `size` in the PRESENT state, with the atlas `baked` that
+    /// the quads were laid out for. `slot`: below [`MAX_SLOTS`], a
     /// list of the caller's that is no longer in the air. `fence`: the newest
     /// submission that has finished, and the newest one of the caller's lists
     /// was sent as (0: none); a retired atlas goes only once the second has
@@ -295,7 +317,7 @@ impl Painter {
         slot: usize,
         back: &ID3D12Resource,
         size: (u32, u32),
-        scale: u32,
+        baked: &Baked,
         quads: &[Quad],
         generation: u64,
         fence: (u64, u64),
@@ -307,8 +329,8 @@ impl Painter {
         // What was retired stays while a list in the air may read it.
         self.newest_flown = fence.1;
         prune_retired(&mut self.retired, fence.0);
-        if self.atlas.as_ref().is_none_or(|a| a.scale != scale) {
-            self.make_atlas(scale)?;
+        if self.atlas.as_ref().is_none_or(|a| a.quarters != baked.quarters) {
+            self.make_atlas(baked)?;
             super::REBUILDS.fetch_add(1, Ordering::Relaxed);
         }
         self.harvest(slot);
@@ -326,15 +348,17 @@ impl Painter {
         }
         // SAFETY: an open list of ours; live resources; this slot's descriptor is not read by a list in the air.
         unsafe {
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.views.GetCPUDescriptorHandleForHeapStart().ptr + slot * self.view_step };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.views.GetGPUDescriptorHandleForHeapStart().ptr + (slot * self.view_step) as u64 };
-            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8_UNORM,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
-            };
-            self.device.CreateShaderResourceView(&atlas.texture, Some(&srv), cpu);
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.views.GetGPUDescriptorHandleForHeapStart().ptr + (2 * slot * self.view_step) as u64 };
+            for (i, sheet) in atlas.sheets.iter().enumerate() {
+                let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.views.GetCPUDescriptorHandleForHeapStart().ptr + (2 * slot + i) * self.view_step };
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: sheet.format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+                };
+                self.device.CreateShaderResourceView(&sheet.texture, Some(&srv), cpu);
+            }
             let rtv = self.target.GetCPUDescriptorHandleForHeapStart();
             self.device.CreateRenderTargetView(back, None, rtv);
 
@@ -342,29 +366,31 @@ impl Painter {
                 list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot as u32);
             }
             if std::mem::take(&mut atlas.pending) {
-                let from = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&atlas.upload),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: DXGI_FORMAT_R8_UNORM,
-                                Width: atlas.size.0,
-                                Height: atlas.size.1,
-                                Depth: 1,
-                                RowPitch: atlas.pitch,
+                for sheet in &atlas.sheets {
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&sheet.upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: sheet.format,
+                                    Width: sheet.size.0,
+                                    Height: sheet.size.1,
+                                    Depth: 1,
+                                    RowPitch: sheet.pitch,
+                                },
                             },
                         },
-                    },
-                };
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&atlas.texture),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                list.ResourceBarrier(&[transition(&atlas.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                    };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&sheet.texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    list.ResourceBarrier(&[transition(&sheet.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                }
             }
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);

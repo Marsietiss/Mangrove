@@ -14,15 +14,15 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::paint::{MAX_SLOTS, Painter};
-use super::{COST, CPU_NS, Change, DRAWN, Quad, REBUILDS, View, change, layout, quads};
+use super::font::{self, Baked};
+use super::look::{layout, quads, quarters};
+use super::{COST, CPU_NS, Change, DRAWN, Quad, REBUILDS, View, change};
 use crate::host::{FINISHED, Host, HostList};
 
 /// What the layout and quads were made for.
 struct Made {
     generation: u64,
-    interactive: bool,
     size: (u32, u32),
-    scale: u32,
     quads: Vec<Quad>,
     /// Which rebuild made these quads (from 1). The painter's slots are keyed
     /// by this, not by the view's `generation`: a resize or a scale change
@@ -41,16 +41,15 @@ impl MadeCache {
         MadeCache { made: None, rebuilds: 0 }
     }
 
-    /// The quads for `view` (generation `generation`) in `interactive` mode on
-    /// a `size` back buffer; remade, with a new `layout_generation`, when any
-    /// of the three changed.
-    fn get(&mut self, generation: u64, view: &View, interactive: bool, size: (u32, u32)) -> &Made {
-        let stale = self.made.as_ref().is_none_or(|m| m.generation != generation || m.interactive != interactive || m.size != size);
+    /// The quads for `view` (generation `generation`) on a `size` back buffer
+    /// with the atlas of its scale; remade, with a new `layout_generation`,
+    /// when the view or the size changed.
+    fn get(&mut self, generation: u64, view: &View, baked: &Baked, size: (u32, u32)) -> &Made {
+        let stale = self.made.as_ref().is_none_or(|m| m.generation != generation || m.size != size);
         if stale {
-            let l = layout(view, interactive, size);
-            let q = quads(&l);
+            let q = quads(&layout(view, baked, size), baked);
             self.rebuilds += 1;
-            self.made = Some(Made { generation, interactive, size, scale: l.scale, quads: q, layout_generation: self.rebuilds });
+            self.made = Some(Made { generation, size, quads: q, layout_generation: self.rebuilds });
         }
         self.made.as_ref().expect("made just above")
     }
@@ -63,8 +62,27 @@ impl MadeCache {
 
     /// (test) The slot generation `get` gives.
     #[cfg(test)]
-    pub(super) fn slot_generation(&mut self, generation: u64, view: &View, interactive: bool, size: (u32, u32)) -> u64 {
-        self.get(generation, view, interactive, size).layout_generation
+    pub(super) fn slot_generation(&mut self, generation: u64, view: &View, baked: &Baked, size: (u32, u32)) -> u64 {
+        self.get(generation, view, baked, size).layout_generation
+    }
+
+    /// Records `view` onto `back` on an open list: the one place the painter
+    /// is called from, so that its slots are keyed by the layout and never
+    /// by the view's generation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record(
+        &mut self,
+        painter: &mut Painter,
+        list: &ID3D12GraphicsCommandList,
+        slot: usize,
+        back: &ID3D12Resource,
+        size: (u32, u32),
+        (generation, view): (u64, &View),
+        baked: &Baked,
+        fence: (u64, u64),
+    ) -> Result<(), String> {
+        let made = self.get(generation, view, baked, size);
+        painter.record(list, slot, back, size, baked, &made.quads, made.layout_generation, fence)
     }
 }
 
@@ -106,7 +124,15 @@ impl Drawer {
             return None;
         }
         let (generation, view) = super::current()?;
-        let interactive = super::interactive();
+        // The letters of this scale: made on a thread of their own; nothing is
+        // drawn until they are there (the first opening, a new size).
+        let baked = match font::get(quarters(size))? {
+            Ok(baked) => baked,
+            Err(e) => {
+                self.go_quiet(&format!("no letters: {e}"));
+                return None;
+            }
+        };
         let now = (format, size);
         let how = change(self.seen, now);
         self.seen = Some(now);
@@ -125,7 +151,6 @@ impl Drawer {
                 }
             }
         }
-        let made = self.made.get(generation, &view, interactive, size);
         let finished = FINISHED.load(Ordering::Acquire);
         let slot = match self.lists.iter().position(|(_, flown)| *flown <= finished) {
             Some(i) => i,
@@ -149,7 +174,7 @@ impl Drawer {
         list.keep(back);
         let painter = self.painter.as_mut()?;
         let newest = self.lists.iter().map(|(_, flown)| *flown).max().unwrap_or(0);
-        let recorded = painter.record(&list.list, slot, back, size, made.scale, &made.quads, made.layout_generation, (finished, newest));
+        let recorded = self.made.record(painter, &list.list, slot, back, size, (generation, &view), &baked, (finished, newest));
         list.close();
         self.lists[slot].1 = 0;
         if let Err(e) = recorded {

@@ -12,7 +12,10 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::core::Interface;
 
 use super::paint::{Painter, heap_of, mapped_buffer};
-use super::{ACCENT, build_label, BACKGROUND, CELL, DUSK, EDGE, Item, Layout, Rgba, STRIP, View, layout, quads};
+use super::drawer::MadeCache;
+use super::font::Baked;
+use super::look::{ACCENT, BACKGROUND, EDGE, Item, Layout, RAIL, Rgba, baked_for, layout, quads};
+use super::{View, samples};
 use crate::host::transition;
 
 const CLEAR: [f32; 4] = [10.0 / 255.0, 20.0 / 255.0, 31.0 / 255.0, 1.0];
@@ -28,29 +31,71 @@ fn warp() -> Option<ID3D12Device> {
     }
 }
 
-fn view() -> View {
-    View {
-        title: "VICTORY  /  MOD8".into(),
-        stats: vec!["60.0 fps   16.7 ms/frame".into(), "VRAM 6100 / 14000 MB budget".into()],
-        rows: ["Game  \u{203a}", "Graphics  \u{203a}", "Performance  \u{203a}", "Dev  \u{203a}", "Teleport  \u{203a}", "Controls  \u{203a}"]
-            .map(str::to_owned)
-            .to_vec(),
-        selected: 2,
-        status: "Setting updated.".into(),
-        editor: None,
-        build: "0a6ff4275".into(),
+/// What is behind the menu.
+#[derive(Clone, Copy)]
+pub(crate) enum Scene {
+    Flat([f32; 4]),
+    /// The mock's busy scene: black and white diagonal stripes.
+    Busy,
+    /// The mock's dark scene.
+    Dark,
+}
+
+impl Scene {
+    pub(crate) const WHITE: Scene = Scene::Flat([1.0, 1.0, 1.0, 1.0]);
+    pub(crate) const BLACK: Scene = Scene::Flat([0.0, 0.0, 0.0, 1.0]);
+
+    fn at(self, x: u32, y: u32, (w, h): (u32, u32)) -> [u8; 3] {
+        match self {
+            Scene::Flat(c) => [c[0], c[1], c[2]].map(|v| (v * 255.0).round() as u8),
+            Scene::Busy => {
+                let k = h as f32 / 1080.0;
+                let d = ((x as f32 + (h - y) as f32) / std::f32::consts::SQRT_2 / k).rem_euclid(48.0);
+                if d < 24.0 { [255; 3] } else { [17; 3] }
+            }
+            Scene::Dark => {
+                let (dx, dy) = (x as f32 / w as f32 - 0.7, y as f32 / h as f32 - 0.8);
+                let t = ((dx / 0.99).powi(2) + (dy / 1.13).powi(2)).sqrt() / 0.6;
+                let t = t.min(1.0);
+                let (a, b) = ([43.0, 51.0, 80.0], [10.0, 12.0, 20.0]);
+                [0, 1, 2].map(|i| (a[i] + (b[i] - a[i]) * t) as u8)
+            }
+        }
     }
 }
 
 /// The target's pixels as RGB rows, after the menu was (or was not) drawn.
-fn render(device: &ID3D12Device, painter: &mut Painter, size: (u32, u32), l: &Layout, draw: bool) -> Vec<[u8; 3]> {
-    render_on(device, painter, size, l, draw, CLEAR)
+fn render(device: &ID3D12Device, painter: &mut Painter, size: (u32, u32), l: &Layout, baked: &Baked, draw: bool) -> Vec<[u8; 3]> {
+    let generation = 1 + painter.records;
+    let q = quads(l, baked);
+    draw_on(device, painter.format, size, CLEAR, &mut |list, target| {
+        if draw {
+            painter.record(list, 0, target, size, baked, &q, generation, (0, 0)).unwrap();
+        }
+    })
 }
 
-/// The same over a scene of one flat colour `clear`.
-fn render_on(device: &ID3D12Device, painter: &mut Painter, size: (u32, u32), l: &Layout, draw: bool, clear: [f32; 4]) -> Vec<[u8; 3]> {
+/// The pixels after `record` on a target cleared to `clear` (in the PRESENT state).
+fn draw_on(
+    device: &ID3D12Device,
+    format: DXGI_FORMAT,
+    size: (u32, u32),
+    clear: [f32; 4],
+    record: &mut dyn FnMut(&ID3D12GraphicsCommandList, &ID3D12Resource),
+) -> Vec<[u8; 3]> {
+    draw_timed(device, format, size, clear, record, &mut 0.0)
+}
+
+/// The same; `ran`: microseconds from the execution to its fence.
+fn draw_timed(
+    device: &ID3D12Device,
+    format: DXGI_FORMAT,
+    size: (u32, u32),
+    clear: [f32; 4],
+    record: &mut dyn FnMut(&ID3D12GraphicsCommandList, &ID3D12Resource),
+    ran: &mut f64,
+) -> Vec<[u8; 3]> {
     let (w, h) = size;
-    let format = painter.format;
     // SAFETY: plain objects of the test's own, all alive until the fence has passed.
     unsafe {
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
@@ -89,10 +134,7 @@ fn render_on(device: &ID3D12Device, painter: &mut Painter, size: (u32, u32), l: 
         list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
         list.ClearRenderTargetView(rtv, &clear, None);
         list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
-        if draw {
-            let generation = 1 + painter.records;
-            painter.record(&list, 0, &target, size, l.scale, &quads(l), generation, (0, 0)).unwrap();
-        }
+        record(&list, &target);
         list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&readback),
@@ -111,12 +153,14 @@ fn render_on(device: &ID3D12Device, painter: &mut Painter, size: (u32, u32), l: 
         };
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         list.Close().unwrap();
+        let began = std::time::Instant::now();
         queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let event: HANDLE = CreateEventW(None, false, false, None).unwrap();
         queue.Signal(&fence, 1).unwrap();
         fence.SetEventOnCompletion(1, event).unwrap();
         WaitForSingleObject(event, INFINITE);
+        *ran = began.elapsed().as_secs_f64() * 1e6;
         device.GetDeviceRemovedReason().unwrap();
         let bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM;
         (0..h as usize)
@@ -133,69 +177,93 @@ fn near(a: [u8; 3], b: [u8; 3]) -> bool {
     a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2)
 }
 
+/// The menu alone over a transparent-like scene twice (black, white) gives
+/// its colour and opacity at each pixel; blended over `scene` as the card does.
+fn over_scene(device: &ID3D12Device, view: &View, size: (u32, u32), scene: Scene) -> Vec<[u8; 3]> {
+    let baked = baked_for(size);
+    let l = layout(view, &baked, size);
+    let shot = |c: f32| {
+        let mut painter = Painter::new(device, DXGI_FORMAT_R8G8B8A8_UNORM, 0).unwrap();
+        let q = quads(&l, &baked);
+        draw_on(device, painter.format, size, [c, c, c, 1.0], &mut |list, target| {
+            painter.record(list, 0, target, size, &baked, &q, 1, (0, 0)).unwrap();
+        })
+    };
+    let (black, white) = (shot(0.0), shot(1.0));
+    let mut out = Vec::with_capacity(black.len());
+    for (i, (b, w)) in black.iter().zip(&white).enumerate() {
+        let behind = scene.at(i as u32 % size.0, i as u32 / size.0, size);
+        out.push([0, 1, 2].map(|k| {
+            let through = (f32::from(w[k]) - f32::from(b[k])) / 255.0;
+            (f32::from(b[k]) + through * f32::from(behind[k]) + 0.5) as u8
+        }));
+    }
+    out
+}
+
 /// A colour of the picture over the title's flat colour, as the blend gives it.
-fn over(c: Rgba) -> [u8; 3] {
+fn over(c: Rgba, below: [u8; 3]) -> [u8; 3] {
     let a = f32::from(c.3) / 255.0;
     let mix = |t: u8, b: u8| (f32::from(t) * a + f32::from(b) * (1.0 - a)).round() as u8;
-    [mix(c.0, 10), mix(c.1, 20), mix(c.2, 31)]
+    [mix(c.0, below[0]), mix(c.1, below[1]), mix(c.2, below[2])]
 }
+
+const SCENE: [u8; 3] = [10, 20, 31];
 
 /// The checks, each by name when it fails.
 fn failures(pixels: &[[u8; 3]], size: (u32, u32), l: &Layout) -> Vec<&'static str> {
-    let s = l.scale;
-    let at = |x: u32, y: u32| pixels[(y * size.0 + x) as usize];
+    let at = |x: i32, y: i32| pixels[(y as u32 * size.0 + x as u32) as usize];
     let mut failed = Vec::new();
     let mut check = |name, ok: bool| {
         if !ok {
             failed.push(name);
         }
     };
-    let rect = |color: Rgba, nth: usize| {
-        l.items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Rect { x, y, w, h, color: c } if *c == color => Some((*x, *y, *w, *h)),
-                _ => None,
-            })
-            .nth(nth)
-            .unwrap()
+    let rect = |color: Rgba| {
+        l.items.iter().find_map(|i| match i {
+            Item::Rect { r, color: c } if *c == color && r[2] - r[0] > 100 => Some(*r),
+            _ => None,
+        })
     };
-    // The title's picture is untouched outside the panel.
-    check("outside the panel", near(at(1, 1), [10, 20, 31]) && near(at(size.0 - 2, size.1 - 2), [10, 20, 31]));
-    // The header strip is the strip colour over the scene, not opaque (it lets the scene through).
-    let (x, y, w, _) = rect(STRIP, 0);
-    check("header", near(at((x + w - 5) * s, (y + 3) * s), over(STRIP)) && over(STRIP) != [STRIP.0, STRIP.1, STRIP.2]);
-    // The list's background is the panel colour at alpha 0.90 over the scene.
-    let (x, y, w, h) = rect(BACKGROUND, 0);
-    check("list background", near(at((x + w - 5) * s, (y + h - 3) * s), over(BACKGROUND)));
-    let (x, y, w, h) = rect(ACCENT, 0);
-    check("selected row", near(at((x + w - 5) * s, (y + h / 2) * s), [ACCENT.0, ACCENT.1, ACCENT.2]));
-    // The dusk strip's top band, opaque.
-    let (x, y, w, _) = rect(DUSK[0], 0);
-    check("dusk strip", near(at((x + w / 2) * s, y * s), [DUSK[0].0, DUSK[0].1, DUSK[0].2]));
-    // The edge: a line of its own colour at the panel's left.
-    let (x, y, _, h) = rect(EDGE, 2);
-    check("edge", near(at(x * s, (y + h / 2) * s), [EDGE.0, EDGE.1, EDGE.2]));
-    // A row's text: some pixels of it are bright (the text colour), more than a few.
-    let (tx, ty, text) = l
+    check("outside the panel", near(at(1, 1), SCENE) && near(at(size.0 as i32 - 2, size.1 as i32 - 2), SCENE));
+    // The panel's colour over the scene, and the rail's over that: neither is opaque.
+    let [_, _, right, _] = rect(BACKGROUND).unwrap();
+    let panel = over(BACKGROUND, SCENE);
+    let q = l.quarters as i32;
+    let (bx, by) = (right - 3 * q, l.panel[1] + (2 + 52 + 32 + 20) * q / 4 - 4 * q);
+    check("panel", near(at(bx, by), panel) && panel != [BACKGROUND.0, BACKGROUND.1, BACKGROUND.2]);
+    let rail = rect(RAIL).unwrap();
+    check("rail over the panel", near(at(rail[2] - 4, rail[1] + 2 * q), over(RAIL, panel)));
+    let row = l.items.iter().find_map(|i| if let Item::Rect { r, color } = i { (*color == ACCENT && r[2] - r[0] > 100 * q / 4).then_some(*r) } else { None }).unwrap();
+    check("focused row", near(at(row[2] - 2, row[3] - 2), [ACCENT.0, ACCENT.1, ACCENT.2]));
+    check("edge", near(at(l.panel[0], (l.panel[1] + l.panel[3]) / 2), [EDGE.0, EDGE.1, EDGE.2]));
+    // The header's strip: a warm dusk low at its right, violet above it.
+    let art = l.items.iter().find_map(|i| if let Item::Art { spot, x, y } = i { (spot.w > 100).then_some((*spot, *x, *y)) } else { None }).unwrap();
+    let sky = |down: u32| at(art.1 + art.0.w as i32 * 2 / 3, art.2 + (art.0.h * down / 100) as i32);
+    check("dusk strip", sky(5)[2] > sky(5)[0] && sky(80)[0] > sky(80)[2]);
+    // The one name: bright pixels, many, and more than one brightness (its edges are smooth).
+    let (tx, base, w) = l
         .items
         .iter()
         .find_map(|i| match i {
-            Item::Text { x, y, text, .. } if text.starts_with("Graphics") => Some((*x, *y, text.clone())),
+            Item::Text { x, baseline, text, room, .. } if text == "Mangrove" => Some((*x as i32, *baseline, (room[1] - *x as i32).min(100 * q / 4))),
             _ => None,
         })
         .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
     let mut lit = 0;
-    for py in ty * s..(ty + CELL.1) * s {
-        for px in tx * s..(tx + text.chars().count() as u32 * CELL.0) * s {
-            if at(px, py)[0] >= 0xc0 {
-                lit += 1;
-            }
+    for y in base - 3 * q..base {
+        for x in tx..tx + w {
+            let v = at(x, y)[0];
+            lit += u32::from(v >= 0xC0);
+            seen.insert(v / 16);
         }
     }
-    check("text pixels", lit >= 20);
+    check("the name", lit >= 60 && seen.len() >= 6);
     failed
 }
+
+const ALL_FAIL: [&str; 7] = ["panel", "rail over the panel", "focused row", "edge", "dusk strip", "the name", ""];
 
 #[test]
 fn a_page_is_drawn_into_an_offscreen_target_and_not_without_the_draw() {
@@ -204,152 +272,163 @@ fn a_page_is_drawn_into_an_offscreen_target_and_not_without_the_draw() {
         return;
     };
     let size = (1280, 720);
-    let l = layout(&view(), true, size);
+    let baked = baked_for(size);
+    let l = layout(&samples::view(samples::graphics()), &baked, size);
     let mut painter = Painter::new(&device, DXGI_FORMAT_R8G8B8A8_UNORM, 0).unwrap();
     assert_eq!(painter.resources(), 0, "nothing is made before the first draw");
-    let drawn = render(&device, &mut painter, size, &l, true);
+    let drawn = render(&device, &mut painter, size, &l, &baked, true);
     assert_eq!(failures(&drawn, size, &l), Vec::<&str>::new());
-    let changed = drawn.iter().filter(|p| !near(**p, [10, 20, 31])).count();
-    assert!(changed > 50_000, "{changed} pixels changed");
     // Inside the panel only: nothing past it.
-    let [px, py, pw, ph] = l.panel;
+    let [x0, y0, x1, y1] = l.panel;
     for (i, p) in drawn.iter().enumerate() {
-        let (x, y) = (i as u32 % size.0, i as u32 / size.0);
-        let inside = x >= px * l.scale && x < (px + pw) * l.scale && y >= py * l.scale && y < (py + ph) * l.scale;
-        assert!(inside || near(*p, [10, 20, 31]), "({x}, {y}) {p:?} outside the panel");
+        let (x, y) = ((i as u32 % size.0) as i32, (i as u32 / size.0) as i32);
+        let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+        assert!(inside || near(*p, SCENE), "({x}, {y}) {p:?} outside the panel");
     }
-
     // The control that must fail: the draw left out, no pixel changed, and every check on the panel fails.
     let mut idle = Painter::new(&device, DXGI_FORMAT_R8G8B8A8_UNORM, 0).unwrap();
-    let none = render(&device, &mut idle, size, &l, false);
-    assert_eq!(none.iter().filter(|p| !near(**p, [10, 20, 31])).count(), 0);
-    assert_eq!(failures(&none, size, &l), vec!["header", "list background", "selected row", "dusk strip", "edge", "text pixels"]);
+    let none = render(&device, &mut idle, size, &l, &baked, false);
+    assert!(none.iter().all(|p| near(*p, SCENE)));
+    assert_eq!(failures(&none, size, &l), ALL_FAIL[..6].to_vec());
     assert_eq!(idle.resources(), 0, "a painter that is not asked to draw holds nothing");
 }
 
 #[test]
 fn a_new_size_and_a_new_format_make_new_resources_and_still_draw() {
-    let Some(device) = warp() else {
-        eprintln!("skipping the WARP rebuild test: no software adapter");
-        return;
-    };
+    let Some(device) = warp() else { return };
     let mut painter = Painter::new(&device, DXGI_FORMAT_R8G8B8A8_UNORM, 0).unwrap();
     let mut seen = Vec::new();
     for size in [(1280, 720), (3840, 2160), (1280, 720)] {
-        let l = layout(&view(), true, size);
-        let pixels = render(&device, &mut painter, size, &l, true);
+        let baked = baked_for(size);
+        let l = layout(&samples::view(samples::graphics()), &baked, size);
+        let pixels = render(&device, &mut painter, size, &l, &baked, true);
         assert_eq!(failures(&pixels, size, &l), Vec::<&str>::new(), "{size:?}");
-        seen.push((l.scale, painter.atlases));
+        seen.push((l.quarters, painter.atlases));
     }
-    // The atlas follows the scale: one for each change of it, none while it stays.
-    assert!(seen[1].0 > seen[0].0 && seen[1].1 == 2 && seen[2].1 == 3, "{seen:?}");
-    // Another swap chain format: a painter of that format (the drawer makes it), red and blue in their places.
+    assert_eq!(seen, [(4, 1), (8, 2), (4, 3)], "an atlas for each change of scale");
+    // Another swap chain format: red and blue in their places.
     let mut bgra = Painter::new(&device, DXGI_FORMAT_B8G8R8A8_UNORM, 0).unwrap();
-    let size = (640, 360);
-    let l = layout(&view(), true, size);
-    let pixels = render(&device, &mut bgra, size, &l, true);
+    let size = (1280, 720);
+    let baked = baked_for(size);
+    let l = layout(&samples::view(samples::graphics()), &baked, size);
+    let pixels = render(&device, &mut bgra, size, &l, &baked, true);
     assert_eq!(failures(&pixels, size, &l), Vec::<&str>::new());
 }
 
-fn over_scene(c: Rgba, scene: [u8; 4]) -> [u8; 3] {
-    let a = f32::from(c.3) / 255.0;
-    let mix = |t: u8, b: u8| (f32::from(t) * a + f32::from(b) * (1.0 - a)).round() as u8;
-    [mix(c.0, scene[0]), mix(c.1, scene[1]), mix(c.2, scene[2])]
-}
-
-/// The panel and 24 px round it, as a PNG.
-fn crop_png(pixels: &[[u8; 3]], size: (u32, u32), l: &Layout) -> Vec<u8> {
-    let [px, py, pw, ph] = l.panel;
-    let (left, top) = ((px * l.scale).saturating_sub(24), (py * l.scale).saturating_sub(24));
-    let (right, bottom) = (((px + pw) * l.scale + 24).min(size.0), ((py + ph) * l.scale + 24).min(size.1));
-    let mut rgba = Vec::new();
-    for y in top..bottom {
-        for x in left..right {
-            let q = pixels[(y * size.0 + x) as usize];
-            rgba.extend_from_slice(&[q[0], q[1], q[2], 255]);
-        }
-    }
-    super::pngout::rgba(right - left, bottom - top, &rgba)
-}
-
-/// The panel as the painter draws it, for the eye: with `VICTORY_FRAME_PNG_DIR` set, pictures of
-/// it (cropped to the panel and its margin) are written there; otherwise nothing is written.
-/// Always checks that the scene shows through the panel (it is not opaque).
+/// The wiring, not only the counter: one view, one generation, one slot, a new
+/// size: the slot's quads are the new size's. With the slot keyed by the
+/// view's generation (the old way, the control) the old quads stay.
 #[test]
-fn the_panel_as_pictures_for_the_eye() {
-    let Some(device) = warp() else {
-        eprintln!("skipping the pictures: no software adapter");
-        return;
+fn a_slot_is_rewritten_for_a_new_size_of_the_same_view() {
+    let Some(device) = warp() else { return };
+    let view = samples::view(samples::graphics());
+    // (Both of the scale 1: the atlas stays, only the panel's place moves.)
+    let (a, b) = ((1280, 720), (1920, 1080));
+    let baked = baked_for(a);
+    assert_eq!(baked.quarters, baked_for(b).quarters);
+    let generation = 7;
+    let draw = |painter: &mut Painter, made: Option<&mut MadeCache>, size: (u32, u32)| {
+        let format = painter.format;
+        let mut made = made;
+        draw_on(&device, format, size, CLEAR, &mut |list, target| match made.as_deref_mut() {
+            Some(m) => m.record(painter, list, 0, target, size, (generation, &view), &baked, (0, 0)).unwrap(),
+            None => {
+                let q = quads(&layout(&view, &baked, size), &baked);
+                painter.record(list, 0, target, size, &baked, &q, generation, (0, 0)).unwrap();
+            }
+        })
     };
-    let rows: Vec<String> = [
-        "Frame cap  \u{b7}  As launched",
-        "Frame generation  \u{b7}  2x",
-        "DLSS mode  \u{b7}  Quality",
-        "Upscaler sharpness  \u{b7}  0.50",
-        "Resolution scale  \u{b7}  100%",
-        "Frame generation status  \u{b7}  not ready (the swap chain is not Streamline's)",
-        "Texture streaming budget (testing only)  \u{b7}  Auto",
-        "Time of day  \u{b7}  21:30",
-        "Teleport  \u{203a}",
-        "Vehicles  \u{203a}",
-        "World  \u{203a}",
-        "Drive timer  \u{203a}",
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    let mut view = View {
-        title: "MOD8  /  PERFORMANCE".into(),
-        stats: vec![
-            "118 fps shown / 59 rendered".into(),
-            "preparing 2.1 ms   waiting for the GPU 0.3 ms".into(),
-            "412 draws a frame   frame 18211".into(),
-            "VRAM 6100 / 14000 MB budget, 120 MB shared".into(),
-            "RAM 9100 MB in use, 14200 MB committed".into(),
-        ],
-        rows,
-        selected: 3,
-        status: "Setting updated.".into(),
-        editor: None,
-        build: build_label(),
-    };
-    let dir = std::env::var_os("VICTORY_FRAME_PNG_DIR").map(std::path::PathBuf::from);
-    if let Some(dir) = &dir {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let mid = [0.35, 0.43, 0.52, 1.0];
-    let jobs: [(&str, (u32, u32), [f32; 4], bool); 7] = [
-        ("720p", (1280, 720), mid, true),
-        ("1080p", (1920, 1080), mid, true),
-        ("1440p", (2560, 1440), mid, true),
-        ("3440x1440", (3440, 1440), mid, true),
-        ("1080p-on-white", (1920, 1080), [1.0; 4], true),
-        ("1080p-on-black", (1920, 1080), [0.0, 0.0, 0.0, 1.0], true),
-        ("1080p-passive", (1920, 1080), mid, false),
-    ];
-    let mut draw = |name: &str, view: &View, size: (u32, u32), clear: [f32; 4], interactive: bool| {
-        let l = layout(view, interactive, size);
+    let new = || Painter::new(&device, DXGI_FORMAT_R8G8B8A8_UNORM, 0).unwrap();
+    let want = draw(&mut new(), None, b);
+    let (mut painter, mut made) = (new(), MadeCache::new());
+    draw(&mut painter, Some(&mut made), a);
+    assert!(draw(&mut painter, Some(&mut made), b) == want, "the old size's quads were drawn");
+    let mut old = new();
+    draw(&mut old, None, a);
+    assert!(draw(&mut old, None, b) != want, "the control: keyed by the view's generation");
+}
+
+/// What a frame costs on the software adapter, and on this thread: the panel,
+/// the plates. Said; the plates must not cost more than the panel.
+#[test]
+fn the_cost_of_a_frame() {
+    let Some(device) = warp() else { return };
+    let size = (1920, 1080);
+    let baked = baked_for(size);
+    let mut seen = Vec::new();
+    for (name, view) in [
+        ("nothing", None),
+        ("panel", Some(samples::view(samples::performance()))),
+        ("full plate", Some(samples::plate(samples::hud(true)))),
+        ("minimal plate", Some(samples::plate(samples::hud(false)))),
+    ] {
         let mut painter = Painter::new(&device, DXGI_FORMAT_R8G8B8A8_UNORM, 0).unwrap();
-        let pixels = render_on(&device, &mut painter, size, &l, true, clear);
-        // The scene shows through: in the list area the pixel is the panel colour at its alpha over the scene.
-        let (x, y, w, h) = l
-            .items
-            .iter()
-            .find_map(|i| match i {
-                Item::Rect { x, y, w, h, color } if *color == BACKGROUND => Some((*x, *y, *w, *h)),
-                _ => None,
-            })
-            .unwrap();
-        let p = pixels[((y + h - 3) * l.scale * size.0 + (x + w - 5) * l.scale) as usize];
-        let scene = clear.map(|c| (c * 255.0).round() as u8);
-        assert!(near(p, over_scene(BACKGROUND, scene)), "{name}: {p:?}");
-        if let Some(dir) = &dir {
-            std::fs::write(dir.join(format!("3b-{name}.png")), crop_png(&pixels, size, &l)).unwrap();
+        let q = view.as_ref().map(|v| quads(&layout(v, &baked, size), &baked)).unwrap_or_default();
+        let (mut cpu, mut card) = (Vec::new(), Vec::new());
+        for _ in 0..24 {
+            let mut us = 0.0;
+            let mut run = 0.0;
+            draw_timed(&device, painter.format, size, CLEAR, &mut |list, target| {
+                if view.is_some() {
+                    let began = std::time::Instant::now();
+                    painter.record(list, 0, target, size, &baked, &q, 1, (0, 0)).unwrap();
+                    us = began.elapsed().as_secs_f64() * 1e6;
+                }
+            }, &mut run);
+            cpu.push(us);
+            card.push(run);
         }
-    };
-    for (name, size, clear, interactive) in jobs {
-        draw(name, &view, size, clear, interactive);
+        // (The first frame makes the atlas; the median of the rest.)
+        let median = |v: &mut Vec<f64>| {
+            v.remove(0);
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        seen.push((name, median(&mut cpu), median(&mut card), q.len()));
     }
-    // Frame generation off: the one number.
-    view.stats[0] = "60 fps".into();
-    draw("1080p-fg-off", &view, (1920, 1080), mid, true);
+    let empty = seen[0].2;
+    for (name, cpu, card, n) in &seen {
+        eprintln!("{name}: {n} quads, {cpu:.0} us to record, {:.0} us run on WARP (over an empty frame's {empty:.0})", (card - empty).max(0.0));
+    }
+    assert!(seen[2].3 < seen[1].3 && seen[3].3 < seen[2].3);
+}
+
+/// With `VICTORY_FRAME_PNG_DIR` set, pictures of the mock's own pages as the painter draws them.
+#[test]
+fn the_mocks_pages_as_pictures() {
+    let Some(dir) = std::env::var_os("VICTORY_FRAME_PNG_DIR").map(std::path::PathBuf::from) else { return };
+    let (bright, black) = (Scene::WHITE, Scene::BLACK);
+    let jobs: Vec<(&str, View, (u32, u32), Scene)> = vec![
+        ("graphics", samples::view(samples::graphics()), (1920, 1080), Scene::Dark),
+        ("graphics-on-white", samples::view(samples::graphics()), (1920, 1080), bright),
+        ("graphics-on-black", samples::view(samples::graphics()), (1920, 1080), black),
+        ("performance", samples::view(samples::performance()), (1920, 1080), bright),
+        ("presets", samples::view(samples::presets()), (1920, 1080), Scene::Dark),
+        ("favourites", samples::view(samples::favourites()), (1920, 1080), Scene::Dark),
+        ("search-busy", samples::view(samples::search()), (1920, 1080), Scene::Busy),
+        ("search-typing-2160p", samples::view(samples::search()), (3840, 2160), Scene::Busy),
+        ("dev-pad", samples::view(samples::dev()), (1920, 1080), Scene::Flat([0.49, 0.51, 0.54, 1.0])),
+        ("graphics-720p", samples::view(samples::graphics()), (1280, 720), Scene::Busy),
+        ("graphics-1440p", samples::view(samples::graphics()), (2560, 1440), Scene::Dark),
+        ("graphics-3440x1440", samples::view(samples::graphics()), (3440, 1440), Scene::Dark),
+        ("presets-2160p", samples::view(samples::presets()), (3840, 2160), Scene::Dark),
+        ("hud-minimal", samples::plate(samples::hud(false)), (1920, 1080), Scene::Busy),
+        ("hud-full", samples::plate(samples::hud(true)), (1920, 1080), Scene::Busy),
+        ("hud-full-on-white", samples::plate(samples::hud(true)), (1920, 1080), bright),
+        ("hud-full-on-black", samples::plate(samples::hud(true)), (1920, 1080), black),
+        ("hud-full-720p", samples::plate(samples::hud(true)), (1280, 720), Scene::Dark),
+        ("hud-full-2160p", samples::plate(samples::hud(true)), (3840, 2160), Scene::Dark),
+    ];
+    for (name, view, size, scene) in jobs {
+        save(&dir, &format!("4-{name}"), &view, size, scene);
+    }
+}
+
+/// Writes the picture of `view` over `scene` as `name`.png (no software adapter: nothing).
+pub(crate) fn save(dir: &std::path::Path, name: &str, view: &View, size: (u32, u32), scene: Scene) {
+    let Some(device) = warp() else { return };
+    std::fs::create_dir_all(dir).unwrap();
+    let px = over_scene(&device, view, size, scene);
+    let rgba: Vec<u8> = px.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+    std::fs::write(dir.join(format!("{name}.png")), super::pngout::rgba(size.0, size.1, &rgba)).unwrap();
 }

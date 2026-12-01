@@ -24,7 +24,7 @@ use windows_sys::Win32::System::SystemServices::{SS_CENTER, SS_CENTERIMAGE};
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SetFocus, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F6, VK_F8, VK_HOME, VK_LEFT, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
+    VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, ToUnicode,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -74,6 +74,8 @@ fn overlay() -> bool {
 
 mod drive_timer;
 mod frame_view;
+mod hud;
+mod panel;
 #[cfg(test)]
 mod golden;
 
@@ -451,6 +453,9 @@ fn set_text(hwnd: HWND, id: usize, text: &str) {
 
 fn status(hwnd: HWND, text: &str) {
     set_text(hwnd, ID_STATUS, text);
+    if frame::active() || cfg!(test) {
+        panel::say(text);
+    }
     frame_view::publish(hwnd);
 }
 
@@ -468,8 +473,10 @@ fn row_text(list: HWND, index: usize) -> Vec<u16> {
 }
 
 fn refresh(hwnd: HWND, reset: bool) {
+    if frame::active() {
+        return frame_view::publish(hwnd);
+    }
     refresh_list(hwnd, reset);
-    frame_view::publish(hwnd);
 }
 
 fn refresh_list(hwnd: HWND, reset: bool) {
@@ -585,12 +592,17 @@ fn wallet_request(command: cash::Command) -> Result<String, String> {
 }
 
 fn activate(hwnd: HWND) {
-    use super::{Change, apply, next_choice, parse_change};
-    use Action::*;
-
     // SAFETY: this message queries the selected row in our list.
     let index = unsafe { SendMessageW(item(hwnd, ID_ROWS), LB_GETCURSEL, 0, 0) };
     let Some(&(action, _)) = rows(Page::current(hwnd)).get(index as usize) else { return };
+    run_action(hwnd, action);
+}
+
+/// What a row does.
+fn run_action(hwnd: HWND, action: Action) {
+    use super::{Change, apply, next_choice, parse_change};
+    use Action::*;
+
     let result = match action {
         Game => return open_page(hwnd, Page::Game),
         Controls => return open_page(hwnd, Page::Controls),
@@ -929,19 +941,19 @@ fn set_mode(hwnd: HWND, game: HWND, mode: Mode) {
 /// `set_mode` with the menu drawn in the frame (`VICTORY_MENU_FRAME=1`): no
 /// window is shown, moved or made see-through; the mode goes to the title's
 /// input (`input::publish`) and to the presenter (`frame::set_mode`), with
-/// the picture of what the window would show.
+/// the picture to draw.
 fn set_mode_in_frame(hwnd: HWND, was: Mode, mode: Mode) {
-    if mode.shown() && !was.shown() {
-        frame_view::stats(&super::stats().text());
-        refresh(hwnd, false);
-    }
     if was.interactive() && !mode.interactive() {
         controls::cancel(hwnd);
     }
     MODE.set(mode);
     input::publish(KIND.get(), mode);
-    frame::set_mode(mode);
+    if mode.shown() {
+        frame_view::look(hwnd);
+    }
+    // (The picture first: the presenter never draws the one of the old mode.)
     frame_view::publish(hwnd);
+    frame::set_mode(mode);
     let said = match mode {
         Mode::Hidden => "mod menu hidden (drawn in the frame)",
         Mode::Passive => "mod menu passive: drawn in the frame, the title keeps every input",
@@ -980,14 +992,42 @@ fn overlay_hotkeys(hwnd: HWND, game: HWND) {
     }
     if f8 {
         set_mode(hwnd, game, MODE.get().f8());
+    } else if f6 && frame::active() {
+        f6_in_frame(hwnd, game);
     } else if f6 {
         set_mode(hwnd, game, MODE.get().f6());
+    }
+}
+
+/// F6 with the menu drawn in the frame: off, the full plate, the minimal
+/// one, off. From the interactive panel: the plate as last chosen (the full
+/// one if none), the input handed back. The plate's mode is kept.
+fn f6_in_frame(hwnd: HWND, game: HWND) {
+    let next = panel::STATE.with_borrow_mut(|s| {
+        let next = match MODE.get() {
+            Mode::Interactive { .. } if s.kept.hud != hud::HudMode::Off => s.kept.hud,
+            Mode::Interactive { .. } | Mode::Hidden => hud::HudMode::Full,
+            Mode::Passive => s.kept.hud.next(),
+        };
+        s.kept.hud = next;
+        next
+    });
+    panel::store();
+    let mode = if next == hud::HudMode::Off { Mode::Hidden } else { Mode::Passive };
+    if MODE.get() == mode {
+        frame_view::publish(hwnd);
+        tracing::info!(plate = next.name(), "mod menu passive: the plate's mode");
+    } else {
+        set_mode(hwnd, game, mode);
     }
 }
 
 /// A key for the interactive overlay (`input::KEY_MESSAGE`), taken as the
 /// focused list took it before: a prompt first, then the rows.
 fn on_key(hwnd: HWND, vk: u16) {
+    if frame::active() {
+        return on_key_in_frame(hwnd, vk);
+    }
     if controls::key(hwnd, vk) {
         return;
     }
@@ -1001,8 +1041,20 @@ fn on_key(hwnd: HWND, vk: u16) {
         }
         _ => {}
     }
-    // (The selection moved with no refresh.)
-    frame_view::publish(hwnd);
+}
+
+/// The same with the menu drawn in the frame: the panel's own keys. Which
+/// device a key came from (for the hints): a pad's button leaves the
+/// keyboard's key up.
+fn on_key_in_frame(hwnd: HWND, vk: u16) {
+    // SAFETY: plain queries.
+    let (keyboard, shift) = unsafe { (GetAsyncKeyState(i32::from(vk)) != 0, GetAsyncKeyState(i32::from(VK_SHIFT)) < 0) };
+    let pad = !keyboard && matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN | VK_BACK | VK_PRIOR | VK_NEXT | VK_ESCAPE);
+    if panel::key(hwnd, vk, pad, shift) {
+        frame_view::publish(hwnd);
+    } else {
+        close(hwnd, super::game_window() as HWND);
+    }
 }
 
 /// A click on the overlay's list, taken here: the list's own handling of a
@@ -1067,8 +1119,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_TIMER if wparam == TIMER_STATS && frame::active() => {
             // Never visible: the picture is the presenter's.
             if MODE.get().shown() {
-                frame_view::stats(&super::stats().text());
-                refresh(hwnd, false);
+                panel::tick();
+                frame_view::look(hwnd);
+                frame_view::publish(hwnd);
             }
             0
         }
@@ -1265,6 +1318,11 @@ pub(super) fn run() {
     if frame::asked() {
         if frame::active() {
             tracing::info!("mod menu: drawn inside the presented frame (VICTORY_MENU_FRAME=1); its window is never shown");
+            panel::begin();
+            // The plate as it was left.
+            if panel::STATE.with_borrow(|s| s.kept.hud != hud::HudMode::Off) {
+                set_mode(hwnd, super::game_window() as HWND, Mode::Passive);
+            }
         } else {
             tracing::warn!("VICTORY_MENU_FRAME=1 needs VICTORY_MENU_INPUT=1 or 2; the menu stays its own window");
         }

@@ -234,6 +234,28 @@ pub(super) fn editor_text(hwnd: HWND) -> Option<String> {
     Some(String::from_utf16_lossy(&text[..len.max(0) as usize]))
 }
 
+/// What an open prompt waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PromptKind {
+    Key,
+    Number,
+}
+
+pub(super) fn prompt() -> Option<PromptKind> {
+    PROMPT.get().map(|p| match p {
+        Prompt::Key(_) => PromptKind::Key,
+        Prompt::Mouse(_) => PromptKind::Number,
+    })
+}
+
+/// The number editor's text while it is open for the row of `action`.
+pub(super) fn editing(hwnd: HWND, action: Action) -> Option<String> {
+    match (PROMPT.get(), action) {
+        (Some(Prompt::Mouse(open)), Action::Mouse(field)) if open == field => editor_text(hwnd),
+        _ => None,
+    }
+}
+
 pub(super) fn cancel(hwnd: HWND) {
     let prompt = PROMPT.take();
     if prompt.is_some() {

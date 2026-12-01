@@ -58,7 +58,7 @@ fn git(args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// The commit this build was made from (`VICTORY_GPU_BUILD_COMMIT`, empty
+/// The commit this build was made from (`GPU_BUILD_COMMIT`, empty
 /// without git), for the build number the menu in the frame shows. As
 /// `apps/victory/build.rs` does: a worktree keeps HEAD in its own git
 /// directory and the branches in the shared one.
@@ -67,7 +67,10 @@ fn build_commit() {
     // (the same label `apps/victory/build.rs` puts for the branch).
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD_LABEL");
     let commit = pick_label(std::env::var("VICTORY_BUILD_LABEL").ok().as_deref(), &git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_default());
-    println!("cargo:rustc-env=VICTORY_GPU_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=GPU_BUILD_COMMIT={commit}");
+    // A labelled build is a public one: the menu leaves its Dev category out.
+    let labelled = pick_label(std::env::var("VICTORY_BUILD_LABEL").ok().as_deref(), "").is_empty();
+    println!("cargo:rustc-env=GPU_BUILD_LABELLED={}", u8::from(!labelled));
     let dirs = git(&["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).unwrap_or_default();
     for dir in dirs.lines() {
         for name in ["HEAD", "refs/heads", "packed-refs"] {

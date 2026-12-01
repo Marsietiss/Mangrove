@@ -4617,6 +4617,12 @@ static LINE: Mutex<Line> = Mutex::new(Line {
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
+/// Host lists in the air, for the menu's plate: `None` while the line is in
+/// use (it is never waited for).
+pub(crate) fn lists_in_air() -> Option<usize> {
+    LINE.try_lock().ok().map(|l| l.lists)
+}
+
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -15541,6 +15547,7 @@ impl Meter {
         let [wait_ms, fetch_mb] = [0, 1].map(|i| COPY_BACK_WAIT[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
         crate::perf::set_prep(crate::perf::prep::COPY_BACK_WAIT_MS, &[wait_ms, fetch_mb]);
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        modmenu::publish_dropped(dropped);
         let indirect = crate::list::take_indirect() as f64 / frames;
         // Their reasons, taken with them (`VICTORY_DROP_REASONS=1`; else None).
         let drop_reasons = crate::dropwhy::take(frames);

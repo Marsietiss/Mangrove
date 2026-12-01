@@ -43,11 +43,12 @@ fn main() {
     d3d12_exports();
     // shortcut: says nothing of uncommitted changes, since the script reruns
     // only when HEAD or a branch moves.
-    let commit = git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_default();
-    // `VICTORY_BUILD_LABEL` replaces the branch name (a public build sets it:
-    // the exe then holds no branch name); unset, the branch as before.
+    // `VICTORY_BUILD_LABEL` replaces the commit and the branch name (a public
+    // build sets it: the exe then holds neither); unset, both as before.
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD_LABEL");
-    let branch = pick_label(std::env::var("VICTORY_BUILD_LABEL").ok().as_deref(), &git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default());
+    let label = std::env::var("VICTORY_BUILD_LABEL").ok();
+    let commit = pick_label(label.as_deref(), &git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_default());
+    let branch = pick_label(label.as_deref(), &git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default());
     println!("cargo:rustc-env=VICTORY_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=VICTORY_BUILD_BRANCH={branch}");
     // A worktree keeps HEAD in its own git directory and the branches in the

@@ -747,6 +747,27 @@ pub(super) fn publish_pace(second: super::pace::Summary) {
     *LAST_PACE.lock().unwrap_or_else(|e| e.into_inner()) = Some(second);
 }
 
+/// Draws a frame not drawn for want of a host pipeline, as the last frame
+/// line counted them (bits; `u64::MAX`: not yet). Only with the menu drawn in
+/// the frame, whose plate shows it.
+static DROPPED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(super) fn publish_dropped(a_frame: f64) {
+    if frame::asked() {
+        DROPPED.store(a_frame.to_bits(), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn dropped() -> Option<f64> {
+    let bits = DROPPED.load(Ordering::Relaxed);
+    (bits != u64::MAX).then(|| f64::from_bits(bits))
+}
+
+/// The last whole second's frame times (`VICTORY_FRAME_PACE=1`).
+fn last_pace() -> Option<super::pace::Summary> {
+    *LAST_PACE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// What the menu and `get_stats` show.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Stats {
@@ -764,7 +785,7 @@ pub(crate) fn stats() -> Stats {
     let vram = crate::host::host()
         .and_then(|h| h.video_memory_groups())
         .map(|[own, shared]| [own[0] >> 20, own[1] >> 20, shared[1] >> 20]);
-    let pace = *LAST_PACE.lock().unwrap_or_else(|e| e.into_inner());
+    let pace = last_pace();
     Stats { frame: last_frame(), pace, vram, ram: process_memory_mb(), frames: crate::frame::current() }
 }
 
