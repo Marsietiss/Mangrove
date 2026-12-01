@@ -100,7 +100,7 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where the reconstructs read the gathered in-scatter (R16G16B16A16_FLOAT,
-/// 180x102 on Series S; `Full` reads both, `NoAlpha` the first).
+/// 180x102 on the `s` profile; `Full` reads both, `NoAlpha` the first).
 pub(crate) const MARCH: [(u8, u32); 2] = [(1, 96), (1, 112)];
 
 #[derive(Clone, Copy, PartialEq, Debug)]

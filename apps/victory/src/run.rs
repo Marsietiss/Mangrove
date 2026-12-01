@@ -18,12 +18,12 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
         return Ok(());
     }
     anyhow::bail!(
-        "this CPU does not support AVX2, which Xbox Series titles require; \
+        "this CPU does not support AVX2, which console titles require; \
          set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
     );
 }
 
-/// Pre-flight check before executing title code: Xbox Series binaries are
+/// Pre-flight check before executing title code: console binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
 fn check_cpu_features() -> Result<()> {
@@ -61,7 +61,7 @@ pub fn run(
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
-    // FidelityFX path, which DLSS takes over (Series S takes it by itself).
+    // FidelityFX path, which DLSS takes over (the `s` profile takes it by itself).
     let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     let available = victory_hle::streamline::init(&asked);
     let upscaler = (available.dlss || available.framegen).then_some(asked.mode);
@@ -652,7 +652,7 @@ mod cpu_check_tests {
             let err = check_cpu_features_with(false, skip).unwrap_err();
             let msg = err.to_string();
             assert!(msg.contains("AVX2"), "unexpected error: {msg}");
-            assert!(msg.contains("Xbox Series"), "unexpected error: {msg}");
+            assert!(msg.contains("console titles"), "unexpected error: {msg}");
             assert!(msg.contains(SKIP_CPU_CHECK_ENV), "unexpected error: {msg}");
         }
     }

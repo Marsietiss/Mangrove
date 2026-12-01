@@ -1,7 +1,7 @@
 @echo off
 rem 2nd argument "cap": frames to %RUN%\frames (power-of-two frames + dump_next_frame), with the targets dumped (DUMP_TARGETS, DUMP_P10) and capture/ambient info lines.
 rem Arguments: 1st = s or x (console), 2nd = rt (ray-traced lighting via the structure builder) or - , 3rd = 30 (capped at the title's 30 fps; default is uncapped 60).
-rem cool_fox's own launcher settings (pareto-residency). Argument: x = Series X (default Series S, as cool_fox).
+rem cool_fox's own launcher settings (pareto-residency). Argument: x = the high profile (default s, as cool_fox).
 setlocal
 set "W=%~dp0.."
 for /f "delims==" %%v in ('set VICTORY_ 2^>nul') do set "%%v="
@@ -51,7 +51,7 @@ set "VICTORY_CHECKS_BEFORE_HOST=1"
 set "VICTORY_ASK_EARLY=2"
 set "VICTORY_BURY_LAG=16"
 set "VICTORY_TITLE_PRIORITIES=0"
-rem run MEM4 (clean vs NX1, 24.0 fps / 44.0 ms heavy): far-tree tint fix + library save off-play + Series S target room
+rem run MEM4 (clean vs NX1, 24.0 fps / 44.0 ms heavy): far-tree tint fix + library save off-play + s target room
 set "VICTORY_AMBIENT_HUE=1"
 set "VICTORY_LIBRARY_STORE_LATER=1"
 set "VICTORY_LIBRARY_SAVE_S=300"

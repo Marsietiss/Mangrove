@@ -1,7 +1,7 @@
 //! The order in which the host first sees the different static samplers,
 //! kept the same in every launch.
 //!
-//! What was measured (issue #1459; RTX 3090 Ti, driver 616.92, the Series S
+//! What was measured (issue #1459; RTX 3090 Ti, driver 616.92, the `s`
 //! profile, the prologue's cell): the title's picture depended on which
 //! launches had filled the pipeline library. One more static sampler unlike
 //! the title's own, in a root signature made before the title's and never

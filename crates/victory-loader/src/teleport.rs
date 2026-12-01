@@ -1,5 +1,5 @@
-//! Main-thread per-frame hook for live player position readout and `CPed::Teleport`
-//! (`game_scarlett_master.exe` 1.0.2.1).
+//! Main-thread per-frame hook for live player position readout and the
+//! character-teleport routine (the title's image, build 1.0.2.1).
 //!
 //! Every target site is byte-checked before patching; if any byte differs from
 //! the expected build, nothing is patched and the hook stays disabled.

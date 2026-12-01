@@ -460,7 +460,7 @@ static FUNCTIONS: Table<160> = {
     f[74] = resource::register_page_pool as *const (); // 0x250
     f[75] = resource::unregister_page_pool as *const (); // 0x258
     // CreateCommittedResourceX: its description is PC's plus DCC options,
-    // which we have no use for (the AMD upscaler's, on Series S).
+    // which we have no use for (the AMD upscaler's, on the `s` profile).
     f[76] = resource::create_committed as *const (); // 0x260
     f[78] = frame::set_interval as *const (); // 0x270
     f[79] = frame::schedule as *const (); // 0x278

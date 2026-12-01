@@ -16,7 +16,7 @@ set "VICTORY_DATA_DIR=%W%\bvh-runs\data-auto"
 if exist "%VICTORY_DATA_DIR%" rmdir /s /q "%VICTORY_DATA_DIR%"
 mkdir "%VICTORY_DATA_DIR%\7952987A"
 robocopy "%W%\bvh-runs\saves-preboat" "%VICTORY_DATA_DIR%\7952987A" /e /njh /njs /nfl /ndl >nul
-if not defined CF_GAME_DIR (echo Set CF_GAME_DIR to your own game dump folder ^(the one with game_scarlett_master.exe^). 1>&2 & exit /b 2)
+if not defined CF_GAME_DIR (echo Set CF_GAME_DIR to your own game folder ^(the one with the title's main executable^). 1>&2 & exit /b 2)
 set "VICTORY_GAME_DIR=%CF_GAME_DIR%"
 set "VICTORY_CACHE_DIR=%W%\bvh-runs\cache-coolfox"
 set "VICTORY_LOG=warn,victory_gpu::host=info,victory_gpu::pipeline=info,victory_gpu::queue=info"

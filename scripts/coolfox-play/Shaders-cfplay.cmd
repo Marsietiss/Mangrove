@@ -5,7 +5,7 @@ rem CF_WORK: a folder for runs, caches and saves (default: the folder that holds
 if not defined CF_WORK set "CF_WORK=%~dp0..\..\.."
 set "W=%CF_WORK%"
 for /f "delims==" %%v in ('set VICTORY_ 2^>nul') do set "%%v="
-if not defined CF_GAME_DIR (echo Set CF_GAME_DIR to your own game dump folder ^(the one with game_scarlett_master.exe^). 1>&2 & exit /b 2)
+if not defined CF_GAME_DIR (echo Set CF_GAME_DIR to your own game folder ^(the one with the title's main executable^). 1>&2 & exit /b 2)
 set "VICTORY_GAME_DIR=%CF_GAME_DIR%"
 set "VICTORY_CACHE_DIR=%W%\bvh-runs\cache-coolfox"
 rem water transmission passes (console wave64) as two 32-lane waves: no white "snow" sea on NVIDIA (coolfox-play 00d46122)

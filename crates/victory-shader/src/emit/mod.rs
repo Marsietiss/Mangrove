@@ -497,7 +497,7 @@ thread_local! {
 /// count of 64"), so the pass is dropped: pitch-black shallow water in 16-px steps where
 /// `CS_Transmission` reads their never-written output. The wave-wide form of the two gave
 /// black/turquoise rectangles (tester); the paired form is the tester's recipe (Vice-Tay #208,
-/// RTX 4090, Series S).
+/// RTX 4090, `s`).
 const WATER_WAVE_PAIRS_HASHES: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 /// Vice-Tay #208's own default list (`VICTORY_WAVE_PAIRS_ONLY=tester`), each checked in game

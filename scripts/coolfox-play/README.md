@@ -1,6 +1,6 @@
 # coolfox-play: launchers and test rig
 
-This is the branch `rtx5080/coolfox-play`: codec-d/cool_fox f4b48ad7 with our fixes. It is tested on an RTX 5080 (16 GB) and a Ryzen 9 9950X3D with 32 GB RAM, Series S mode.
+This is the branch `rtx5080/coolfox-play`: codec-d/cool_fox f4b48ad7 with our fixes. It is tested on an RTX 5080 (16 GB) and a Ryzen 9 9950X3D with 32 GB RAM, `s` mode.
 
 ## What works and what is still open (as of b56a3918)
 
@@ -20,11 +20,11 @@ This is the branch `rtx5080/coolfox-play`: codec-d/cool_fox f4b48ad7 with our fi
 ## Use
 
 1. Build the game: `cargo build --release -p victory`. The test rig's frame captures need `--features diagnostics`.
-2. Set `CF_GAME_DIR` to your own game folder (the one with `game_scarlett_master.exe`). Optional:
+2. Set `CF_GAME_DIR` to your own game folder (the one with the title's main executable). Optional:
    - `CF_EXE`: path to victory.exe (default: `target\release\victory.exe`);
    - `CF_WORK`: where runs, caches and saves go (default: the folder that holds this repository).
 3. Run `Shaders-cfplay.cmd` once per build. It translates every shader into `%CF_WORK%\bvh-runs\cache-coolfox`.
-4. Run `Play-cfplay.cmd s` to play in Series S mode; use `x` for Series X.
+4. Run `Play-cfplay.cmd s` to play in `s` mode; use `x` for the high profile.
    - The launcher sets cool_fox's settings plus `FETCH_CHECK=1`, `REFLECTION=miss` and the water `WAVE_WIDE_ONLY`.
    - Saves go to `%CF_WORK%\bvh-runs\data-9376`.
 

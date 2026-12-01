@@ -274,7 +274,7 @@ const ALLOC_32BIT: u64 = 1 << 33;
 /// pointer handed out.
 const HEADER: usize = 2 * size_of::<usize>();
 
-/// The Series S FidelityFX buffer's allocation request, including its
+/// The `s` FidelityFX buffer's allocation request, including its
 /// padding. Its D3D buffer covers 0x1412200 of these bytes.
 const FIDELITYFX_ALLOC_BYTES: usize = 0x1420000;
 static GUARDED_UNWATCHED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());

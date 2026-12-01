@@ -66,7 +66,7 @@ extern "system" fn path_size(_: This, out: *mut usize) -> HRESULT {
 }
 
 /// A buffer too small for the path fails with `E_FAIL`, the documented
-/// Xbox result (a PC gets `ERROR_INSUFFICIENT_BUFFER`).
+/// console result (a PC gets `ERROR_INSUFFICIENT_BUFFER`).
 extern "system" fn path(_: This, size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
     match folder() {
         Some(path) if size <= path.len() => E_FAIL,

@@ -1,4 +1,4 @@
-//! Platform-level data formats, shared by every Xbox Series title.
+//! Platform-level data formats, shared by every console title.
 //!
 //! Each module is pure (bytes in, bytes out, no I/O): [`texture`] (the
 //! GPU's tiled texture layouts and copies to and from linear rows). Planned:

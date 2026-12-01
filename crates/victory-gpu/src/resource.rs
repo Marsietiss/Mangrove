@@ -1801,8 +1801,8 @@ fn settled_room(kept: u64, now: u64, grew_at: u64) -> u64 {
 /// `VICTORY_TARGETS_ROOM_SETTLED=1`: the room kept for render targets not
 /// made yet ([`targets_room_kept`], 3,072 MB less what targets hold) shrinks
 /// to 256 MiB once their bytes have not grown for a minute. The 3,072 MB are
-/// Series X figures (2,800-3,100 MB of targets two minutes into runs 193-198);
-/// on Series S the targets held 1,299 MB (MEMORY-CUT, run 213438), so about
+/// `x` figures (2,800-3,100 MB of targets two minutes into runs 193-198);
+/// on `s` the targets held 1,299 MB (MEMORY-CUT, run 213438), so about
 /// 1.7 GB of the card's 13.9 GB budget stayed counted as used for the whole
 /// run, both by the texture queue's room test and by the sweep, which then
 /// lets idle copies go as if the card were that much fuller. Off by default.

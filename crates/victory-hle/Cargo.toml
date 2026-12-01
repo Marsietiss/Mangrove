@@ -1,6 +1,6 @@
 [package]
 name = "victory-hle"
-description = "Our implementation of the Xbox system API surface the title imports."
+description = "Our implementation of the console system API surface the title imports."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

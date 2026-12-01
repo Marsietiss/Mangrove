@@ -13190,7 +13190,7 @@ impl Host {
     }
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
-    /// over it (Series S two-plane presentation), and returns them to their states.
+    /// over it (the `s` two-plane presentation), and returns them to their states.
     pub(crate) fn present_planes(
         &self,
         texture: &ID3D12Resource,

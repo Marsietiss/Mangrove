@@ -179,7 +179,7 @@ fn contexts<T>(f: impl FnOnce(&mut HashMap<usize, Created>) -> T) -> T {
 }
 
 /// The largest output the title's shipping FSR4 accepts: it carries only the
-/// fixed-resolution quality shader tables of the Series S (1280x720 in,
+/// fixed-resolution quality shader tables of the `s` profile (1280x720 in,
 /// 1920x1080 out). Other sizes fail the context's creation ("Shipping FSR4
 /// configuration mismatch: maxUpscaleSize must be 1920x1080", "maxRenderSize
 /// must be 1280x720 for a tight fixed-resolution allocation or 1920x1080 for
@@ -233,7 +233,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     };
     if code != OK || context.is_null() {
         // Frame generation without DLSS leaves the upscaling to the title's
-        // own FidelityFX, which is made for the Series S sizes only.
+        // own FidelityFX, which is made for the `s` sizes only.
         if code != OK && !streamline::upscaling() {
             tracing::error!(
                 code,

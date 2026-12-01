@@ -1,7 +1,7 @@
 # What was learned on the RX 7900 XTX (2026-11-23 to 2026-11-25)
 
 One PC: i9-12900K (8 fast cores, 8 slow ones, 24 threads), 64 GB, Radeon RX 7900 XTX
-24 GB, Windows 11, 1440p, Series X profile. Figures are of diagnostics builds with a
+24 GB, Windows 11, 1440p, `x` profile. Figures are of diagnostics builds with a
 screenshot a second. Scenes are not the same from run to run, so read differences
 under about 5 % as nothing. What a switch does is in the comment where it is read.
 
@@ -68,7 +68,7 @@ in that order of size:
 ## Measured and not worth it
 
 - Unordered early pipelines for everything (AMD's compiler crashed).
-- Series S profile, smaller textures, a second drawing queue, `ASYNC_SUBMIT` off.
+- `s` profile, smaller textures, a second drawing queue, `ASYNC_SUBMIT` off.
 - Mapping pages on sixteen threads: no more pages mapped, frames longer.
 - Scalar buffer loads four dwords a call (`VICTORY_SHADER_OPT=127`): no gain on this card.
 - Wave sizes, fused multiply-adds, fast reciprocals, raw picked buffers, leaving out

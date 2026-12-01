@@ -452,7 +452,7 @@ TOOLS = [
     ("session_status", "Whether a VIctory game process runs, its run folder, the control port's hello, "
                        "BUILD-HOLD and STOP-RUN.", S, t_session_status),
     ("launch_session", "Start a play-coolfox Play-*.cmd launcher (refused while a game runs). "
-                       "args default [\"x\"] (Series X). Use Play-mod1.cmd for the control port, Play-mod2.cmd for memory writes too, Play-mod3.cmd for bvh_no_hit, ambient and the clock/time scale switches.",
+                       "args default [\"x\"] (the high profile). Use Play-mod1.cmd for the control port, Play-mod2.cmd for memory writes too, Play-mod3.cmd for bvh_no_hit, ambient and the clock/time scale switches.",
      {"type": "object", "properties": {
          "launcher": {"type": "string", "description": "e.g. Play-mod1.cmd"},
          "args": {"type": "array", "items": {"type": "string"}, "description": "e.g. [\"x\"] or [\"x\", \"-\", \"30\"]"}},

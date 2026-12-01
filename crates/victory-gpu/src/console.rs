@@ -1,5 +1,5 @@
 //! Which console the title runs on. Titles pick settings (resolution,
-//! memory budgets) by it, so the user chooses; Series X unless told.
+//! memory budgets) by it, so the user chooses; the `x` profile unless told.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,10 +13,10 @@ pub enum Console {
 }
 
 impl Console {
-    /// Title memory in bytes: (GPU-optimal, standard). Series X in the
-    /// advanced configuration; Series S has one range, counted as standard
+    /// Title memory in bytes: (GPU-optimal, standard). `x` in the
+    /// advanced configuration; `s` has one range, counted as standard
     /// (7,776 MiB, the published console-mode figure).
-    // shortcut: later system updates gave Series S titles more (amount not
+    // shortcut: later system updates gave `s` titles more (amount not
     // published here); the title sizes nothing from this figure
     // (it goes by the device type), so update it if a title does.
     pub const fn title_memory(self) -> (usize, usize) {
@@ -26,6 +26,8 @@ impl Console {
         }
     }
 
+    /// These two strings are what the title reads as its device name; they
+    /// stay as the device reports them.
     pub const fn name(self) -> &'static str {
         match self {
             Console::SeriesX => "Xbox Series X",

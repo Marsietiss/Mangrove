@@ -1,6 +1,6 @@
 [package]
 name = "victory-loader"
-description = "Runs an Xbox title's original x86-64 image natively inside our process."
+description = "Runs a console title's original x86-64 image natively inside our process."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

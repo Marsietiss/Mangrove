@@ -207,7 +207,7 @@ mod tests {
     #[test]
     fn the_address_file() {
         // Offsets made up for the test.
-        let text = "# game_scarlett_master.exe\r\n\
+        let text = "# title image\r\n\
                     image+0x1230  u32 clock HOUR (master; writes stick)   record: -16 day, +4 minute\r\n\
                     image+0x4560  u32 clock HOUR (copy, refreshed from master)\r\n\
                     image+0x7890  f32 TIME SCALE (1.0 normal). Mirrors: image+0x9990\r\n";

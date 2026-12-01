@@ -6,9 +6,9 @@
 
 *Many contributors' work, rooted together.*
 
-a research and preservation emulator project, a compatibility
-layer that runs a console title natively on Windows.
-and carries ports from many other forks ([CREDITS.md](CREDITS.md)). Speed
+Mangrove is a research and preservation emulator project: a compatibility
+layer that runs a console title natively on Windows. It carries ports from
+many other forks ([CREDITS.md](CREDITS.md)). Speed
 and picture results here are from our own runs on one PC unless marked as a
 tester's. **It ships no game files:** you need your own legally obtained copy.
 Mangrove is an independent project; its name and artwork use no third-party
@@ -22,7 +22,7 @@ trademarks or logos.
 | **Do not use** | 0.4.5-dev.1: marked broken on its release page (with its defaults, faces get a dark mask and spikes) |
 | **Experimental** | [0.4.5-exp](https://github.com/Marsietiss/Mangrove/releases/tag/v0.4.5-exp): 0.4.5-dev.2 plus a new F8 menu and one speed option, off by default, that breaks the picture and the console's memory rules in known ways (its release page) |
 | **`main`** | 0.1.0 code plus this page. Every release is built from its tag. |
-| **Tested on** | one PC: RTX 5080 16 GB, Ryzen 9 9950X3D, 32 GB RAM, Series S mode, 1080p output. Other PCs: testers' logs only |
+| **Tested on** | one PC: RTX 5080 16 GB, Ryzen 9 9950X3D, 32 GB RAM, `s` profile, 1080p output. Other PCs: testers' logs only |
 
 **What works and what does not**
 
@@ -55,7 +55,7 @@ trademarks or logos.
 Also open: a first start waits long at world entry while pipelines are made,
 and some textures take seconds to refresh after loading.
 
-**Frame times** (RTX 5080 16 GB, Ryzen 9 9950X3D, Series S mode, 1080p output;
+**Frame times** (RTX 5080 16 GB, Ryzen 9 9950X3D, `s` profile, 1080p output;
 median ms a frame)
 
 | Settings | ms a frame | fps | Spot | Build, date, how |
@@ -173,8 +173,8 @@ What to run, what to attach and where to post it: [TESTING.md](TESTING.md). Resu
 
 ## Credits
 
-Mangrove is built on upstream VIctory and the NVIDIA line, with ports from many
-forks and testers. Who did what: [CREDITS.md](CREDITS.md).
+Mangrove is built on upstream VIctory, with ports from many forks and testers.
+Who did what: [CREDITS.md](CREDITS.md).
 
 ## Licence
 

@@ -6977,7 +6977,7 @@ fn lookup_with(
 /// wait and mapping run with only that ticket held, and the copy is
 /// published under the writer again if the same registration still holds
 /// that ticket (else the copy is dropped and the lookup starts over).
-/// Upstream on an RTX 5070 Ti, Series X: the table's read-lock wait to the
+/// Upstream on an RTX 5070 Ti, `x` profile: the table's read-lock wait to the
 /// first heavy present 21.945 s -> 0.202 s. `0`: made under the writer, as
 /// before.
 fn shadow_tickets() -> bool {

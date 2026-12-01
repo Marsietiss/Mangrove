@@ -1,6 +1,6 @@
 //! Read-only analysis of PE32+ (x86-64) images and COFF import libraries.
 //!
-//! Xbox Series X|S titles are ordinary x86-64 PE32+ images (the console CPU
+//! Console titles are ordinary x86-64 PE32+ images (the console CPU
 //! is a Zen 2), so the same parser serves titles, console system DLLs and
 //! host binaries alike. This crate never modifies anything; patching lives in
 //! `victory-loader`, which uses the raw offsets exported from [`layout`].

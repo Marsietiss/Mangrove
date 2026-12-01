@@ -73,7 +73,7 @@ pub struct Asked {
     pub log_dir: Option<PathBuf>,
     /// `VICTORY_FRAMEGEN_HUDLESS=0`: with frame generation, no colour
     /// without the interface is copied or tagged where the title draws its
-    /// interface into the frame (Series X).
+    /// interface into the frame (`x` profile).
     pub hudless: bool,
     /// `VICTORY_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
     /// our swap chain is Streamline's proxy of it, so that Streamline sees
@@ -1110,7 +1110,7 @@ pub fn upscaler_destroyed(context: usize) {
 }
 
 /// The title's interface composite where the interface is no plane of the
-/// present (Series X): one triangle that blends the interface target
+/// present (`x`): one triangle that blends the interface target
 /// (3840x2160, premultiplied) over the frame's colour, with these vertex and
 /// pixel shaders, the frame's last draw into the texture it presents. Seen
 /// in every frame listing of 2026-11-26 (stock 3840x2160 output: once a
@@ -1461,7 +1461,7 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     first.map(|c| c.texture)
 }
 
-/// The planes a present shows (Series S: the scene and the interface over
+/// The planes a present shows (`s`: the scene and the interface over
 /// it), the host states they are in, and the back buffer's size.
 pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
@@ -1490,7 +1490,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         once!(warn, "DLSS Frame Generation: the line of submissions did not start; frame generation stays off");
         return None;
     }
-    // Where the interface is no plane of its own (Series X): the copy of
+    // Where the interface is no plane of its own (`x`): the copy of
     // this texture taken in front of the title's interface composite.
     let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
     let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);

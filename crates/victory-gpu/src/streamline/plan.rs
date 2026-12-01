@@ -374,7 +374,7 @@ mod tests {
         }
         assert_eq!(Mode::Quality.render_size(out), [1706, 960]);
         assert_eq!(Mode::Balanced.render_size(out), [1484, 835]);
-        // Series S: a 1280x720 scene for a 1920x1080 output is quality.
+        // `s`: a 1280x720 scene for a 1920x1080 output is quality.
         let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
         assert_eq!(pick_mode([1280, 720], [1920, 1080], s), Some(abi::DLSS_MAX_QUALITY));
         // A size between modes takes the next larger one.
