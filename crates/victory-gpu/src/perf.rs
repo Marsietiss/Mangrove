@@ -993,6 +993,13 @@ pub(crate) static REPLAN_COUNT: Live = Live::new(
     "Count plans made again by outcome and what a landing the journal never heard of leaves exposed; no change (VICTORY_REPLAN_COUNT)",
 );
 
+pub(crate) static REPLAN_ASK: Live = Live::new(
+    "replan_ask",
+    "VICTORY_REPLAN_ASK",
+    ON_OFF_ALT,
+    "Ask the write watch again after every plan made again, before the next plan and the send (VICTORY_REPLAN_ASK)",
+);
+
 /// [`UNIFIED_BACK`]'s choices: `alt` takes `0` and `1` in turn.
 pub(crate) const UNIFIED_BACK_CHOICES: &[&str] = &["0", "1", "ro", "alt"];
 
@@ -2021,6 +2028,7 @@ mod tests {
         assert_eq!(UNIFIED_KEEP_STORES.choices[0], "0", "upstream's whole-page sends");
         assert_eq!(UNIFIED_NONCOHERENT.choices[0], "0", "the class list as given");
         assert_eq!(REPLAN_COUNT.choices[0], "0");
+        assert_eq!(REPLAN_ASK.choices[0], "0", "off first: today's plan made again is not followed by an asking");
         for l in [&MESH_YZ_OLD, &VIEW_WORDS_KEPT, &UNORDERED_NOW_OFF, &LET_GO_STAMP_KEPT] {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }

@@ -24,6 +24,12 @@ pub(crate) fn counting() -> bool {
     crate::perf::REPLAN_COUNT.on()
 }
 
+/// `VICTORY_REPLAN_ASK` on: the write watch is asked again after every plan
+/// made again (P0-1).
+pub(crate) fn ask() -> bool {
+    crate::perf::REPLAN_ASK.on()
+}
+
 /// Why the line's move counter went up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bump {
@@ -322,16 +328,24 @@ pub(crate) fn lock_write<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWri
 pub(crate) fn log(frames: f64) {
     let n = GLOBAL.take();
     if !counting() {
+        if ask() {
+            tracing::info!(
+                "plans made again (VICTORY_REPLAN_ASK on), per frame: {:.2} asked again after a plan made again",
+                n[ASKS_AGAIN] as f64 / frames
+            );
+        }
         return;
     }
     let f = |i: usize| n[i] as f64 / frames;
     let again = n[AGAIN_SEND] + n[AGAIN_NOTHING] + n[AGAIN_WAIT];
     tracing::info!(
-        "plans made again (VICTORY_REPLAN_COUNT on), per frame: {:.2} in all: {:.2} sent ({:.2} after a rebuild of the line, {:.2} \
+        "plans made again (VICTORY_REPLAN_COUNT on, ask {}), per frame: {:.2} asked again, {:.2} in all: {:.2} sent ({:.2} after a rebuild of the line, {:.2} \
          after a settle, {:.2} after a take alone), {:.2} found nothing, {:.2} waited; of the sent: {:.2} pieces ({:.2} KB) the \
          second plan no longer holds, of them {:.3} plans / {:.3} pieces / {:.3} KB under a landing the asking's journal never \
          heard of ({:.0} landings lost to the log); moves of the line: {:.1} takes, {:.1} rebuilds, {:.2} settles; checks {:.1}, \
          {:.3} ms, {:.3} ms on merging.write behind a landing in {:.2} of them",
+        u8::from(ask()),
+        f(ASKS_AGAIN),
         again as f64 / frames,
         f(AGAIN_SEND),
         f(SEND_AFTER_REBUILD),
