@@ -145,7 +145,7 @@ pub(super) fn favourites() -> Panel {
 }
 
 pub(super) fn search() -> Panel {
-    let labels = [
+    let all = [
         "Refresh waits for other writers",
         "Settles wait for landings without the submission lock",
         "Lists in front of the first one that waits are sent before the wait",
@@ -155,11 +155,13 @@ pub(super) fn search() -> Panel {
         "The title's flip (flip) or origin (gate; writer, writer_n: its title-memory writers) wait held until its frame landed",
         "Askings neither wait for another's arming nor for the guards' lock when theirs is done",
     ];
+    // As many rows as the picture has room for: "n of 109" is then what is drawn.
+    let labels = &all[..all.len().min(super::look::ROWS)];
     let key = |k: &'static str, text| Hint::new(&[Cap::Text(k)], text);
     let mut p = Panel {
         crumb: "Search".into(),
         search: Some(Search { text: "wait".into(), caret: true }),
-        count: "8 of 109".into(),
+        count: format!("{} of 109", labels.len()),
         rows: labels
             .iter()
             .enumerate()
@@ -234,9 +236,9 @@ pub(super) fn hud(full: bool) -> Hud {
 }
 
 pub(super) fn view(p: Panel) -> View {
-    View { picture: Picture::Panel(Box::new(p)), build: "0a1b28b11".into() }
+    View { picture: Picture::Panel(Box::new(p)), build: build_label() }
 }
 
 pub(super) fn plate(h: Hud) -> View {
-    View { picture: Picture::Hud(Box::new(h)), build: "0a1b28b11".into() }
+    View { picture: Picture::Hud(Box::new(h)), build: build_label() }
 }

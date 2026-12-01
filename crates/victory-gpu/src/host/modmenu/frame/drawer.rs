@@ -94,11 +94,16 @@ pub(crate) struct Drawer {
     quiet: bool,
     seen: Option<(DXGI_FORMAT, (u32, u32))>,
     made: MadeCache,
+    /// The letters last drawn with: kept while a new scale's are made, so
+    /// that a resize does not blank the menu.
+    last: Option<std::sync::Arc<Baked>>,
+    /// The size at which an atlas thread panicked (tried again at another).
+    panicked_at: Option<(u32, u32)>,
 }
 
 impl Drawer {
     pub(crate) const fn new() -> Drawer {
-        Drawer { painter: None, lists: Vec::new(), quiet: false, seen: None, made: MadeCache::new() }
+        Drawer { painter: None, lists: Vec::new(), quiet: false, seen: None, made: MadeCache::new(), last: None, panicked_at: None }
     }
 
     /// Card objects held (none until the first draw).
@@ -126,9 +131,22 @@ impl Drawer {
         let (generation, view) = super::current()?;
         // The letters of this scale: made on a thread of their own; nothing is
         // drawn until they are there (the first opening, a new size).
-        let baked = match font::get(quarters(size))? {
-            Ok(baked) => baked,
-            Err(e) => {
+        if self.panicked_at.is_some_and(|at| at != size) {
+            font::forget_panicked(quarters(size));
+            self.panicked_at = None;
+        }
+        let baked = match font::get(quarters(size)) {
+            // The new scale's are being made: the old picture stays.
+            None => self.last.clone()?,
+            Some(Err(e)) if e == font::PANICKED => {
+                self.panicked_at = Some(size);
+                return None;
+            }
+            Some(Ok(baked)) => {
+                self.last = Some(baked.clone());
+                baked
+            }
+            Some(Err(e)) => {
                 self.go_quiet(&format!("no letters: {e}"));
                 return None;
             }

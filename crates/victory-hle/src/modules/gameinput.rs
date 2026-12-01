@@ -1977,8 +1977,8 @@ mod host {
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
-                let presses = self.gate.menu_keys(now_ms(), &held, self.pad_buttons);
-                victory_gpu::modmenu::menu_keys(&presses);
+                let presses = self.gate.menu_keys_from(now_ms(), &held, self.pad_buttons);
+                victory_gpu::modmenu::menu_keys_from(&presses);
             }
             self.gate.pads_read(&step, self.pad_buttons);
             down.into_iter()

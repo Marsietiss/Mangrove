@@ -465,6 +465,33 @@ pub(crate) fn build(quarters: u32) -> Result<Baked, String> {
 /// The side of the solid square.
 pub(crate) const SOLID: u32 = 4;
 
+/// Why an atlas was not made when its thread panicked (a retry on resize
+/// is allowed for this one only).
+pub(crate) const PANICKED: &str = "the atlas thread panicked";
+
+/// `build`, with a panic turned into an answer: a thread that dies without
+/// storing leaves the scale pending for good and the menu never shows.
+fn build_caught(quarters: u32) -> Result<Arc<Baked>, String> {
+    caught(quarters, || build(quarters))
+}
+
+fn caught(quarters: u32, make: impl FnOnce() -> Result<Baked, String> + std::panic::UnwindSafe) -> Result<Arc<Baked>, String> {
+    match std::panic::catch_unwind(make) {
+        Ok(result) => result.map(Arc::new),
+        Err(_) => {
+            tracing::warn!(quarters, "mod menu in the frame: the atlas thread panicked; it is tried again at the next size");
+            Err(PANICKED.to_owned())
+        }
+    }
+}
+
+/// Forgets a scale whose atlas thread panicked, so that asking again starts
+/// a new one. Any other answer stays.
+pub(crate) fn forget_panicked(quarters: u32) {
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    made.retain(|(q, state)| !(*q == quarters && matches!(state, Some(Err(e)) if e == PANICKED)));
+}
+
 /// What has been made or is being made, by scale.
 static MADE: Mutex<Vec<(u32, Option<Result<Arc<Baked>, String>>)>> = Mutex::new(Vec::new());
 
@@ -482,7 +509,7 @@ pub(crate) fn get(quarters: u32) -> Option<Result<Arc<Baked>, String>> {
         }
     };
     made.push((quarters, None));
-    let spawned = std::thread::Builder::new().name("victory-menu-atlas".into()).spawn(move || store(build(quarters).map(Arc::new)));
+    let spawned = std::thread::Builder::new().name("victory-menu-atlas".into()).spawn(move || store(build_caught(quarters)));
     if let Err(e) = spawned {
         let result = Some(Err(e.to_string()));
         made.retain(|(q, _)| *q != quarters);
@@ -509,6 +536,23 @@ pub(super) fn baked(quarters: u32) -> Arc<Baked> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_in_the_atlas_thread_is_an_answer_and_a_retry_is_allowed() {
+        let r = caught(99, || panic!("boom"));
+        assert_eq!(r.err().as_deref(), Some(PANICKED));
+        // The retry: a panicked scale is forgotten, any other answer stays.
+        MADE.lock().unwrap().push((97, Some(Err(PANICKED.to_owned()))));
+        MADE.lock().unwrap().push((98, Some(Err("no font".to_owned()))));
+        forget_panicked(97);
+        forget_panicked(98);
+        let made = MADE.lock().unwrap();
+        assert!(!made.iter().any(|(q, _)| *q == 97), "forgotten, so asked again");
+        assert!(made.iter().any(|(q, _)| *q == 98), "control: a plain failure stays");
+        drop(made);
+        // (The presenter's own tests ask whether anything was asked for.)
+        MADE.lock().unwrap().retain(|(q, _)| *q < 90);
+    }
 
     #[test]
     fn the_atlas_fits_at_every_scale_and_no_two_letters_share_a_pixel() {

@@ -185,7 +185,7 @@ pub use host::trim_spare_all;
 #[cfg(windows)]
 pub mod modmenu {
     pub use crate::host::modmenu::controls::{BindingRow, ControlsMenu, MouseSettings, register_controls};
-    pub use crate::host::modmenu::input::{Seen as MenuSeen, keys as menu_keys, seen as menu_seen};
+    pub use crate::host::modmenu::input::{Seen as MenuSeen, keys as menu_keys, keys_from as menu_keys_from, seen as menu_seen};
     pub use crate::host::modmenu::memory::set_title_image;
     pub use crate::host::modmenu::{injected_keys, is_menu_window};
 }

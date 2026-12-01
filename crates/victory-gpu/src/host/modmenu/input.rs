@@ -180,6 +180,20 @@ pub fn keys(vks: &[u8]) {
     }
 }
 
+/// The same with each key's source (`true`: a pad's button): the source
+/// goes in `lParam`, so the menu does not guess it from the keyboard's state
+/// at handling time (a quick tap is up by then).
+pub fn keys_from(presses: &[(u8, bool)]) {
+    let hwnd = super::MENU_WINDOW.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return;
+    }
+    for &(vk, pad) in presses {
+        // SAFETY: a post to our menu window; a gone window fails the call.
+        unsafe { PostMessageW(hwnd as HWND, KEY_MESSAGE, usize::from(vk), isize::from(pad)) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

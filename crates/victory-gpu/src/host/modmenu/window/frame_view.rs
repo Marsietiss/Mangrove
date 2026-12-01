@@ -11,7 +11,8 @@ use crate::host::modmenu::frame;
 pub(super) fn look(hwnd: HWND) {
     panel::STATE.with_borrow_mut(|s| {
         let changed = s.changed_count(hwnd);
-        s.numbers.look(changed, Instant::now());
+        let position = s.show_position();
+        s.numbers.look(changed, position, Instant::now());
     });
 }
 

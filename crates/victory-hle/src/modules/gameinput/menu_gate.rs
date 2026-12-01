@@ -244,6 +244,12 @@ impl Gate {
     /// from the keyboard, `buttons` of the pads), in order: a press when a
     /// key goes down, and repeats of up, down and the page keys while held.
     pub(crate) fn menu_keys(&mut self, now_ms: u64, keys: &[u8], buttons: u32) -> Vec<u8> {
+        self.menu_keys_from(now_ms, keys, buttons).into_iter().map(|(vk, _)| vk).collect()
+    }
+
+    /// The same, each press with its source: `true` when it came from a
+    /// pad's button (the keyboard's key was not down).
+    pub(crate) fn menu_keys_from(&mut self, now_ms: u64, keys: &[u8], buttons: u32) -> Vec<(u8, bool)> {
         self.last_keys = keys.to_vec();
         self.last_buttons = buttons;
         let mut down: Vec<u8> = keys.iter().copied().filter(|&k| k != F6 && k != F8).collect();
@@ -259,12 +265,12 @@ impl Gate {
             match self.menu_down.iter().find(|(k, _)| *k == vk) {
                 None => {
                     if !fresh {
-                        out.push(vk);
+                        out.push((vk, !keys.contains(&vk)));
                     }
                     next.push((vk, now_ms + REPEAT_AFTER_MS));
                 }
                 Some(&(_, at)) if REPEATS.contains(&vk) && now_ms >= at => {
-                    out.push(vk);
+                    out.push((vk, !keys.contains(&vk)));
                     next.push((vk, now_ms + REPEAT_EVERY_MS));
                 }
                 Some(&(_, at)) => next.push((vk, at)),
@@ -564,5 +570,16 @@ mod tests {
                 gate.pads_read(&step, buttons);
             }
         }
+    }
+
+    #[test]
+    fn a_menu_press_names_its_source_even_when_the_key_is_already_up() {
+        let mut gate = Gate::default();
+        gate.menu_keys_from(0, &[], 0);
+        // A keyboard tap seen for one poll: keyboard, not pad.
+        assert_eq!(gate.menu_keys_from(10, &[0x08], 0), [(0x08, false)]);
+        gate.menu_keys_from(20, &[], 0);
+        // The same key from a pad's button (B) with the keyboard key up.
+        assert_eq!(gate.menu_keys_from(30, &[], B), [(0x08, true)]);
     }
 }

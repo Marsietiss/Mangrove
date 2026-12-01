@@ -140,6 +140,8 @@ enum Action {
     Dump,
     CopyStats,
     FrameOverlay,
+    /// The plate shows the player's seat and coordinates (the frame menu).
+    ShowPosition,
     Save,
     Unavailable,
     Player,
@@ -778,6 +780,11 @@ fn run_action(hwnd: HWND, action: Action) {
             status(hwnd, &format!("Frame {} will be captured.", crate::capture::dump_asked()));
         }),
         FrameOverlay => frame_overlay::toggle(hwnd, super::game_window() as HWND),
+        ShowPosition => {
+            panel::toggle_position();
+            frame_view::look(hwnd);
+            Ok(())
+        }
         CopyStats => copy_text(hwnd, &super::stats().text())
             .map(|()| status(hwnd, "Live stats copied to the clipboard.")),
         Save => super::save_settings()
@@ -1025,8 +1032,13 @@ fn f6_in_frame(hwnd: HWND, game: HWND) {
 /// A key for the interactive overlay (`input::KEY_MESSAGE`), taken as the
 /// focused list took it before: a prompt first, then the rows.
 fn on_key(hwnd: HWND, vk: u16) {
+    on_key_from(hwnd, vk, false);
+}
+
+/// `on_key` with the source the input poll named (`pad`: a pad's button).
+fn on_key_from(hwnd: HWND, vk: u16, pad: bool) {
     if frame::active() {
-        return on_key_in_frame(hwnd, vk);
+        return on_key_in_frame(hwnd, vk, pad);
     }
     if controls::key(hwnd, vk) {
         return;
@@ -1043,13 +1055,12 @@ fn on_key(hwnd: HWND, vk: u16) {
     }
 }
 
-/// The same with the menu drawn in the frame: the panel's own keys. Which
-/// device a key came from (for the hints): a pad's button leaves the
-/// keyboard's key up.
-fn on_key_in_frame(hwnd: HWND, vk: u16) {
-    // SAFETY: plain queries.
-    let (keyboard, shift) = unsafe { (GetAsyncKeyState(i32::from(vk)) != 0, GetAsyncKeyState(i32::from(VK_SHIFT)) < 0) };
-    let pad = !keyboard && matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_RETURN | VK_BACK | VK_PRIOR | VK_NEXT | VK_ESCAPE);
+/// The same with the menu drawn in the frame: the panel's own keys. `pad`:
+/// the key came from a pad's button (for the hints, and for Backspace in the
+/// search), as the input poll saw it when the key went down.
+fn on_key_in_frame(hwnd: HWND, vk: u16, pad: bool) {
+    // SAFETY: plain query.
+    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } < 0;
     if panel::key(hwnd, vk, pad, shift) {
         frame_view::publish(hwnd);
     } else {
@@ -1111,7 +1122,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         input::KEY_MESSAGE => {
             if overlay() && MODE.get().interactive() {
-                on_key(hwnd, wparam as u16);
+                on_key_from(hwnd, wparam as u16, lparam != 0);
             }
             0
         }

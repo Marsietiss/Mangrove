@@ -336,7 +336,7 @@ fn missing_data_is_never_drawn() {
     let l = layout(&samples::view(Panel::default()), &b, size);
     let drawn = texts(&l);
     // The fixed words only: the name, the legend, the build.
-    assert_eq!(drawn, ["Mangrove", "changed since launch", "experimental value", "RESTART", "needs a relaunch", "build 0a1b28b11"]);
+    assert_eq!(drawn, ["Mangrove", "changed since launch", "experimental value", "RESTART", "needs a relaunch", format!("build {}", build_label()).as_str()]);
     let bare = layout(&samples::plate(Hud::default()), &b, size);
     assert_eq!(texts(&bare), ["PINNED", "P pins a row"]);
     for (name, view) in pages() {
@@ -506,4 +506,110 @@ fn the_cost_of_a_changed_picture() {
         eprintln!("{name}: {n} quads, {:.0} us a rebuild", began.elapsed().as_secs_f64() * 1e6 / 50.0);
         assert!(n <= paint::MAX_QUADS);
     }
+}
+
+// ---------------------------------------------------------------------
+// Review 5: golden draw lists, and the drawer's wiring.
+
+/// The draw list as text, one item to a line.
+fn describe(l: &Layout, size: (u32, u32)) -> String {
+    let mut out = format!("size {}x{} quarters {} panel {:?}\n", size.0, size.1, l.quarters, l.panel);
+    for item in &l.items {
+        out.push_str(&format!("{item:?}\n"));
+    }
+    out
+}
+
+fn golden_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/modmenu-frame").join(name)
+}
+
+/// Whether `text` is the golden file `name` (`VICTORY_FRAME_GOLDEN_BLESS=1` writes it).
+fn golden_is(name: &str, text: &str) -> bool {
+    let path = golden_path(name);
+    if std::env::var_os("VICTORY_FRAME_GOLDEN_BLESS").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+    let want = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e} (VICTORY_FRAME_GOLDEN_BLESS=1 writes it)", path.display()));
+    text.replace("\r\n", "\n") == want.replace("\r\n", "\n")
+}
+
+/// The three layouts of the first page, interactive at two sizes and the
+/// plate, as draw lists that do not change by accident. (They depend on the
+/// fonts the system gives; bless again on a machine with others.) Each has a
+/// must-fail: the same view with one row's words changed is not the file.
+#[test]
+fn the_panel_and_the_plate_as_draw_lists() {
+    // (A fixed build text: the real one is the commit's.)
+    let fixed = |mut v: View| {
+        v.build = "golden".into();
+        v
+    };
+    let panel = fixed(samples::view(samples::graphics()));
+    let mut moved = samples::graphics();
+    moved.rows[1].label.push('!');
+    let moved = fixed(samples::view(moved));
+    let plate = fixed(samples::plate(samples::hud(true)));
+    let mut other = samples::hud(true);
+    other.lines.pop();
+    let other = fixed(samples::plate(other));
+    for (name, view, changed, size) in [
+        ("main-1280x720-interactive.txt", &panel, &moved, (1280, 720)),
+        ("main-3840x2160-interactive.txt", &panel, &moved, (3840, 2160)),
+        ("main-1280x720-passive.txt", &plate, &other, (1280, 720)),
+    ] {
+        let b = baked_for(size);
+        assert!(golden_is(name, &describe(&layout(view, &b, size), size)), "{name}");
+        assert!(!golden_is_without_writing(name, &describe(&layout(changed, &b, size), size)), "{name}: a changed picture must not match");
+    }
+}
+
+fn golden_is_without_writing(name: &str, text: &str) -> bool {
+    let want = std::fs::read_to_string(golden_path(name)).unwrap_or_default();
+    text.replace("\r\n", "\n") == want.replace("\r\n", "\n")
+}
+
+/// The drawer hands the painter the layout's number (`made.layout_generation`),
+/// by the one call that is there: not the view's generation, which a resize
+/// leaves as it was.
+#[test]
+fn the_drawer_keys_the_painters_slots_by_the_layout() {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/host/modmenu/frame/drawer.rs")).unwrap();
+    let wired = |text: &str| {
+        let calls: Vec<&str> = text.lines().filter(|l| l.contains("painter.record(")).collect();
+        calls.len() == 1 && calls[0].contains("made.layout_generation") && !calls[0].contains(", generation")
+    };
+    assert!(wired(&source), "painter.record must take made.layout_generation, once");
+    // The control that must fail: the line as it was before.
+    let old = source.replace("made.layout_generation", "generation");
+    assert!(!wired(&old));
+    // And the drawer has no other way to the painter's record.
+    assert_eq!(source.matches("self.made.record(").count(), 1);
+}
+
+/// In the search the chip with the row's category gives way when it would
+/// take more than a third of a long label; a short label keeps it.
+#[test]
+fn the_search_chip_is_dropped_where_it_would_cut_the_label() {
+    let size = (1920, 1080);
+    let b = baked_for(size);
+    let drawn = |label: &str, tag: Option<&'static str>| {
+        let mut p = samples::search();
+        p.rows.truncate(1);
+        p.rows[0].label = label.into();
+        p.rows[0].found = None;
+        p.rows[0].tag = tag;
+        texts(&layout(&samples::view(p), &b, size)).iter().any(|t| *t == "Zebra")
+    };
+    let long = "Lists in front of the first one that waits are sent before the wait and more";
+    assert!(drawn("Refresh waits", Some("Zebra")), "control: a short label keeps its chip");
+    assert!(!drawn(long, Some("Zebra")), "a long label loses the chip, not its words");
+    let mut p = samples::search();
+    p.rows.truncate(1);
+    p.rows[0].label = long.into();
+    p.rows[0].found = None;
+    p.rows[0].tag = None;
+    let plain = texts(&layout(&samples::view(p), &b, size)).join("|");
+    assert!(plain.contains("Lists in front of the first one"), "{plain}");
 }

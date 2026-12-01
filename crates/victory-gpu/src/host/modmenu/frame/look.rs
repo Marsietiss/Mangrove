@@ -581,9 +581,6 @@ fn row(pen: &mut Pen, r: &Row, x: f32, y: f32) {
 
     // The label, and its marks behind it.
     let mut marks = 0.0;
-    if let Some(tag) = r.tag {
-        marks += 8.0 + pen.width(Face::Tiny, 0.0, tag) + 14.0;
-    }
     if r.warned {
         marks += 24.0;
     }
@@ -594,6 +591,19 @@ fn row(pen: &mut Pen, r: &Row, x: f32, y: f32) {
     }
     if r.favourite {
         marks += 24.0;
+    }
+    // The category chip (the search's) goes when the label would show less
+    // than two thirds of its width with it (and more without): the match may
+    // sit in the cut part.
+    let tag = r.tag.filter(|tag| {
+        let chip = 8.0 + pen.width(Face::Tiny, 0.0, tag) + 14.0;
+        let whole = pen.width(Face::Label, 0.0, &r.label);
+        let without = (label_room - marks).max(0.0).min(whole);
+        let with = (label_room - marks - chip).max(0.0).min(whole);
+        with >= (whole * 2.0 / 3.0).min(without)
+    });
+    if let Some(tag) = tag {
+        marks += 8.0 + pen.width(Face::Tiny, 0.0, tag) + 14.0;
     }
     let room = (label_room - marks).max(0.0);
     let label = pen.fit(Face::Label, 0.0, &r.label, room);
@@ -608,7 +618,7 @@ fn row(pen: &mut Pen, r: &Row, x: f32, y: f32) {
     if label != r.label {
         at = label_x + room;
     }
-    if let Some(tag) = r.tag {
+    if let Some(tag) = tag {
         at += 8.0;
         let w = pen.width(Face::Tiny, 0.0, tag);
         pen.frame(at, middle - 13.0, w + 14.0, 26.0, 1.0, if full { INK } else { FIELD_LINE });

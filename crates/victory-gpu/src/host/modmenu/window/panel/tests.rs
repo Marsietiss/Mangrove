@@ -554,3 +554,122 @@ fn the_pages_as_pictures() {
     m.type_text("wait");
     shot("search-typing", hd, warp::Scene::Busy);
 }
+
+// ---------------------------------------------------------------------
+// Review 5: the source of a key, and the public build's categories.
+
+/// A quick keyboard tap is the keyboard's: the input poll names the source
+/// when the key goes down, and nothing asks the keyboard's state at handling
+/// time (the key is already up then, as it is here).
+#[test]
+fn a_quick_keyboard_tap_keeps_the_keyboard_hints_and_backspace_deletes_one_character() {
+    let m = Menu::new();
+    // The old rule: pad when the keyboard's key is not down at handling time.
+    let old_rule_pad = |state_of_the_key: i16| state_of_the_key == 0;
+    assert!(old_rule_pad(0), "control: the old rule calls a key already released a pad's");
+    m.keys(&[SLASH]);
+    m.type_text("ab");
+    assert_eq!(STATE.with_borrow(|s| s.query.clone()), Some("ab".to_owned()));
+    on_key_in_frame(m.0, VK_BACK, false);
+    assert_eq!(STATE.with_borrow(|s| (s.query.clone(), s.pad)), (Some("a".to_owned()), false), "one character, keyboard hints");
+    // A pad's B (named so by the poll) clears the search.
+    on_key_in_frame(m.0, VK_BACK, true);
+    assert_eq!(STATE.with_borrow(|s| (s.query.clone(), s.pad)), (None, true));
+    // And a tap of a navigation key keeps the keyboard's hints.
+    on_key_in_frame(m.0, VK_DOWN, false);
+    assert!(!STATE.with_borrow(|s| s.pad));
+}
+
+/// The rows of the Dev category leave a public build everywhere.
+#[test]
+fn dev_is_hidden_in_a_labelled_build_and_shown_in_an_unlabelled_one() {
+    let m = Menu::new();
+    let dev = |labelled: bool| {
+        STATE.with_borrow_mut(|s| s.labelled = labelled);
+        STATE.with_borrow(|s| s.cat_rows(m.0, Cat::Dev)).into_iter().filter(Entry::focusable).collect::<Vec<_>>()
+    };
+    let rows = dev(false);
+    assert!(!rows.is_empty(), "control: Dev has rows");
+    let names = |list: &[Entry]| list.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+    let dev_names = names(&rows);
+    assert!(dev_names.iter().any(|n| n.contains("Export")), "{dev_names:?}");
+    let ids: Vec<String> = rows.iter().filter_map(|e| e.id.clone()).collect();
+    STATE.with_borrow_mut(|s| s.kept.favourites = ids.clone());
+
+    // Unlabelled: the category, the search, Favourites show them.
+    STATE.with_borrow_mut(|s| s.labelled = false);
+    let (cats, all, found, favs) = STATE.with_borrow(|s| {
+        (Cat::shown(s.labelled), names(&s.all(m.0)), names(&s.found(m.0, "export")), names(&s.cat_rows(m.0, Cat::Favourites)))
+    });
+    assert!(cats.contains(&Cat::Dev));
+    assert!(dev_names.iter().all(|n| all.contains(n)));
+    assert!(found.iter().any(|n| n.contains("Export")));
+    assert!(favs.iter().any(|n| dev_names.contains(n)), "control: favourites list a Dev row");
+
+    // Labelled: none of it.
+    STATE.with_borrow_mut(|s| s.labelled = true);
+    let (cats, all, found, favs, changed) = STATE.with_borrow(|s| {
+        (
+            Cat::shown(s.labelled),
+            names(&s.all(m.0)),
+            names(&s.found(m.0, "export")),
+            names(&s.cat_rows(m.0, Cat::Favourites)),
+            names(&s.cat_rows(m.0, Cat::Changed)),
+        )
+    });
+    assert!(!cats.contains(&Cat::Dev));
+    for n in &dev_names {
+        assert!(!all.contains(n) && !found.contains(n) && !favs.contains(n) && !changed.contains(n), "{n:?} in a labelled build");
+    }
+    let p = m.panel();
+    assert!(p.cats.iter().all(|c| c.name != "Dev"));
+}
+
+#[test]
+fn the_file_is_read_to_64_kib_and_a_row_has_a_stable_id() {
+    // The cap: a file of a hundred thousand favourites keeps those in its first 64 KiB.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mod-menu-panel.txt");
+    let big: String = (0..100_000).map(|i| format!("favourite=id{i}\n")).collect();
+    std::fs::write(&path, &big).unwrap();
+    let kept = Kept::load(&path);
+    assert!(!kept.favourites.is_empty() && kept.favourites.len() < 100_000 && big.len() > 64 * 1024);
+    assert!(kept.favourites.len() * 10 <= 64 * 1024, "{}", kept.favourites.len());
+    assert!(kept.favourites.last().is_some_and(|l| l.starts_with("id") && l[2..].parse::<u32>().is_ok()), "no cut line");
+    // Control: a small file is read whole.
+    std::fs::write(&path, "favourite=a\nhud=full\n").unwrap();
+    assert_eq!(Kept::load(&path).favourites, ["a"]);
+    // A row with no switch is named by its page and label, not by `Debug`.
+    let m = Menu::new();
+    let ids: Vec<String> = STATE
+        .with_borrow(|s| s.all(m.0))
+        .into_iter()
+        .filter(|e| e.switch.is_none())
+        .filter_map(|e| e.id)
+        .collect();
+    assert!(!ids.is_empty());
+    assert!(ids.iter().all(|id| id.starts_with("row:") && !id.contains('(')), "{ids:?}");
+    assert_eq!(row_id(Page::Game, "Player  \u{203a}"), "row:game:player");
+}
+
+/// A public build does not show where the player is until the user says so.
+#[test]
+fn position_is_off_by_default_in_a_labelled_build_and_the_user_can_turn_it_on() {
+    let m = Menu::new();
+    STATE.with_borrow_mut(|s| s.labelled = true);
+    assert!(!show_position(), "labelled: off");
+    STATE.with_borrow_mut(|s| s.labelled = false);
+    assert!(show_position(), "control: an unlabelled build shows it as before");
+    STATE.with_borrow_mut(|s| s.labelled = true);
+    m.cat(Cat::Game);
+    m.onto("Show position on the plate");
+    assert_eq!(m.value(), "Off");
+    m.keys(&[VK_RETURN]);
+    assert!(show_position() && m.value() == "On");
+    assert!(STATE.with_borrow(|s| s.kept.text()).contains("position=on"));
+    m.keys(&[VK_RETURN]);
+    assert!(!show_position());
+    // Kept: the file says it, and an unlabelled user can turn it off.
+    assert_eq!(Kept::parse("position=on\n").position, Some(true));
+    assert_eq!(Kept::parse("hud=full\n").position, None);
+}

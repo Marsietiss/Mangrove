@@ -83,6 +83,12 @@ pub(super) struct Numbers {
     pub position: Option<(f32, f32, f32)>,
 }
 
+/// The player's position as the plate may show it: not at all unless the
+/// user's switch says so (a public build's default is off).
+fn shown_position(show: bool, live: Option<(f32, f32, f32)>) -> Option<(f32, f32, f32)> {
+    live.filter(|_| show)
+}
+
 fn real(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
@@ -93,8 +99,9 @@ fn running(text: String) -> Option<String> {
 }
 
 impl Numbers {
-    /// Looks at them now (`changed`: switches not as launched).
-    pub(super) fn look(&mut self, changed: usize, now: Instant) {
+    /// Looks at them now (`changed`: switches not as launched; `show_position`:
+    /// the player's seat and coordinates are looked at at all).
+    pub(super) fn look(&mut self, changed: usize, show_position: bool, now: Instant) {
         use std::sync::atomic::Ordering::Relaxed;
         let stats = crate::host::modmenu::stats();
         let fresh = stats.frame.filter(|(_, age)| *age < OLD);
@@ -137,7 +144,7 @@ impl Numbers {
         self.dlss = running(crate::streamline::dlss_mode_text());
         self.changed = Some(changed);
         // (Only with the position hook; the seat with the input layer's reader.)
-        self.position = victory_core::teleport::is_hooked().then(victory_core::teleport::live_pos).flatten();
+        self.position = shown_position(show_position, victory_core::teleport::is_hooked().then(victory_core::teleport::live_pos).flatten());
         self.seat = self.position.and(victory_core::start::player_read()).map(|r| r.seat.name());
     }
 
@@ -262,6 +269,18 @@ mod tests {
     }
 
     #[test]
+    fn the_position_is_shown_only_when_the_switch_says_so() {
+        let here = Some((1.0, 2.0, 3.0));
+        assert_eq!(shown_position(true, here), here, "control: on shows it");
+        assert_eq!(shown_position(false, here), None);
+        let mut n = full();
+        n.position = shown_position(false, here);
+        n.seat = n.position.and(Some("driver"));
+        let names: Vec<_> = n.lines().iter().map(|l| l.name).collect();
+        assert!(!names.contains(&"position") && !names.contains(&"seat"));
+    }
+
+    #[test]
     fn performance_first_then_memory_then_state() {
         assert_eq!(
             names(&full()),
@@ -324,7 +343,7 @@ mod tests {
         n.pace = vec![(Instant::now() - Duration::from_secs(11), 60, 16.0, 20.0)];
         // (Another test of this process may have published a frame line.)
         let fresh = crate::host::modmenu::last_frame().is_some_and(|(_, age)| age < OLD);
-        n.look(0, Instant::now());
+        n.look(0, true, Instant::now());
         assert_eq!(n.fps.is_some(), fresh);
         assert_eq!(n.copies_up.is_some(), fresh);
         assert!(n.pace.iter().all(|p| p.0.elapsed() < OLD), "the old second is gone");

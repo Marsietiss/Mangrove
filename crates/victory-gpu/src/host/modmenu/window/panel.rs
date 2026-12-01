@@ -44,9 +44,9 @@ impl Cat {
     const ALL: [Cat; 8] =
         [Cat::Favourites, Cat::Changed, Cat::Presets, Cat::Game, Cat::Graphics, Cat::Performance, Cat::Controls, Cat::Dev];
 
-    /// The categories of this build.
-    fn shown() -> Vec<Cat> {
-        Cat::ALL.into_iter().filter(|c| *c != Cat::Dev || frame::dev_build()).collect()
+    /// The categories of this build: `labelled` (a public build) has no Dev.
+    fn shown(labelled: bool) -> Vec<Cat> {
+        Cat::ALL.into_iter().filter(|c| *c != Cat::Dev || !labelled).collect()
     }
 
     pub(super) fn name(self) -> &'static str {
@@ -176,7 +176,7 @@ impl Entry {
 
     /// An on/off row whose action flips it.
     fn flips(&self) -> bool {
-        matches!(self.action, Some(Action::FrameOverlay | Action::Mouse(controls::MouseField::Invert | controls::MouseField::Capture)))
+        matches!(self.action, Some(Action::FrameOverlay | Action::ShowPosition | Action::Mouse(controls::MouseField::Invert | controls::MouseField::Capture)))
     }
 
     fn value_text(&self) -> String {
@@ -223,9 +223,18 @@ pub(super) struct State {
     /// reset goes to what the launch had, never past it.)
     launched: BTreeMap<&'static str, String>,
     pub(super) numbers: Numbers,
+    /// A public (labelled) build: no Dev category, and so none of its rows
+    /// in the search, Favourites or Changed.
+    labelled: bool,
 }
 
 impl State {
+    /// Whether the plate shows the seat and position: the user's choice, else
+    /// not in a public build.
+    pub(super) fn show_position(&self) -> bool {
+        self.kept.position.unwrap_or(!self.labelled)
+    }
+
     fn new() -> State {
         State {
             cat: Cat::Graphics,
@@ -243,6 +252,7 @@ impl State {
             kept: Kept::default(),
             launched: BTreeMap::new(),
             numbers: Numbers::default(),
+            labelled: !frame::dev_build(),
         }
     }
 }
@@ -259,7 +269,13 @@ pub(super) struct Kept {
     pub(super) favourites: Vec<String>,
     pub(super) pins: Vec<String>,
     pub(super) hud: HudMode,
+    /// The user's choice to show the player's seat and position on the plate
+    /// (none: the build's own: off in a labelled build).
+    pub(super) position: Option<bool>,
 }
+
+/// The most of the menu's file that is read.
+const KEPT_MOST: u64 = 64 * 1024;
 
 /// Beside the menu's other files.
 fn kept_path() -> std::path::PathBuf {
@@ -276,6 +292,7 @@ impl Kept {
                 "favourite" if !value.is_empty() && !kept.favourites.contains(&value) => kept.favourites.push(value),
                 "pin" if !value.is_empty() && !kept.pins.contains(&value) => kept.pins.push(value),
                 "hud" => kept.hud = HudMode::parse(&value),
+                "position" => kept.position = Some(value == "on"),
                 _ => {}
             }
         }
@@ -291,11 +308,24 @@ impl Kept {
             out.push_str(&format!("pin={id}\n"));
         }
         out.push_str(&format!("hud={}\n", self.hud.name()));
+        if let Some(on) = self.position {
+            out.push_str(if on { "position=on\n" } else { "position=off\n" });
+        }
         out
     }
 
+    /// What was kept, from the file's first 64 KiB: the rest is not read.
     fn load(path: &std::path::Path) -> Kept {
-        std::fs::read_to_string(path).map(|t| Kept::parse(&t)).unwrap_or_default()
+        use std::io::Read;
+        let Ok(file) = std::fs::File::open(path) else { return Kept::default() };
+        let mut bytes = Vec::new();
+        if file.take(KEPT_MOST).read_to_end(&mut bytes).is_err() {
+            return Kept::default();
+        }
+        // (A line cut by the cap is a line that does not parse, or a shorter id.)
+        let text = String::from_utf8_lossy(&bytes);
+        let whole = text.rfind(char::from(10)).map_or(0, |i| i + 1);
+        Kept::parse(if bytes.len() as u64 == KEPT_MOST { &text[..whole] } else { &text })
     }
 
     fn store(&self, path: &std::path::Path) -> Result<(), String> {
@@ -305,6 +335,16 @@ impl Kept {
         temp.persist(path).map_err(|e| e.error.to_string())?;
         Ok(())
     }
+}
+
+pub(super) fn show_position() -> bool {
+    STATE.with_borrow(|s| s.show_position())
+}
+
+/// The user's switch "show position": flips what the plate shows, and keeps it.
+pub(super) fn toggle_position() {
+    STATE.with_borrow_mut(|s| s.kept.position = Some(!s.show_position()));
+    store();
 }
 
 /// Writes what is kept; a failure is said, the menu goes on.
@@ -454,6 +494,14 @@ fn graphics_group(action: Action) -> (usize, &'static str) {
     }
 }
 
+/// A row that is no switch, by its page and its label: the same across
+/// builds as long as the user reads the same words (an action's `Debug`
+/// name is the code's, and drifts).
+fn row_id(page: Page, label: &str) -> String {
+    let words: String = label.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    format!("row:{}:{}", Cat::of(page).map_or("", Cat::name).to_lowercase(), words.trim_matches('_'))
+}
+
 impl State {
     /// A row of the window's as a row here.
     fn entry(&self, hwnd: HWND, page: Page, action: Action, text: &str) -> Entry {
@@ -508,7 +556,7 @@ impl State {
         // Favourites and pins: a switch by its name, any other row of a
         // category's own page by its action.
         if Cat::of(page).is_some_and(|c| c.page() == page) && !matches!(action, PerfWarning) {
-            e.id = Some(e.switch.map_or_else(|| format!("{action:?}"), |s| s.name.to_owned()));
+            e.id = Some(e.switch.map_or_else(|| row_id(page, text), |s| s.name.to_owned()));
         }
         e
     }
@@ -521,6 +569,9 @@ impl State {
             Page::Graphics => list.retain(|(a, _)| *a != Action::Presets),
             Page::Game if cash::supported() || gameplay_menu::player_available() => list.insert(1.min(list.len()), (Action::Player, "Player  \u{203a}".into())),
             _ => {}
+        }
+        if page == Page::Game {
+            list.push((Action::ShowPosition, format!("Show position on the plate  \u{b7}  {}", state(self.show_position()))));
         }
         list.into_iter().map(|(a, text)| self.entry(hwnd, page, a, &text)).collect()
     }
@@ -579,7 +630,7 @@ impl State {
 
     /// Every row of every category that has a page, tagged with it.
     fn all(&self, hwnd: HWND) -> Vec<Entry> {
-        let cats = Cat::shown().into_iter().filter(|c| c.page() != Page::Main);
+        let cats = Cat::shown(self.labelled).into_iter().filter(|c| c.page() != Page::Main);
         cats.flat_map(|c| {
             self.cat_rows(hwnd, c).into_iter().filter(Entry::focusable).map(move |e| Entry { tag: Some(c.name()), ..e })
         })
@@ -688,7 +739,7 @@ fn set_cat(hwnd: HWND, cat: Cat) {
 }
 
 fn next_cat(hwnd: HWND, down: bool) {
-    let cats = Cat::shown();
+    let cats = Cat::shown(STATE.with_borrow(|s| s.labelled));
     let at = STATE.with_borrow(|s| cats.iter().position(|c| *c == s.cat)).unwrap_or(0);
     let n = cats.len();
     set_cat(hwnd, cats[(at + if down { 1 } else { n - 1 }) % n]);
@@ -1144,7 +1195,7 @@ impl State {
         let changed = all.iter().filter(|e| e.changed).count();
         let favourites = self.kept.favourites.iter().filter(|id| all.iter().any(|e| e.id.as_ref() == Some(id))).count();
         let query = self.query.clone();
-        let cats = Cat::shown()
+        let cats = Cat::shown(self.labelled)
             .into_iter()
             .map(|c| CatItem {
                 name: c.name(),
