@@ -147,8 +147,8 @@ T 42 197 #efeaf2ff "Controls"
 T 378 197 #b5adc0ff "›"
 R 24 215 380 63 #100e16f0
 T 34 222 #b5adc0ff "Setting updated."
-T 34 240 #b5adc0ff "Passive: the game keeps every key. F8 Use the"
-T 34 258 #b5adc0ff "menu F6 Hide"
+T 34 240 #b5adc0ff "Passive: the game keeps every key."
+T 34 258 #b5adc0ff "F8  Use the menu    F6  Hide"
 T 274 258 #b5adc0ff "build 0a6ff4275"
 R 24 24 380 1 #6e6580ff
 R 24 277 380 1 #6e6580ff

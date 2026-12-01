@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::core::Interface;
 
 use super::paint::{Painter, heap_of, mapped_buffer};
-use super::{ACCENT, BACKGROUND, CELL, DUSK, EDGE, Item, Layout, Rgba, STRIP, View, layout, quads};
+use super::{ACCENT, build_label, BACKGROUND, CELL, DUSK, EDGE, Item, Layout, Rgba, STRIP, View, layout, quads};
 use crate::host::transition;
 
 const CLEAR: [f32; 4] = [10.0 / 255.0, 20.0 / 255.0, 31.0 / 255.0, 1.0];
@@ -91,7 +91,7 @@ fn render_on(device: &ID3D12Device, painter: &mut Painter, size: (u32, u32), l: 
         list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
         if draw {
             let generation = 1 + painter.records;
-            painter.record(&list, 0, &target, size, l.scale, &quads(l), generation).unwrap();
+            painter.record(&list, 0, &target, size, l.scale, &quads(l), generation, (0, 0)).unwrap();
         }
         list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -310,7 +310,7 @@ fn the_panel_as_pictures_for_the_eye() {
         selected: 3,
         status: "Setting updated.".into(),
         editor: None,
-        build: "0a6ff4275".into(),
+        build: build_label(),
     };
     let dir = std::env::var_os("VICTORY_FRAME_PNG_DIR").map(std::path::PathBuf::from);
     if let Some(dir) = &dir {

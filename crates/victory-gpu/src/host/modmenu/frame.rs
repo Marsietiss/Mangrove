@@ -187,8 +187,10 @@ const STATS: usize = 5;
 /// The value of a row after its label (`Label  ·  value`).
 const VALUE_AT: &str = "  \u{b7}  ";
 
-const HELP_INTERACTIVE: &str = "Up Down  Move    Enter  Select    Backspace  Back    F8  Close    F6  Keep shown";
-const HELP_PASSIVE: &str = "Passive: the game keeps every key.    F8  Use the menu    F6  Hide";
+/// The hints: two fixed lines (the gaps are kept as written; the build
+/// number may sit at the right of the second).
+const HELP_INTERACTIVE: [&str; 2] = ["Up Down  Move    Enter  Select    Bksp  Back", "F8  Close    F6  Keep shown"];
+const HELP_PASSIVE: [&str; 2] = ["Passive: the game keeps every key.", "F8  Use the menu    F6  Hide"];
 
 /// What is drawn, in pixels at scale 1 from the screen's top left corner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,8 +222,8 @@ fn cut(text: &str, cols: usize) -> String {
 fn wrap(text: &str, cols: usize, most: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
-        // (Double spaces of the help text are kept by the caller as words'
-        // gaps: a word is never split, a longer one is cut.)
+        // (A word is never split, a longer one is cut. The hints are not
+        // wrapped: they are fixed lines.)
         let word = cut(word, cols);
         match lines.last_mut() {
             Some(last) if last.chars().count() + 1 + word.chars().count() <= cols => {
@@ -246,28 +248,47 @@ fn first_row(selected: usize, count: usize, shown: usize) -> usize {
     selected.saturating_sub(shown / 2).min(count.saturating_sub(shown))
 }
 
+/// The label's characters kept at least (a shorter label is kept whole).
+const LABEL_MIN: usize = 18;
+
 /// A row as its label on the left and its value on the right, in `avail`
-/// characters. The value is never the part that is cut: the label gives way
-/// (a value longer than two thirds of the room is cut as the last resort).
-/// A row that ends in the arrow of a page (`Game  ›`) has the arrow as its
-/// value.
+/// characters. The value gets at most half the room, and the label keeps at
+/// least `LABEL_MIN` characters (or all of a shorter one): when a long value
+/// does not fit beside that, the value is the part that is cut. A row that
+/// ends in the arrow of a page (`Game  ›`) has the arrow as its value.
 pub(crate) fn fit_row(row: &str, avail: usize) -> (String, Option<String>) {
     let (label, value) = match row.rsplit_once(VALUE_AT) {
         Some((label, value)) if !value.is_empty() => (label, value.to_owned()),
         _ => match row.strip_suffix('\u{203a}') {
             Some(label) => (label.trim_end(), "\u{203a}".to_owned()),
-            None => return (cut(row, avail), None),
+            None => return (cut(&short(row), avail), None),
         },
     };
-    let value = cut(&value, (avail * 2 / 3).max(1));
+    let label = short(label);
+    let keep = label.chars().count().min(LABEL_MIN);
+    // Half the room at most, less where the label would keep fewer than
+    // `LABEL_MIN`, but not below `VALUE_FLOOR` (a narrow panel keeps short
+    // values whole).
+    let half = avail / 2;
+    let most = half.min(avail.saturating_sub(keep + 2)).max(half.min(VALUE_FLOOR)).max(1);
+    let value = cut(&value, most);
     let room = avail.saturating_sub(value.chars().count() + 2);
-    (cut(label, room.max(1)), Some(value))
+    (cut(&label, room.max(1)), Some(value))
+}
+
+/// A value of at most this many characters is kept whole in half the room.
+const VALUE_FLOOR: usize = 8;
+
+/// The words of a label that only cost room: `(testing only)` is `(testing)`.
+fn short(label: &str) -> String {
+    label.replace("(testing only)", "(testing)")
 }
 
 /// The page's name for the header, from the window's title (`MOD8  /  GAME`
 /// is Game; the main page is Main).
 pub(crate) fn page_name(title: &str) -> String {
-    let last = title.rsplit('/').next().unwrap_or(title).trim();
+    let title = short(title);
+    let last = title.rsplit('/').next().unwrap_or(&title).trim();
     if last.eq_ignore_ascii_case("MOD8") || last.is_empty() {
         return "Main".into();
     }
@@ -320,7 +341,7 @@ fn plan(view: &View, interactive: bool, (width, _): (u32, u32), scale: u32, show
     let cols = room.clamp(16, COLUMNS) as usize;
     let stats: Vec<String> = view.stats.iter().filter(|l| !l.trim().is_empty()).take(STATS).map(|l| cut(l.trim(), cols)).collect();
     let status = wrap(&view.status, cols, 2);
-    let mut help = wrap(if interactive { HELP_INTERACTIVE } else { HELP_PASSIVE }, cols, 2);
+    let mut help: Vec<String> = (if interactive { HELP_INTERACTIVE } else { HELP_PASSIVE }).iter().map(|l| cut(l, cols)).collect();
     // The build number: at the right of the hints' last line, or on a line of its own.
     let build = (!view.build.is_empty()).then(|| format!("build {}", view.build));
     let build_on_last = build.as_ref().is_some_and(|b| help.last().is_some_and(|l| l.chars().count() + 2 + b.chars().count() <= cols));

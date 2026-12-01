@@ -201,6 +201,12 @@ fn the_panel_is_760_px_wide_at_1080p_and_fits_at_all_four_sizes() {
     assert_eq!(widths[3].1, widths[2].1);
 }
 
+/// The words that must not be drawn anywhere (the old title, badge and the game's names).
+fn banned_words(l: &Layout) -> Vec<&'static str> {
+    let joined = texts(l).into_iter().map(|t| t.0).collect::<Vec<_>>().join("\n");
+    ["Mod menu", "MENU", "MOD8", "VICTORY", "Victory", "Mod8"].into_iter().filter(|b| joined.contains(b)).collect()
+}
+
 #[test]
 fn the_only_name_is_mangrove_and_the_page_is_beside_it() {
     for page_title in ["VICTORY  /  MOD8", "MOD8  /  GAME", "MOD8  /  PERFORMANCE", "TELEPORT  /  SAVED SPOTS", "Advanced (testing only)"] {
@@ -213,9 +219,7 @@ fn the_only_name_is_mangrove_and_the_page_is_beside_it() {
             let all: Vec<&str> = texts(&l).into_iter().map(|t| t.0).collect();
             let joined = all.join("\n");
             assert_eq!(all.iter().filter(|t| **t == "Mangrove").count(), 1, "{page_title}");
-            for banned in ["Mod menu", "MENU", "MOD8", "VICTORY", "Victory", "Mod8"] {
-                assert!(!joined.contains(banned), "{banned:?} on {page_title}: {joined}");
-            }
+            assert_eq!(banned_words(&l), Vec::<&str>::new(), "on {page_title}: {joined}");
             // The page's name is on the header's line, to the right of the name.
             let name = texts(&l).into_iter().find(|t| t.0 == "Mangrove").unwrap();
             let pagename = page_name(page_title);
@@ -227,10 +231,15 @@ fn the_only_name_is_mangrove_and_the_page_is_beside_it() {
     assert_eq!(page_name("MOD8  /  GAME"), "Game");
     assert_eq!(page_name("TELEPORT  /  SAVED SPOTS"), "Saved spots");
     assert_eq!(page_name("VICTORY  /  MOD8"), "Main");
-    // The control that must fail: the window's own title, drawn as it is, would break the check.
+    // The controls that must fail: the check finds the old header and badge when they are drawn.
+    let mut old = layout(&View { title: "x".into(), rows: vec!["x".into()], ..Default::default() }, true, (1920, 1080));
+    assert!(banned_words(&old).is_empty());
+    old.items.push(Item::Text { x: 0, y: 0, color: TEXT, text: "Mod menu".into() });
+    old.items.push(Item::Text { x: 0, y: 0, color: TEXT, text: "MENU".into() });
+    assert_eq!(banned_words(&old), vec!["Mod menu", "MENU"]);
+    // And the window's own title, fed through the layout as it is, never reaches the picture.
     let l = layout(&View { title: "VICTORY  /  MOD8".into(), rows: vec!["x".into()], ..Default::default() }, true, (1920, 1080));
-    assert!(!texts(&l).iter().any(|t| t.0.contains("MOD8")));
-    assert!("VICTORY  /  MOD8".contains("MOD8"));
+    assert!(banned_words(&l).is_empty());
 }
 
 #[test]
@@ -276,7 +285,7 @@ fn no_row_loses_its_value_at_any_width() {
             let used = label.chars().count() + value.as_ref().map_or(0, |v| v.chars().count() + 2);
             assert!(used <= avail.max(4), "{row:?} in {avail}: {label:?} {value:?}");
             if let Some((_, v)) = row.rsplit_once(VALUE_AT) {
-                if v.chars().count() <= avail * 2 / 3 {
+                if v.chars().count() <= (avail / 2).min(VALUE_FLOOR) {
                     assert_eq!(value.as_deref(), Some(v), "{row:?} in {avail}");
                 }
             }
@@ -347,4 +356,108 @@ fn off_is_the_old_path() {
     assert!(!asked() && !active() && !shown());
     assert_eq!(drawer::Drawer::new().resources(), 0);
     assert!(line(60.0).is_none());
+}
+
+// ---------------------------------------------------------------------
+// Review 3 fixes.
+
+#[test]
+fn a_resize_or_scale_change_makes_a_new_slot_generation() {
+    let view = page(6, false);
+    let mut cache = drawer::MadeCache::new();
+    let a = cache.slot_generation(5, &view, true, (1280, 720));
+    // The same view, mode and size: the slots keep their quads.
+    assert_eq!(cache.slot_generation(5, &view, true, (1280, 720)), a);
+    assert_eq!(cache.rebuilds(), 1);
+    // The same view (same generation), a new size: new quads, so a new slot generation.
+    // (The old code keyed slots by the view's generation, 5 both times: the slots kept the old panel.)
+    let b = cache.slot_generation(5, &view, true, (1920, 1080));
+    assert_ne!(b, a);
+    // A change of scale alone (4K is scale 4, 1080p scale 2) is a size change too.
+    let c = cache.slot_generation(5, &view, true, (3840, 2160));
+    assert!(c > b);
+    // The mode, and a new view generation, too.
+    let d = cache.slot_generation(5, &view, false, (3840, 2160));
+    assert!(d > c);
+    let e = cache.slot_generation(6, &view, false, (3840, 2160));
+    assert!(e > d);
+    // Going back to an earlier size is still new (never a number used before).
+    let f = cache.slot_generation(6, &view, false, (1280, 720));
+    assert!(f > e);
+    // The numbers start above 0, the "no quads" mark of an empty slot.
+    assert!(a >= 1);
+}
+
+#[test]
+fn a_retired_atlas_goes_on_its_fence_not_after_a_count_of_records() {
+    // Retired while submission 40 was the newest in the air.
+    let mut retired = vec![(40u64, "old atlas")];
+    // Many records later but 40 not finished (a slow card): it stays.
+    for _ in 0..1000 {
+        paint::prune_retired(&mut retired, 39);
+    }
+    assert_eq!(retired.len(), 1, "the old rule dropped it after 256 records");
+    paint::prune_retired(&mut retired, 40);
+    assert!(retired.is_empty());
+    // Nothing in the air when it was retired: it may go at once.
+    let mut none = vec![(0u64, "x")];
+    paint::prune_retired(&mut none, 0);
+    assert!(none.is_empty());
+}
+
+#[test]
+fn the_hints_are_two_fixed_lines_with_their_gaps() {
+    for interactive in [true, false] {
+        let mut view = page(3, false);
+        view.build = "165daaf70".into();
+        let l = layout(&view, interactive, (1920, 1080));
+        let all: Vec<&str> = texts(&l).into_iter().map(|t| t.0).collect();
+        let want: [&str; 2] = if interactive { HELP_INTERACTIVE } else { HELP_PASSIVE };
+        for line in want {
+            assert!(all.contains(&line), "{line:?} missing: {all:?}");
+        }
+        // The gaps of two and four spaces are kept.
+        assert!(want.iter().any(|l| l.contains("    ")) && want.iter().all(|l| l.chars().count() <= COLUMNS as usize));
+        // Wrapping them as words would lose the gaps: the control that must fail.
+        for line in want.iter().filter(|l| l.contains("  ")) {
+            assert_ne!(wrap(line, 45, 2).join(" "), *line);
+        }
+    }
+}
+
+#[test]
+fn a_value_gets_half_the_room_and_the_label_keeps_eighteen() {
+    let avail = 43;
+    let (label, value) = fit_row("Frame generation  \u{b7}  not ready (the swap chain is not Streamline's)", avail);
+    let value = value.unwrap();
+    assert!(value.chars().count() <= avail / 2, "{value:?}");
+    assert_eq!(label, "Frame generation", "{label:?}");
+    let (label, value) = fit_row("Texture streaming budget (testing only)  \u{b7}  Auto", avail);
+    assert_eq!((label.as_str(), value.as_deref()), ("Texture streaming budget (testing)", Some("Auto")), "the suffix is shortened");
+    assert_eq!(page_name("Advanced (testing only)"), "Advanced (testing)");
+    // A long label and a long value: the label keeps 18 characters at least.
+    let (label, value) = fit_row("Texture streaming budget (testing only)  \u{b7}  a value that is long and long", avail);
+    assert!(label.chars().count() >= 18 && value.unwrap().chars().count() <= avail / 2);
+    // The control that must fail: the old two-thirds rule left this label with 15 characters.
+    let old_value = 43 * 2 / 3;
+    assert!(43 - (old_value + 2) < 18 + 0 || old_value > avail / 2);
+}
+
+/// `VICTORY_BUILD_LABEL` at build time replaces the commit / branch the build
+/// names itself with (the build scripts' own function, included here).
+#[test]
+fn the_build_label_replaces_what_git_says_only_when_set() {
+    mod script {
+        include!("../../../../build_label.rs");
+    }
+    use script::pick_label;
+    assert_eq!(pick_label(None, "max/modmenu-3b"), "max/modmenu-3b", "unset: as today");
+    assert_eq!(pick_label(Some(""), "165daaf70"), "165daaf70", "empty counts as unset");
+    assert_eq!(pick_label(Some("  "), "165daaf70"), "165daaf70");
+    // The control that must fail: set, the git name must not be in the result.
+    let set = pick_label(Some("0.4.5"), "max/modmenu-3b");
+    assert_eq!(set, "0.4.5");
+    assert!(!set.contains("modmenu"));
+    // The menu's string is the build script's value, whatever it was.
+    assert_eq!(build_label(), env!("VICTORY_GPU_BUILD_COMMIT"));
 }

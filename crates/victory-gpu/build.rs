@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 #[path = "src/switches/scan.rs"]
 mod scan;
 
+include!("build_label.rs");
+
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -61,7 +63,10 @@ fn git(args: &[&str]) -> Option<String> {
 /// `apps/victory/build.rs` does: a worktree keeps HEAD in its own git
 /// directory and the branches in the shared one.
 fn build_commit() {
-    let commit = git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_default();
+    // `VICTORY_BUILD_LABEL` replaces the commit in the menu's build number
+    // (the same label `apps/victory/build.rs` puts for the branch).
+    println!("cargo:rerun-if-env-changed=VICTORY_BUILD_LABEL");
+    let commit = pick_label(std::env::var("VICTORY_BUILD_LABEL").ok().as_deref(), &git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_default());
     println!("cargo:rustc-env=VICTORY_GPU_BUILD_COMMIT={commit}");
     let dirs = git(&["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).unwrap_or_default();
     for dir in dirs.lines() {

@@ -98,8 +98,12 @@ pub(crate) struct Painter {
     atlas: Option<Atlas>,
     slots: Vec<Option<Slot>>,
     stamps: Option<Stamps>,
-    /// Retired atlas textures, with the record count they were retired at.
-    retired: Vec<(u64, ID3D12Resource, ID3D12Resource)>,
+    /// Retired atlas textures (texture, upload), with the newest submission
+    /// that a list of ours was sent as when they were retired: they go when
+    /// that submission has finished.
+    retired: Vec<(u64, (ID3D12Resource, ID3D12Resource))>,
+    /// The newest submission of ours in the air, as of the record being made.
+    newest_flown: u64,
     pub(super) records: u64,
     /// Atlases made (the first, and one for each scale after).
     pub(crate) atlases: u32,
@@ -136,6 +140,11 @@ pub(super) fn mapped_buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, state:
         res.Map(0, None, Some(&mut ptr))?;
         Ok((res, ptr.cast()))
     }
+}
+
+/// Drops what was retired at a submission that has finished.
+pub(super) fn prune_retired<T>(retired: &mut Vec<(u64, T)>, finished: u64) {
+    retired.retain(|(at, _)| *at > finished);
 }
 
 impl Painter {
@@ -207,6 +216,7 @@ impl Painter {
                 slots: (0..MAX_SLOTS).map(|_| None).collect(),
                 stamps,
                 retired: Vec::new(),
+                newest_flown: 0,
                 records: 0,
                 atlases: 0,
             })
@@ -249,7 +259,7 @@ impl Painter {
         }
         let texture = texture.ok_or("no atlas texture")?;
         if let Some(old) = self.atlas.take() {
-            self.retired.push((self.records, old.texture, old.upload));
+            self.retired.push((self.newest_flown, (old.texture, old.upload)));
         }
         tracing::info!(scale, face = %built.face, "mod menu in the frame: atlas made");
         self.atlas = Some(Atlas { scale, texture, upload, pitch, size: (built.width, built.height), pending: true });
@@ -271,10 +281,14 @@ impl Painter {
         }
     }
 
-    /// Records the picture of `quads` (generation `generation`) onto `back`,
+    /// Records the picture of `quads` (slot generation `generation`: it must
+    /// change whenever the quads do) onto `back`,
     /// a buffer of `size` in the PRESENT state, at the integer `scale` of
     /// the atlas the quads were laid out for. `slot`: below [`MAX_SLOTS`], a
-    /// list of the caller's that is no longer in the air.
+    /// list of the caller's that is no longer in the air. `fence`: the newest
+    /// submission that has finished, and the newest one of the caller's lists
+    /// was sent as (0: none); a retired atlas goes only once the second has
+    /// finished.
     pub(crate) fn record(
         &mut self,
         list: &ID3D12GraphicsCommandList,
@@ -284,14 +298,15 @@ impl Painter {
         scale: u32,
         quads: &[Quad],
         generation: u64,
+        fence: (u64, u64),
     ) -> Result<(), String> {
         if slot >= MAX_SLOTS {
             return Err("no slot".into());
         }
         self.records += 1;
-        // What was retired stays a good while: lists in the air may read it.
-        let now = self.records;
-        self.retired.retain(|(at, _, _)| now - at < 256);
+        // What was retired stays while a list in the air may read it.
+        self.newest_flown = fence.1;
+        prune_retired(&mut self.retired, fence.0);
         if self.atlas.as_ref().is_none_or(|a| a.scale != scale) {
             self.make_atlas(scale)?;
             super::REBUILDS.fetch_add(1, Ordering::Relaxed);

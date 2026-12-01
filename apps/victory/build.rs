@@ -4,6 +4,8 @@
 
 use std::process::Command;
 
+include!("../../crates/victory-gpu/build_label.rs");
+
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
@@ -42,7 +44,10 @@ fn main() {
     // shortcut: says nothing of uncommitted changes, since the script reruns
     // only when HEAD or a branch moves.
     let commit = git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_default();
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    // `VICTORY_BUILD_LABEL` replaces the branch name (a public build sets it:
+    // the exe then holds no branch name); unset, the branch as before.
+    println!("cargo:rerun-if-env-changed=VICTORY_BUILD_LABEL");
+    let branch = pick_label(std::env::var("VICTORY_BUILD_LABEL").ok().as_deref(), &git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default());
     println!("cargo:rustc-env=VICTORY_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=VICTORY_BUILD_BRANCH={branch}");
     // A worktree keeps HEAD in its own git directory and the branches in the

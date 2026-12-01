@@ -148,8 +148,8 @@ T 42 197 #efeaf2ff "Controls"
 T 378 197 #b5adc0ff "›"
 R 24 215 380 63 #100e16f0
 T 34 222 #b5adc0ff "Setting updated."
-T 34 240 #b5adc0ff "Up Down Move Enter Select Backspace Back F8"
-T 34 258 #b5adc0ff "Close F6 Keep shown"
+T 34 240 #b5adc0ff "Up Down  Move    Enter  Select    Bksp  Back"
+T 34 258 #b5adc0ff "F8  Close    F6  Keep shown"
 T 274 258 #b5adc0ff "build 0a6ff4275"
 R 24 24 380 1 #6e6580ff
 R 24 277 380 1 #6e6580ff

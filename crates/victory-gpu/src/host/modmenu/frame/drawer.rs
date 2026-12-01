@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::paint::{MAX_SLOTS, Painter};
-use super::{COST, CPU_NS, Change, DRAWN, Quad, REBUILDS, change, layout, quads};
+use super::{COST, CPU_NS, Change, DRAWN, Quad, REBUILDS, View, change, layout, quads};
 use crate::host::{FINISHED, Host, HostList};
 
 /// What the layout and quads were made for.
@@ -24,6 +24,48 @@ struct Made {
     size: (u32, u32),
     scale: u32,
     quads: Vec<Quad>,
+    /// Which rebuild made these quads (from 1). The painter's slots are keyed
+    /// by this, not by the view's `generation`: a resize or a scale change
+    /// makes new quads under the same view generation.
+    layout_generation: u64,
+}
+
+/// The quads for the view as last asked for, and the count of rebuilds.
+pub(super) struct MadeCache {
+    made: Option<Made>,
+    rebuilds: u64,
+}
+
+impl MadeCache {
+    pub(super) const fn new() -> MadeCache {
+        MadeCache { made: None, rebuilds: 0 }
+    }
+
+    /// The quads for `view` (generation `generation`) in `interactive` mode on
+    /// a `size` back buffer; remade, with a new `layout_generation`, when any
+    /// of the three changed.
+    fn get(&mut self, generation: u64, view: &View, interactive: bool, size: (u32, u32)) -> &Made {
+        let stale = self.made.as_ref().is_none_or(|m| m.generation != generation || m.interactive != interactive || m.size != size);
+        if stale {
+            let l = layout(view, interactive, size);
+            let q = quads(&l);
+            self.rebuilds += 1;
+            self.made = Some(Made { generation, interactive, size, scale: l.scale, quads: q, layout_generation: self.rebuilds });
+        }
+        self.made.as_ref().expect("made just above")
+    }
+
+    /// Rebuilds so far.
+    #[cfg(test)]
+    pub(super) fn rebuilds(&self) -> u64 {
+        self.rebuilds
+    }
+
+    /// (test) The slot generation `get` gives.
+    #[cfg(test)]
+    pub(super) fn slot_generation(&mut self, generation: u64, view: &View, interactive: bool, size: (u32, u32)) -> u64 {
+        self.get(generation, view, interactive, size).layout_generation
+    }
 }
 
 pub(crate) struct Drawer {
@@ -33,12 +75,12 @@ pub(crate) struct Drawer {
     lists: Vec<(HostList, u64)>,
     quiet: bool,
     seen: Option<(DXGI_FORMAT, (u32, u32))>,
-    made: Option<Made>,
+    made: MadeCache,
 }
 
 impl Drawer {
     pub(crate) const fn new() -> Drawer {
-        Drawer { painter: None, lists: Vec::new(), quiet: false, seen: None, made: None }
+        Drawer { painter: None, lists: Vec::new(), quiet: false, seen: None, made: MadeCache::new() }
     }
 
     /// Card objects held (none until the first draw).
@@ -83,13 +125,7 @@ impl Drawer {
                 }
             }
         }
-        let stale = self.made.as_ref().is_none_or(|m| m.generation != generation || m.interactive != interactive || m.size != size);
-        if stale {
-            let l = layout(&view, interactive, size);
-            let q = quads(&l);
-            self.made = Some(Made { generation, interactive, size, scale: l.scale, quads: q });
-        }
-        let made = self.made.as_ref()?;
+        let made = self.made.get(generation, &view, interactive, size);
         let finished = FINISHED.load(Ordering::Acquire);
         let slot = match self.lists.iter().position(|(_, flown)| *flown <= finished) {
             Some(i) => i,
@@ -112,7 +148,8 @@ impl Drawer {
         list.reset();
         list.keep(back);
         let painter = self.painter.as_mut()?;
-        let recorded = painter.record(&list.list, slot, back, size, made.scale, &made.quads, generation);
+        let newest = self.lists.iter().map(|(_, flown)| *flown).max().unwrap_or(0);
+        let recorded = painter.record(&list.list, slot, back, size, made.scale, &made.quads, made.layout_generation, (finished, newest));
         list.close();
         self.lists[slot].1 = 0;
         if let Err(e) = recorded {
