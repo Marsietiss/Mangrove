@@ -6,9 +6,7 @@
 
 *Many contributors' work, rooted together.*
 
-Mangrove is a performance-focused fork of
-[VIctory](https://github.com/Marvisak/VIctory) (upstream, by Marvisak and
-contributors): a research and preservation emulator project, a compatibility
+a research and preservation emulator project, a compatibility
 layer that runs a console title natively on Windows. It tracks the NVIDIA line,
 [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
 and carries ports from many other forks ([CREDITS.md](CREDITS.md)). Speed
