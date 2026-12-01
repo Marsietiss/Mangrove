@@ -633,6 +633,8 @@ impl Asking {
     }
 }
 
+victory_core::launch_var!("VICTORY_ASK_FINE", "0", "ask_ahead and ask_rest hold only the pages they ask about (1; or VICTORY_CPU_CARD=1)");
+
 /// Whether [`ask_ahead`] and `ask_rest` hold only the pages they ask about
 /// ([`Asking::hold_spans`]) instead of everything (`VICTORY_ASK_FINE=1`).
 fn ask_fine() -> bool {
@@ -906,6 +908,8 @@ fn slow(us: u64) {
 pub(crate) fn slow_asks() -> [u64; 3] {
     [0, 1, 2].map(|i| SLOW[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
+
+victory_core::launch_var!("VICTORY_ASK_EARLY", "0", "A thread asks between a submission's askings about memory found written, every <ms> (unset: off)");
 
 /// Whether a thread asks, between a submission's askings, about the memory
 /// they found written (`VICTORY_ASK_EARLY=<ms>` between its rounds; off
@@ -2981,6 +2985,8 @@ fn parse_spin(value: Option<&str>) -> u8 {
     }
 }
 
+victory_core::launch_var!("VICTORY_GUARD_SPIN", "1", "The guards' lock spins before it sleeps (0 off; alt in turn)");
+
 /// Whether [`lock_spin`] spins now.
 fn spin_on() -> bool {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -2996,6 +3002,8 @@ fn spin_on() -> bool {
         }
     }
 }
+
+victory_core::launch_var!("VICTORY_GUARD_LOCK_PROFILE", "0", "The guards' lock timed by where it is taken and what runs under it (1)");
 
 /// Whether the guards' lock is timed by where it is taken and by what runs
 /// under it (`VICTORY_GUARD_LOCK_PROFILE=1`; off by default: one relaxed load
@@ -3492,6 +3500,8 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     (at / BLOCK..=(at + len - 1) / BLOCK)
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
+
+victory_core::launch_var!("VICTORY_ABSENT_ONCE", "0", "0 off, 1 on, alt in turn: see absent_once");
 
 /// `VICTORY_ABSENT_ONCE`: 0 off, 1 on, 2 in turn ([`absent_once`]).
 fn absent_mode() -> u8 {
@@ -4238,6 +4248,8 @@ thread_local! {
 #[cfg(test)]
 static FAIL_VIEW_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+victory_core::launch_var!("VICTORY_GUARD_OUTSIDE", "0", "An asking of view memory protects the blocks it found written outside the guards' lock (1; alt in turn)");
+
 /// Whether an asking of view memory makes the blocks it found written
 /// read-only again outside the guards' lock (`VICTORY_GUARD_OUTSIDE=1`; off
 /// by default: under it, as before; `alt`: twenty seconds with, twenty
@@ -4700,6 +4712,8 @@ fn open_alone_note(g: &mut Guards, block: usize) -> bool {
     PUBLISHED.clear(block);
     true
 }
+
+victory_core::launch_var!("VICTORY_SMALL_MAP_OPEN", "0", "A block mapped smaller than itself opens the pages that exist, a run at a time (1)");
 
 /// Whether a block whose mapping is smaller than the block opens the pages
 /// that exist, one run at a time (`VICTORY_SMALL_MAP_OPEN=1`; unset: as

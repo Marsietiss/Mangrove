@@ -402,6 +402,9 @@ fn resolve_card_limits(
     (min_bytes, max_bytes)
 }
 
+victory_core::launch_var!("VICTORY_CARD_BUFFERS_MIN_KB", "", "The smallest title buffer copied to the card's memory, in KiB (unset: scaled by the card's budget)");
+victory_core::launch_var!("VICTORY_CARD_BUFFERS_MB", "", "The most MiB of title buffer copies in the card's memory (unset: scaled by the card's budget, 512 up to 12 GiB, 2048 on 16 GB cards)");
+
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
@@ -563,6 +566,8 @@ fn note_carded(shadow: &Arc<Shadow>) {
 /// times a frame, all on the submitting thread (part of the preparing line's
 /// "for copies in the card's memory", 7 ms a frame in runs CG1/T0).
 static CHANGED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+victory_core::launch_var!("VICTORY_CARD_CHANGED_LIST", "0", "card_dirty takes the changed copies from a list, not a walk over every copy (1; alt in turn)");
 
 /// Whether [`card_dirty`] takes the changed copies from [`CHANGED`]
 /// (`VICTORY_CARD_CHANGED_LIST=1`; `alt`: twenty seconds so, twenty the walk
@@ -920,6 +925,8 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
+
+victory_core::launch_var!("VICTORY_WINDOWS_BAR_MB", "0", "The most MB of title memory windows that lie in the card's memory, filled by the CPU through the bus (Resizable BAR; 0: none)");
 
 /// The most bytes of windows outside buffers that lie in the card's memory
 /// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
@@ -1449,6 +1456,8 @@ mod card_tests {
     }
 }
 
+victory_core::launch_var!("VICTORY_RELAY", "2", "The relay: a submission waits only for the flights whose memory it reads (2), for everything in the air (1), or no relay (0)");
+
 /// Whether the copy-back of what shaders wrote runs on a thread of its own,
 /// beside the submitting thread and outside the submission lock
 /// (`VICTORY_RELAY=1` or `2`; off by default; not with kept snapshots,
@@ -1912,6 +1921,8 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
+victory_core::launch_var!("VICTORY_SNAPSHOT_POOL", "1024", "Snapshot buffers kept");
+
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
 /// before).
 ///
@@ -2188,6 +2199,8 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
     });
 }
 
+victory_core::launch_var!("VICTORY_WIDE_BACK", "1", "A submission's snapshots taken together just before it goes to the card, and its compares run together after it, on a few kept threads (0: off)");
+
 /// Whether the snapshots of a submission's shader-written ranges, and the
 /// compare that finds what the shaders wrote, run on several threads
 /// across ranges (`VICTORY_WIDE_BACK=1`; off by default).
@@ -2248,6 +2261,8 @@ pub(crate) fn spin_for(most: u64, there: impl Fn() -> bool) {
     }
 }
 
+victory_core::launch_var!("VICTORY_WAIT_SPIN", "0", "Microseconds a thread that spread work over helpers waits awake for the last of it, at most 2000");
+
 /// `VICTORY_WAIT_SPIN=<microseconds>` (0, the default: not at all): how long
 /// the thread that spread work over helpers ([`wide`], `crate::land`'s
 /// pools) waits awake for the last of it before it sleeps.
@@ -2282,6 +2297,8 @@ fn parse_wide_threads(raw: Option<&str>, available: usize) -> usize {
     }
     (available / 4).clamp(2, 8)
 }
+
+victory_core::launch_var!("VICTORY_WIDE_THREADS", "", "Kept helper threads for wide work (unset: by the CPU)");
 
 fn wide_threads() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2465,6 +2482,8 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         .collect();
     wide(jobs);
 }
+
+victory_core::launch_var!("VICTORY_WIDE_CHUNK", "1", "Refreshes of copies handed to the kept threads this many at a time, 1 to 256");
 
 // Refresh scheduling from trustno1 #126.
 /// `VICTORY_WIDE_CHUNK=<n>` (1, the default: as before): a submission's
@@ -2781,6 +2800,8 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
         .collect();
     find_pieces(scans)
 }
+
+victory_core::launch_var!("VICTORY_CPU2_DIFFER", "1", "Pieces compared with the wide compare (0: the slice compare)");
 
 /// Whether [`find_pieces`] compares a piece with [`crate::safecopy::differ`]
 /// (on unless `VICTORY_CPU2_DIFFER=0`; AVZ PR #376 measured a 64 KiB equal

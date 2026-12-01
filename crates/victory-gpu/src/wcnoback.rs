@@ -109,6 +109,8 @@ pub(crate) fn upstream_launched() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_WC_NO_BACK").is_ok_and(|v| v.trim() == "2"))
 }
 
+victory_core::launch_var!("VICTORY_HW_RT", "0", "Hardware ray tracing asked for at launch (set by the ray-tracing launchers); VICTORY_WC_NO_BACK=2 does nothing then");
+
 /// Whether hardware ray tracing was asked for (`VICTORY_HW_RT=1`, upstream's
 /// `hwrt::requested`: this tree has no module of that name): upstream's rule
 /// is off then.

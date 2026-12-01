@@ -15,7 +15,11 @@
 //! - `list_switches`; `set_switch` {`name`, `value`}: only the live ones
 //!   (v3: also `bvh_no_hit`, `ambient`, `dump_next_frame`, and
 //!   `time_of_day` / `time_scale` where `super::clock` shows them; a hidden
-//!   one is not listed and refused);
+//!   one is not listed and refused), in the switch index's order
+//!   (`crate::switches`);
+//! - `list_registry`: every live switch with its default, all its choices,
+//!   what it does and when it is live, and the launch variables declared in
+//!   this crate with their values now;
 //! - `get_log_tail` {`n` (50, at most 2000), `filter` (a substring)}: from
 //!   the run's log (`VICTORY_CONTROL_LOG`, else `VICTORY_RUN_DIR\victory.log`);
 //! - `press_keys` {`keys`: ["Enter", "A"] or "Enter,A", `hold_ms` (200),
@@ -183,6 +187,7 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
         "set_camera" => set_camera_command(request),
         "get_stats" => Ok(super::stats().json()),
         "list_switches" => Ok(switches()),
+        "list_registry" => Ok(registry()),
         "set_switch" => {
             let name = text("name").ok_or("set_switch needs \"name\"")?;
             let value = match request.get("value") {
@@ -191,8 +196,7 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
                 Some(Value::Bool(b)) => u8::from(*b).to_string(),
                 _ => return Err("set_switch needs \"value\"".into()),
             };
-            let change = super::parse_change(name, &value)?;
-            super::apply(change)?;
+            super::set_switch(name, &value)?;
             Ok(obj(vec![("name", s(name)), ("value", s(super::switch_value(name).unwrap_or_default()))]))
         }
         "get_log_tail" => {
@@ -216,7 +220,7 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
         "screenshot" => screenshot().map(|path| obj(vec![("path", s(path.display().to_string()))])),
         "capture_frames" => capture_frames(request),
         other => Err(format!(
-            "unknown cmd {other:?} (hello, get_stats, list_switches, set_switch, get_log_tail, press_keys, screenshot, capture_frames, read_memory, scan_memory, write_memory, get_position, teleport, get_camera, set_camera)"
+            "unknown cmd {other:?} (hello, get_stats, list_switches, list_registry, set_switch, get_log_tail, press_keys, screenshot, capture_frames, read_memory, scan_memory, write_memory, get_position, teleport, get_camera, set_camera)"
         )),
     }
 }
@@ -370,32 +374,72 @@ pub(crate) fn parse_keys(names: &[String]) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// `list_switches`: the switches shown now, in the index's order, each
+/// with its value now, the choices on offer and whether it can change now.
 fn switches() -> Value {
-    let live_cap = super::cap_live();
     Value::Arr(
         super::SWITCHES
             .iter()
-            .filter(|sw| super::shown(sw.name))
+            .filter(|sw| sw.entry.shown())
             .map(|sw| {
-                let live = sw.name != "frame_cap" || live_cap;
                 obj(vec![
                     ("name", s(sw.name)),
                     ("var", s(sw.var)),
-                    ("value", s(super::switch_value(sw.name).unwrap_or_default())),
-                    ("choices", {
-                        let choices = if sw.name == "late_wait_lists" { super::lists_choices() } else { sw.choices };
-                        Value::Arr(choices.iter().map(|c| s(*c)).collect())
-                    }),
-                    ("live", Value::Bool(live)),
+                    ("value", s(sw.entry.value())),
+                    ("choices", Value::Arr(sw.entry.offered().iter().map(|c| s(*c)).collect())),
+                    ("live", Value::Bool(sw.entry.live())),
                 ])
             })
             .collect(),
     )
 }
 
+/// `list_registry`: every live switch with what `list_switches` gives and
+/// its default, every choice, what it does, when it is live and whether it
+/// is shown now; and this crate's launch variables, each with its value now
+/// (`null`: not set). The other crates' launch variables are in the docs
+/// the registry writes (`crate::switches`).
+fn registry() -> Value {
+    let switches = super::SWITCHES
+        .iter()
+        .map(|sw| {
+            let e = sw.entry;
+            obj(vec![
+                ("name", s(sw.name)),
+                ("var", s(sw.var)),
+                ("value", s(e.value())),
+                ("default", s(e.default())),
+                ("choices", Value::Arr(e.offered().iter().map(|c| s(*c)).collect())),
+                ("all_choices", Value::Arr(sw.choices.iter().map(|c| s(*c)).collect())),
+                ("live", Value::Bool(e.live())),
+                ("when", s(e.when())),
+                ("shown", Value::Bool(e.shown())),
+                ("what", s(e.what())),
+            ])
+        })
+        .collect();
+    let launch = crate::switches::LAUNCH
+        .iter()
+        .map(|l| {
+            obj(vec![
+                ("var", s(l.var)),
+                ("value", std::env::var(l.var).map_or(Value::Null, s)),
+                ("default", s(l.default)),
+                ("what", s(l.what)),
+                ("file", s(l.file)),
+            ])
+        })
+        .collect();
+    obj(vec![("switches", Value::Arr(switches)), ("launch", Value::Arr(launch))])
+}
+
+victory_core::launch_var!("VICTORY_RUN_DIR", "", "The run folder: the log, screenshots, captures (unset: beside the exe)");
+
 fn run_dir() -> Option<PathBuf> {
     std::env::var_os("VICTORY_RUN_DIR").map(PathBuf::from)
 }
+
+victory_core::launch_var!("VICTORY_CONTROL_LOG", "", "The log get_log_tail reads (unset: victory.log in VICTORY_RUN_DIR)");
 
 fn log_path() -> Option<PathBuf> {
     std::env::var_os("VICTORY_CONTROL_LOG").map(PathBuf::from).or_else(|| run_dir().map(|d| d.join("victory.log")))
