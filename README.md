@@ -61,6 +61,9 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   turn copy-back by memory class off with 32 lists in the air (since
   0.4.5-dev.2 that is the default and `fastcopy` turns the fast mode on). See
   the known risks in [CHANGES.md](CHANGES.md).
+- **0.4.5-exp2** (experimental pre-release): 0.4.5-exp with a fix for old bytes
+  the card could read for one submission while the option below is on (see
+  [CHANGES.md](CHANGES.md)).
 - **0.4.5-exp** (experimental pre-release): 0.4.5-dev.2 plus one launcher
   window option, **Experimental: skip large copy-back**, off by default (after
   readmet3xt-lab; see [CHANGES.md](CHANGES.md)). It is faster on the test PC but

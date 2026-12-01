@@ -1,5 +1,23 @@
 # Changes
 
+## 0.4.5-exp2 (since 0.4.5-exp)
+
+Experimental pre-release: 0.4.5-exp plus a fix that the option **Experimental:
+skip large copy-back** now sets. With the option off, nothing changes.
+
+- **Old bytes on the card for one submission, fixed under the option.** When a
+  refresh plan was dropped and made again, the title's newer writes were not
+  asked for again, so the card could read old bytes for one submission. The
+  option now also sets `VICTORY_REPLAN_ASK=1` and `VICTORY_REPLAN_TAKE=1` (both
+  off otherwise, both live switches). Counted at one spot, one launch each, with
+  256 lists in the air: such bytes in 60 of 85 log lines without the fix (with
+  the option's settings) and in 0 of 97 with it; with full copy-back 82 of 85
+  and 0 of 96. The cost was within noise with the option's settings and about
+  1 ms with full copy-back. Whether the picture changes was not judged.
+- `VICTORY_REPLAN_COUNT=1` counts them (diagnostics, off).
+- The option still breaks the console's memory rules (see 0.4.5-exp): this
+  fixes one fault of it, not the others.
+
 ## 0.4.5-exp (since 0.4.5-dev.2)
 
 Experimental pre-release: 0.4.5-dev.2 plus a new F8 menu and one option that is

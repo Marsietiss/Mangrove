@@ -386,13 +386,17 @@ impl Group {
     }
 }
 
-/// "Experimental: skip large copy-back": exactly these four settings when it
+/// "Experimental: skip large copy-back": exactly these six settings when it
 /// is on, nothing when it is off.
-pub const EXP_COPY_BACK: [(&str, &str); 4] = [
+pub const EXP_COPY_BACK: [(&str, &str); 6] = [
     ("VICTORY_LATE_WAIT_LISTS", "256"),
     ("VICTORY_WC_NO_BACK", "2"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "256"),
     ("VICTORY_UNIFIED_BACK", "0"),
+    // A refresh planned again asks the write watch again (and the relay's
+    // take alone does not force the second plan).
+    ("VICTORY_REPLAN_ASK", "1"),
+    ("VICTORY_REPLAN_TAKE", "1"),
 ];
 pub const EXP_LABEL: &str = "Experimental: skip large copy-back";
 pub const EXP_REFUSED_RAM: &str = "Off: this option needs more than 16 GB of RAM; with 16 GB or less it can run the PC out of memory.";
@@ -507,7 +511,7 @@ mod exp_copy_back_tests {
     }
 
     #[test]
-    fn on_sets_exactly_four_lines() {
+    fn on_sets_exactly_six_lines() {
         let mut m = merge(&src(&[("VICTORY_OTHER_COUNT", "1")]), Console::S);
         assert_eq!(m.skip_copy_back(true, false, false, false), None);
         assert_eq!(
@@ -518,6 +522,8 @@ mod exp_copy_back_tests {
                 ("VICTORY_WC_NO_BACK", "2"),
                 ("VICTORY_WC_NO_BACK_MIN_KB", "256"),
                 ("VICTORY_UNIFIED_BACK", "0"),
+                ("VICTORY_REPLAN_ASK", "1"),
+                ("VICTORY_REPLAN_TAKE", "1"),
             ]
         );
     }
@@ -553,7 +559,7 @@ mod exp_copy_back_tests {
         for on in [true, false, true] {
             let mut m = merge(&a, Console::S);
             m.skip_copy_back(on, false, false, false);
-            assert_eq!(m.lines().len(), if on { 5 } else { 1 });
+            assert_eq!(m.lines().len(), if on { 7 } else { 1 });
         }
     }
 

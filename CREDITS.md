@@ -107,6 +107,8 @@ upstream repositories linked below.
   stricter `1`; the launcher window's "Experimental: skip large copy-back"
   option sets it. The motion blur switch of the same window, whose pattern it follows, is by **fever308**
   (Mangrove #11).
+- In 0.4.5-exp2: the plan that the fix makes safe (`VICTORY_REFRESH_FROM_WRITERS`)
+  is after **fever308**; the fix is ours.
 - **fever308**: Mangrove PR #7 (the NPC stretch findings) and the 64-list test
   that showed where the stretch comes from.
 - **Chezzuss**: thanks for the work done alongside this line; not all of it is in this release.

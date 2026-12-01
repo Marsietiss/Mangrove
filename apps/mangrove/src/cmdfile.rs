@@ -4,7 +4,7 @@
 //! run folder name, the title's file name, the words a launcher reads) comes
 //! from here, so nothing is typed twice.
 
-/// Version from line 2: `rem Mangrove 0.4.5-exp launcher...` -> `0.4.5-exp`.
+/// Version from line 2: `rem Mangrove 0.4.5-exp2 launcher...` -> `0.4.5-exp2`.
 pub fn banner_version(text: &str) -> Option<&str> {
     let line = text.lines().nth(1)?;
     let rest = line.trim_start().strip_prefix("rem Mangrove ")?;
