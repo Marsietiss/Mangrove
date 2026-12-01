@@ -56,6 +56,14 @@ starts as in 0.4.5-dev.2, apart from the menu.
   (about 30 fps); the draw counts varied (5,500 to 6,200 a frame), and two launches of the same kind differed
   by up to 2.6 ms, most of it from the draw count. It also sends 256
   command lists instead of 32, which is part of that. Other PCs may differ.
+- **`VICTORY_SKIP_UNREAD_TWINS=1`** (launch only, off by default): a view made for a list
+  (`make_listed`) no longer gets its raw twin where nothing reads one: the translator has no raw
+  views (`raw_views() == 0`: the 1,000,000-view heap, raw_twins=false) and the heap has no twin
+  slot. About 12,000-18,500 buffer views and their null twins a frame on NVIDIA. A host that
+  gains raw views turns it off at once, and a cached entry made without its twin is made again
+  when a heap with twins asks. The frame line says how many were skipped. Not a title-visible
+  change (no console rule reads a host twin). After trustno1-coder/VIctory-NVIDIA #3807
+  (Robotniq) and #3833 (andrewpozdnakov7-jpg), and POMXARK's patch 4a. Untested in a game run.
 - **`VICTORY_WC_NO_BACK=2`** (launch only; `0` and `1` unchanged, off by default):
   upstream's rule for what shaders write into big write-combined buffers. Every
   copy in the card's memory that lies whole in write-combined title memory and is at

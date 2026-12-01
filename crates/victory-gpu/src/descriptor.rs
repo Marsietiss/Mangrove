@@ -732,13 +732,14 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
-    let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    if twins > 0 {
+    let [twins, moved, lost, skipped] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if twins > 0 || skipped > 0 {
         tracing::info!(
-            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
+            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null); list views whose twin was skipped (VICTORY_SKIP_UNREAD_TWINS): {:.0}",
             twins as f64 / frames,
             moved as f64 / frames,
-            lost as f64 / frames
+            lost as f64 / frames,
+            skipped as f64 / frames
         );
     }
     let tickets = [0, 1].map(|i| TICKETS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);

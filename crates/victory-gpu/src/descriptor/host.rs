@@ -3606,6 +3606,18 @@ impl HostHeap {
         index: u32,
         copies: &mut ListCopies<'_>,
     ) -> Option<Listed> {
+        self.make_listed_with(skip_unread_twins(), recording, words, index, copies)
+    }
+
+    /// [`HostHeap::make_listed_in`] with [`skip_unread_twins`] given (tests).
+    fn make_listed_with(
+        &self,
+        skip_on: bool,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        copies: &mut ListCopies<'_>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3623,15 +3635,23 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
+            // (VICTORY_SKIP_UNREAD_TWINS: an entry made without its twin, for a host
+            // that had no raw views then, is made again if a heap that has twins asks
+            // for it: its twin is the only reader.)
+            let stale = twins && views.made.get(&words).is_some_and(|m| m.twin && !m.twin_made);
+            if stale || !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
+                let at = views.made.get(&words).map_or(2 * views.made.len() as u32, |m| m.at);
                 // (A constant buffer's bytes are copied for each draw.)
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let skip = twin && skip_unread_twin(skip_on, victory_shader::emit::raw_views(), twins);
+                if skip {
+                    TWINS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let kept = make_twinned(&view, views.slot(at), (!skip).then(|| views.slot(at + 1)))?;
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -3639,7 +3659,7 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, twin_made: !skip, stride_word, kept, listed });
             }
             let made = &views.made[&words];
             copies.copy(index, views.slot(made.at));
@@ -4620,7 +4640,29 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
 /// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
 /// these that could not be moved there (null).
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+///
+/// The fourth: list views whose twin was not made ([`skip_unread_twins`]).
+pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether a list view's raw twin is left unmade where nothing reads it
+/// (`VICTORY_SKIP_UNREAD_TWINS=1`, launch only; off by default: made as before).
+/// A heap without twins (`raw_views() == 0`: a capped one, 1,000,000 views on
+/// NVIDIA) never copies the scratch twin into a slot, and a shader translated
+/// without raw views never addresses one. Counted in [`TWINS`].
+///
+/// From trustno1-coder/VIctory-NVIDIA #3807 (Robotniq, the finding) and #3833
+/// (andrewpozdnakov7-jpg, the patch); POMXARK patch 4a is the same idea.
+fn skip_unread_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_UNREAD_TWINS").is_some_and(|v| v == "1"))
+}
+
+/// The rule of [`skip_unread_twins`]: `raw_views` is the translator's setting now;
+/// `heap_has_twins` whether the heap asking has a twin slot for this index (it
+/// then reads the twin whatever the setting says).
+fn skip_unread_twin(on: bool, raw_views: u32, heap_has_twins: bool) -> bool {
+    on && raw_views == 0 && !heap_has_twins
+}
 
 /// Whether `at` is a slot of this thread's own heaps the card does not see,
 /// where a descriptor is plain memory that [`move_raw`] may read and change:
@@ -7340,6 +7382,70 @@ mod tests {
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
     }
 
+    /// VICTORY_SKIP_UNREAD_TWINS: the rule, with the cases that must not skip.
+    #[test]
+    fn skip_unread_twins_rule() {
+        assert!(skip_unread_twin(true, 0, false), "no raw views, no twins: skipped");
+        assert!(!skip_unread_twin(false, 0, false), "off: never");
+        // A host that gains raw views (raw_twins=true) turns it off at once.
+        assert!(!skip_unread_twin(true, 1 << 21, false), "raw views: twins are read");
+        // A heap that has a twin slot for the index reads it.
+        assert!(!skip_unread_twin(true, 0, true), "a heap with twins reads them");
+    }
+
+    /// VICTORY_SKIP_UNREAD_TWINS on a real heap: skipped where no heap has twins,
+    /// made as before when off, and made again (not skipped for good) when a
+    /// heap that has twins asks for an entry made without one.
+    #[test]
+    fn skipped_list_twins_are_made_when_a_heap_with_twins_asks() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let Some(mut heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        if heap.raw != 0 {
+            return; // a host with raw views: the rule test covers it
+        }
+        let memory = vec![0u64; 1 << 11];
+        let addr = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[12, 1, 0, 0, 64, 0, 0, 0, 0, 0]);
+        (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+        let mut slot_mem = [0u32; 8];
+        crate::descriptor::record(slot_mem.as_mut_ptr() as u64, View::Placed(true, resource, desc));
+        let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
+        let entry = |_recording: u64| {
+            LIST_VIEWS.with(|v| {
+                let v = v.borrow();
+                let m = &v.as_ref().expect("list views").made;
+                let m = m.get(&rec).expect("entry");
+                (m.twin, m.twin_made, m.at)
+            })
+        };
+        let s0 = heap.dynamic(4).unwrap();
+        let ask = |heap: &HostHeap, on: bool, recording: u64, index: u32| {
+            let mut copies = ListCopies::new(heap, false);
+            assert!(heap.make_listed_with(on, recording, rec, index, &mut copies).is_some());
+        };
+        // Off: as before, the twin is made.
+        ask(&heap, false, 0x71, s0);
+        let (twin, made, at) = entry(0x71);
+        assert!(twin && made, "off: the twin is made");
+        // On, a heap without twins: skipped.
+        ask(&heap, true, 0x72, s0 + 1);
+        let (twin, made, at2) = entry(0x72);
+        assert!(twin && !made, "on, no twins: skipped");
+        assert_eq!(at, at2);
+        // The heap gains twins: the entry is made again with its twin.
+        heap.raw = 1;
+        heap.twins = (0..heap.count + heap.dynamic).map(|_| AtomicBool::new(false)).collect();
+        ask(&heap, true, 0x72, s0 + 2);
+        let (twin, made, at3) = entry(0x72);
+        assert!(twin && made, "a heap with twins asked: the twin is made now");
+        assert_eq!(at2, at3, "its scratch slot is kept");
+        assert!(heap.twins[(s0 + 2) as usize].load(Relaxed), "and copied to the heap's twin");
+    }
+
     /// PERF7: a table fill's listed views copied in one driver call
     /// (`ListCopies`, batched; own take of TaynanGT/Vice-Tay#272) leave
     /// every slot, raw twin, stride and kept resource as one call each (as
@@ -7447,6 +7553,8 @@ struct ListView {
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
+    /// Its twin was made in the next slot (false: skipped, [`skip_unread_twins`]).
+    twin_made: bool,
     stride_word: u32,
     kept: Kept,
     listed: Listed,
