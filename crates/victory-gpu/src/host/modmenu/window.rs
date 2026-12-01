@@ -11,6 +11,7 @@ use std::ptr::null_mut;
 mod controls;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::frame;
 use super::input::{self, Kind, Mode};
 
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -72,6 +73,7 @@ fn overlay() -> bool {
 }
 
 mod drive_timer;
+mod frame_view;
 #[cfg(test)]
 mod golden;
 
@@ -449,6 +451,7 @@ fn set_text(hwnd: HWND, id: usize, text: &str) {
 
 fn status(hwnd: HWND, text: &str) {
     set_text(hwnd, ID_STATUS, text);
+    frame_view::publish(hwnd);
 }
 
 fn row_text(list: HWND, index: usize) -> Vec<u16> {
@@ -465,6 +468,11 @@ fn row_text(list: HWND, index: usize) -> Vec<u16> {
 }
 
 fn refresh(hwnd: HWND, reset: bool) {
+    refresh_list(hwnd, reset);
+    frame_view::publish(hwnd);
+}
+
+fn refresh_list(hwnd: HWND, reset: bool) {
     let list = item(hwnd, ID_ROWS);
     let labels: Vec<_> = rows(Page::current(hwnd)).into_iter().map(|(_, label)| wide(&label)).collect();
     // SAFETY: all messages target our list, and LB_ADDSTRING copies each string.
@@ -879,6 +887,9 @@ fn set_mode(hwnd: HWND, game: HWND, mode: Mode) {
     if was == mode {
         return;
     }
+    if frame::active() {
+        return set_mode_in_frame(hwnd, was, mode);
+    }
     if mode.shown() && !was.shown() {
         if !attach(hwnd, game) {
             return;
@@ -911,6 +922,30 @@ fn set_mode(hwnd: HWND, game: HWND, mode: Mode) {
         Mode::Hidden => "mod menu hidden",
         Mode::Passive => "mod menu passive: shown, the title keeps every input",
         Mode::Interactive { .. } => "mod menu interactive: it takes the pointer, keys and pad; the title's input at rest",
+    };
+    tracing::info!(from = was.name(), "{said}");
+}
+
+/// `set_mode` with the menu drawn in the frame (`VICTORY_MENU_FRAME=1`): no
+/// window is shown, moved or made see-through; the mode goes to the title's
+/// input (`input::publish`) and to the presenter (`frame::set_mode`), with
+/// the picture of what the window would show.
+fn set_mode_in_frame(hwnd: HWND, was: Mode, mode: Mode) {
+    if mode.shown() && !was.shown() {
+        frame_view::stats(&super::stats().text());
+        refresh(hwnd, false);
+    }
+    if was.interactive() && !mode.interactive() {
+        controls::cancel(hwnd);
+    }
+    MODE.set(mode);
+    input::publish(KIND.get(), mode);
+    frame::set_mode(mode);
+    frame_view::publish(hwnd);
+    let said = match mode {
+        Mode::Hidden => "mod menu hidden (drawn in the frame)",
+        Mode::Passive => "mod menu passive: drawn in the frame, the title keeps every input",
+        Mode::Interactive { .. } => "mod menu interactive: drawn in the frame; the title's input at rest",
     };
     tracing::info!(from = was.name(), "{said}");
 }
@@ -966,6 +1001,8 @@ fn on_key(hwnd: HWND, vk: u16) {
         }
         _ => {}
     }
+    // (The selection moved with no refresh.)
+    frame_view::publish(hwnd);
 }
 
 /// A click on the overlay's list, taken here: the list's own handling of a
@@ -1027,6 +1064,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             0
         }
         WM_MOUSEACTIVATE if overlay() => MA_NOACTIVATE as LRESULT,
+        WM_TIMER if wparam == TIMER_STATS && frame::active() => {
+            // Never visible: the picture is the presenter's.
+            if MODE.get().shown() {
+                frame_view::stats(&super::stats().text());
+                refresh(hwnd, false);
+            }
+            0
+        }
         WM_TIMER if wparam == TIMER_STATS => {
             // SAFETY: a query of our window.
             if unsafe { IsWindowVisible(hwnd) } != 0 {
@@ -1216,6 +1261,13 @@ pub(super) fn run() {
     if overlay() {
         input::publish(KIND.get(), Mode::Hidden);
         tracing::info!("mod menu: never takes the foreground (VICTORY_MENU_INPUT); F6 passive, F8 interactive");
+    }
+    if frame::asked() {
+        if frame::active() {
+            tracing::info!("mod menu: drawn inside the presented frame (VICTORY_MENU_FRAME=1); its window is never shown");
+        } else {
+            tracing::warn!("VICTORY_MENU_FRAME=1 needs VICTORY_MENU_INPUT=1 or 2; the menu stays its own window");
+        }
     }
     // SAFETY: the menu thread owns the window, timers and message queue.
     unsafe {

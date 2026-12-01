@@ -1,0 +1,16 @@
+size 1280x720 scale 1 panel 24 24 468 264
+R 24 24 468 264 #181821ff
+R 24 24 468 28 #2c5075ff
+T 34 30 #edf3f9ff "VICTORY  /  MOD8"
+T 34 59 #bbc5d7ff "60.0 fps   16.7 ms/frame   (0.4 s old)"
+T 34 77 #bbc5d7ff "preparing 2.1 ms   waiting for the GPU 0.3 ms"
+T 34 95 #bbc5d7ff "VRAM 6100 / 14000 MB budget, 120 MB shared"
+R 34 118 448 100 #251f30ff
+T 42 120 #edf3f9ff "Game  ›"
+T 42 140 #edf3f9ff "Graphics  ›"
+T 42 160 #edf3f9ff "Performance  ›"
+T 42 180 #edf3f9ff "Dev  ›"
+T 42 200 #edf3f9ff "Controls  ›"
+T 34 225 #bbc5d7ff "Setting updated."
+T 34 243 #bbc5d7ff "Passive: the game keeps every key. F8 Use the menu F6"
+T 34 261 #bbc5d7ff "Hide"

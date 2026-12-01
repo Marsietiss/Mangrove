@@ -223,6 +223,17 @@ fn typed(vk: u16) -> Option<u8> {
     }
 }
 
+/// The number editor's text while it is open.
+pub(super) fn editor_text(hwnd: HWND) -> Option<String> {
+    if !matches!(PROMPT.get(), Some(Prompt::Mouse(_))) {
+        return None;
+    }
+    let mut text = [0u16; 25];
+    // SAFETY: writable buffer sized to the edit's text limit plus its terminator.
+    let len = unsafe { GetWindowTextW(item(hwnd, ID_MOUSE_VALUE), text.as_mut_ptr(), text.len() as i32) };
+    Some(String::from_utf16_lossy(&text[..len.max(0) as usize]))
+}
+
 pub(super) fn cancel(hwnd: HWND) {
     let prompt = PROMPT.take();
     if prompt.is_some() {
