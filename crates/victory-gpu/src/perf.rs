@@ -77,6 +77,9 @@ impl Live {
         let Some(at) = parse(self.choices, Some(value)) else {
             return Err(format!("{}: {value:?} is not one of {}", self.name, self.choices.join(", ")));
         };
+        if self.name == "wc_no_back" && self.choices[at] == "2" && !crate::wcnoback::upstream_launched() {
+            return Err(format!("{}: 2 (upstream's rule) is a launch value only: start with {}=2", self.name, self.var));
+        }
         if self.is_alt(at) {
             alt_begin();
         }
@@ -776,12 +779,21 @@ pub(crate) static ATTR_SKIP: Live = Live::new(
 /// before; `VICTORY_WC_NO_BACK_MIN_KB`, 1024, the smallest such copy).
 /// `crate::wcnoback`. After TaynanGT/Vice-Tay #462 (trustno1-coder/
 /// VIctory-NVIDIA 50c15a145, 2f81d0c85).
+///
+/// `2`: upstream's own rule (readmet3xt-lab, trustno1-coder/VIctory-NVIDIA),
+/// looser than `1`: every copy in the card's memory that lies whole in
+/// write-combined memory and is at least `VICTORY_WC_NO_BACK_MIN_KB` long,
+/// not under hardware ray tracing. Launch-only, as upstream's is: it is
+/// refused as a live value unless the launch gave it (`wcnoback::upstream`).
 pub(crate) static WC_NO_BACK: Live = Live::new(
     "wc_no_back",
     "VICTORY_WC_NO_BACK",
-    ON_OFF_ALT,
-    "Shader writes into big write-combined buffers stay on the card, no copy-back (VICTORY_WC_NO_BACK)",
+    WC_NO_BACK_CHOICES,
+    "Shader writes into big write-combined buffers stay on the card, no copy-back; 2 = upstream's looser rule, launch only (VICTORY_WC_NO_BACK)",
 );
+
+/// [`WC_NO_BACK`]'s choices: off, ours, upstream's rule, and ours with off in turn.
+pub(crate) const WC_NO_BACK_CHOICES: &[&str] = &["0", "1", "2", "alt"];
 
 /// Whether a refresh looks at a host copy's landing bits without a lock, a
 /// word of 64 pages at a time, and copies a stretch with none set in one go

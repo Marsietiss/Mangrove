@@ -516,7 +516,7 @@ pub(crate) const SWITCHES: [Switch; 107] = [
     Switch { name: "dstorage_overwrite", var: "VICTORY_DSTORAGE_OVERWRITE", choices: &["0", "1"] },
     Switch { name: "dstorage_file_hold", var: "VICTORY_DSTORAGE_FILE_HOLD", choices: &["0", "1"] },
     Switch { name: "hash_slices", var: "VICTORY_HASH_SLICES", choices: &["0", "1"] },
-    Switch { name: "wc_no_back", var: "VICTORY_WC_NO_BACK", choices: crate::perf::ON_OFF_ALT },
+    Switch { name: "wc_no_back", var: "VICTORY_WC_NO_BACK", choices: crate::perf::WC_NO_BACK_CHOICES },
     Switch { name: "land_free", var: "VICTORY_LAND_FREE", choices: crate::perf::ON_OFF_ALT },
     Switch { name: "alias_protect_unlocked", var: "VICTORY_ALIAS_PROTECT_UNLOCKED", choices: crate::perf::ALIAS_PROTECT_CHOICES },
     Switch { name: "window_idle_s", var: "VICTORY_WINDOW_IDLE_S", choices: &["0", "30", "10", "5", "2"] },

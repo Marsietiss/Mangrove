@@ -1,5 +1,17 @@
 # Changes
 
+## Not released yet (since 0.4.5-dev.2)
+
+- **`VICTORY_WC_NO_BACK=2`** (launch only; `0` and `1` unchanged, off by default):
+  upstream's rule for what shaders write into big write-combined buffers. Every
+  copy in the card's memory that lies whole in write-combined title memory and is at
+  least `VICTORY_WC_NO_BACK_MIN_KB` (1024) long is not copied back, whatever else it
+  is (windows, views, shared and unwatched copies included), and not with hardware
+  ray tracing. Breaks the console contract (the CPU may read write-combined
+  memory): a speed option for judging by eye, not a fix. The frame line counts what
+  our own rule would have refused. After readmet3xt-lab (trustno1-coder/
+  VIctory-NVIDIA 50c15a145, 2f81d0c85). Untested in a game run.
+
 ## 0.4.5-dev.2 (since 0.4.5-dev.1)
 
 Development pre-release, a fix of 0.4.5-dev.1. Numbers are from our own runs on
