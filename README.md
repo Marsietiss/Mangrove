@@ -7,8 +7,7 @@
 *Many contributors' work, rooted together.*
 
 a research and preservation emulator project, a compatibility
-layer that runs a console title natively on Windows. It tracks the NVIDIA line,
-[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+layer that runs a console title natively on Windows.
 and carries ports from many other forks ([CREDITS.md](CREDITS.md)). Speed
 and picture results here are from our own runs on one PC unless marked as a
 tester's. **It ships no game files:** you need your own legally obtained copy.
