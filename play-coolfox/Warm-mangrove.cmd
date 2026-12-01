@@ -1,5 +1,5 @@
 @echo off
-rem Mangrove 0.4.5-dev.2: make the pipelines earlier runs drew with (warm --used; it translates their shaders into the cache as it goes), with the switches of Play-mangrove.cmd. 1st argument all: first translate every shader of the title (~0.7 GB more on C:). CPU and driver only, no game window. Log: play-coolfox\warm-mangrove.log
+rem Mangrove 0.4.5-exp: make the pipelines earlier runs drew with (warm --used; it translates their shaders into the cache as it goes), with the switches of Play-mangrove.cmd. 1st argument all: first translate every shader of the title (~0.7 GB more on C:). CPU and driver only, no game window. Log: play-coolfox\warm-mangrove.log
 rem Layout: this file sits in play-coolfox\ next to victory.exe; the title goes in game\ beside play-coolfox\; saves, caches and logs go to bvh-runs\ beside it.
 setlocal
 set "W=%~dp0.."
@@ -13,7 +13,7 @@ if not defined DISCORD_APP_ID set "DISCORD_APP_ID=1576370539780645025"
 set "VICTORY_DISCORD_APP_ID=%DISCORD_APP_ID%"
 rem the icon of the default app, and the text shown when hovering over it
 if "%DISCORD_APP_ID%"=="1576370539780645025" set "VICTORY_DISCORD_IMAGE=https://cdn.discordapp.com/app-icons/1576370539780645025/908b497fa32762ba216d76d60fe194e9.png"
-set "VICTORY_DISCORD_HOVER=Playing on Mangrove 0.4.5-dev.2"
+set "VICTORY_DISCORD_HOVER=Playing on Mangrove 0.4.5-exp"
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%t"
 set "CONSOLE=series-s"
 set "RUN=%W%\bvh-runs\%TS%-mangrove-warm"
@@ -244,7 +244,7 @@ set "VICTORY_PRESENT_DRAIN=0"
 set "VICTORY_FLIGHT_CAPTURE=0"
 rem frame generation (DLSS FG): ready but off; the F8 menu (Graphics, Frame generation) switches it on, or start with the argument fg. The NVIDIA App's frame generation override, if set for victory.exe, wins over this.
 for %%a in (%*) do if /i "%%~a"=="fg" set "VICTORY_FRAMEGEN=1"
-rem --- 0.4.5-dev.2 defaults: the set judged in the batch runs on an RTX 5080 (frame generation off), with the safe pair: 32 lists in the air above, copy-back by memory class off below ---
+rem --- 0.4.5-exp defaults: the set judged in the batch runs on an RTX 5080 (frame generation off), with the safe pair: 32 lists in the air above, copy-back by memory class off below ---
 rem descriptor table entries a list already brought up to date are left as they are (table_same; after trustno1-coder 426f5764a, 101Leafy)
 set "VICTORY_TABLE_SAME=1"
 rem our helper threads on the processors whose last-level cache is not the title's (two-die processors; one die: nothing changes; after DoubleGhosty/cool_fox #183)

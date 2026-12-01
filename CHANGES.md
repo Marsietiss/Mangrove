@@ -1,7 +1,22 @@
 # Changes
 
-## Not released yet (since 0.4.5-dev.2)
+## 0.4.5-exp (since 0.4.5-dev.2)
 
+Experimental pre-release: 0.4.5-dev.2 plus one option that is **off by default**.
+With it off, every launcher, preset and setting starts exactly as in
+0.4.5-dev.2.
+
+- New in the launcher window (`Mangrove.exe`): **Experimental: skip large
+  copy-back**, off by default and remembered, for console modes S and X. On, it
+  adds exactly four settings to the launch: `VICTORY_LATE_WAIT_LISTS=256`,
+  `VICTORY_WC_NO_BACK=2`, `VICTORY_WC_NO_BACK_MIN_KB=256` and
+  `VICTORY_UNIFIED_BACK=0`; a line of the same name in a preset or in
+  my-settings.txt is replaced, and the window's settings list says so. Off, it
+  adds nothing. It is greyed out and not applied while ray-traced lighting or
+  Fast copy is on, and it never changes a preset file. It is faster on the test
+  PC, but textures can flicker and brightness can be wrong; it is not how the
+  console behaves. If the picture breaks, turn it off; to report a problem, send
+  the log (`Report-Log.cmd`). The `.cmd` launchers by hand are unchanged.
 - **`VICTORY_WC_NO_BACK=2`** (launch only; `0` and `1` unchanged, off by default):
   upstream's rule for what shaders write into big write-combined buffers. Every
   copy in the card's memory that lies whole in write-combined title memory and is at
@@ -10,7 +25,20 @@
   ray tracing. Breaks the console contract (the CPU may read write-combined
   memory): a speed option for judging by eye, not a fix. The frame line counts what
   our own rule would have refused. After readmet3xt-lab (trustno1-coder/
-  VIctory-NVIDIA 50c15a145, 2f81d0c85). Untested in a game run.
+  VIctory-NVIDIA 50c15a145, 2f81d0c85). Untested in a game run. The option
+  above sets it; by hand it stays launch-only.
+- The version name is 0.4.5-exp. The pipeline cache folder keeps its name
+  (`bvh-runs\cache-0.4.5`), so a cache filled by 0.4.5-dev.2 is still used.
+
+### Known issues of 0.4.5-exp
+
+- With the option on, textures can flicker and brightness can be wrong.
+- Streaming can hitch, above all with little free RAM.
+- Characters can show stair-step edges.
+- Fast copy still stretches faces and people (the option is refused while Fast
+  copy is on).
+- Untested: the option on the 16 GB RAM and 8 GB card launchers, and in X mode.
+- The known issues of 0.4.5-dev.2 below still apply.
 
 ## 0.4.5-dev.2 (since 0.4.5-dev.1)
 
