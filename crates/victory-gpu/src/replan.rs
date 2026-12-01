@@ -471,6 +471,24 @@ mod tests {
         assert!(own.log.lock().unwrap().is_empty());
     }
 
+    /// The clear in `watch::ask_once` (REPLAN-REVIEW-2 P1-2): a landing noted
+    /// before the asking is in its journal, not exposed; the asking clears
+    /// the log. Must fail with the clear out of `ask_once`: the planted
+    /// landing is still in the log after the asking.
+    #[test]
+    fn the_real_ask_once_clears_the_landing_log() {
+        let _on = SwitchOn::new(&crate::perf::REPLAN_COUNT);
+        let memory = vec![0u8; 3 * 4096];
+        let start = memory.as_ptr() as usize;
+        let planted = (start + 16, start + 16 + 0x40);
+        let in_log = || GLOBAL.log.lock().unwrap().contains(&planted);
+        GLOBAL.landed(planted.0, 0x40);
+        assert!(in_log(), "planted");
+        crate::watch::ask_once(&[(start, start + memory.len())]);
+        assert!(!in_log(), "ask_once clears the log: a landing before the asking is not exposed");
+        GLOBAL.asked();
+    }
+
     #[test]
     fn off_counts_nothing() {
         // Outside a check being counted the lock is the plain one.

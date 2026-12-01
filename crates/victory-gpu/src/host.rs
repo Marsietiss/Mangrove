@@ -5400,9 +5400,11 @@ type FromWriter = (std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<crate::
 /// the line was looked at.
 type FromWriters = (Vec<FromWriter>, Prelude, u64, u64);
 
-/// Times flights were taken out of the line, to be landed or settled, and
-/// times its writes were rebuilt after a landing (`Line::by_copy`): changed
-/// under the line's lock at those three places. What it is for: a plan of
+/// Times the line was moved: flights taken out of it by the relay (not with
+/// `VICTORY_REPLAN_TAKE`, which leaves the take out: [`LINE_TAKEN`] still
+/// counts it), its writes rebuilt after a landing (`Line::by_copy`), and a
+/// settle without the relay: changed under the line's lock at those three
+/// places. What it is for: a plan of
 /// [`refresh_from_writers`] made before such a move is made again from the
 /// line as it is ([`plan_holds`]). What it is not: a guarantee about a
 /// writer's copy. Between the take and the rebuild the relay merges into
@@ -5414,11 +5416,24 @@ type FromWriters = (Vec<FromWriter>, Prelude, u64, u64);
 /// stand for, so it would add nothing the test does not already cover.)
 static LINE_MOVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Takes of flights out of the line, counted whether `VICTORY_REPLAN_TAKE`
+/// leaves them out of [`LINE_MOVES`] or not (for the count of
+/// [`SENT_UNDER_N`] slot 10, which asks whether flights were taken to be
+/// landed since a decision).
+static LINE_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn line_moves() -> u64 {
     LINE_MOVES.load(Ordering::Acquire)
 }
 
+fn line_taken() -> u64 {
+    LINE_TAKEN.load(Ordering::Acquire)
+}
+
 fn line_moved(kind: crate::replan::Bump) {
+    if kind == crate::replan::Bump::Take {
+        LINE_TAKEN.fetch_add(1, Ordering::AcqRel);
+    }
     // (`VICTORY_REPLAN_TAKE`: read only at a take.)
     let left_out = kind == crate::replan::Bump::Take && crate::replan::take_left_out();
     if !line_moved_in(&LINE_MOVES, kind, left_out) {
@@ -5745,10 +5760,18 @@ enum Checked<P> {
 /// [`Host::from_writers_checked`] without the host: `holds` says what
 /// [`plan_holds`] says of a plan, `again` makes one from the line as it is,
 /// `unused` takes one that is not sent; `replanned` counts each new plan;
-/// `reask` asks the write watch again (`VICTORY_REPLAN_ASK`, [`reask_after_again`]),
-/// after the old plan is given back and before the new one is made, so the
-/// check of the new plan and the refreshes that follow it are answered by an
-/// asking made after whatever landed in the meantime (HACKS1-REFUTE-REPLAN P0-1).
+/// `reask` asks the write watch again (`VICTORY_REPLAN_ASK`, [`reask_after_again`]).
+/// The order (REPLAN-REVIEW-2 P0-1): `moves` is read first (m0), then the
+/// old plan is given back and the asking made, then the new plan is made.
+/// A landing rebuilt after m0 moves the line, and is then either in the new
+/// plan's `moves_of` (made after it: not in the asking, and its bytes are
+/// not in the new plan any more) or after it (the check says Moved and
+/// waits). So if the new plan's `moves_of` is not m0 the write watch is
+/// asked once more, before the check and the refreshes. `stale_after`
+/// (the stale-under-flights test, redone after any asking made again) is
+/// asked of a plan to be sent that followed an asking made again: true
+/// waits (the title wrote what flights write).
+#[allow(clippy::too_many_arguments)]
 fn checked_flow<P>(
     plan: P,
     mut holds: impl FnMut(&P) -> PlanHolds,
@@ -5756,11 +5779,20 @@ fn checked_flow<P>(
     mut unused: impl FnMut(P),
     mut replanned: impl FnMut(),
     mut reask: impl FnMut(),
+    mut moves: impl FnMut() -> u64,
+    moves_of: impl Fn(&P) -> u64,
+    mut stale_after: impl FnMut() -> bool,
 ) -> Checked<P> {
     let mut plan = plan;
     for made_again in [false, true] {
         match after_check(holds(&plan), made_again) {
-            AfterCheck::Send => return Checked::Send(plan),
+            AfterCheck::Send => {
+                if made_again && stale_after() {
+                    unused(plan);
+                    return Checked::Wait(NotOnCard::TitleWrote);
+                }
+                return Checked::Send(plan);
+            }
             AfterCheck::Wait(why) => {
                 unused(plan);
                 return Checked::Wait(why);
@@ -5768,9 +5800,15 @@ fn checked_flow<P>(
             AfterCheck::Again => {
                 unused(plan);
                 replanned();
+                let m0 = moves();
                 reask();
                 match again() {
-                    Ok(Some(next)) => plan = next,
+                    Ok(Some(next)) => {
+                        if moves_of(&next) != m0 {
+                            reask();
+                        }
+                        plan = next;
+                    }
                     Ok(None) => return Checked::Nothing,
                     Err(why) => return Checked::Wait(why),
                 }
@@ -6129,6 +6167,8 @@ struct SentPiece {
     hashed: bool,
     /// [`line_moves`] at the decision.
     moves: u64,
+    /// [`line_taken`] at the decision.
+    taken: u64,
 }
 
 static SENT_UNDER: Mutex<Vec<SentPiece>> = Mutex::new(Vec::new());
@@ -6188,8 +6228,8 @@ fn note_sent_under(by: &[CopyWrites], flights: &LineWrites, refreshes: &[Refresh
             }
             // (Being landed only: its first landing is under way.)
             let first = newest_writer(flights, r.writer, r.at, r.len).unwrap_or(0);
-            let moves = line_moves();
-            table.push(SentPiece { writer: r.writer, at: r.at, len: r.len, sent: 0, first, after_first: None, hashed: false, moves });
+            let (moves, taken) = (line_moves(), line_taken());
+            table.push(SentPiece { writer: r.writer, at: r.at, len: r.len, sent: 0, first, after_first: None, hashed: false, moves, taken });
             SENT_UNDER_N[0].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -6201,12 +6241,13 @@ fn note_sent_under(by: &[CopyWrites], flights: &LineWrites, refreshes: &[Refresh
 /// settle there lands flights before the bytes go out).
 fn hash_sent_under() {
     let mut table = SENT_UNDER.lock().unwrap_or_else(|e| e.into_inner());
-    let moves = line_moves();
+    let (moves, taken) = (line_moves(), line_taken());
     table.retain_mut(|p| {
         if p.hashed {
             return true;
         }
-        if p.moves != moves {
+        // (A take alone counts too: with `VICTORY_REPLAN_TAKE` it is not a move.)
+        if p.moves != moves || p.taken != taken {
             SENT_UNDER_N[10].fetch_add(1, Ordering::Relaxed);
         }
         match title_hash(p.at, p.len) {
@@ -7629,6 +7670,9 @@ mod late_tests {
                 |p| given_back.borrow_mut().push(p),
                 || replanned.set(replanned.get() + 1),
                 || {},
+                || 0,
+                |_| 0,
+                || false,
             );
             (out, given_back.into_inner(), replanned.get())
         };
@@ -7715,48 +7759,100 @@ mod late_tests {
         assert_eq!(counter.load(Ordering::Acquire), 3);
     }
 
-    /// T2 (HACKS1-REFUTE-REPLAN): after a plan is made again the write watch
-    /// is asked again before the next plan and so before its check and the
-    /// send; with no new plan, no asking. The order is the whole claim: the
-    /// events are `holds, unused, replanned, ask, plan, holds`.
+    /// `SENT_UNDER_N[10]` (REPLAN-REVIEW-2 P2-3): a take alone, which
+    /// `replan_take` leaves out of the line's moves, is still counted as
+    /// "flights taken since the decision". Must fail without [`LINE_TAKEN`]:
+    /// the moves are equal then and the slot reads 0.
     #[test]
-    fn the_check_asks_again_after_a_plan_made_again_before_the_next_plan() {
+    fn a_take_left_out_of_the_moves_is_still_counted_by_the_sent_under_count() {
+        use super::{LINE_MOVES, LINE_TAKEN, SENT_UNDER, SENT_UNDER_N, line_moved, hash_sent_under, note_sent_under, CopyWrites};
+        use crate::replan::Bump;
+        use std::sync::atomic::Ordering;
+        let title = vec![0u8; 0x1000];
+        let at = title.as_ptr() as usize;
+        let span = (at as u64, 0x1000u64);
+        let air = vec![CopyWrites { copy: 931, span, ranges: vec![(at + 0x100, at + 0x200)] }];
+        let flights = vec![(5u64, vec![(931u64, vec![(at + 0x100, at + 0x200)])])];
+        let n = || SENT_UNDER_N[10].load(Ordering::Relaxed);
+        let was = crate::perf::REPLAN_TAKE.on();
+        crate::perf::REPLAN_TAKE.set("1").unwrap();
+        note_sent_under(&air, &flights, &[(930, span, at, at + 0x1000)]);
+        let (moves, taken, counted) = (LINE_MOVES.load(Ordering::Acquire), LINE_TAKEN.load(Ordering::Acquire), n());
+        line_moved(Bump::Take);
+        let (moves_now, taken_now) = (LINE_MOVES.load(Ordering::Acquire), LINE_TAKEN.load(Ordering::Acquire));
+        hash_sent_under();
+        crate::perf::REPLAN_TAKE.set(if was { "1" } else { "0" }).unwrap();
+        SENT_UNDER.lock().unwrap().retain(|p| p.writer != 931);
+        assert_eq!(moves_now, moves, "the take is left out of the moves");
+        assert_eq!(taken_now, taken + 1);
+        assert_eq!(n(), counted + 1, "and still counted as flights taken since the decision");
+    }
+
+    /// T2 (HACKS1-REFUTE-REPLAN, rewritten after REPLAN-REVIEW-2 P0-1): the
+    /// order is `holds, unused, replanned, m0, ask, plan`, and if the new
+    /// plan's moves are not m0 (a landing rebuilt between m0 and the plan's
+    /// look at the line: in neither the asking nor the plan) one more `ask`
+    /// before the check (`holds`). With no new plan, no asking and no m0. The
+    /// stale-under-flights test is redone only for a plan to be sent after
+    /// an asking made again; true waits.
+    #[test]
+    fn the_check_reads_m0_asks_makes_the_plan_and_asks_again_if_the_line_moves() {
         use std::cell::RefCell;
-        let flow = |answers: Vec<PlanHolds>, next: Result<Option<u32>, NotOnCard>| {
+        let flow = |answers: Vec<PlanHolds>, next: Result<Option<u64>, NotOnCard>, next_moves: u64, stale: bool| {
             let events = RefCell::new(Vec::<&str>::new());
             let mut answers = answers.into_iter();
             let mut next = Some(next);
             let out = checked_flow(
-                1u32,
+                1u64,
                 |_| {
                     events.borrow_mut().push("holds");
                     answers.next().expect("asked once per plan")
                 },
                 || {
                     events.borrow_mut().push("plan");
-                    next.take().expect("made again once")
+                    next.take().expect("made again once").map(|p| p.map(|_| next_moves))
                 },
                 |_| events.borrow_mut().push("unused"),
                 || events.borrow_mut().push("replanned"),
                 || events.borrow_mut().push("ask"),
+                || {
+                    events.borrow_mut().push("m0");
+                    5
+                },
+                |moves| *moves,
+                || {
+                    events.borrow_mut().push("stale");
+                    stale
+                },
             );
             (out, events.into_inner())
         };
-        let (out, events) = flow(vec![PlanHolds::Moved, PlanHolds::Holds], Ok(Some(2)));
-        assert_eq!(out, Checked::Send(2));
-        assert_eq!(events, ["holds", "unused", "replanned", "ask", "plan", "holds"]);
-        // No plan made again, no asking (the first plan is the submission's).
-        assert_eq!(flow(vec![PlanHolds::Holds], Ok(Some(2))).1, ["holds"]);
-        assert_eq!(flow(vec![PlanHolds::Stale], Ok(Some(2))).1, ["holds", "unused"]);
-        // One asking, whatever the new plan found.
-        assert_eq!(flow(vec![PlanHolds::Moved], Ok(None)).1, ["holds", "unused", "replanned", "ask", "plan"]);
-        assert_eq!(flow(vec![PlanHolds::Moved], Err(NotOnCard::NoList)).1, ["holds", "unused", "replanned", "ask", "plan"]);
-        let (out, events) = flow(vec![PlanHolds::Moved, PlanHolds::Moved], Ok(Some(2)));
+        // Nothing moved between m0 and the plan: one asking, before the plan.
+        let (out, events) = flow(vec![PlanHolds::Moved, PlanHolds::Holds], Ok(Some(0)), 5, false);
+        assert_eq!(out, Checked::Send(5));
+        assert_eq!(events, ["holds", "unused", "replanned", "m0", "ask", "plan", "holds", "stale"]);
+        // A landing was rebuilt after m0, before the plan: asked again, before the check.
+        let (out, events) = flow(vec![PlanHolds::Moved, PlanHolds::Holds], Ok(Some(0)), 6, false);
+        assert_eq!(out, Checked::Send(6));
+        assert_eq!(events, ["holds", "unused", "replanned", "m0", "ask", "plan", "ask", "holds", "stale"]);
+        // The stale test after an asking made again: true waits for the writers.
+        let (out, events) = flow(vec![PlanHolds::Moved, PlanHolds::Holds], Ok(Some(0)), 6, true);
+        assert_eq!(out, Checked::Wait(NotOnCard::TitleWrote));
+        assert!(events.contains(&"stale"));
+        assert_eq!(events.iter().filter(|e| **e == "unused").count(), 2, "both plans given back");
+        // No plan made again, no asking, no m0, no stale test (the first plan is the submission's).
+        assert_eq!(flow(vec![PlanHolds::Holds], Ok(Some(0)), 5, true).1, ["holds"]);
+        assert_eq!(flow(vec![PlanHolds::Stale], Ok(Some(0)), 5, false).1, ["holds", "unused"]);
+        // One asking (and no stale test), whatever the new plan found.
+        assert_eq!(flow(vec![PlanHolds::Moved], Ok(None), 5, false).1, ["holds", "unused", "replanned", "m0", "ask", "plan"]);
+        assert_eq!(flow(vec![PlanHolds::Moved], Err(NotOnCard::NoList), 5, false).1, ["holds", "unused", "replanned", "m0", "ask", "plan"]);
+        let (out, events) = flow(vec![PlanHolds::Moved, PlanHolds::Moved], Ok(Some(0)), 6, false);
         assert_eq!(out, Checked::Wait(NotOnCard::LineMoved), "the bound of two plans is today's");
-        assert_eq!(events.iter().filter(|e| **e == "ask").count(), 1);
+        assert_eq!(events.iter().filter(|e| **e == "ask").count(), 2, "the asking and the one after the move");
+        assert!(!events.contains(&"stale"), "a plan that waits is not asked of the title");
         // The author's third (T5), which today's code passes too: a new plan
         // the title wrote under waits at every setting.
-        let (out, _) = flow(vec![PlanHolds::Moved, PlanHolds::Stale], Ok(Some(2)));
+        let (out, _) = flow(vec![PlanHolds::Moved, PlanHolds::Stale], Ok(Some(0)), 5, false);
         assert_eq!(out, Checked::Wait(NotOnCard::TitleWrote));
     }
 
@@ -11035,6 +11131,11 @@ impl Host {
                 FROM_WRITERS[4 + NotOnCard::ALL.len()].fetch_add(1, Ordering::Relaxed);
             },
             reask_after_again(crate::replan::ask(), ranges),
+            line_moves,
+            |plan| plan.3,
+            // (`stale_under_flights` again, after an asking made again: only
+            // with the switch, as the asking is.)
+            || crate::replan::ask() && !stale_under_flights(runs).is_empty(),
         );
         if counting && made_again.get() {
             use crate::replan::Again;
@@ -18604,16 +18705,47 @@ mod refresh_tests {
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
     }
 
-    /// T1, P0-1 (HACKS1-REFUTE-REPLAN): a flight that lands (title memory
-    /// written through the title's own address, which `watch::landing` tells
-    /// the guards and not the journal) after the submission's asking, found
-    /// by the check as a moved line; the plan is made again and sent. The
-    /// refresh of the reader copy over the landed bytes then asks the
-    /// standing asking's journal, which cannot know them. Returns the bytes
-    /// the refresh took, the least of up to 200 tries when it was 0 (another
-    /// test's asking may end the one standing, which only heals it).
-    fn refresh_after_a_plan_made_again(ask_on: bool) -> usize {
+    /// Where the relay's landing of W1's bytes, A, is planted in the flow of
+    /// [`flow_with_a_landing`] (REPLAN-REVIEW-2 P0-1).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Plant {
+        /// T1: before the asking of the plan made again (the old hole).
+        InHolds,
+        /// T6: after that asking, before the new plan is made (the narrower
+        /// hole: in the `again` closure).
+        InAgain,
+        /// After the new plan is made, before its check: the line has moved
+        /// again, the plan must not be sent.
+        AfterPlan,
+    }
+
+    /// How the submission's first asking (t1) is made: one for all
+    /// (`ask_once`), `VICTORY_ASK_FIRST` (an early asking of part of the
+    /// ranges, completed by `ask_uncovered`) or `VICTORY_ASK_BESIDE` (the
+    /// asking thread's `AskBeside`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum First {
+        Once,
+        AskFirst,
+        AskBeside,
+    }
+
+    struct Landed {
+        out: super::Checked<u64>,
+        /// The bytes the refresh over A took (0: the old A stood).
+        copied: usize,
+    }
+
+    /// The flow of one submission whose plan is made again after a landing
+    /// of W1's bytes, A (title memory written through the title's own
+    /// address, which `watch::landing` tells the guards and not the
+    /// journal), planted at `plant`; then the refresh of the reader copy R
+    /// over A, which asks the standing asking's journal. With `ask_on` false, the least of up to 200 tries when
+    /// the old A stood (another test's asking may end the one standing,
+    /// which only heals it); single-threaded runs only.
+    fn flow_with_a_landing(ask_on: bool, plant: Plant, how: First) -> Landed {
         use std::cell::Cell;
+        use std::sync::atomic::{AtomicU64, Ordering};
         let region = title(8 * PAGE, false);
         // SAFETY: the test's own memory.
         unsafe { std::ptr::write_bytes(region as *mut u8, 1, 8 * PAGE) };
@@ -18621,64 +18753,149 @@ mod refresh_tests {
         let reader = Shadow::unbacked(region as u64, data, (8 * PAGE) as u64, false);
         reader.update(region, 8 * PAGE);
         let ranges = [(region, region + 8 * PAGE)];
-        let (landed, len) = (region + 2 * PAGE, PAGE);
-        let mut least = usize::MAX;
+        let (landed, len) = (region + 6 * PAGE, PAGE);
+        let moves = AtomicU64::new(10);
+        let mut least: Option<Landed> = None;
         for round in 0..200u8 {
             // The submission's asking (t1).
-            crate::watch::ask_once(&ranges);
+            match how {
+                First::Once => crate::watch::ask_once(&ranges),
+                First::AskFirst => {
+                    crate::watch::ask_once(&[(region, region + 4 * PAGE)]);
+                    crate::watch::ask_uncovered(&ranges);
+                }
+                First::AskBeside => {
+                    let asking = crate::watch::AskBeside::start(ranges.to_vec()).expect("the asking thread");
+                    assert!(asking.end(), "the beside asking was made");
+                }
+            }
+            // The relay lands A after t1 and rebuilds the line (a move).
+            let land = || {
+                crate::watch::landing(landed, len);
+                // SAFETY: the test's own memory.
+                unsafe { std::ptr::write_bytes(landed as *mut u8, 2 + round, len) };
+                moves.fetch_add(1, Ordering::AcqRel);
+            };
             let first = Cell::new(true);
             let out = super::checked_flow(
-                1u32,
-                |_| {
+                moves.load(Ordering::Acquire),
+                |plan| {
                     if first.replace(false) {
-                        // The relay lands W1's bytes, A, after t1.
-                        crate::watch::landing(landed, len);
-                        // SAFETY: the test's own memory.
-                        unsafe { std::ptr::write_bytes(landed as *mut u8, 2 + round, len) };
-                        super::PlanHolds::Moved
-                    } else {
-                        super::PlanHolds::Holds
+                        if plant == Plant::InHolds {
+                            land();
+                        } else {
+                            // Some other move of the line, no bytes.
+                            moves.fetch_add(1, Ordering::AcqRel);
+                        }
+                    } else if plant == Plant::AfterPlan {
+                        land();
                     }
+                    super::plan_holds(*plan, || moves.load(Ordering::Acquire), || false)
                 },
-                || Ok(Some(2)),
+                || {
+                    if plant == Plant::InAgain {
+                        land();
+                    }
+                    // Made under the line's lock: the moves then.
+                    Ok(Some(moves.load(Ordering::Acquire)))
+                },
                 |_| {},
                 || {},
                 super::reask_after_again(ask_on, &ranges),
+                || moves.load(Ordering::Acquire),
+                |plan| *plan,
+                || false,
             );
-            assert_eq!(out, super::Checked::Send(2));
             // The refresh over A, as the submission's: taken if not known unchanged.
-            let copied = if reader.nothing_new(landed, len) { 0 } else { reader.update(landed, len) };
+            let copied = if matches!(out, super::Checked::Send(_)) {
+                if reader.nothing_new(landed, len) { 0 } else { reader.update(landed, len) }
+            } else {
+                0
+            };
             crate::watch::ask_once_end();
-            if ask_on {
-                return copied;
+            let found = Landed { out, copied };
+            if ask_on || plant == Plant::AfterPlan || found.copied == 0 {
+                return found;
             }
-            least = least.min(copied);
-            if least == 0 {
-                break;
-            }
+            // Another test's asking healed it (copied > 0 with the switch off):
+            // again.
+            least = Some(found);
         }
-        least
+        least.expect("one round at least")
     }
 
     /// T1's claim: after a plan made again the refresh takes the landed
     /// bytes A.
-    fn the_landed_bytes_are_taken(ask_on: bool) {
-        let taken = refresh_after_a_plan_made_again(ask_on);
-        assert!(taken > 0, "P0-1: the refresh over the landed bytes A took {taken} bytes (replan_ask {})", u8::from(ask_on));
+    fn the_landed_bytes_are_taken(ask_on: bool, plant: Plant, how: First) {
+        let found = flow_with_a_landing(ask_on, plant, how);
+        assert!(
+            matches!(found.out, super::Checked::Send(_)) && found.copied > 0,
+            "P0-1: the refresh over the landed bytes A took {} bytes, flow {:?} (replan_ask {}, {plant:?}, {how:?})",
+            found.copied,
+            found.out,
+            u8::from(ask_on)
+        );
     }
 
     /// T1 with `replan_ask` 1: the refresh takes the landed bytes.
     #[test]
     fn a_plan_made_again_is_followed_by_an_asking_that_sees_the_landing() {
-        the_landed_bytes_are_taken(true);
+        the_landed_bytes_are_taken(true, Plant::InHolds, First::Once);
+    }
+
+    /// T6 (REPLAN-REVIEW-2 P0-1, narrower): T1 with the landing after the
+    /// asking of the plan made again and before that plan is made (so it is
+    /// in neither the asking nor the new plan). The new plan's `moves` is not
+    /// the m0 read before the asking, so the asking is made once more.
+    #[test]
+    fn t6_a_landing_between_the_asking_and_the_new_plan_is_taken() {
+        the_landed_bytes_are_taken(true, Plant::InAgain, First::Once);
+    }
+
+    /// T6 under `VICTORY_ASK_FIRST` and `VICTORY_ASK_BESIDE` (P1 (c)): the
+    /// first asking is early / on its own thread, the asking after a plan
+    /// made again is `ask_once` (it ends whatever stands and asks for all),
+    /// so the landing is taken on those paths as well. (What the switches
+    /// leave open is the FIRST plan under an old asking: P1-3, not this.)
+    #[test]
+    fn t6_holds_under_ask_first_and_ask_beside() {
+        the_landed_bytes_are_taken(true, Plant::InAgain, First::AskFirst);
+        the_landed_bytes_are_taken(true, Plant::InAgain, First::AskBeside);
+        the_landed_bytes_are_taken(true, Plant::InHolds, First::AskFirst);
+        the_landed_bytes_are_taken(true, Plant::InHolds, First::AskBeside);
+    }
+
+    /// The same under those switches with `replan_ask` 0: the hole.
+    #[test]
+    fn the_hole_is_there_under_ask_first_and_ask_beside_with_replan_ask_off() {
+        for how in [First::AskFirst, First::AskBeside] {
+            assert_eq!(flow_with_a_landing(false, Plant::InAgain, how).copied, 0, "{how:?}: today the standing asking says nothing of A");
+        }
+    }
+
+    /// A landing after the new plan is made, before its check: the line
+    /// moved, the plan is not sent (it waits), with `replan_ask` on or off.
+    #[test]
+    fn a_landing_after_the_new_plan_is_waited_for_not_sent() {
+        for ask_on in [true, false] {
+            let found = flow_with_a_landing(ask_on, Plant::AfterPlan, First::Once);
+            assert_eq!(found.out, super::Checked::Wait(super::NotOnCard::LineMoved), "replan_ask {}", u8::from(ask_on));
+        }
     }
 
     /// T1 with `replan_ask` 0 must FAIL (the control that it can): the same
     /// claim, with today's flow, panics with 0 bytes taken.
     #[test]
     fn t1_fails_with_replan_ask_off() {
-        let failed = std::panic::catch_unwind(|| the_landed_bytes_are_taken(false));
+        let failed = std::panic::catch_unwind(|| the_landed_bytes_are_taken(false, Plant::InHolds, First::Once));
         assert!(failed.is_err(), "T1 passed with replan_ask 0: the hole is not reachable here, or the test is blind");
+    }
+
+    /// T6 with `replan_ask` 0 must FAIL too.
+    #[test]
+    fn t6_fails_with_replan_ask_off() {
+        let failed = std::panic::catch_unwind(|| the_landed_bytes_are_taken(false, Plant::InAgain, First::Once));
+        assert!(failed.is_err(), "T6 passed with replan_ask 0: the hole is not reachable here, or the test is blind");
     }
 
     /// The same flow with `replan_ask` 0, today's: no asking after the plan
@@ -18686,7 +18903,7 @@ mod refresh_tests {
     /// P0-1, and the control of the test above: that it can fail).
     #[test]
     fn without_the_switch_the_landed_bytes_are_not_taken_which_is_the_hole() {
-        assert_eq!(refresh_after_a_plan_made_again(false), 0, "today: the standing asking's journal knows nothing of the landing");
+        assert_eq!(flow_with_a_landing(false, Plant::InHolds, First::Once).copied, 0, "today: the standing asking's journal knows nothing of the landing");
     }
 }
 
