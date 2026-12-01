@@ -111,6 +111,48 @@ pub(super) fn on(shadow: &Shadow) -> bool {
     min().is_some_and(|min| shadow.span().1 >= min)
 }
 
+victory_core::launch_var!(
+    "VICTORY_LAZY_HOLDBACK",
+    "0",
+    "Hash passes after a send leave the pieces pending since their last compare out, and force them into this \
+     submission's compare (1, with VICTORY_LAZY_COMPARE_MB)"
+);
+
+/// Whether the hash passes after a send leave the pending pieces out
+/// (`VICTORY_LAZY_HOLDBACK=1`; only with `VICTORY_LAZY_COMPARE_MB`).
+pub(super) fn holdback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = min().is_some() && std::env::var_os("VICTORY_LAZY_HOLDBACK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "hash passes after a send leave the pieces pending since their last compare out, and force them into \
+                 this submission's compare (VICTORY_LAZY_HOLDBACK)"
+            );
+        }
+        on
+    })
+}
+
+/// Tests: -1 reads the environment, 0 and 1 answer for it (and for
+/// [`on`], which needs a copy far above the test's size).
+#[cfg(test)]
+static FORCED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// [`after_send`]'s decision.
+fn after_send_on(shadow: &Shadow, whole: bool) -> bool {
+    if whole {
+        return false;
+    }
+    #[cfg(test)]
+    match FORCED.load(Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    holdback() && on(shadow)
+}
+
 #[derive(Default)]
 struct State {
     /// Per piece: compares left while it counts as written lately.
@@ -179,9 +221,11 @@ fn runs_of(shadow: &Shadow, pieces: &[u32]) -> Vec<CardSpan> {
 /// The hash passes after a send: of `runs`, the pending pieces are left
 /// out (and forced into this submission's compare).
 pub(super) fn hold_back(shadow: &Shadow, runs: Vec<CardSpan>) -> Vec<CardSpan> {
+    let mut sent = 0u64;
     let mut kept: Vec<u32> = with(shadow, |state| {
         let mut kept = Vec::new();
         for run in &runs {
+            sent += u64::from(run.pieces);
             for piece in run.first..run.first + run.pieces {
                 let p = piece as usize;
                 if state.pending.get(p).copied().unwrap_or(false) {
@@ -195,7 +239,53 @@ pub(super) fn hold_back(shadow: &Shadow, runs: Vec<CardSpan>) -> Vec<CardSpan> {
     });
     kept.sort_unstable();
     kept.dedup();
-    runs_of(shadow, &kept)
+    let kept = runs_of(shadow, &kept);
+    HELD.fetch_add(sent - kept.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+    SENT.fetch_add(sent, Ordering::Relaxed);
+    log_held();
+    kept
+}
+
+/// The hash passes after a send, as [`Host::card_record`] records them
+/// (`VICTORY_LAZY_HOLDBACK`): with it, a piece pending since its last
+/// compare is not hashed again — the CPU's send up would write over the
+/// shader's bytes as the hash sees them, and the compare after the
+/// submission would find nothing — but forced into that compare, which
+/// finds it and brings it back. Off: the old passes, every piece sent up
+/// hashed again.
+pub(super) fn after_send(shadow: &Shadow, runs: Vec<CardSpan>, whole: bool) -> Vec<CardSpan> {
+    if after_send_on(shadow, whole) { hold_back(shadow, runs) } else { runs }
+}
+
+/// Since the last line: pieces left out of a send's hash passes and forced
+/// into the compare, and pieces in those passes.
+static HELD: AtomicU64 = AtomicU64::new(0);
+static SENT: AtomicU64 = AtomicU64::new(0);
+
+fn log_held() {
+    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let frame = crate::frame::current();
+    if last.is_some_and(|(t, _)| now.duration_since(t).as_secs() < 5) {
+        return;
+    }
+    let first = last.is_none();
+    let frames = frame.saturating_sub(last.map_or(frame, |(_, f)| f));
+    *last = Some((now, frame));
+    if first {
+        return;
+    }
+    let [held, sent] = [&HELD, &SENT].map(|c| c.swap(0, Ordering::Relaxed));
+    let per_frame = if frames == 0 { 0.0 } else { held as f64 / frames as f64 };
+    tracing::info!(
+        held,
+        sent,
+        frames,
+        per_frame,
+        "lazy hold-back (VICTORY_LAZY_HOLDBACK): pieces left out of a send's hash passes and forced into the compare; \
+         pieces in those passes; frames; held per frame"
+    );
 }
 
 /// Of a declared `span` of the copy: the runs `[i0, i1)` of its pieces (by
@@ -312,4 +402,129 @@ fn log() {
         "lazy compares in the last 5 s (VICTORY_LAZY_COMPARE_MB): pieces compared as written lately, before a send, in the \
          sweep; left out; found written; written lately now"
     );
+}
+
+#[cfg(test)]
+mod holdback_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{CardSpan, FORCED, Shadow, after_send, select};
+    use std::sync::atomic::Ordering;
+
+    /// A copy of four 64 KiB pieces of title memory (`Shadow`'s piece size),
+    /// on a 64 KiB boundary so the pieces of the whole copy are 0 to 3.
+    const PIECE: u64 = 64 << 10;
+
+    fn shadow() -> Arc<Shadow> {
+        // Never dropped (unbacked): the pointer is never read.
+        Shadow::unbacked(8 * PIECE, std::ptr::null_mut(), 4 * PIECE, false)
+    }
+
+    fn whole(shadow: &Shadow) -> CardSpan {
+        let (start, len) = shadow.span();
+        shadow.card_span(start as usize, (start + len) as usize).unwrap()
+    }
+
+    /// The two tests that set the answer hold the same lock: it is one
+    /// process-wide value, and the test binary runs its tests in parallel.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn forced(on: bool) -> std::sync::MutexGuard<'static, ()> {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        FORCED.store(u64::from(on), Ordering::Relaxed);
+        guard
+    }
+
+    /// A send up of every piece, with `VICTORY_LAZY_HOLDBACK=1`: the pieces
+    /// left pending by the last compare are left out of the hash passes and
+    /// forced into this submission's compare, so a shader write the CPU's
+    /// bytes cover is found rather than hashed over.
+    #[test]
+    fn a_pending_piece_is_left_out_of_the_hash_pass_and_forced_into_the_compare() {
+        let _serial = forced(true);
+        let shadow = shadow();
+        let span = whole(&shadow);
+        // The compare leaves every piece pending (nothing written lately).
+        assert!(select(&shadow, &span).is_empty());
+
+        let sent = vec![shadow.card_run(0, usize::MAX)];
+        let hashed = after_send(&shadow, sent.clone(), false);
+        assert!(hashed.is_empty(), "a pending piece is hashed again: {hashed:?}");
+
+        // The compare of this submission takes them, all four.
+        let now = select(&shadow, &span);
+        assert_eq!(now, vec![(0, 4)], "the forced pieces are not compared: {now:?}");
+    }
+
+    /// Without `VICTORY_LAZY_HOLDBACK`: the same send hashes every piece
+    /// again and the compare of this submission takes none of them — the
+    /// shader's bytes are hidden under the CPU's and never found.
+    #[test]
+    fn with_holdback_off_the_sent_pieces_are_hashed_again_and_nothing_is_forced() {
+        let _serial = forced(false);
+        let shadow = shadow();
+        let span = whole(&shadow);
+        assert!(select(&shadow, &span).is_empty());
+
+        let sent = vec![shadow.card_run(0, usize::MAX)];
+        let hashed = after_send(&shadow, sent.clone(), false);
+        assert_eq!(hashed, sent, "the old path changes the hash passes");
+
+        let now = select(&shadow, &span);
+        assert!(now.is_empty(), "something was forced with holdback off: {now:?}");
+    }
+
+    /// The control: a send of pieces none of which is pending forces nothing
+    /// (and the passes are as they were).
+    #[test]
+    fn a_send_of_pieces_none_pending_forces_nothing() {
+        let _serial = forced(true);
+        let shadow = shadow();
+        // No compare ran: every piece is as fresh as its last compare.
+        let sent = vec![shadow.card_run(0, usize::MAX)];
+        let hashed = after_send(&shadow, sent.clone(), false);
+        assert_eq!(hashed, sent, "a piece that is not pending was left out: {hashed:?}");
+        let now = select(&shadow, &whole(&shadow));
+        assert!(now.is_empty(), "a piece that is not pending was forced: {now:?}");
+    }
+
+    /// Only the pending pieces of a send are held back: the first compare
+    /// leaves pieces 0 and 1 pending; a send of all four pieces keeps 2 and
+    /// 3 in the hash pass and holds back 0 and 1 alone.
+    #[test]
+    fn only_the_pending_pieces_of_a_send_are_held_back() {
+        let _serial = forced(true);
+        let shadow = shadow();
+        let (start, _) = shadow.span();
+        let two = shadow.card_span(start as usize, start as usize + (2 * PIECE) as usize).unwrap();
+        assert_eq!((two.first, two.pieces), (0, 2));
+        assert!(select(&shadow, &two).is_empty());
+
+        let sent = vec![shadow.card_run(0, usize::MAX)];
+        let hashed = after_send(&shadow, sent, false);
+        assert_eq!(hashed, vec![shadow.card_run((2 * PIECE) as usize, (4 * PIECE) as usize)], "the send's passes are not the pieces not pending");
+        let now = select(&shadow, &whole(&shadow));
+        assert_eq!(now, vec![(0, 2)], "the pending pieces are not the ones compared: {now:?}");
+    }
+
+    /// A copy declared for the first time is hashed whole whatever is
+    /// pending (the old path's rule, kept).
+    #[test]
+    fn a_whole_copy_is_hashed_whole_with_holdback_on() {
+        let _serial = forced(true);
+        let shadow = shadow();
+        assert!(select(&shadow, &whole(&shadow)).is_empty());
+        let sent = vec![shadow.card_run(0, usize::MAX)];
+        assert_eq!(after_send(&shadow, sent.clone(), true), sent);
+    }
+
+    /// Wiring: the hash passes after a send are recorded through
+    /// [`after_send`] (`host.rs`, `card_record`'s sync list). Removing that
+    /// call brings back the lost shader bytes with no test above noticing —
+    /// this one does.
+    #[test]
+    fn the_send_hash_pass_is_recorded_through_after_send() {
+        let host = include_str!("../host.rs");
+        assert_eq!(host.matches("lazy::after_send(").count(), 1, "host.rs no longer records its send hash passes through lazy::after_send");
+    }
 }

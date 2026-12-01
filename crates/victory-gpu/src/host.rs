@@ -9382,6 +9382,10 @@ impl Host {
                         runs
                     };
                     let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                    // A piece pending since its last compare is not hashed
+                    // again: the send up would hide what shaders wrote there
+                    // (`lazy`, `VICTORY_LAZY_HOLDBACK`).
+                    let runs = lazy::after_send(shadow, runs, whole.iter().any(|s| Arc::ptr_eq(s, shadow)));
                     CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                     CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                     for run in runs {
