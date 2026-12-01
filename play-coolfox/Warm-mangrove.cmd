@@ -21,6 +21,9 @@ mkdir "%RUN%"
 rem --- rig (menu, control port, run folder, paths, log) ---
 rem mod1: the menu and the control port; the run folder for its log tail and screenshots
 set "VICTORY_MOD_MENU=1"
+rem the F8 menu is drawn inside the picture and never takes the keyboard from the title (VICTORY_MENU_FRAME)
+set "VICTORY_MENU_INPUT=1"
+set "VICTORY_MENU_FRAME=1"
 set "VICTORY_CONTROL=1"
 set "VICTORY_CONTROL_PORT=47800"
 set "VICTORY_RUN_DIR=%RUN%"
