@@ -56,8 +56,8 @@ starts as in 0.4.5-dev.2, apart from the menu.
 - With the option on, textures can flicker and brightness can be wrong.
 - Streaming can hitch, above all with little free RAM.
 - Characters can show stair-step edges.
-- In the swamp opening that belongs to a character, another character can stand there for a moment: a mistimed scene
-  switch. It is older than this release; it shows now that another character's model is drawn.
+- In one early story scene, a character can stand in place for a moment: a mistimed scene
+  switch. It is older than this release; it shows now that the model is drawn.
 - Fast copy still stretches faces and people (the option is refused while Fast
   copy is on).
 - Untested: the option on the 8 GB card launcher, and in X mode; frame generation
