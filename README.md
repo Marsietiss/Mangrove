@@ -20,7 +20,7 @@ trademarks or logos.
 |---|---|
 | **Use** | [0.4.5-dev.2](https://github.com/Marsietiss/Mangrove/releases/tag/v0.4.5-dev.2), a pre-release: safe default, repeat-launch face fix, launcher window |
 | **Do not use** | 0.4.5-dev.1: marked broken on its release page (with its defaults, faces get a dark mask and spikes) |
-| **Experimental** | [0.4.5-exp](https://github.com/Marsietiss/Mangrove/releases/tag/v0.4.5-exp): 0.4.5-dev.2 plus a new F8 menu and one speed option, off by default, that breaks the picture and the console's memory rules in known ways (its release page) |
+| **Experimental** | 0.4.5-dev.2 plus a new F8 menu and one speed option, off by default, that breaks the picture and the console's memory rules in known ways (not published as a separate release) |
 | **`main`** | 0.1.0 code plus this page. Every release is built from its tag. |
 | **Tested on** | one PC: RTX 5080 16 GB, Ryzen 9 9950X3D, 32 GB RAM, `s` profile, 1080p output. Other PCs: testers' logs only |
 
