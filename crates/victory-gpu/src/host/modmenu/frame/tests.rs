@@ -218,7 +218,7 @@ fn the_only_name_is_mangrove_and_the_page_is_beside_it_smaller() {
 fn the_build_number_is_on_the_bottom_hint_line_and_a_long_label_is_cut() {
     for size in SIZES {
         let b = baked_for(size);
-        for label in ["0a1b28b11", "a label of a build that is much longer than any line of hints has ever had the room for, and more"] {
+        for label in ["abc123def", "a label of a build that is much longer than any line of hints has ever had the room for, and more"] {
             let mut view = samples::view(samples::graphics());
             view.build = label.into();
             let l = layout(&view, &b, size);
@@ -473,9 +473,9 @@ fn a_labelled_build_names_neither_commit_nor_branch() {
         include!("../../../../build_label.rs");
     }
     use script::pick_label;
-    assert_eq!(pick_label(None, "max/branch"), "max/branch", "unset: as today");
+    assert_eq!(pick_label(None, "work/branch"), "work/branch", "unset: as today");
     assert_eq!(pick_label(Some("  "), "165daaf70"), "165daaf70", "blank counts as unset");
-    assert_eq!(pick_label(Some("0.4.5"), "max/branch"), "0.4.5");
+    assert_eq!(pick_label(Some("0.4.5"), "work/branch"), "0.4.5");
     // Every value the scripts take from git for the exe's text goes through it.
     let scripts = [
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs")).unwrap(),

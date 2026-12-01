@@ -109,7 +109,7 @@ upstream repositories linked below.
   (Mangrove #11).
 - **fever308**: Mangrove PR #7 (the NPC stretch findings) and the 64-list test
   that showed where the stretch comes from.
-- **Chezzuss**: work alongside this line. Not all of it is in here: the release was already further along, and thanks go for the work anyway.
+- **Chezzuss**: thanks for the work done alongside this line; not all of it is in this release.
 - **lxcky77**: shared-memory and lock-wait counters, window and write-tracking
   audits, window idle cap and budget, staging trim, card and title buffer heaps
   (all default off); the canonical static-sampler seed and root-signature

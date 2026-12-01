@@ -30,7 +30,9 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   launch-only switches get relaunch pairs. Picture-affecting changes need a
   human look.
 - **F8 mod menu**: key rebinding, overlay, presets, teleport spots, live
-  switches (also reachable from a local control port for scripts).
+  switches. A local control port for scripts exists but is off by default; a
+  developer turns it on with the line `VICTORY_CONTROL=1` in
+  `play-coolfox\my-settings.txt`.
 - **Native 1:1 mouse aiming and seat-based vehicle controls** (port of
   trustno1 #1356).
 - **Memory and CPU work**: lazy landing with a `keep_ahead` stale-read fix,

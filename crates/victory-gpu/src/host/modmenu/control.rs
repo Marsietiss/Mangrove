@@ -117,6 +117,13 @@ fn client(stream: TcpStream) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
+    // A client speaks JSON lines, so its first byte is `{`. Anything else (an
+    // HTTP request from a web page: `POST`, `GET`, `Host:`) is closed
+    // without an answer and without reading on, so no command in a body runs.
+    match reader.fill_buf()?.first() {
+        Some(b'{') => {}
+        _ => return Ok(()),
+    }
     loop {
         let mut line = Vec::new();
         let read = reader.by_ref().take(LONGEST_LINE).read_until(b'\n', &mut line)?;
@@ -661,6 +668,61 @@ fn grab(hwnd: usize) -> Result<(u32, u32, Vec<u8>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a client that sends `bytes` gets back (all of it, until the port
+    /// closes the connection), through a real loopback connection.
+    fn exchange(bytes: &[u8]) -> Vec<u8> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = client(stream);
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(bytes).unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        let _ = c.read_to_end(&mut got);
+        server.join().unwrap();
+        got
+    }
+
+    /// A web page can reach 127.0.0.1 with a form POST or a request line; a
+    /// valid command in the body or after a header line must not run: the
+    /// port closes without a byte of answer. (Must fail if the guard is gone:
+    /// the same command as a bare JSON line is answered, below.)
+    #[test]
+    fn an_http_request_cannot_deliver_a_command() {
+        let command = r#"{"id":1,"cmd":"set_switch","name":"no_such_switch","value":"1"}"#;
+        let post = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:47800\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{command}\n",
+            command.len()
+        );
+        let get = format!("GET / HTTP/1.1\r\nHost: x\r\n\r\n{command}\n");
+        let host = format!("Host: x\r\n{command}\n");
+        let blank = format!("\n{command}\n");
+        let space = format!(" {command}\n");
+        for request in [post, get, host, blank, space] {
+            assert!(exchange(request.as_bytes()).is_empty(), "answered: {request:?}");
+        }
+        assert!(exchange(b"").is_empty());
+        // The same command as a bare JSON line is answered (it is refused as
+        // a command, not dropped): the guard is what the others hit.
+        assert!(!exchange(format!("{command}\n").as_bytes()).is_empty());
+    }
+
+    /// Control: a JSON client (the MCP tool sends `json.dumps(request) + "\n"`)
+    /// is answered, one line a request.
+    #[test]
+    fn a_json_line_client_is_answered() {
+        let got = exchange(b"{\"id\": 7, \"cmd\": \"hello\"}\n{\"id\": 8, \"cmd\": \"nope\"}\n");
+        let text = String::from_utf8(got).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text:?}");
+        assert!(lines[0].contains("\"ok\":true") && lines[0].contains("\"id\":7"), "{}", lines[0]);
+        assert!(lines[1].contains("\"ok\":false"), "{}", lines[1]);
+    }
 
     fn reply(line: &str) -> Value {
         let text = handle(line);
