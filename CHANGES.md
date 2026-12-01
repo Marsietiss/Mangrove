@@ -25,7 +25,7 @@ With it off, every launcher, preset and setting starts exactly as in
   ray tracing. Breaks the console contract (the CPU may read write-combined
   memory): a speed option for judging by eye, not a fix. The frame line counts what
   our own rule would have refused. After readmet3xt-lab (trustno1-coder/
-  VIctory-NVIDIA 50c15a145, 2f81d0c85). Untested in a game run. The option
+  VIctory-NVIDIA 50c15a145, 2f81d0c85). By eye on one PC in a few short, unpaired runs: people no longer stretch at 256 lists, textures flicker. The option
   above sets it; by hand it stays launch-only.
 - The version name is 0.4.5-exp. The pipeline cache folder keeps its name
   (`bvh-runs\cache-0.4.5`), so a cache filled by 0.4.5-dev.2 is still used.
@@ -35,6 +35,8 @@ With it off, every launcher, preset and setting starts exactly as in
 - With the option on, textures can flicker and brightness can be wrong.
 - Streaming can hitch, above all with little free RAM.
 - Characters can show stair-step edges.
+- In the swamp opening that belongs to Jason, Lucia can stand there for a moment: a mistimed scene
+  switch. It is older than this release; it shows now that Lucia's model is drawn.
 - Fast copy still stretches faces and people (the option is refused while Fast
   copy is on).
 - Untested: the option on the 16 GB RAM and 8 GB card launchers, and in X mode.
