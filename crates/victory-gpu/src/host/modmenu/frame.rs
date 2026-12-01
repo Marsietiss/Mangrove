@@ -139,6 +139,7 @@ pub(crate) struct Row {
 }
 
 impl Row {
+    #[cfg(test)]
     pub(crate) fn new(kind: RowKind, label: impl Into<String>) -> Row {
         Row {
             kind,

@@ -554,6 +554,7 @@ fn row(pen: &mut Pen, r: &Row, x: f32, y: f32) {
             value_left = value_right - w;
             if r.disabled {
                 pen.icon(Icon::Lock, value_left - 8.0 - 8.0, middle, color);
+                value_left -= 24.0;
             }
         }
         Value::Editor(t, caret) => {
@@ -573,6 +574,10 @@ fn row(pen: &mut Pen, r: &Row, x: f32, y: f32) {
         pen.icon(Icon::ChevLeft, value_left - 6.0 - 6.0, middle, color);
         pen.icon(Icon::ChevRight, cell_right - 6.0, middle, color);
     }
+
+    // The label may use what its value leaves of the cell, up to the left
+    // chevron's place (at 760 wide the mock's label is 120 narrower).
+    label_room = label_room.max(value_left - 18.0 - GAP - label_x);
 
     // The label, and its marks behind it.
     let mut marks = 0.0;

@@ -153,6 +153,13 @@ fn no_text_leaves_its_box_or_lies_over_another() {
             }
         }
     }
+    // A label uses what its value leaves: with a short value this one is whole, beside a long one it is cut.
+    let b = baked_for((1920, 1080));
+    let whole = |value: &str| {
+        let row = Row { value: Value::Text(value.into()), ..Row::new(RowKind::Plain, "Title descriptor copies mirrored per run") };
+        texts(&layout(&samples::view(Panel { rows: vec![row], ..Panel::default() }), &b, (1920, 1080))).contains(&"Title descriptor copies mirrored per run")
+    };
+    assert!(whole("12") && !whole("not ready (made ready with a switch)"));
     // The control that must fail: the longest label, not cut, is past its box.
     let b = baked_for((1920, 1080));
     let p = stress();
