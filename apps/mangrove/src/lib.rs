@@ -27,4 +27,4 @@ pub const WARM_CMD: &str = "Warm-mangrove.cmd";
 
 /// The release this launcher belongs to. Line 2 of every Play launcher must
 /// carry the same version (checked by `tests/cmd_words.rs` and at run time).
-pub const RELEASE: &str = "0.4.5-dev.2";
+pub const RELEASE: &str = "0.4.5-exp";

@@ -30,7 +30,9 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   launch-only switches get relaunch pairs. Picture-affecting changes need a
   human look.
 - **F8 mod menu**: key rebinding, overlay, presets, teleport spots, live
-  switches (also reachable from a local control port for scripts).
+  switches. A local control port for scripts exists but is off by default; a
+  developer turns it on with the line `VICTORY_CONTROL=1` in
+  `play-coolfox\my-settings.txt`.
 - **Native 1:1 mouse aiming and seat-based vehicle controls** (port of
   trustno1 #1356).
 - **Memory and CPU work**: lazy landing with a `keep_ahead` stale-read fix,
@@ -59,6 +61,11 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   turn copy-back by memory class off with 32 lists in the air (since
   0.4.5-dev.2 that is the default and `fastcopy` turns the fast mode on). See
   the known risks in [CHANGES.md](CHANGES.md).
+- **0.4.5-exp** (experimental pre-release): 0.4.5-dev.2 plus one launcher
+  window option, **Experimental: skip large copy-back**, off by default (after
+  readmet3xt-lab; see [CHANGES.md](CHANGES.md)). It is faster on the test PC but
+  can flicker textures and give wrong brightness; it is not the console's
+  behaviour. Turn it off if the picture breaks.
 - **0.4.5-dev.2** (development pre-release): fixes the dark patch over faces
   and blocky shadows in close-ups from the second launch on. Cause: a pipeline
   library stored by a first launch with the frame generation plugin loaded.
@@ -93,6 +100,9 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   `fastcopy` it is off.
 - People and cars stretch with more than 32 lists in the air when copy-back
   by memory class is off; the launchers keep 32 (`rt` forces it).
+- With the experimental option on (0.4.5-exp): textures can flicker, brightness
+  can be wrong, streaming can hitch with little free RAM, and characters can show
+  stair-step edges.
 - Trees can flash white for a moment.
 - Shadows can show stair-step edges at the start of a scene.
 - The first start with ray-traced lighting (`rt`) on a cache filled without

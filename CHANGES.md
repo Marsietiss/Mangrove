@@ -1,5 +1,71 @@
 # Changes
 
+## 0.4.5-exp (since 0.4.5-dev.2)
+
+Experimental pre-release: 0.4.5-dev.2 plus a new F8 menu and one option that is
+**off by default**. With the option off, every launcher, preset and setting
+starts as in 0.4.5-dev.2, apart from the menu.
+
+- New F8 menu, drawn inside the picture: its window never takes the foreground
+  from the title. While the menu is open (F8) the title gets no keyboard, pad or
+  mouse input, as on a console that lost focus; closed, or with only the plate
+  (F6 shows or hides it), the title's input is untouched. It has categories and a
+  search, remembers favourites, and shows the build number, frame rate and
+  memory numbers on a small plate. It does nothing until you open it with F8.
+- The local control port (127.0.0.1:47800, for scripts) is now off by default in
+  the four public launchers (`VICTORY_CONTROL=0`); 0.4.5-dev.2 had it on. A
+  developer turns it on with the line `VICTORY_CONTROL=1` in
+  `play-coolfox\my-settings.txt`. When on, it closes a client whose first byte
+  is not `{`, so a web page or an HTTP request cannot send it a command.
+  Teleport, cash and the menu keep working without it.
+
+- New in the launcher window (`Mangrove.exe`): **Experimental: skip large
+  copy-back**, off by default and remembered, for console modes S and X. On, it
+  adds exactly four settings to the launch: `VICTORY_LATE_WAIT_LISTS=256`,
+  `VICTORY_WC_NO_BACK=2`, `VICTORY_WC_NO_BACK_MIN_KB=256` and
+  `VICTORY_UNIFIED_BACK=0`; a line of the same name in a preset or in
+  my-settings.txt is replaced, and the window's settings list says so. Off, it
+  adds nothing. It is greyed out and not applied while ray-traced lighting or
+  Fast copy is on, and on a PC with 16 GB of RAM or less or with the 16 GB RAM
+  launcher chosen (the window says why), and it never changes a preset file. The
+  check needs the launcher window: a `.cmd` started by hand applies only what its
+  settings file says, and a PC whose RAM cannot be read is not refused. It is faster on the test
+  PC, but textures can flicker and brightness can be wrong; it is not how the
+  console behaves. If the picture breaks, turn it off; to report a problem, send
+  the log (`Report-Log.cmd`). The `.cmd` launchers started by hand do not set the option.
+  Measured on one PC (RTX 5080, Ryzen 9 9950X3D, Series S mode, 1080p, shop front, frame generation off): two
+  launches of each, same build and save, about 44 ms a frame with it off (22-23 fps) and about 32 ms with it on
+  (about 30 fps); the draw counts varied (5,500 to 6,200 a frame), and two launches of the same kind differed
+  by up to 2.6 ms, most of it from the draw count. It also sends 256
+  command lists instead of 32, which is part of that. Other PCs may differ.
+- **`VICTORY_WC_NO_BACK=2`** (launch only; `0` and `1` unchanged, off by default):
+  upstream's rule for what shaders write into big write-combined buffers. Every
+  copy in the card's memory that lies whole in write-combined title memory and is at
+  least `VICTORY_WC_NO_BACK_MIN_KB` (1024) long is not copied back, whatever else it
+  is (windows, views, shared and unwatched copies included). The launcher window
+  refuses the option with ray-traced lighting; a hand-written line is not checked. Breaks the console contract (the CPU may read write-combined
+  memory): a speed option for judging by eye, not a fix. The frame line counts what
+  our own rule would have refused. After readmet3xt-lab (trustno1-coder/
+  VIctory-NVIDIA 50c15a145, 2f81d0c85). By eye on one PC in a few short, unpaired runs: people no longer stretch at 256 lists, textures flicker. The option
+  above sets it; by hand it stays launch-only.
+- The version name is 0.4.5-exp. The pipeline cache folder keeps its name
+  (`bvh-runs\cache-0.4.5`), so a cache filled by 0.4.5-dev.2 is still used.
+
+### Known issues of 0.4.5-exp
+
+- With the option on, textures can flicker and brightness can be wrong.
+- Streaming can hitch, above all with little free RAM.
+- Characters can show stair-step edges.
+- In the swamp opening that belongs to a character, another character can stand there for a moment: a mistimed scene
+  switch. It is older than this release; it shows now that another character's model is drawn.
+- Fast copy still stretches faces and people (the option is refused while Fast
+  copy is on).
+- Untested: the option on the 8 GB card launcher, and in X mode; frame generation
+  with the new menu, and frame generation with the option.
+- Turn off NVIDIA Smooth Motion (NVIDIA App) before reporting one-frame glitches:
+  it draws in-between pictures that can smear the picture and the menu.
+- The known issues of 0.4.5-dev.2 below still apply.
+
 ## 0.4.5-dev.2 (since 0.4.5-dev.1)
 
 Development pre-release, a fix of 0.4.5-dev.1. Numbers are from our own runs on

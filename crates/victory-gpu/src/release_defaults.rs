@@ -179,6 +179,25 @@ fn the_release_launchers_start_with_the_release_defaults() {
     }
 }
 
+/// The public launchers: the local control port does not listen
+/// (`VICTORY_CONTROL=0`), the frame menu is on (`VICTORY_MENU_INPUT=1`,
+/// `VICTORY_MENU_FRAME=1`), and memory writes stay available to the
+/// teleport and cash hook (`VICTORY_CONTROL_WRITE=1`). Each value has its
+/// opposite as the case that must fail: a launcher that changes one fails.
+#[test]
+fn the_public_launchers_pin_the_control_port_off_and_the_frame_menu_on() {
+    const PINNED: [(&str, &str, &str); 4] =
+        [("VICTORY_CONTROL", "0", "1"), ("VICTORY_MENU_INPUT", "1", "0"), ("VICTORY_MENU_FRAME", "1", "0"), ("VICTORY_CONTROL_WRITE", "1", "0")];
+    for name in LAUNCHERS {
+        let l = Launch::read(name);
+        for (key, want, opposite) in PINNED {
+            assert_eq!(l.value(key), Some(want), "{name}: {key}");
+            assert_ne!(l.value(key), Some(opposite), "{name}: {key} must fail on the opposite");
+            assert!(l.when.iter().all(|(_, k, _, _)| k != key), "{name}: no argument changes {key}");
+        }
+    }
+}
+
 /// Each release launcher takes its helper thread counts from the CPU (the
 /// 16-core figures were fixed before: 8 wide helpers and 8 extra pipeline
 /// workers on a 6-core CPU too), keeps 1,536 MB of the card for Series S's
