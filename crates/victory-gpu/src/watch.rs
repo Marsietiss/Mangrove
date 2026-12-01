@@ -7727,6 +7727,72 @@ mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// VICTORY_DESC_MIRROR_CAP: a heap asked about only up to the slots that
+    /// have host counterparts (`crate::descriptor::poll_end`) loses nothing:
+    /// a write past that, made later, is found by the ask that reaches it once
+    /// the mirror is longer, whether it was written before or after the short
+    /// ask. The control: a whole-range ask clipped afterwards (what the
+    /// cap replaces) has used the write up, so the test can fail.
+    #[test]
+    fn a_capped_poll_keeps_the_writes_past_the_cap_for_a_longer_one() {
+        const STEP: u64 = 32;
+        let alloc = || {
+            // SAFETY: a fresh write-watched allocation, freed by the caller.
+            let p = unsafe {
+                VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            assert_ne!(p, 0);
+            p
+        };
+        let write = |at: usize| unsafe { (at as *mut u8).write_volatile(1) };
+        let has = |r: &[(usize, usize)], at: usize| r.iter().any(|&(a, b)| a <= at && at < b);
+        let (p, q) = (alloc(), alloc());
+        let tracked = track(p, 4 * PAGE, false).expect("watched");
+        // Slots up to one and a half pages in (not a page edge: the page of the cap is cut).
+        let mirrored = (PAGE as u64 + PAGE as u64 / 2) / STEP;
+        let (start, end) = (p as u64, (p + 4 * PAGE) as u64);
+        let cap = crate::descriptor::poll_end(true, start, end, STEP, mirrored as u32) as usize;
+        assert_eq!(cap, p + PAGE + PAGE / 2);
+        assert_eq!(crate::descriptor::poll_end(false, start, end, STEP, mirrored as u32), end, "off: the whole heap");
+        assert_eq!(crate::descriptor::poll_end(true, start, end, STEP, u32::MAX), end, "never past the heap");
+        tracked.take_now(p, p + 4 * PAGE);
+        // Before the first capped poll: a write inside the cap, one in the cap's page past it, one far past.
+        write(p + 8);
+        write(p + PAGE + PAGE / 2 + 16);
+        write(p + 3 * PAGE + 24);
+        let capped = tracked.take_now(p, cap);
+        assert!(has(&capped, p + 8), "inside the cap: found {capped:?}");
+        assert!(!has(&capped, p + PAGE + PAGE / 2 + 16) && !has(&capped, p + 3 * PAGE + 24), "past the cap: not asked {capped:?}");
+        // The title writes past the cap later, still (its own later write).
+        write(p + 2 * PAGE + 40);
+        let again = tracked.take_now(p, cap);
+        assert!(!has(&again, p + 2 * PAGE + 40) && !has(&again, p + 3 * PAGE + 24), "{again:?}");
+        // The mirror grows to the whole heap: everything written past the cap is found.
+        let grown = tracked.take_now(p, p + 4 * PAGE);
+        for at in [p + PAGE + PAGE / 2 + 16, p + 2 * PAGE + 40, p + 3 * PAGE + 24] {
+            assert!(has(&grown, at), "a write past the cap was lost: {at:#x} not in {grown:?}");
+        }
+        assert!(!has(&grown, p + 8), "what was taken is not taken twice");
+        // Alias: a second tracker of the same memory (a heap over the same range) sees all of it itself.
+        let alias = track(p, 4 * PAGE, false).expect("watched");
+        write(p + 3 * PAGE + 32);
+        assert!(has(&alias.take_now(p, p + 4 * PAGE), p + 3 * PAGE + 32));
+        assert!(has(&tracked.take_now(p, p + 4 * PAGE), p + 3 * PAGE + 32), "the first tracker saw it too");
+        // The control: the whole range asked, then clipped to the cap, uses the write up.
+        let clipped = track(q, 4 * PAGE, false).expect("watched");
+        clipped.take_now(q, q + 4 * PAGE);
+        write(q + 3 * PAGE + 24);
+        let all = clipped.take_now(q, q + 4 * PAGE);
+        assert!(has(&all, q + 3 * PAGE + 24));
+        let later = clipped.take_now(q, q + 4 * PAGE);
+        assert!(!has(&later, q + 3 * PAGE + 24), "control: a whole ask takes the write; clipping it afterwards loses it");
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree(q as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
     /// Under a standing asking [`ask_ahead`] asks nothing, whether it looks
     /// for the asking first or last: a range the asking does not hold is
     /// still left to `writes`, and its write is found there.

@@ -56,6 +56,15 @@ starts as in 0.4.5-dev.2, apart from the menu.
   (about 30 fps); the draw counts varied (5,500 to 6,200 a frame), and two launches of the same kind differed
   by up to 2.6 ms, most of it from the draw count. It also sends 256
   command lists instead of 32, which is part of that. Other PCs may differ.
+- **`VICTORY_DESC_MIRROR_CAP=1`** (launch only, off by default): the heap-record sync
+  (`sync_heaps`) asks the write watch about the slots that have host counterparts only
+  (`min(title count, host count) * step`), not the title's whole heap. On a capped view heap
+  (1,000,000 views) the title's 1,245,184 slots are 38 MiB; the host mirrors 541,247 of them
+  with the default dynamic slots (16.5 MiB; 30.5 MiB only with few dynamic slots). The pages past
+  that stay unseen in the heap's tracker, so a later, longer ask finds a write made there:
+  nothing is lost (test `a_capped_poll_keeps_the_writes_past_the_cap_for_a_longer_one`, with a
+  control that fails if the range were used up). The heap line says how many MiB were asked
+  about. After POMXARK (discussion #3556, patch 4a-adjacent poll cap). Untested in a game run.
 - **`VICTORY_SKIP_UNREAD_TWINS=1`** (launch only, off by default): a view made for a list
   (`make_listed`) no longer gets its raw twin where nothing reads one: the translator has no raw
   views (`raw_views() == 0`: the 1,000,000-view heap, raw_twins=false) and the heap has no twin

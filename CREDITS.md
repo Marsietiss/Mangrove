@@ -113,6 +113,7 @@ upstream repositories linked below.
 - After 0.4.5-dev.2: **Robotniq** (trustno1-coder/VIctory-NVIDIA #3807: the unread list-view
   twins on capped heaps), **andrewpozdnakov7-jpg** (#3833: the patch) and **POMXARK**
   (discussion #3556, patch 4a): `VICTORY_SKIP_UNREAD_TWINS=1`, launch only, off.
+  The heap-record poll cap (`VICTORY_DESC_MIRROR_CAP=1`, launch only, off) is also after POMXARK's notes on the poll.
 - **fever308**: Mangrove PR #7 (the NPC stretch findings) and the 64-list test
   that showed where the stretch comes from.
 - **Chezzuss**: thanks for the work done alongside this line; not all of it is in this release.

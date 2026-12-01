@@ -472,6 +472,7 @@ pub(crate) fn sync_heaps() {
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut spent = [0u64; 3];
+    let mut polled = 0u64;
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
     let mut wait: Vec<u32> = Vec::new();
@@ -540,7 +541,11 @@ pub(crate) fn sync_heaps() {
         // (With [`heap_ticket`] the round stands for submissions put in the
         // line before it began: what an older asking of another submission
         // says will not do.)
-        let taken = if ticket { written.take_now(start as usize, end as usize) } else { written.take(start as usize, end as usize) };
+        // (VICTORY_DESC_MIRROR_CAP: only the slots that have host counterparts; the pages
+        // past that stay unseen for a later take, as `Tracked::take` leaves what it is not asked.)
+        let polled_end = poll_end(desc_mirror_cap(), start, end, step, mirrored_count);
+        polled += polled_end - start;
+        let taken = if ticket { written.take_now(start as usize, polled_end as usize) } else { written.take(start as usize, polled_end as usize) };
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
@@ -674,7 +679,7 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     let [taking, reading, making] = spent;
-    for (count, n) in SYNC_SPLIT.iter().zip([views, bytes, taking, reading, making]) {
+    for (count, n) in SYNC_SPLIT.iter().zip([views, bytes, taking, reading, making, polled]) {
         count.fetch_add(n, Relaxed);
     }
     for (count, n) in SYNCED_KINDS.iter().zip(kinds) {
@@ -726,7 +731,7 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync
 /// bytes read; nanoseconds asking what was written, reading it and comparing
 /// it with what was last seen, making views.
 #[cfg(windows)]
-static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// With the frame line: what [`sync_heaps`] did per frame over `frames`.
 /// Nothing while no heap page changed.
@@ -751,7 +756,7 @@ pub(crate) fn sync_line(frames: f64) {
         );
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
+    let split = [0, 1, 2, 3, 4, 5].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     crate::perf::set_prep(crate::perf::prep::HEAP_SYNC_MS, &[micros as f64 / 1000.0 / frames]);
     if pages == 0 {
@@ -762,7 +767,7 @@ pub(crate) fn sync_line(frames: f64) {
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
          draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
-         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making",
+         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making;          heap range asked about {:.1} MiB (VICTORY_DESC_MIRROR_CAP)",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
@@ -779,8 +784,27 @@ pub(crate) fn sync_line(frames: f64) {
         split[1] / (1 << 20) as f64 / frames,
         split[2] / 1e6 / frames,
         split[3] / 1e6 / frames,
-        split[4] / 1e6 / frames
+        split[4] / 1e6 / frames,
+        split[5] / (1 << 20) as f64 / frames
     );
+}
+
+/// Whether [`sync_heaps`] asks for the changed pages of the slots that have host
+/// counterparts only (`VICTORY_DESC_MIRROR_CAP=1`, launch only; off by default: the
+/// whole heap, as before). The pages past them stay unseen in the heap's
+/// [`crate::watch::Tracked`], so a later, longer ask finds what was written there.
+#[cfg(windows)]
+fn desc_mirror_cap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_MIRROR_CAP").is_some_and(|v| v == "1"))
+}
+
+/// Where [`sync_heaps`]'s ask about a heap of `[start, end)` ends: with the cap at the
+/// end of the `mirrored_count` slots of `step` bytes that have host counterparts
+/// (never past `end`), else `end`.
+#[cfg(windows)]
+pub(crate) fn poll_end(cap: bool, start: u64, end: u64, step: u64, mirrored_count: u32) -> u64 {
+    if cap { end.min(start + step * u64::from(mirrored_count)) } else { end }
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
