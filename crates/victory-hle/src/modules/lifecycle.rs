@@ -549,7 +549,7 @@ fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) 
 /// its constrained-change routines run with that flag, in the order asked,
 /// on a thread of their own (a routine may wait for the title's other
 /// threads). The interactive mod menu with `VICTORY_MENU_INPUT=2` asks: the
-/// GDK documentation's console constrains a title that loses input focus
+/// Platform documentation's console constrains a title that loses input focus
 /// and tells it so, and tells it again when it is the foreground again.
 pub(crate) fn tell_constrained(constrained_now: bool) {
     use std::sync::mpsc::{Sender, channel};

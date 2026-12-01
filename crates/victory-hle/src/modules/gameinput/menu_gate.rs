@@ -3,7 +3,7 @@
 //! cursor, the pad, the keys and rumble. Plain logic; the host poll
 //! (`super::host`) reads the devices and applies it.
 //!
-//! What a title is owed, from the GDK documentation (input fundamentals,
+//! What a title is owed, from the platform documentation (input fundamentals,
 //! "Application Focus"; keyboard and mouse input; the XInput porting page,
 //! "Application Focus"; the game life cycle, "Constrained" and the Running
 //! to Constrained transition): a title gets input only while it has focus,

@@ -17,7 +17,7 @@
 //!   constrained (its constrained-change routines run with true, and with
 //!   false at the close), as the console tells a title that lost focus.
 //!
-//! What a title without focus sees is the GDK documentation's (input
+//! What a title without focus sees is the platform documentation's (input
 //! fundamentals, "Application Focus"; the game life cycle, "Constrained" and
 //! the Running to Constrained transition): readings at rest on every
 //! device, rumble held, constrained. A title with focus gets every device
