@@ -17,6 +17,10 @@ With it off, every launcher, preset and setting starts exactly as in
   PC, but textures can flicker and brightness can be wrong; it is not how the
   console behaves. If the picture breaks, turn it off; to report a problem, send
   the log (`Report-Log.cmd`). The `.cmd` launchers by hand are unchanged.
+  Measured on one PC (RTX 5080, Ryzen 9 9950X3D, Series S mode, 1080p, shop front, frame generation off): two
+  launches of each, same build and save, about 44 ms a frame with it off (22-23 fps) and about 32 ms with it on
+  (about 30 fps), near equal draw counts; launches of the same kind differed by up to 1 ms. It also sends 256
+  command lists instead of 32, which is part of that. Other PCs may differ.
 - **`VICTORY_WC_NO_BACK=2`** (launch only; `0` and `1` unchanged, off by default):
   upstream's rule for what shaders write into big write-combined buffers. Every
   copy in the card's memory that lies whole in write-combined title memory and is at
