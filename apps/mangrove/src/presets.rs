@@ -391,7 +391,145 @@ pub struct Merged {
     pub groups: Vec<Group>,
 }
 
+#[cfg(test)]
+mod blur_toggle_tests {
+    use super::*;
+    #[test]
+    fn off_on_off_preserves_unrelated_rules_and_fg() {
+        let mut m = Merged {
+            groups: vec![Group {
+                lines: vec![
+                    (
+                        "VICTORY_ZERO_VIEW".into(),
+                        "123:s2+88,6318F669E4F17D65:s01+080".into(),
+                    ),
+                    ("VICTORY_FRAMEGEN".into(), "0".into()),
+                ],
+                ..Default::default()
+            }],
+        };
+        for _ in 0..2 {
+            m.motion_blur(false).unwrap();
+        }
+        let off = m.file_text(&[], &[]);
+        assert!(off.contains("VICTORY_ZERO_VIEW=123:s2+88,6318f669e4f17d65:s1+80\r\n"));
+        assert!(off.contains("VICTORY_FRAMEGEN=0\r\n"));
+        m.motion_blur(true).unwrap();
+        assert!(m.lines().contains(&("VICTORY_ZERO_VIEW", "123:s2+88")));
+        m.motion_blur(false).unwrap();
+        assert_eq!(
+            m.lines()
+                .iter()
+                .filter(|(k, _)| *k == "VICTORY_ZERO_VIEW")
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn default_and_rollback_need_no_override() {
+        let mut m = Merged::default();
+        m.motion_blur(true).unwrap();
+        assert!(m.lines().is_empty());
+        m.motion_blur(false).unwrap();
+        assert_eq!(m.lines(), [("VICTORY_ZERO_VIEW", "6318f669e4f17d65:s1+80")]);
+        m.motion_blur(true).unwrap();
+        assert!(m.lines().is_empty());
+    }
+    #[test]
+    fn both_modes_apply_the_shared_blur_read_after_filtering_presets() {
+        for (console, expected) in [(Console::S, "aaaa:s0+8"), (Console::X, "bbbb:s0+8")] {
+            let source = Source {
+                label: "profile".into(),
+                settings: vec![
+                    Setting {
+                        name: "VICTORY_ZERO_VIEW".into(),
+                        value: "aaaa:s0+8".into(),
+                        console: Some(Console::S),
+                    },
+                    Setting {
+                        name: "VICTORY_ZERO_VIEW".into(),
+                        value: "bbbb:s0+8".into(),
+                        console: Some(Console::X),
+                    },
+                ],
+            };
+            let mut merged = merge(&[source], console);
+            merged.motion_blur(false).unwrap();
+            assert!(
+                merged
+                    .file_text(&[], &[])
+                    .contains(&format!("{expected},6318f669e4f17d65:s1+80\r\n"))
+            );
+            merged.motion_blur(true).unwrap();
+            assert_eq!(merged.lines(), [("VICTORY_ZERO_VIEW", expected)]);
+        }
+    }
+    #[test]
+    fn cannot_claim_blur_on_over_a_broader_preset_rule() {
+        let mut m = Merged {
+            groups: vec![Group {
+                lines: vec![("VICTORY_ZERO_VIEW".into(), "6318:s1+80".into())],
+                ..Default::default()
+            }],
+        };
+        let before = m.clone();
+        assert!(m.motion_blur(true).is_err());
+        assert_eq!(m, before);
+    }
+}
+
 impl Merged {
+    /// Edit only the shared S/X blur composite read; don't overwrite the
+    /// preset's other shader selections or touch any DLSS/FG settings.
+    pub fn motion_blur(&mut self, enabled: bool) -> Result<(), &'static str> {
+        const KEY: &str = "VICTORY_ZERO_VIEW";
+        const HASH: &str = "6318f669e4f17d65";
+        const TARGET: &str = "6318f669e4f17d65:s1+80";
+        let old = self
+            .lines()
+            .into_iter()
+            .find(|(key, _)| *key == KEY)
+            .map(|(_, v)| v);
+        let mut keep = Vec::new();
+        for entry in old.unwrap_or("").split(',').filter(|e| !e.is_empty()) {
+            let lower = entry.to_ascii_lowercase();
+            if let Some((hash, addr)) = lower.split_once(":s")
+                && let Some((slot, word)) = addr.split_once('+')
+                && slot.parse::<u8>() == Ok(1)
+                && word.parse::<u32>() == Ok(80)
+                && HASH.starts_with(hash)
+            {
+                if hash == HASH {
+                    continue;
+                }
+                if enabled {
+                    return Err(
+                        "A broader VICTORY_ZERO_VIEW preset rule also disables motion blur. Narrow that rule to turn blur on.",
+                    );
+                }
+            }
+            keep.push(entry);
+        }
+        if !enabled {
+            keep.push(TARGET);
+        }
+        let value = keep.join(",");
+        if old.unwrap_or("") == value {
+            return Ok(());
+        }
+        for group in &mut self.groups {
+            group.lines.retain(|(key, _)| key != KEY);
+        }
+        if !value.is_empty() {
+            self.groups.push(Group {
+                label: "Picture: Motion blur".into(),
+                lines: vec![(KEY.into(), value)],
+                ..Default::default()
+            });
+        }
+        Ok(())
+    }
+
     /// Settings that will be applied (each name once).
     pub fn count(&self) -> usize {
         self.groups.iter().map(|g| g.lines.len()).sum()
