@@ -5717,6 +5717,87 @@ impl Shadow {
         title_wrote_by(untouched, || self.same_as_reference(from, to))
     }
 
+    /// For `VICTORY_REPLAN_COUNT` (count only): the bytes of title memory
+    /// `[address, address + len)` (cut to the copy) that the copy's CPU side
+    /// holds differently *now*, by bytes, leaving out the ranges shaders are
+    /// declared to write (there the copy is the card's). Called after the
+    /// submission's last refreshes, while its asking still stands, so the
+    /// class is the one the refreshes were answered by: [`StaleKind::Marked`]
+    /// (a `card_ahead` mark on it), `Uncovered` (the journal cannot answer for
+    /// it), `Noted` (the journal noted a page of it written after the copy
+    /// took it), else `None`, the only class that may be a wrong byte sent.
+    /// `None` if the copy is in place, title memory cannot be read or the
+    /// range is not in the copy.
+    pub(crate) fn stale_against_title(&self, address: usize, len: usize) -> Option<crate::replan::StaleBytes> {
+        use crate::replan::{StaleBytes, StaleKind};
+        if self.place.is_some() {
+            return None;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return None;
+        }
+        let (at, n) = (from - start, to - from);
+        // (Locks in the order of `same_as_reference`.)
+        let declared = joined(self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let mut title = vec![0u8; n];
+        let (mut bytes, mut compared, mut first) = (0usize, 0usize, 0usize);
+        {
+            let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+            let _before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            if !crate::host::read_into(from as *const u8, &mut title) {
+                return None;
+            }
+            // SAFETY: inside the mapping (cut to the copy); what writes these
+            // bytes holds the locks held here, or is this thread.
+            let held = unsafe { std::slice::from_raw_parts(self.data.add(at), n) };
+            let mut cursor = from;
+            let mut free = Vec::new();
+            for &(a, e) in &declared {
+                if a > cursor {
+                    free.push((cursor, a.min(to)));
+                }
+                cursor = cursor.max(e);
+            }
+            if cursor < to {
+                free.push((cursor, to));
+            }
+            for (a, e) in free {
+                if a >= e {
+                    continue;
+                }
+                compared += e - a;
+                for i in a - from..e - from {
+                    if held[i] != title[i] {
+                        if bytes == 0 {
+                            first = from + i;
+                        }
+                        bytes += 1;
+                    }
+                }
+            }
+        }
+        let kind = if bytes == 0 {
+            StaleKind::None
+        } else if self.ahead_in(from, to) {
+            StaleKind::Marked
+        } else {
+            match crate::watch::asked(from, to) {
+                None => StaleKind::Uncovered,
+                Some((_, written)) => {
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    if stale_pages_in(start / PAGE, &copied.pages, from, to, &written).is_empty() {
+                        StaleKind::None
+                    } else {
+                        StaleKind::Noted
+                    }
+                }
+            }
+        };
+        Some(StaleBytes { kind, bytes, first, compared })
+    }
+
     /// Whether title memory `[from, to)` (inside the copy) is byte for byte
     /// what the copy holds as the title's bytes there: the CPU's side of a
     /// copy in the card's memory, the snapshot of the declared ranges for

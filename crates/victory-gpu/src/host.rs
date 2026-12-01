@@ -6179,6 +6179,25 @@ static SENT_UNDER: Mutex<Vec<SentPiece>> = Mutex::new(Vec::new());
 /// noted before flights were landed or settled ahead of the send.
 static SENT_UNDER_N: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
+/// With `VICTORY_REPLAN_COUNT`: the ranges a plan made again dropped
+/// (reader copy, title address, bytes, and whether a landing noted since the
+/// asking began touches it: the address-overlap "upper bound"), until the
+/// submission's last refreshes are done ([`compare_stale_pieces`]).
+static CHECK_STALE: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>> = Mutex::new(Vec::new());
+
+/// After the submission's last refreshes (`batch.flush()`), before its
+/// asking ends: for each range its plan made again dropped, whether the
+/// reader copy's CPU side differs from title memory by bytes
+/// ([`crate::shadow::Shadow::stale_against_title`]), told to the count.
+/// The only count of the replan work that says a wrong byte stood.
+fn compare_stale_pieces() {
+    let todo = std::mem::take(&mut *CHECK_STALE.lock().unwrap_or_else(|e| e.into_inner()));
+    for (reader, at, len, exposed) in todo {
+        let found = reader.stale_against_title(at, len);
+        crate::replan::GLOBAL.compared(reader.id(), reader.span(), at, len, exposed, found);
+    }
+}
+
 /// The most pieces [`SENT_UNDER`] holds.
 const SENT_UNDER_MOST: usize = 4096;
 
@@ -11112,6 +11131,9 @@ impl Host {
         let counting = crate::replan::counting();
         let seen_at_plan = crate::replan::GLOBAL.plan_seen();
         let first: RefCell<Option<Vec<crate::replan::Piece>>> = RefCell::new(None);
+        // (With the count: the first plan's readers, for the compare of
+        // bytes after the last refreshes, [`compare_stale_pieces`].)
+        let first_readers: RefCell<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>> = RefCell::new(Vec::new());
         let made_again = Cell::new(false);
         let flow = checked_flow(
             plan,
@@ -11123,6 +11145,7 @@ impl Host {
             |plan| {
                 if counting && first.borrow().is_none() {
                     *first.borrow_mut() = Some(plan.0.iter().map(|(to, _, at, len)| (to.id(), *at, *len)).collect());
+                    *first_readers.borrow_mut() = plan.0.iter().map(|(to, _, at, len)| (to.clone(), *at, *len)).collect();
                 }
                 from_writers_unused(plan)
             },
@@ -11146,6 +11169,16 @@ impl Host {
                 Checked::Wait(_) => (Again::Wait, Vec::new()),
             };
             crate::replan::GLOBAL.again_ended(end, seen_at_plan, &before, &after);
+            if end == Again::Send {
+                let readers = first_readers.take();
+                let left = crate::replan::GLOBAL.dropped_ranges(&before, &after);
+                let mut todo = CHECK_STALE.lock().unwrap_or_else(|e| e.into_inner());
+                for (copy, at, len, exposed) in left {
+                    if let Some((reader, _, _)) = readers.iter().find(|(r, _, _)| r.id() == copy) {
+                        todo.push((reader.clone(), at, len, exposed));
+                    }
+                }
+            }
         }
         match flow {
             Checked::Send(plan) => return Some(plan),
@@ -11587,6 +11620,9 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        if crate::replan::counting() {
+            compare_stale_pieces();
+        }
         crate::watch::ask_once_end();
         lap.stage(crate::prepsplit::stage::FLUSH);
         #[cfg(feature = "diagnostics")]
@@ -18734,13 +18770,17 @@ mod refresh_tests {
         out: super::Checked<u64>,
         /// The bytes the refresh over A took (0: the old A stood).
         copied: usize,
+        /// The compare of the reader's CPU side with title memory over A, by
+        /// bytes, after that refresh ([`Shadow::stale_against_title`]).
+        stale: Option<crate::replan::StaleBytes>,
     }
 
     /// The flow of one submission whose plan is made again after a landing
     /// of W1's bytes, A (title memory written through the title's own
     /// address, which `watch::landing` tells the guards and not the
     /// journal), planted at `plant`; then the refresh of the reader copy R
-    /// over A, which asks the standing asking's journal. With `ask_on` false, the least of up to 200 tries when
+    /// over A, which asks the standing asking's journal, and the byte compare
+    /// of the count. With `ask_on` false, the least of up to 200 tries when
     /// the old A stood (another test's asking may end the one standing,
     /// which only heals it); single-threaded runs only.
     fn flow_with_a_landing(ask_on: bool, plant: Plant, how: First) -> Landed {
@@ -18812,8 +18852,9 @@ mod refresh_tests {
             } else {
                 0
             };
+            let stale = reader.stale_against_title(landed, len);
             crate::watch::ask_once_end();
-            let found = Landed { out, copied };
+            let found = Landed { out, copied, stale };
             if ask_on || plant == Plant::AfterPlan || found.copied == 0 {
                 return found;
             }
@@ -18904,6 +18945,47 @@ mod refresh_tests {
     #[test]
     fn without_the_switch_the_landed_bytes_are_not_taken_which_is_the_hole() {
         assert_eq!(flow_with_a_landing(false, Plant::InHolds, First::Once).copied, 0, "today: the standing asking's journal knows nothing of the landing");
+    }
+
+    /// Count 2, planted (REPLAN-REVIEW-2 section 1, P1-1): the compare of
+    /// the reader's CPU side with title memory, by bytes, after the last
+    /// refresh. With `replan_ask` 0 it must show stale bytes (A, a page), in
+    /// the class "none of the others"; with 1 none. With the hook removed
+    /// (the dropped range never given to the compare) the count shows 0, and
+    /// the test says so: a zero is worth what this shows the count can see.
+    #[test]
+    fn the_byte_count_sees_the_old_bytes_with_ask_off_and_not_with_ask_on() {
+        use crate::replan::StaleKind;
+        let off = flow_with_a_landing(false, Plant::InAgain, First::Once);
+        let stale = off.stale.expect("readable");
+        assert_eq!(stale.bytes, PAGE, "ask 0: the whole landed page is old in the reader");
+        assert_eq!(stale.compared, PAGE);
+        assert!(matches!(stale.kind, StaleKind::None | StaleKind::Uncovered), "ask 0: not marked, not noted: {:?}", stale.kind);
+        let on = flow_with_a_landing(true, Plant::InAgain, First::Once);
+        assert_eq!(on.stale.expect("readable").bytes, 0, "ask 1: the refresh took A");
+        // The pipeline into the tally: the dropped range registered, compared
+        // after the flush, counted (the hook), and the hook removed.
+        let reader = {
+            let region = title(2 * PAGE, false);
+            // SAFETY: the test's own memory.
+            unsafe { std::ptr::write_bytes(region as *mut u8, 1, 2 * PAGE) };
+            let reader = Shadow::unbacked(region as u64, memory(2 * PAGE), (2 * PAGE) as u64, false);
+            reader.update(region, 2 * PAGE);
+            // Title memory changes, the reader is not refreshed: old bytes.
+            // SAFETY: the test's own memory.
+            unsafe { std::ptr::write_bytes((region + 16) as *mut u8, 9, 100) };
+            (reader, region)
+        };
+        let tally = |slot: usize| crate::replan::GLOBAL.peek(slot);
+        let before = (tally(crate::replan::STALE_PIECES), tally(crate::replan::STALE_BYTES), tally(crate::replan::COMPARED));
+        // The hook removed: nothing registered.
+        super::compare_stale_pieces();
+        assert_eq!(tally(crate::replan::STALE_PIECES), before.0, "hook removed: stale 0 (blind)");
+        super::CHECK_STALE.lock().unwrap().push((reader.0.clone(), reader.1, PAGE, true));
+        super::compare_stale_pieces();
+        assert_eq!(tally(crate::replan::STALE_PIECES), before.0 + 1, "hook in: one stale range");
+        assert_eq!(tally(crate::replan::STALE_BYTES), before.1 + 100);
+        assert_eq!(tally(crate::replan::COMPARED), before.2 + 1);
     }
 }
 

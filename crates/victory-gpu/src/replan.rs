@@ -10,8 +10,15 @@
 //! ones a landing wrote into title memory *after the submission's standing
 //! write-watch asking began*, through the title's own address, so that the
 //! journal that answers the refresh says nothing of them (`watch::landing`
-//! notes guards and a frame, never the journal). It changes nothing: off
-//! (the default) is one cold load of the switch where a hook is reached.
+//! notes guards and a frame, never the journal). That count is address
+//! overlap: an **upper bound**, not bytes. The count that says a wrong byte
+//! stood is the second one: after the submission's last refreshes
+//! (`batch.flush()`), the reader copy's CPU side of each dropped range is
+//! compared with title memory by bytes ([`Replan::compared`],
+//! `Shadow::stale_against_title`), split by what the journal or the marks
+//! knew ([`StaleKind`]), with the copy and size of the stale ones logged. It
+//! changes nothing: off (the default) is one cold load of the switch where a
+//! hook is reached.
 //!
 //! [`Replan`] holds all of it so a test can use a private one; the game's is
 //! [`GLOBAL`].
@@ -80,7 +87,61 @@ pub(crate) const CHECK_US: usize = 17;
 pub(crate) const BLOCKED: usize = 18;
 pub(crate) const BLOCKED_US: usize = 19;
 pub(crate) const LOG_FULL: usize = 20;
-const SLOTS: usize = 21;
+/// Dropped ranges compared by bytes, those not readable, bytes compared.
+pub(crate) const COMPARED: usize = 21;
+pub(crate) const UNREAD: usize = 22;
+pub(crate) const COMPARED_BYTES: usize = 23;
+/// Of them, the ones whose CPU side differs from title memory, and their bytes.
+pub(crate) const STALE_PIECES: usize = 24;
+pub(crate) const STALE_BYTES: usize = 25;
+/// Stale pieces by [`StaleKind`] (four slots each), then their bytes.
+pub(crate) const KIND_PIECES: usize = 26;
+pub(crate) const KIND_BYTES: usize = 30;
+const SLOTS: usize = 34;
+
+/// What the standing asking and the marks knew of a range found stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaleKind {
+    /// The reader copy has a `card_ahead` mark on it: a refresh takes it
+    /// whole from title memory or leaves the card's bytes.
+    Marked = 0,
+    /// The journal cannot answer for the range (not asked ahead): the kernel
+    /// is asked at the refresh.
+    Uncovered = 1,
+    /// The journal noted a write to a page of it after the copy took it.
+    Noted = 2,
+    /// None of these: the only class that may be a wrong byte sent.
+    None = 3,
+}
+
+impl StaleKind {
+    pub(crate) const NAMES: [&'static str; 4] = ["marked", "uncovered", "noted", "none"];
+}
+
+/// What [`crate::shadow::Shadow::stale_against_title`] found: bytes of the
+/// range (leaving out what shaders are writing) that differ, the first one's
+/// title address, the bytes compared, and the class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StaleBytes {
+    pub kind: StaleKind,
+    pub bytes: usize,
+    pub first: usize,
+    pub compared: usize,
+}
+
+/// One stale range, for the log's top rows.
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    copy: u64,
+    region: (u64, u64),
+    at: usize,
+    len: usize,
+    stale: StaleBytes,
+    exposed: bool,
+}
+
+/// Rows kept for the frame line (the most stale first).
+const ROWS: usize = 8;
 
 /// Landings kept between two askings (past it, the rest is counted as lost
 /// to the log: [`LOG_FULL`]).
@@ -94,6 +155,8 @@ pub(crate) struct Replan {
     log: Mutex<Vec<(usize, usize)>>,
     /// [`Replan::seen`] when the plan being checked was made.
     plan_seen: [AtomicU64; 3],
+    /// The stalest ranges since the last frame line.
+    rows: Mutex<Vec<Row>>,
 }
 
 pub(crate) static GLOBAL: Replan = Replan::new();
@@ -105,6 +168,7 @@ impl Replan {
             seen: [const { AtomicU64::new(0) }; 3],
             log: Mutex::new(Vec::new()),
             plan_seen: [const { AtomicU64::new(0) }; 3],
+            rows: Mutex::new(Vec::new()),
         }
     }
 
@@ -193,10 +257,60 @@ impl Replan {
         self.add(EXPOSED_BYTES, e.exposed_bytes);
     }
 
+    /// The ranges of the first plan that the second no longer holds, for the
+    /// same copy: `(copy, at, len, exposed)`, `exposed` if a landing since the
+    /// asking began touches it (the upper bound's test).
+    pub(crate) fn dropped_ranges(&self, before: &[Piece], after: &[Piece]) -> Vec<(u64, usize, usize, bool)> {
+        let landed = self.log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        dropped(before, after, &landed)
+    }
+
+    /// A dropped range `[at, at + len)` of reader copy `copy` (title region
+    /// `region`: start, length) compared with title memory after the last
+    /// refreshes: `found` is `None` if it could not be read.
+    pub(crate) fn compared(&self, copy: u64, region: (u64, u64), at: usize, len: usize, exposed: bool, found: Option<StaleBytes>) {
+        let Some(stale) = found else {
+            return self.add(UNREAD, 1);
+        };
+        self.add(COMPARED, 1);
+        self.add(COMPARED_BYTES, stale.compared as u64);
+        if stale.bytes == 0 {
+            return;
+        }
+        self.add(STALE_PIECES, 1);
+        self.add(STALE_BYTES, stale.bytes as u64);
+        self.add(KIND_PIECES + stale.kind as usize, 1);
+        self.add(KIND_BYTES + stale.kind as usize, stale.bytes as u64);
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        rows.push(Row { copy, region, at, len, stale, exposed });
+        rows.sort_by_key(|r| std::cmp::Reverse(r.stale.bytes));
+        rows.truncate(ROWS);
+    }
+
+    /// The rows since the last call (the stalest first).
+    fn take_rows(&self) -> Vec<Row> {
+        std::mem::take(&mut *self.rows.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// With the first plan's moves as [`Replan::plan_made`] kept them.
     pub(crate) fn again_ended_here(&self, end: Again, before: &[Piece], after: &[Piece]) {
         self.again_ended(end, self.plan_seen(), before, after);
     }
+}
+
+/// The ranges of `before` the plan `after` does not hold for the same copy:
+/// `(copy, at, len, exposed)`, `exposed` if `landed` touches the range.
+pub(crate) fn dropped(before: &[Piece], after: &[Piece], landed: &[(usize, usize)]) -> Vec<(u64, usize, usize, bool)> {
+    let landed = joined(landed.to_vec());
+    let mut out = Vec::new();
+    for &(copy, at, len) in before {
+        let kept = joined(after.iter().filter(|p| p.0 == copy).map(|p| (p.1, p.1 + p.2)).collect());
+        for r in minus((at, at + len), &kept) {
+            let exposed = total(&minus(r, &landed)) != (r.1 - r.0) as u64;
+            out.push((copy, r.0, r.1 - r.0, exposed));
+        }
+    }
+    out
 }
 
 /// What a second plan no longer gives, and of that what landings the
@@ -351,8 +465,8 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "plans made again (VICTORY_REPLAN_COUNT on, ask {}, take {}), per frame: {:.2} asked again, {:.2} in all: {:.2} sent ({:.2} after a rebuild of the line, {:.2} \
          after a settle, {:.2} after a take alone), {:.2} found nothing, {:.2} waited; of the sent: {:.2} pieces ({:.2} KB) the \
-         second plan no longer holds, of them {:.3} plans / {:.3} pieces / {:.3} KB under a landing the asking's journal never \
-         heard of ({:.0} landings lost to the log); moves of the line: {:.1} takes ({:.1} left out), {:.1} rebuilds, {:.2} settles; checks {:.1}, \
+         second plan no longer holds, of them, UPPER BOUND by address overlap (not bytes; see the stale line) {:.3} plans / \
+         {:.3} pieces / {:.3} KB under a landing the asking's journal never heard of ({:.0} landings lost to the log); moves of the line: {:.1} takes ({:.1} left out), {:.1} rebuilds, {:.2} settles; checks {:.1}, \
          {:.3} ms, {:.3} ms on merging.write behind a landing in {:.2} of them",
         u8::from(ask()),
         u8::from(take_left_out()),
@@ -379,6 +493,43 @@ pub(crate) fn log(frames: f64) {
         n[BLOCKED_US] as f64 / 1000.0 / frames,
         f(BLOCKED),
     );
+    let by_kind = |slots: usize, kb: bool| {
+        StaleKind::NAMES
+            .iter()
+            .enumerate()
+            .map(|(k, name)| {
+                let v = n[slots + k] as f64;
+                if kb { format!("{name} {:.3} KB", v / 1024.0 / frames) } else { format!("{name} {:.3}", v / frames) }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    tracing::info!(
+        "plans made again, stale by BYTES (reader CPU side against title memory after the last refreshes, per frame): {:.3} dropped \
+         ranges compared ({:.3} KB), {:.3} not readable; {:.3} stale ({:.3} KB): pieces [{}], KB [{}]",
+        f(COMPARED),
+        n[COMPARED_BYTES] as f64 / 1024.0 / frames,
+        f(UNREAD),
+        f(STALE_PIECES),
+        n[STALE_BYTES] as f64 / 1024.0 / frames,
+        by_kind(KIND_PIECES, false),
+        by_kind(KIND_BYTES, true),
+    );
+    for r in GLOBAL.take_rows() {
+        tracing::info!(
+            "replan stale range: region {:#x}+{:#x} copy {} range {:#x}+{} stale {} B, first at {:#x} (+{:#x}), {}{}",
+            r.region.0,
+            r.region.1,
+            r.copy,
+            r.at,
+            r.len,
+            r.stale.bytes,
+            r.stale.first,
+            r.stale.first.wrapping_sub(r.at),
+            StaleKind::NAMES[r.stale.kind as usize],
+            if r.exposed { ", also in the overlap count" } else { "" },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -487,6 +638,39 @@ mod tests {
         crate::watch::ask_once(&[(start, start + memory.len())]);
         assert!(!in_log(), "ask_once clears the log: a landing before the asking is not exposed");
         GLOBAL.asked();
+    }
+
+    #[test]
+    fn dropped_ranges_say_which_part_is_left_and_whether_a_landing_touched_it() {
+        let (before, after) = pieces();
+        // A (0x1000..0x1400) is dropped; a landing noted in 0x1100..0x1180.
+        assert_eq!(dropped(&before, &after, &[(0x1100, 0x1180)]), vec![(R, 0x1000, 0x400, true)]);
+        assert_eq!(dropped(&before, &after, &[]), vec![(R, 0x1000, 0x400, false)]);
+        // Half kept: the other half is the range.
+        assert_eq!(dropped(&[(R, 0, 0x100)], &[(R, 0, 0x80)], &[(0x90, 0xa0)]), vec![(R, 0x80, 0x80, true)]);
+        assert!(dropped(&before, &before, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_byte_compare_is_counted_by_class_and_the_log_keeps_the_stalest_eight() {
+        let r = Replan::new();
+        let stale = |kind, bytes| Some(StaleBytes { kind, bytes, first: 0x1000, compared: 4096 });
+        r.compared(7, (0x1000, 0x4000), 0x1000, 4096, true, stale(StaleKind::None, 100));
+        r.compared(7, (0x1000, 0x4000), 0x2000, 4096, false, stale(StaleKind::Marked, 0));
+        r.compared(7, (0x1000, 0x4000), 0x3000, 4096, false, None);
+        for i in 0..12 {
+            r.compared(8, (0x8000, 0x4000), 0x8000, 64, false, stale(StaleKind::Noted, 10 + i));
+        }
+        let n = r.take();
+        assert_eq!((n[COMPARED], n[UNREAD], n[STALE_PIECES]), (14, 1, 13));
+        assert_eq!(n[STALE_BYTES], 100 + (10..22).sum::<usize>() as u64);
+        assert_eq!((n[KIND_PIECES + 3], n[KIND_PIECES + 2], n[KIND_PIECES]), (1, 12, 0));
+        assert_eq!(n[COMPARED_BYTES], 4096 * 2 + 12 * 4096);
+        let rows = r.take_rows();
+        assert_eq!(rows.len(), ROWS);
+        assert_eq!(rows[0].stale.bytes, 100);
+        assert!(rows.windows(2).all(|w| w[0].stale.bytes >= w[1].stale.bytes));
+        assert!(r.take_rows().is_empty());
     }
 
     #[test]
