@@ -91,9 +91,10 @@ const RELEASE: [(&str, &str); 13] = [
 /// Batch 10 and 11 switches (and the earlier batches' measured-neutral
 /// ones) that stay on the old path: never set, or set to their first
 /// choice.
-const OLD_PATH: [&str; 20] = [
+const OLD_PATH: [&str; 21] = [
     "replan_count",
     "replan_ask",
+    "replan_take",
     "port_guard",
     "cheap_prep",
     "written_epochs",

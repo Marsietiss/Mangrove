@@ -5419,10 +5419,27 @@ fn line_moves() -> u64 {
 }
 
 fn line_moved(kind: crate::replan::Bump) {
-    LINE_MOVES.fetch_add(1, Ordering::AcqRel);
-    if crate::replan::counting() {
+    // (`VICTORY_REPLAN_TAKE`: read only at a take.)
+    let left_out = kind == crate::replan::Bump::Take && crate::replan::take_left_out();
+    if !line_moved_in(&LINE_MOVES, kind, left_out) {
+        crate::replan::GLOBAL.add(crate::replan::TAKES_LEFT_OUT, 1);
+    } else if crate::replan::counting() {
         crate::replan::GLOBAL.bumped(kind);
     }
+}
+
+/// [`line_moved`] on `counter`: the move of `kind` counts, except a take
+/// with `left_out` (E1: between the take and the rebuild the line's
+/// `by_copy` and `written`, which a plan reads, are unchanged, so a plan
+/// made before the take is the one made after it; the rebuild that follows
+/// every landing, and a settle without the relay, still count). Whether it
+/// counted.
+fn line_moved_in(counter: &std::sync::atomic::AtomicU64, kind: crate::replan::Bump, left_out: bool) -> bool {
+    if kind == crate::replan::Bump::Take && left_out {
+        return false;
+    }
+    counter.fetch_add(1, Ordering::AcqRel);
+    true
 }
 
 /// With [`refresh_from_writers`]: the host fence's completed value as the
@@ -7408,7 +7425,7 @@ mod late_tests {
     use super::{CopyWrites, UnderOthers, continues, join_ranges, refreshes_under_others, touches, under_others};
     use super::{CardRef, NotOnCard, UnderOthersDo, card_refs, looks_under_others, parse_refresh_from_writers, under_others_do};
     use super::{AfterCheck, Checked, PlanHolds, after_check, checked_flow, plan_holds, refreshed_refused, release_done};
-    use super::{held_by, older_writes};
+    use super::{held_by, line_moved_in, older_writes};
 
     /// A submission saw the fence at 5, then waited (for writers, a settle):
     /// the copy of the submission before it (done at 8) has run by its
@@ -7628,6 +7645,74 @@ mod late_tests {
             (Checked::Wait(NotOnCard::TitleWrote), vec![1, 2], 1)
         );
         assert_eq!(run(vec![PlanHolds::Stale], Ok(Some(2))), (Checked::Wait(NotOnCard::TitleWrote), vec![1], 0));
+    }
+
+    /// T3 and E1 (HACKS1-REFUTE-REPLAN): with `replan_take` the relay's take
+    /// does not move the line, its rebuild and a settle without the relay do.
+    /// A plan made before a take and checked after the rebuild is made again
+    /// (never sent across the landing); the rebuild's bump is what does it.
+    #[test]
+    fn the_take_does_not_move_the_line_the_rebuild_does() {
+        use crate::replan::Bump;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let moves_after = |left_out: bool, rebuild_bumps: bool, events: &[Bump]| {
+            let counter = AtomicU64::new(7);
+            let made = counter.load(Ordering::Acquire);
+            for &kind in events {
+                if kind == Bump::Rebuild && !rebuild_bumps {
+                    continue;
+                }
+                line_moved_in(&counter, kind, left_out);
+            }
+            plan_holds(made, || counter.load(Ordering::Acquire), || false)
+        };
+        // Today (off): the take alone moves the line, the rebuild again.
+        assert_eq!(moves_after(false, true, &[Bump::Take]), PlanHolds::Moved);
+        assert_eq!(moves_after(false, true, &[Bump::Take, Bump::Rebuild]), PlanHolds::Moved);
+        // On: the take alone leaves the plan standing: it is the same plan.
+        assert_eq!(moves_after(true, true, &[Bump::Take]), PlanHolds::Holds);
+        // On: the plan made across a take is not sent across the landing:
+        // the rebuild after it moves the line.
+        assert_eq!(moves_after(true, true, &[Bump::Take, Bump::Rebuild]), PlanHolds::Moved);
+        assert_eq!(moves_after(true, true, &[Bump::Rebuild]), PlanHolds::Moved);
+        // And a settle without the relay (it clears `by_copy`) moves it.
+        assert_eq!(moves_after(true, true, &[Bump::Settle]), PlanHolds::Moved);
+        // The must-fail: with the rebuild's bump removed too, the plan made
+        // across a landing would be sent. The test sees it: Holds is wrong.
+        assert_eq!(
+            moves_after(true, false, &[Bump::Take, Bump::Rebuild]),
+            PlanHolds::Holds,
+            "no rebuild bump: the landed plan stands (what must not be)"
+        );
+        assert_ne!(moves_after(true, false, &[Bump::Take, Bump::Rebuild]), moves_after(true, true, &[Bump::Take, Bump::Rebuild]));
+    }
+
+    /// The rebuild of the line after a landing and the settle without the
+    /// relay keep their bump in the code (a source pin: take them out and
+    /// this fails, as the must-fail of the test above says it should), and
+    /// the take's goes through [`line_moved`]'s `replan_take` check.
+    #[test]
+    fn the_rebuild_and_the_settle_still_move_the_line_in_the_code() {
+        let source = include_str!("host.rs");
+        let call = |kind: &str| format!("line_moved(crate::replan::{}::{kind})", "Bump");
+        assert_eq!(source.matches(&call("Rebuild")).count(), 1, "the relay's rebuild");
+        assert_eq!(source.matches(&call("Settle")).count(), 1, "the settle without the relay");
+        assert_eq!(source.matches(&call("Take")).count(), 1, "the relay's take");
+        assert_eq!(source.matches(&format!("{}()", "line_moved")).count(), 0, "no bump without a kind");
+    }
+
+    /// Off pins today's: every kind of move counts when `replan_take` is 0.
+    #[test]
+    fn replan_take_off_moves_the_line_at_every_kind() {
+        use crate::replan::Bump;
+        use std::sync::atomic::Ordering;
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        for kind in [Bump::Take, Bump::Rebuild, Bump::Settle] {
+            assert!(line_moved_in(&counter, kind, false));
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 3);
+        assert!(!line_moved_in(&counter, Bump::Take, true));
+        assert_eq!(counter.load(Ordering::Acquire), 3);
     }
 
     /// T2 (HACKS1-REFUTE-REPLAN): after a plan is made again the write watch
