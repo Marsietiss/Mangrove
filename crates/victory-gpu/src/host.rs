@@ -15421,6 +15421,8 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
+    /// The mod menu drawn in the frame (`VICTORY_MENU_FRAME`): nothing made until it is asked for and shown.
+    menu: modmenu::frame::drawer::Drawer,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
 }
@@ -15576,6 +15578,9 @@ impl Meter {
         crate::stretchroute::line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
+        if let Some(line) = modmenu::frame::line(frames) {
+            tracing::info!("{line}");
+        }
         card_clock_line(frames, ms);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
@@ -16184,10 +16189,27 @@ impl Host {
                 list.ResourceBarrier(&post);
             }
             copy.close();
+            // The mod menu in the frame (`VICTORY_MENU_FRAME=1`, shown): a list
+            // of its own, recorded here and run right behind the copy list, the
+            // same way. Off or hidden: one load, nothing else.
+            let menu = if modmenu::frame::shown() { p.menu.record(self, &back, format, (width, height)) } else { None };
             let flown = match slot {
                 Some(i) => {
-                    let (flown, mark) = self.execute_own_marked(copy);
+                    let (flown, mut mark) = self.execute_own_marked(copy);
                     p.ahead[i].1 = flown;
+                    if let Some(m) = menu {
+                        let began = std::time::Instant::now();
+                        if flown != 0 {
+                            let (menu_flown, menu_mark) = self.execute_own_marked(p.menu.list(m));
+                            p.menu.flew(m, menu_flown);
+                            if menu_flown != 0 {
+                                mark = menu_mark;
+                            }
+                        } else {
+                            self.execute(&[p.menu.list(m)]);
+                        }
+                        p.menu.add_cpu(began);
+                    }
                     if flown != 0 {
                         drain::sent_ahead(frame, mark);
                         // Recorded here, before the host's present and frame
@@ -16200,11 +16222,19 @@ impl Host {
                     // Settled first (`submit`, not sent ahead), then run and
                     // waited for: the drain's wait.
                     let in_air = line().lists;
-                    drain::at_present(in_air, || self.execute(&[copy]));
+                    drain::at_present(in_air, || {
+                        self.execute(&[copy]);
+                        if let Some(m) = menu {
+                            self.execute(&[p.menu.list(m)]);
+                        }
+                    });
                     0
                 }
                 None => {
                     self.execute(&[copy]);
+                    if let Some(m) = menu {
+                        self.execute(&[p.menu.list(m)]);
+                    }
                     0
                 }
             };
@@ -16347,6 +16377,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                menu: modmenu::frame::drawer::Drawer::new(),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })

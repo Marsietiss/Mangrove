@@ -52,6 +52,7 @@
 
 pub(crate) mod clock;
 pub(crate) mod control;
+pub(crate) mod frame;
 pub(crate) mod input;
 pub(crate) mod json;
 pub(crate) mod memory;
