@@ -182,6 +182,26 @@ fn the_release_launchers_start_with_the_release_defaults() {
     }
 }
 
+/// The tree-flicker fix: the main release launcher turns the
+/// restored hold-back on (`VICTORY_LAZY_HOLDBACK=1`). The send-overlap
+/// refactor dropped the check by accident (the three gate lines went with
+/// the moved loop); with a copy of 64 MB or more the CPU's send up then
+/// overwrites a shader write before the compare can see it, which the user
+/// saw as trees flickering for a frame and reported gone again with this on
+/// (eye run 2026-12-01). It only acts with `VICTORY_LAZY_COMPARE_MB`, which
+/// the launcher sets above it; the exe's own default stays 0. The case that
+/// must fail: drop the line or put 0 in it and this test fails.
+#[test]
+fn the_release_launcher_turns_the_hold_back_on() {
+    let l = Launch::read("Play-mangrove.cmd");
+    assert_eq!(l.value("VICTORY_LAZY_HOLDBACK"), Some("1"), "the tree-flicker fix is on in the release launcher");
+    assert_ne!(l.value("VICTORY_LAZY_HOLDBACK"), Some("0"), "the old path must fail here");
+    assert_eq!(l.value("VICTORY_LAZY_COMPARE_MB"), Some("64"), "the hold-back needs the lazy compare, set above");
+    assert!(l.when.iter().all(|(_, k, _, _)| k != "VICTORY_LAZY_HOLDBACK"), "no argument changes the hold-back");
+    // Launch-only: the menu registry cannot change it in a running title.
+    assert!(crate::perf::ALL.iter().all(|s| s.var != "VICTORY_LAZY_HOLDBACK"), "the hold-back is read at launch");
+}
+
 /// The public launchers: the local control port does not listen
 /// (`VICTORY_CONTROL=0`), the frame menu is on (`VICTORY_MENU_INPUT=1`,
 /// `VICTORY_MENU_FRAME=1`), and memory writes stay available to the

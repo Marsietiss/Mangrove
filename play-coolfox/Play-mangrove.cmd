@@ -172,6 +172,8 @@ if /i "%~2"=="rt" set "VICTORY_REFLECTION="
 rem mod19 launch-only switches (trustno1 #501 lazy compare, #497 wait once); both default off in the exe
 set "VICTORY_LAZY_COMPARE_MB=64"
 set "VICTORY_LAZY_NARROW=1"
+rem mod19 fix (0.4.6): the hash passes after a send leave the pieces pending since their last compare out and force them into this submission's compare. The send-overlap refactor dropped that check by accident; without it a copy 64 MB or larger loses a write between the CPU's send up and the compare, seen as tree flicker for a frame. Off in the exe (needs LAZY_COMPARE_MB, set above).
+set "VICTORY_LAZY_HOLDBACK=1"
 set "VICTORY_PIPELINE_WAIT_ONCE=1"
 rem mod32 launch switches ON (live switches also flip in the menu / set_switch)
 set "VICTORY_TEXTURE_HELD_CAP=128"
