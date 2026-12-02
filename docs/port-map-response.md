@@ -124,6 +124,40 @@ INDEPENDENT of the guard log.
 The existing 35 -> 25 ms result is a good reason to pursue this, but we need to REPRODUCE the gain
 on the combined baseline rather than assume it transfers.
 
+## Two findings from the export lists that unblock the port (added 2026-12-03)
+
+Analysis of the supplied function/import lists (`EXPORT-LISTS-ANALYSIS-1.md`). The lists are
+Ghidra-style exports at absolute base 0x140000000, with NO game-side symbols: they establish
+function boundaries, the import surface and .rdata strings, and nothing else. Every claim below
+is DATA-level identity, not a verified call target.
+
+1. THE GUEST RESERVATION CALLER THE PORT MAP LACKED: `FUN_141e86440`, call site `0x1e8649f`.
+   The port map noted our `placeonion::site_rva` returns an offset in our own exe rather than a
+   guest RVA, so a guest-side identification was genuinely missing. This is that identification,
+   at the level of function-boundary identity. The call target and arguments remain unverified.
+2. THE FIVE "BLOCKS" ARE CALL SITES OF ONE ALLOCATOR. `1e1d03e`, `1e1d186`, `1e1d28d`, `1e1d36e`
+   and `1e1d4db` are call sites inside a single allocator `FUN_141e1cf60`, not five independent
+   allocators. Key the book by CALL-SITE RVA and record the shared parent, or the per-block
+   numbers will read as five subsystems and mis-attribute the cost.
+
+Corroboration worth having: every hook entry RVA in our notes lands EXACTLY on a function
+boundary in this snapshot (~20 hits), every store window falls inside the function our notes
+name, and no site contradicts our notes. That is strong evidence the snapshot matches our
+image's code layout; byte-identity is still unverified.
+
+What the lists do NOT establish, so nobody over-reads them: no builder candidates by name exist
+(zero descriptor/heap/table/bind names in game code), which confirms the builder-hook lever stays
+withdrawn rather than advancing it; the globals (the second-allocator cursors and slot tables)
+are beyond coverage, so their absence is not evidence of absence; and two plausible unhooked
+writers (a record memcpy at `0x4e50182` in a different function, and an allocate-and-copy at
+`FUN_14004c100`) are adjacency GUESSES, not evidence.
+
+Import gaps found on our side (implementation limits, not blockers): plain `VirtualAlloc` and
+`VirtualQueryEx` are unintercepted (only `VirtualFree` is exported), and two imported libraries
+are not HLE'd. The title does not import `VirtualProtect`, `GetWriteWatch`/`ResetWriteWatch` or
+any fence/signal API — those are inline or handled host-side, which is consistent with our
+tracking design.
+
 ## Two things worth saying plainly
 
 The contributor has already solved an important implementation problem this branch had not
