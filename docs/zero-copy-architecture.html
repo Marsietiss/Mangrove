@@ -1,0 +1,162 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zero-Copy Architecture</title>
+<style>
+  :root{
+    --background:#0d1117; --foreground:#e6edf3; --muted:#8b949e; --card:#161b22;
+    --border:#30363d; --primary:#58a6ff; --accent:#3fb950; --warning:#d29922;
+    --destructive:#f85149; --info:#a5d6ff; --radius:10px;
+    --font-sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;color:var(--foreground);font-family:var(--font-sans);font-size:13px}
+  h1{font-size:20px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:12.5px;margin:0 0 12px;line-height:1.5}
+  .legend{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px;font-size:12px}
+  .chip{border:1px solid var(--border);border-radius:6px;padding:4px 8px;background:var(--card)}
+  .done{color:var(--accent)} .park{color:var(--warning)} .block{color:var(--destructive)} .gate{color:var(--info)}
+  .stage{border:1px solid var(--border);border-radius:var(--radius);background:var(--card);padding:12px;margin:0 0 10px}
+  .stage h2{font-size:13px;margin:0 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+  .flow{display:flex;flex-direction:column;align-items:stretch;gap:0}
+  .node{border:1px solid var(--border);border-radius:8px;background:var(--background);padding:8px 10px;line-height:1.45}
+  .node b{color:var(--foreground)}
+  .node small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
+  .n-done{border-color:var(--accent)} .n-gate{border-color:var(--primary)}
+  .n-park{border-color:var(--warning)} .n-block{border-color:var(--destructive)}
+  .n-contract{border-color:var(--muted)}
+  .arrow{align-self:center;color:var(--muted);font-size:14px;line-height:1;padding:3px 0}
+  .arrow span{font-size:11px;color:var(--muted);margin-left:6px}
+  .row{display:flex;gap:8px;flex-wrap:wrap}
+  .row .node{flex:1 1 200px}
+  .branchlabel{color:var(--muted);font-size:11px;margin:2px 0}
+  code{font-family:var(--font-mono);font-size:11.5px;color:var(--info)}
+  .levers{border:1px solid var(--border);border-radius:var(--radius);background:var(--card);padding:12px;margin-top:12px}
+  .levers h2{font-size:14px;margin:0 0 8px}
+  .levers ul{margin:6px 0;padding-left:18px}
+  .levers li{margin:4px 0;line-height:1.5}
+</style>
+</head>
+<body>
+<h1>Zero-Copy Architecture (VIctory, RTX 5080 line)</h1>
+<p class="sub">Title memory &rarr; placement homes &rarr; L0 DMA / watch / submit, under the PB-1..22 contract set (latest; PB-18 revised to completion signals / consumption ordering). Updated 2026-12-02. Green = banked PERFORMANCE, not proven semantic correctness (separate, post snapshot-path audit).</p>
+<div class="legend">
+  <span class="chip done">green = banked PERFORMANCE win (correctness separate)</span>
+  <span class="chip gate">blue = gated / conditional</span>
+  <span class="chip park">amber = parked (I_Lim cost)</span>
+  <span class="chip block">red = blocked / known FAIL</span>
+</div>
+
+<div class="stage"><h2>1 &middot; Title memory (console classes)</h2>
+  <div class="flow">
+    <div class="node"><b>XMemVirtualAlloc</b></div>
+    <div class="arrow">&#9660;<span>fresh committed?</span></div>
+    <div class="row">
+      <div class="node"><b>yes &rarr; committed private region</b><small>onion coherent 0x22004 / cpu-only</small></div>
+      <div class="node"><b>64K placeholder &rarr; upload POOL</b><small>5 pieces; ring = 27MiB WC @ +0xb00000</small></div>
+    </div>
+    <div class="arrow">&#9660;<span>pool path</span></div>
+    <div class="node"><b>XMemMapPhysicalPages</b></div>
+    <div class="arrow">&#9660;</div>
+    <div class="row">
+      <div class="node"><b>section views (guarded RO)</b></div>
+      <div class="node n-done"><b>lowprivate write-watched private runs</b><small>LOW_PRIVATE_WATCH=1 (banked)</small></div>
+    </div>
+  </div>
+</div>
+
+<div class="stage"><h2>2 &middot; Placement homes (switch-gated, fail-closed)</h2>
+  <div class="flow">
+    <div class="node"><b>class + read census + placement book</b><small>decides the home; every refusal falls back to the copy path, counted</small></div>
+    <div class="arrow">&#9660;</div>
+    <div class="row">
+      <div class="node n-done"><b>ONION host-opened</b><small>OpenExistingHeapFromAddress + cross-adapter buffer; card reads title PC memory in place, no copy</small></div>
+      <div class="node n-gate"><b>GARLIC rebar-at-VA</b><small>GPU_UPLOAD CPU mapping at title VA; census-gated; ring / 1e1d4db blind &rarr; refused</small></div>
+      <div class="node n-block"><b>RING host-open gate</b><small>BLOCKED: pool is multi-allocation, private_whole fails</small></div>
+      <div class="node"><b>copy path as before</b><small>read / blind / alias / over cap (counted)</small></div>
+    </div>
+    <div class="arrow">&#9660;<span>private runs also feed</span></div>
+    <div class="node n-park"><b>POOL census (count only)</b><small>stage 2 PARKED: double-count + give-back P0</small></div>
+  </div>
+</div>
+
+<div class="stage"><h2>3 &middot; L0 DMA (GPU-read-only runs)</h2>
+  <div class="flow">
+    <div class="node n-done"><b>per-run heap on largest GPU-RO run &ge;16MiB</b><small>one allocation (PB-6)</small></div>
+    <div class="arrow">&#9660;</div>
+    <div class="node n-done"><b>CopyBufferRegion dirty runs direct</b><small>no CPU copy (~0 MB up)</small></div>
+    <div class="arrow">&#9660;</div>
+    <div class="node n-contract"><b>PB-18 revised: completion signals + actual consumption ordering</b></div>
+    <div class="arrow">&#9660;</div>
+    <div class="row">
+      <div class="node n-block"><b>mode S (default): card copy kept; NOT proven a snapshot</b><small>a queued GPU copy reads LIVE memory at execution (card canary: not inherently a snapshot)</small></div>
+      <div class="node n-gate"><b>mode P live</b><small>revised PB-18 = completion signals + consumption ordering; run-ahead hold is ONE option, not the definition; mutable live = canary FAIL</small></div>
+    </div>
+  </div>
+</div>
+
+<div class="stage"><h2>4 &middot; Watch / asking</h2>
+  <div class="flow">
+    <div class="node n-done"><b>MEM_WRITE_WATCH on private runs</b></div>
+    <div class="arrow">&#9660;</div>
+    <div class="row">
+      <div class="node n-done"><b>ask_once / coalesce per reservation per flush</b><small>ASK_FLUSH=1 (one walk)</small></div>
+      <div class="node"><b>guard faults + going-back lease (PB-10)</b></div>
+    </div>
+    <div class="arrow">&#9660;</div>
+    <div class="node"><b>read census: our CPU reads by kind</b><small>producer exempt / piece gate &rarr; feeds the placement book (stage 2)</small></div>
+  </div>
+</div>
+
+<div class="stage"><h2>5 &middot; Submit / refresh / land</h2>
+  <div class="flow">
+    <div class="node"><b>Batch::refresh_front asking</b><small>from the coalesced walk (stage 4)</small></div>
+    <div class="arrow">&#9660;<span>GPU-RO run in opened span?</span></div>
+    <div class="row">
+      <div class="node n-done"><b>yes &rarr; L0 DMA direct</b><small>stage 3</small></div>
+      <div class="node"><b>no &rarr; CPU copy up</b><small>cached / shader-written</small></div>
+    </div>
+    <div class="arrow">&#9660;</div>
+    <div class="node"><b>card reads its copy at execution</b></div>
+    <div class="arrow">&#9660;</div>
+    <div class="node n-contract"><b>landings DECLARED + compare</b><small>PB-13: GPU DMA bypasses CPU dirty bit (H_Lim)</small></div>
+  </div>
+</div>
+
+<div class="stage"><h2>Contract set (PB-1..22, latest)</h2>
+  <div class="row">
+    <div class="node n-contract"><b>PB-1/2/3</b><small>backing identity, one home</small></div>
+    <div class="node n-contract"><b>PB-6</b><small>one-allocation span</small></div>
+    <div class="node n-contract"><b>PB-11</b><small>fail-closed</small></div>
+    <div class="node n-contract"><b>PB-13</b><small>DMA dirty-bit (H_Lim)</small></div>
+    <div class="node n-contract"><b>PB-18 revised</b><small>completion signals + consumption ordering (ends PB-22)</small></div>
+    <div class="node n-contract"><b>PB-22</b><small>asking coalesces</small></div>
+  </div>
+</div>
+
+<div class="levers">
+  <h2>FPS lever status (our CPU-bound Series S config: prepare ~24 ms)</h2>
+  <ul>
+    <li class="done">BANKED PERFORMANCE: lowprivate substrate + L0 DMA + ASK_FLUSH + table_same + PAGE_MAP_COALESCE (=MAP_RUNS/UNMAP_LATER); RT-reserve already 1536 MB. Memory = performance win (38.7 vs 24.55 fps in the task-zero diagram). Semantic correctness is a SEPARATE achievement, pending the snapshot-path audit.</li>
+    <li class="block">SNAPSHOT-PATH AUDIT pending: a queued GPU copy (mode S / L0 CopyBufferRegion) reads LIVE title memory at execution, so it is NOT inherently a flight-private snapshot (card canary). PB-18 revised to relevant completion signals + actual consumption ordering; the latest contract ends at PB-22 (no PB-23).</li>
+    <li class="park">PARKED: pool host-open stage 2 (refutes: the 2-5 ms double-counts the banked substrate; give-back cannot restore a placeholder). Ring host-open gate blocked by multi-allocation substrate.</li>
+    <li class="gate">UN-BANKED (count first): descriptor pack/prune <code>BUFFERS_AT=2</code>+<code>TABLE_RECORDS=1</code> (prize = translation-pool / lane wait, est 0-4 ms, count on the right thread); <code>READ_AHEAD</code>, <code>FETCH_ON_CARD</code>; HEAP_TICKET is LIVE with relay+THIN on (prize 0.11-0.63 ms, under the 1 ms bar).</li>
+    <li class="gate">SEPARATE LANE: the ~8-9 ms settle wait (relay_wait / wait_for_other_writers) is an OPEN opportunity: not banked, not disproven. Compare-first would remove ~0.95 of title-wrote refusals; the causal test is an INTERVENE A/B of the correctness-preserving cure (measure eliminated wait AND frame time), not Coz.</li>
+    <li class="gate">GPU-bound 1440p RT task-zero = shader descriptor-resolve DXIL inflation (~25.7% of DXIL), a different subsystem/config.</li>
+  </ul>
+</div>
+
+<div class="stage"><h2>Measurement limits (limitation classification)</h2>
+  <div class="flow">
+    <div class="node n-contract"><b>A measurement technique's inability to demonstrate a speedup is NOT evidence the speedup is impossible.</b><small>Classify the limit: H_Lim = proven hardware; I_Lim = implementation; U_Lim = understanding / method. A null result from a method that cannot exercise the region is U_Lim/I_Lim, never H_Lim.</small></div>
+    <div class="arrow">&#9660;<span>example</span></div>
+    <div class="node n-contract"><b>Coz virtual-speed pauses CPU threads; it cannot shorten a CARD-bound wait.</b><small>So a null Coz on/off delta on the settle wait (card-bound, C5 7.8-8.85 ms) is INCONCLUSIVE about causal weight, not proof of headroom. Use an intervene A/B (build the cure, A/B on/off, matched draws) for hardware-bound regions.</small></div>
+    <div class="arrow">&#9660;</div>
+    <div class="node n-contract"><b>Keep opportunities open until an intervene test closes them.</b><small>The 8-9 ms settle stays on the table (not banked, not disproven) until the compare-first cure A/B shows whether eliminating the wait lifts frame time.</small></div>
+  </div>
+</div>
+</body>
+</html>

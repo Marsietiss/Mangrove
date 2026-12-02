@@ -12,10 +12,23 @@ is correct (source frozen between record and consumption), and prove or bound it
 epoch-frozen snapshot and a consumption-order bound are candidate cures; neither is verified
 on the road picture yet. A Lean formalization of the model is in progress.
 
-## OP-2 (U_Lim): causal frame value of the settle wait
-The ~8-9 ms settle wait is measured, but its CAUSAL frame-ms (what removing it actually buys)
-is unproven. A causal-profiling pass on the settle region is pending. Until then do not credit
-the full wait as fps.
+## OP-2 (U_Lim): causal frame value of the settle wait (OPEN opportunity, not banked / not disproven)
+The ~8-9 ms settle wait is measured and card-bound (C5 card 7.8-8.85 ms). Its CAUSAL frame-ms
+is unproven. A Coz causal pass on the settle region is INCONCLUSIVE: Coz virtual-speed pauses
+CPU threads and cannot shorten a card-bound wait, so a null on/off delta is not evidence of
+headroom. The decisive test is an INTERVENE A/B: build the correctness-preserving compare-first
+cure (skip the wait only when bytes are provably equal through consumption) and A/B on/off at
+matched draws, measuring BOTH eliminated waiting time and frame time. If wait drops ~8 ms but
+frame time is unchanged, that is evidence of headroom; if frame time drops, the wait was causal.
+Compare-first would remove ~0.95 of title-wrote refusals (CMP zero-change 0.95/1.00). Until the
+intervene A/B, do not credit the wait as fps and do not dismiss it as headroom.
+
+## Classification principle (applies to every open problem)
+A measurement technique's inability to demonstrate a speedup is NOT evidence the speedup is
+impossible. Label the limit: H_Lim = proven hardware; I_Lim = implementation; U_Lim =
+understanding or method. A null result from a method that cannot exercise the region (e.g. Coz
+on a card-bound wait) is U_Lim/I_Lim, never H_Lim. Keep the opportunity open until an intervene
+test closes it.
 
 ## OP-3 (U_Lim): the refuse-less payoff on the settle wait
 How many title-wrote refusals had ZERO changed bytes (the compare-first candidates)? The
