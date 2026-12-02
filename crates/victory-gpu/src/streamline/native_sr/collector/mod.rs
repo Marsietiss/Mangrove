@@ -154,11 +154,11 @@ pub(crate) fn record(s:&State,l:&HostList,p:&HostPipeline,shape:[u32;3],register
      if w.len()>=8{return Err("depth_witness_budget")}
      w.push(Arc::downgrade(&life));WATCHING.store(true,Release);}
     l.keep(&life.inputs.depth.copy.texture);
-    dispatch_tiles(l,pipe,table,&out,&back,addr,ticket,&p.root,&p.pso);
+    dispatch_tiles(l,pipe,table,[&out,&back],addr,ticket,(&p.root,&p.pso));
     Ok(Capture{life,registered,back,ticket})
 }
-fn dispatch_tiles(l:&HostList,pipe:&Pass,table:D3D12_GPU_DESCRIPTOR_HANDLE,out:&ID3D12Resource,
-    back:&ID3D12Resource,addr:u64,ticket:[u32;2],original_root:&ID3D12RootSignature,original_pso:&ID3D12PipelineState){
+fn dispatch_tiles(l:&HostList,pipe:&Pass,table:D3D12_GPU_DESCRIPTOR_HANDLE,[out,back]:[&ID3D12Resource;2],
+    addr:u64,ticket:[u32;2],(original_root,original_pso):(&ID3D12RootSignature,&ID3D12PipelineState)){
     l.keep(back);l.keep(out);l.keep(&pipe.rs);l.keep(&pipe.pso);
     unsafe{
         l.list.SetComputeRootSignature(&pipe.rs);l.list.SetPipelineState(&pipe.pso);

@@ -1,6 +1,6 @@
 /// A reference mismatching even one sampled component makes the entire observation unknown.
 pub(crate) fn compare(actual:&[u8],reference:&[u8],alternate:&[u8])->Option<[usize;4]>{
- if actual.is_empty()||actual!=reference||actual.len()!=alternate.len()||actual.len()%8!=0{return None}
+ if actual.is_empty()||actual!=reference||actual.len()!=alternate.len()||!actual.len().is_multiple_of(8){return None}
  let mut n=[0;4];for (a,b) in actual.chunks_exact(8).zip(alternate.chunks_exact(8)){for i in 0..3{
   let get=|v:&[u8]|u16::from_le_bytes([v[2*i],v[2*i+1]]);let (x,y)=(get(a),get(b));let(xm,ym)=(x&0x7fff,y&0x7fff);
   if xm<0x7c00&&ym<0x7c00&&(xm|ym)!=0&&x!=y{n[i]+=1}

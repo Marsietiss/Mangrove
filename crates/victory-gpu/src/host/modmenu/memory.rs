@@ -576,7 +576,7 @@ pub(crate) fn parse_allow(text: &str, image: Option<(usize, usize)>) -> Result<V
         let at = address_text(addr, image).map_err(bad)?;
         let len = len.trim();
         let len = if len.starts_with("0x") { hex_number(len) } else { len.parse().ok() }
-            .filter(|&l: &usize| l >= 1 && l <= 1 << 20)
+            .filter(|&l: &usize| (1..=1 << 20).contains(&l))
             .ok_or_else(|| bad(format!("{len:?} bytes")))?;
         out.push((at, len));
     }
@@ -592,7 +592,7 @@ pub(crate) fn allowed(allowed: &[(usize, usize)], at: usize, len: usize) -> bool
 fn write_bytes(request: &Value) -> Result<Vec<u8>, String> {
     if let Some(text) = request.get("hex").and_then(Value::as_str) {
         let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        if digits.is_empty() || digits.len() % 2 != 0 {
+        if digits.is_empty() || !digits.len().is_multiple_of(2) {
             return Err("hex: an even number of hexadecimal digits".into());
         }
         return (0..digits.len() / 2)
@@ -696,7 +696,7 @@ mod tests {
         VirtualAlloc, VirtualFree, VirtualProtect,
     };
 
-    struct Pages(*mut u8, usize);
+    struct Pages(*mut u8);
 
     impl Pages {
         fn new(len: usize) -> Pages {
@@ -705,7 +705,7 @@ mod tests {
             assert!(!at.is_null());
             // SAFETY: the whole allocation, ours.
             unsafe { std::ptr::write_bytes(at.cast::<u8>(), 0, len) };
-            Pages(at.cast(), len)
+            Pages(at.cast())
         }
         fn at(&self, i: usize) -> usize {
             self.0 as usize + i

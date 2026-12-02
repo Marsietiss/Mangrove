@@ -22,6 +22,7 @@ pub(crate) enum FieldContract {
     /// pixel coordinates by the native resolve, before history filtering.
     /// This is not the original raw motion SRV.
     NativeSelectedPixels { selection_proof:[u8;32] },
+    #[cfg_attr(not(test), expect(dead_code, reason = "the raw application field has no compiled independent coverage authority"))]
     ApplicationRaw { writer:[u8;32], coverage:[u8;32], reprojection:[u8;32] },
 }
 impl FieldContract {
@@ -244,10 +245,12 @@ fn origin_scope(obs:&[Observation],checks:&[OriginRow])->Option<OriginScope>{
     }}None
 }
 pub(crate) enum MotionValidity {
+    #[cfg_attr(not(test), expect(dead_code, reason = "only selected-field validity is supplied by the compiled collector"))]
     Explicit { value:f32, proof:[u8;32] },
     /// Only the pinned full-grid selected writer can use the optional SDK
     /// value here. Individual physical joins and both camera/object controls
     /// still have to succeed in fit(); a digest alone is never admission.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), expect(dead_code, reason = "selected-field calibration is supplied only by the diagnostics collector"))]
     CompleteSelected,
 }
 impl MotionValidity {
@@ -290,6 +293,7 @@ pub(crate) struct FitReport {
     pub frames: [usize; 2],
     pub points: [usize; 2],
     pub holdout_rms_px: f64,
+    #[cfg(feature = "diagnostics")]
     pub runner_up_rms_px: f64,
     pub scale: [f32; 2],
     pub jittered: bool,
@@ -592,6 +596,7 @@ pub(crate) fn fit_geometry(site:Site,viewport:u64,field:FieldContract,obs:&[Obse
             jittered: m.jit,
             sampling_sign,
             holdout_rms_px: m.rms,
+            #[cfg(feature = "diagnostics")]
             runner_up_rms_px: other,
     })
 }
@@ -685,17 +690,11 @@ impl Store {
         });
         Ok(id)
     }
-    pub(crate) fn invalidate(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = s.active.take() {
-            old.alive.store(false, Ordering::Release)
-        }
-    }
-    fn matching<'a>(s: &'a mut State, k: Path) -> Option<&'a Entry> {
-        if s.active.as_ref().is_some_and(|e| e.profile.path != k) {
-            if let Some(old) = s.active.take() {
-                old.alive.store(false, Ordering::Release);
-            }
+    fn matching(s: &mut State, k: Path) -> Option<&Entry> {
+        if s.active.as_ref().is_some_and(|e| e.profile.path != k)
+            && let Some(old) = s.active.take()
+        {
+            old.alive.store(false, Ordering::Release);
         }
         s.active.as_ref()
     }

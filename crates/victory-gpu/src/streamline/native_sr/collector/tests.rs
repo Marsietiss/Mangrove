@@ -45,7 +45,8 @@ fn fixture(roi:bool){
         .EnumAdapterByLuid::<IDXGIAdapter1>(dev.GetAdapterLuid()).unwrap().GetDesc1().unwrap();
     if roi{assert_ne!(adapter.Flags&DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,0,"WARP only")}else{assert!(String::from_utf16_lossy(&adapter.Description).contains("RTX 4090") &&
         adapter.Flags&DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32==0);}
-    let iq=dev.cast::<ID3D12InfoQueue>().ok();if !roi{assert!(iq.is_some(),"physical debug layer required")} if let Some(q)=&iq{q.ClearStoredMessages();}
+    let iq=dev.cast::<ID3D12InfoQueue>().ok();if !roi{assert!(iq.is_some(),"physical debug layer required")}
+     if let Some(q)=&iq{q.ClearStoredMessages();}
     let l=h.new_list().unwrap();
     let heap=|ty,flags|->ID3D12DescriptorHeap{dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
         Type:ty,NumDescriptors:1,Flags:flags,NodeMask:0}).unwrap()};
@@ -85,7 +86,7 @@ fn fixture(roi:bool){
         let out=buffer(dev,false).unwrap();let back=buffer(dev,true).unwrap();let ticket=[100+f as u32,0x1701];
         let normal_out=buffer(dev,false).unwrap();let normal_back=buffer(dev,true).unwrap();
         l.list.SetComputeRootSignature(&orig);l.list.SetPipelineState(&state);
-        dispatch_tiles(&l,pipe,gpu,&out,&back,out.GetGPUVirtualAddress(),ticket,&orig,&state);
+        dispatch_tiles(&l,pipe,gpu,[&out,&back],out.GetGPUVirtualAddress(),ticket,(&orig,&state));
         // Only resend ordinary root arguments; the observer itself restores the root signature and PSO.
         l.list.SetComputeRootDescriptorTable(0,gpu);l.list.SetComputeRootUnorderedAccessView(1,normal_out.GetGPUVirtualAddress());
         l.list.Dispatch(1,1,1);
@@ -98,7 +99,8 @@ fn fixture(roi:bool){
     assert_eq!(read_after_signal(&stored[0].2,stored[0].1,&fence,1).unwrap_err(),"depth_fence_incomplete");
     q.ExecuteCommandLists(&[Some(list)]);if q.Signal(&fence,1).is_err(){std::process::abort()}
     let limit=Instant::now()+Duration::from_secs(10);loop{let v=fence.GetCompletedValue();
-        if v==u64::MAX || Instant::now()>=limit {std::process::abort()} if v>=1{break}std::thread::sleep(Duration::from_millis(2));}
+        if v==u64::MAX || Instant::now()>=limit {std::process::abort()}
+         if v>=1{break}std::thread::sleep(Duration::from_millis(2));}
     for (shift,ticket,back,_normal_out,normal_back) in stored{
         assert_eq!(read_after_signal(&back,[ticket[0]+1,ticket[1]],&fence,1).unwrap_err(),"depth_ticket_mismatch");
         let tiles=read_after_signal(&back,ticket,&fence,1).unwrap();assert_eq!(tiles.len(),TILES*PER);

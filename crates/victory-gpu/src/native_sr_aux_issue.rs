@@ -43,18 +43,7 @@ impl Capture{
         }
     }
 }
-#[cfg(test)]
-mod reference_write_tests{
-    use super::*;
-    #[test] fn preserve_native_write_when_the_reference_dispatch_still_runs(){
-        let warm=Capture::reference();let replacement=Capture::default();
-        assert!(!warm.elides_native_write(1,20,ResourceType::Uav));
-        assert!(replacement.elides_native_write(1,20,ResourceType::Uav));
-        for (s,i,k) in [(0,20,ResourceType::Uav),(1,19,ResourceType::Uav),(1,20,ResourceType::Srv)]{
-            assert!(!replacement.elides_native_write(s,i,k));assert!(!warm.elides_native_write(s,i,k))
-        }
-    }
-}
+
 type Watch=(usize,u32,Weak<AtomicBool>);
 static WATCH:LazyLock<Mutex<Vec<Watch>>>=LazyLock::new(||Mutex::new(vec![]));
 static ACTIVE:AtomicBool=AtomicBool::new(false);
@@ -279,5 +268,18 @@ impl State{
             l.list.ResourceBarrier(&[barrier]);l.list.SetPipelineState(&plan.native);
         }
         self.buffers_written();director::recorded_aux(k)?;Ok(rec)
+    }
+}
+
+#[cfg(test)]
+mod reference_write_tests{
+    use super::*;
+    #[test] fn preserve_native_write_when_the_reference_dispatch_still_runs(){
+        let warm=Capture::reference();let replacement=Capture::default();
+        assert!(!warm.elides_native_write(1,20,ResourceType::Uav));
+        assert!(replacement.elides_native_write(1,20,ResourceType::Uav));
+        for (s,i,k) in [(0,20,ResourceType::Uav),(1,19,ResourceType::Uav),(1,20,ResourceType::Srv)]{
+            assert!(!replacement.elides_native_write(s,i,k));assert!(!warm.elides_native_write(s,i,k))
+        }
     }
 }

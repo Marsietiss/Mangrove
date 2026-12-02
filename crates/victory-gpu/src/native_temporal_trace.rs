@@ -13,7 +13,6 @@ pub(crate) mod history;
 #[path="native_motion_observer.rs"] pub(crate) mod motion;
 use std::sync::{LazyLock, Mutex, Weak};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use windows::core::Interface as _;
 
 const HASHES: &[(&str, &str)] = &[
     ("df11dcd012cd7382","CS_TAA2_Resolve"), ("22f4971293b8fdcc","CS_TAA2_Resolve"),
@@ -105,7 +104,8 @@ fn raw_clip_arm(){
     static POLL:AtomicU64=AtomicU64::new(0);let now=CLOCK.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let due=POLL.load(Relaxed);if now<due || POLL.compare_exchange(due,now.saturating_add(250),Relaxed,Relaxed).is_err(){return}
     let Some(path)=ARM.as_ref()else{return};let Ok(mut count)=CLIPS.lock()else{return};
-    if count.2>=8{return}if count.0!=first{count.0=first;count.1=false}
+    if count.2>=8{return}
+    if count.0!=first{count.0=first;count.1=false}
     match std::fs::symlink_metadata(path){
       Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{count.1=true;return},
       Ok(m) if count.1 && m.file_type().is_file() && m.len()==0=>{}, _=>return,
@@ -273,7 +273,7 @@ pub(crate) fn issue_projected(s:&State,list:&HostList,p:&HostPipeline,kind:&str,
             sample_override=?s.sample_mask,depth_bounds=?s.depth_bounds,shape=?shape,
             "NTRAW_FINAL known raw-field candidate; PSO metadata, not proof of color export or coverage");
     }
-    let depth_rebound=role==0 && kind=="dispatch" && motion::on() && motion::issued(s,list,p,f,token,n,shape,projected);
+    let depth_rebound=role==0 && kind=="dispatch" && motion::on() && motion::issued(s,list,p,f,(token,n),shape,projected);
     let stem=HASHES[role].1;
     let name=stage.shader.native_trace_label(stem);
     let mut row=format!("observed={} ",name.as_deref().unwrap_or("not_resident_or_unnamed"));

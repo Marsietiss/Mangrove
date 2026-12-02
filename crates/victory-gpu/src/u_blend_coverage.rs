@@ -4,7 +4,7 @@ const OFF:u64=PLANE as u64;const COOKIE:u64=0x6272_6163_6b65_7475;
 struct Raw{heap:ID3D12QueryHeap,read:ID3D12Resource,off:u64,list:usize,phase:std::cell::Cell<u8>}
 impl Raw{
  fn new(dev:&ID3D12Device,read:ID3D12Resource,off:u64,list:&ID3D12GraphicsCommandList)->Result<Self,&'static str>{
-  if unsafe{list.GetType()}!=D3D12_COMMAND_LIST_TYPE_DIRECT||off%8!=0||off.checked_add(16).is_none_or(|n|n>unsafe{read.GetDesc()}.Width){return Err("invalid_query_destination")}
+  if unsafe{list.GetType()}!=D3D12_COMMAND_LIST_TYPE_DIRECT||!off.is_multiple_of(8)||off.checked_add(16).is_none_or(|n|n>unsafe{read.GetDesc()}.Width){return Err("invalid_query_destination")}
   let mut heap=None;unsafe{dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_OCCLUSION,Count:1,NodeMask:0},&mut heap)}.map_err(|_|"occlusion_query_heap")?;
   Ok(Self{heap:heap.ok_or("null_query_heap")?,read,off,list:list.as_raw()as usize,phase:0.into()})
  }
@@ -56,8 +56,10 @@ impl Ticket{
      Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:FMT,Width:W,Height:1,Depth:1,RowPitch:W*8}}}};
    l.list.CopyTextureRegion(&dst,0,0,0,&src,Some(&D3D12_BOX{left:0,top:y,front:0,right:W,bottom:y+1,back:1}));}
  }}
- pub(super)fn start(&self,l:&ID3D12GraphicsCommandList){if self.list!=l.as_raw()as usize||self.phase.replace(2)!=1{self.phase.set(9);return}if let Some(q)=&self.raw{q.start(l)}}
- pub(super)fn finish(&self,l:&ID3D12GraphicsCommandList){if self.list!=l.as_raw()as usize||self.phase.replace(3)!=2{self.phase.set(9);return}if let Some(q)=&self.raw{q.finish(l)}}
+ pub(super)fn start(&self,l:&ID3D12GraphicsCommandList){if self.list!=l.as_raw()as usize||self.phase.replace(2)!=1{self.phase.set(9);return}
+ if let Some(q)=&self.raw{q.start(l)}}
+ pub(super)fn finish(&self,l:&ID3D12GraphicsCommandList){if self.list!=l.as_raw()as usize||self.phase.replace(3)!=2{self.phase.set(9);return}
+ if let Some(q)=&self.raw{q.finish(l)}}
  // Called only from the original uniquely-submitted, completed, nonremoved fence path.
  pub(super)fn samples(&self)->Option<u64>{if self.phase.get()!=3{return None}self.raw.as_ref()?.count()}
  pub(super)fn result(&self,post:&ID3D12Resource,reference:[usize;4],n:Option<u64>)->Option<Reading>{

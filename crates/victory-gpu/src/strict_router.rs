@@ -2,7 +2,7 @@
 //! A renderer which offers no verified frame owner MUST refuse strict launch.
 use std::sync::{Arc,Mutex,OnceLock};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
-use crate::draw::{State,native_sr_direct::{self,late::{Gap,Key}},native_sr_graphics::{GraphicsReceipt,Issued},native_sr_finish::FinishPass};
+use crate::draw::{State,native_sr_direct::late::{Gap,Key},native_sr_graphics::{GraphicsReceipt,Issued},native_sr_finish::FinishPass};
 use crate::host::{HostList,native_sr_depth::DepthPass};
 use crate::pipeline::host::HostPipeline;
 use super::native_sr::{RecordedOutput,surfaces::PrimarySurfaces};
@@ -48,7 +48,7 @@ static OWNER:OnceLock<&'static dyn Owner>=OnceLock::new();
 pub(crate) fn install(owner:&'static dyn Owner)->Result<(),&'static str>{OWNER.set(owner).map_err(|_|"strict provider already installed")}
 pub(crate) fn owner()->Result<&'static dyn Owner,String>{OWNER.get().copied().ok_or_else(||"strict route unavailable: no verified frame, history, camera/photometry and HUD owner installed".into())}
 pub fn preflight(x:bool, asked:&super::Asked)->Result<(),String>{
-    if let Some(v)=std::env::var_os("VICTORY_NATIVE_SR_STRICT"){if v!="0" && v!="1"{return Err("VICTORY_NATIVE_SR_STRICT must be 0 or 1".into())}}
+    if let Some(v)=std::env::var_os("VICTORY_NATIVE_SR_STRICT")&& v!="0" && v!="1"{return Err("VICTORY_NATIVE_SR_STRICT must be 0 or 1".into())}
     if !requested(){return Ok(())}
     if !x || !asked.dlss || asked.mode!=super::Mode::Quality || asked.framegen_ask!=super::plan::FramegenAsk::ForcedOff
         || std::env::var_os("VICTORY_SERIES_X_DLSS_ROUTE").is_some_and(|v|!v.is_empty()) {return Err("strict SR requires stock X route, explicit Quality SR and FG off".into())}
@@ -73,14 +73,13 @@ pub(crate) fn active_frame(f:u64)->bool{requested() && f>=ACTIVE_FROM.load(Order
 pub(super) fn latch(frame:u64){ACTIVE_FROM.fetch_min(frame,Ordering::AcqRel);}
 pub(crate) fn issue()->u64{ISSUE.fetch_add(1,Ordering::Relaxed)}
 pub(crate) fn unqualified_original_is_protected()->bool{
-   if let Some(t)=director::staged::get(crate::passframe::list_frame()){
-      if t.choice()!=Some(director::staged::Way::Strict){
+   if let Some(t)=director::staged::get(crate::passframe::list_frame())
+      && t.choice()!=Some(director::staged::Way::Strict){
           if t.choice().is_none(){
               t.edge(director::staged::Edge::unqualified_original,"native path needed before protected command selection");
           }
           t.poison();t.native();return false
       }
-   }
    primary().is_some()
 }
 pub(crate) fn primary()->Option<Arc<Primary>>{primary_at(None)}

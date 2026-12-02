@@ -78,7 +78,7 @@ fn exercise(final_window:bool){
     let n=1+2*i as u64;if final_window{q.ExecuteCommandLists(&[Some(l.cast().unwrap()),Some(side.cast().unwrap())])}else{q.ExecuteCommandLists(&[Some(l.cast().unwrap())])};q.Signal(&f,n).unwrap();
     if final_window{assert!(terminal.choose(true,false).is_err());}
     q.ExecuteCommandLists(&[Some(g.cast().unwrap())]);q.Signal(&f,n+1).unwrap();
-    f.SetEventOnCompletion(n+1,windows::Win32::Foundation::HANDLE::default()).unwrap();let done=f.GetCompletedValue();assert!(done>=n+1&&done!=u64::MAX);
+    f.SetEventOnCompletion(n+1,windows::Win32::Foundation::HANDLE::default()).unwrap();let done=f.GetCompletedValue();assert!(done > n&&done!=u64::MAX);
     let mut p=std::ptr::null_mut();read.Map(0,Some(&D3D12_RANGE{Begin:0,End:32}),Some(&mut p)).unwrap();
     let mut counts=[0u32;8];std::ptr::copy_nonoverlapping(p.cast::<u32>(),counts.as_mut_ptr(),8);
     read.Unmap(0,Some(&D3D12_RANGE{Begin:0,End:0}));

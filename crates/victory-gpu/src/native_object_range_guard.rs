@@ -1,6 +1,9 @@
-use std::sync::{Arc,Weak,atomic::{AtomicBool,Ordering::{Acquire,Release}}};use std::collections::HashMap;
+use std::sync::{Arc,atomic::{AtomicBool,Ordering::Acquire}};
+#[cfg(test)] use std::{collections::HashMap,sync::{Weak,atomic::Ordering::Release}};
 pub type Token=Arc<AtomicBool>;pub fn valid(t:&Token)->bool{t.load(Acquire)}
+#[cfg(test)]
 #[derive(Default)]pub struct Tokens(HashMap<(usize,u32),Weak<AtomicBool>>);
+#[cfg(test)]
 impl Tokens{
  pub fn new_view(&mut self,h:usize,i:u32)->Option<Token>{if h==0{return None}self.touch(h,i,1);if self.0.len()>=2048{self.0.retain(|_,w|w.strong_count()!=0);if self.0.len()>=2048{return None}}
  let t=Arc::new(AtomicBool::new(true));self.0.insert((h,i),Arc::downgrade(&t));Some(t)}

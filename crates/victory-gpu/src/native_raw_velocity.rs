@@ -45,6 +45,7 @@ impl Rtv{
         self.targets.retain(|t|if t.source=="df11_scene"{scene && scene_active(t.owner.as_raw() as usize)}else{raw});
         (self.targets.iter().any(|t|t.source!="df11_scene"),self.targets.iter().any(|t|t.source=="df11_scene"))
     }
+    #[expect(clippy::too_many_arguments, reason="records draw identity and exact queue submission coordinates without conflating them")]
     pub(super) fn sent(self,f:u64,seq:u64,kind:&str,queue:usize,fence:u64,idx:usize,order:u64,list:usize){
         for t in &self.targets{
             let raw=t.owner.as_raw() as usize;

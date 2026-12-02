@@ -57,7 +57,7 @@ pub(crate) fn publication(s:&State,list:&HostList,heap_key:usize,heap:&crate::de
     let (h,d,base)=unsafe{(heap.heap.GetDesc(),buffer.GetDesc(),buffer.GetGPUVirtualAddress())};
     if h.Type!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || (h.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0)==0
        || index>=h.NumDescriptors || index<heap.count() || d.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER
-       || base==0 || gpu%256!=0 || !gpu.checked_sub(base).and_then(|a|a.checked_add(512)).is_some_and(|end|end<=d.Width){return}
+       || base==0 || !gpu.is_multiple_of(256) || !gpu.checked_sub(base).and_then(|a|a.checked_add(512)).is_some_and(|end|end<=d.Width){return}
     let mut g=book(); let cut=super::FIRST.load(Ordering::Relaxed).saturating_add(3);
     if g.len()>=8 || crate::passframe::issued_frame()>cut{return} CUT.store(cut,Ordering::Release);
     g.push(Tag{frame,list:k,epoch:s.recording,generation:NEXT.fetch_add(1,Ordering::Relaxed),title_heap:heap_key,
@@ -138,7 +138,7 @@ fn decode(bytes:&[u8])->Option<[f32;6]>{
     }
     if (0..4).any(|c|!near(at(11,c),if c==3{1.}else{0.},0.001)){return None}
     let det=(0..3).map(|i|at(8,i)*(at(9,(i+1)%3)*at(10,(i+2)%3)-at(9,(i+2)%3)*at(10,(i+1)%3))).sum::<f32>();
-    if !(det>0.) || !near(at(6,3),-1.,0.0001){return None}
+    if det.partial_cmp(&0.)!=Some(std::cmp::Ordering::Greater) || !near(at(6,3),-1.,0.0001){return None}
     if [(4,1),(4,2),(4,3),(5,0),(5,2),(5,3),(7,0),(7,1),(7,3)].iter().any(|&(r,c)|!near(at(r,c),0.,0.0001)){return None}
     let v=[at(6,0),at(6,1),at(4,0),at(5,1),at(6,2),at(7,2)];
     if v.iter().any(|x|!x.is_finite()) || v[0].abs()>=0.05 || v[1].abs()>=0.05

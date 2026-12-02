@@ -510,7 +510,7 @@ fn capture_frames(request: &Value) -> Result<Value, String> {
                 ("format", s(t.format)),
                 ("crop", obj(vec![("x", n(t.crop.x)), ("y", n(t.crop.y)), ("w", n(t.crop.w)), ("h", n(t.crop.h))])),
                 ("title_interface_plane_included", Value::Bool(t.composed)),
-                ("flicker_counters", counters.get(i).and_then(|c| json::parse(&c.to_json(thin)).ok()).unwrap_or(Value::Null)),
+                ("flicker_counters", counters.get(i).and_then(|c| json::parse(&c.json(thin)).ok()).unwrap_or(Value::Null)),
             ]));
         }
         let index = obj(vec![
@@ -687,7 +687,7 @@ mod tests {
         counts.add(crate::flicker::C::Draws);
         counts.skip(crate::flicker::C::SkipIndexShadow, 0xfeed);
         let report = crate::flicker::Report { frame: 77, counts, twins: Some([4, 3, 1, 0, 0]), partial_start: true, kept: true };
-        let v = json::parse(&report.to_json(false)).unwrap();
+        let v = json::parse(&report.json(false)).unwrap();
         assert_eq!(v.get("draws"), Some(&n(1)));
         assert_eq!(v.get("skip_index_shadow"), Some(&n(1)));
         assert_eq!(v.get("partial_start"), Some(&Value::Bool(true)));

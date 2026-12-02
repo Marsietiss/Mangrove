@@ -708,7 +708,7 @@ mod tests {
         );
         // A piece as hashed (64 KiB widened by 16 at both ends) fits a slot,
         // and the shader lays the arena out as this module does.
-        assert!(65_536 + 32 <= SLOT);
+        const { assert!(65_536 + 32 <= SLOT) };
         assert!(CARD_COMPARE_CAPTURE.contains(&format!("#define HEADER {HEADER}u")));
         assert!(CARD_COMPARE_CAPTURE.contains(&format!("#define SLOT {SLOT}u")));
         assert_eq!(slots_in(HEADER + 3 * SLOT + 5), 3);

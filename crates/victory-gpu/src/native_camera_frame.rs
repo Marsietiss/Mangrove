@@ -5,7 +5,7 @@
 pub(crate) use filled_stage::FilledLens;
 #[path="native_camera_frame_math.rs"] mod math;
 #[path="native_camera_calibration.rs"] pub(crate) mod calibration;
-pub(crate) use math::{Stamp,MotionId,ConventionProvider,ConventionEvidence,Correspondence};
+pub(crate) use math::{Stamp,MotionId,ConventionProvider,ConventionEvidence};
 #[cfg(feature="diagnostics")]
 pub(crate) struct OriginTrial{pub previous:Stamp,pub models:math::OriginModels,pub anchor:[f64;3],pub direction:[f64;3]}
 use super::{State,HostList,HostPipeline,RootType,ResourceType};
@@ -38,7 +38,8 @@ fn expire(mut pred:impl FnMut(&Slot)->bool){
  g.retain(|s|{if pred(s){*s.life.0.lock().unwrap_or_else(|x|x.into_inner())=Status::Invalid;false}else{true}});
  if g.is_empty(){for bits in &HINT{bits.store(0,Release)}} ACTIVE.store(!g.is_empty(),Release)
 }
-pub(crate) fn touch(heap:usize,first:u32,n:u32){if !active(){return}if n==1{let (w,b)=bit(heap,first);if HINT[w].load(Acquire)&b==0{return}}expire(|s|s.native_heap==heap && s.index.checked_sub(first).is_some_and(|d|d<n))}
+pub(crate) fn touch(heap:usize,first:u32,n:u32){if !active(){return}
+if n==1{let (w,b)=bit(heap,first);if HINT[w].load(Acquire)&b==0{return}}expire(|s|s.native_heap==heap && s.index.checked_sub(first).is_some_and(|d|d<n))}
 pub(crate) fn reset(l:&HostList){if active() && let Some(id)=list_id(&l.list){expire(|s|eq(&s.list,&id));}}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish(s:&State,l:&HostList,h:&crate::descriptor::host::HostHeap,title_heap:usize,i:u32,b:&ID3D12Resource,gpu:u64,dst:*mut u8,bytes:usize){
@@ -47,7 +48,7 @@ pub(crate) fn publish(s:&State,l:&HostList,h:&crate::descriptor::host::HostHeap,
     || !s.dynamic.iter().any(|&(k,a,n)|k==title_heap && i.checked_sub(a).is_some_and(|x|x<n)){return}
  let (hd,d,base)=unsafe{(h.heap.GetDesc(),b.GetDesc(),b.GetGPUVirtualAddress())};
  if hd.Type!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || (hd.Flags.0&D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0)==0 || i>=hd.NumDescriptors || i<h.count()
-  || d.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER || gpu%256!=0 || base==0 || !gpu.checked_sub(base).and_then(|v|v.checked_add(if bytes==208{256}else{512})).is_some_and(|end|end<=d.Width){return}
+  || d.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER || !gpu.is_multiple_of(256) || base==0 || !gpu.checked_sub(base).and_then(|v|v.checked_add(if bytes==208{256}else{512})).is_some_and(|end|end<=d.Width){return}
  let Some(list)=list_id(&l.list)else{return};let mut g=BOOK.lock().unwrap_or_else(|x|x.into_inner());if g.len()>=64{return}
  let (w,mask)=bit(h.heap.as_raw() as usize,i);HINT[w].fetch_or(mask,Release);
  g.push(Slot{list,native_heap:h.heap.as_raw() as usize,title_heap,index:i,epoch:s.recording,generation:NEXT.fetch_add(1,Relaxed),
@@ -57,7 +58,8 @@ pub(crate) fn publish(s:&State,l:&HostList,h:&crate::descriptor::host::HostHeap,
 /// A list object, not a guessed frame number, remains pinned through handover.
 pub(crate) struct Handle{history:Option<(u64,Arc<Life>)>,site:calibration::Site,list:ListId,fill_generation:u64,bind:u64,motion:MotionId,extent:[u32;2],life:Arc<Life>,df11_pinned:bool}
 pub(crate) fn attach(s:&State,l:&HostList,p:&HostPipeline,groups:[u32;3])->Result<Handle,&'static str>{
- if !on(){return Err("camera_gate_off")} if !l.native_frame_cpu_lane(){return Err("not_ordinary_cpu_lane")}
+ if !on(){return Err("camera_gate_off")}
+  if !l.native_frame_cpu_lane(){return Err("not_ordinary_cpu_lane")}
  let bound=s.native_taa_prepared(l,p,groups).ok_or("native_taa_triplet_not_prepared")?;
  let stage=p.stages.first().ok_or("missing_stage")?;let t=stage.translated();
  let mv=&bound.inputs.motion;let desc=unsafe{mv.copy.texture.GetDesc()};let v=&mv.srv;
@@ -88,6 +90,7 @@ pub(crate) fn attach(s:&State,l:&HostList,p:&HostPipeline,groups:[u32;3])->Resul
  Ok(Handle{history,site,list,fill_generation:a.generation,bind:bound.bind_id,motion:MotionId{copy:bound.inputs.motion.copy.serial,generation:bound.inputs.motion.generation,slot:bound.inputs.motion.slot},
   extent:bound.grid_extent,life:a.life.clone(),df11_pinned})
 }
+#[expect(clippy::too_many_arguments, reason = "the slot-fill hook passes the complete heap, descriptor, backing, and copy identity")]
 pub(crate) fn filled(l:&HostList,h:usize,i:u32,b:&ID3D12Resource,gpu:u64,dst:usize,n:usize,complete:bool){
  if !active() || !matches!(n,208|480){return}let Some(id)=list_id(&l.list)else{return};
  let mut g=BOOK.lock().unwrap_or_else(|x|x.into_inner());
@@ -278,9 +281,6 @@ impl Chain {
  /// Actual base-present association must now be known; the native list was sent on q.
  /// Pass evaluated only after the corresponding SDK evaluation was recorded AND submitted.
  /// Otherwise keep the observed camera solely as the next warmup; never reuse old ABI data.
- pub(crate) fn commit(&mut self,s:Sample,stamp:Stamp,q:&ID3D12CommandQueue,evaluated:Option<&Ready>)->bool{
-  self.commit_proof(s,stamp,q,evaluated.map(Ready::commit_proof).as_ref())
- }
  pub(crate) fn commit_proof(&mut self,s:Sample,stamp:Stamp,q:&ID3D12CommandQueue,evaluated:Option<&CommitProof>)->bool{
   let Some(qid)=queue_id(q)else{self.reset();return false};
   if (evaluated.is_some() && s.df11_pinned && !s.history.as_ref().is_some_and(|r|r.usable(Some(qid.identity)))) || stamp.viewport==0 || stamp.history_epoch==0 || !s.life.0.lock().ok().is_some_and(|r|matches!(&*r,Status::Sent(actual) if actual.identity==qid.identity))

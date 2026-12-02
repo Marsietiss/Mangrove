@@ -48,8 +48,12 @@ fn compare(rows:impl Iterator<Item=Row>,sample:(f32,[f32;4]),color:[f64;2],phase
   r.n[7]=1;r.example=Some((v,s,[e[0].hypot(e[1]),(e[0]+phase[0][0]-phase[1][0]).hypot(e[1]+phase[0][1]-phase[1][1])]));
  }r
 }
-pub(super)fn report(b:&mut Book,old:ImageSite,new:ImageSite,xy:[u32;2],sample:(f32,[f32;4]),
- color:[f64;2],holdout:bool,phase:[[f64;2];2],n:usize,selected:impl FnOnce()->(usize,Option<[f32;2]>)){
+pub(super) struct Observation{
+ pub frames:[ImageSite;2],pub xy:[u32;2],pub sample:(f32,[f32;4]),pub color:[f64;2],
+ pub holdout:bool,pub phase:[[f64;2];2],pub n:usize,
+}
+pub(super)fn report(b:&mut Book,Observation{frames:[old,new],xy,sample,color,holdout,phase,n}:Observation,
+ selected:impl FnOnce()->(usize,Option<[f32;2]>)){
  if !b.seal.as_ref().is_some_and(|(o,v,c)|*o==old&&*v==new&&!c.blocked)||b.bad!=[false;2]||!b.source_join.built(){return}
  let audit=&mut b.precopy;
  if !audit.begin(xy,n){return}let k=usize::from(holdout);

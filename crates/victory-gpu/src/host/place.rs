@@ -617,56 +617,6 @@ impl HostList {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_placed_copy_must_cover_the_whole_constant() {
-        let span = (0x1000, 0x2000);
-        assert!(super::covered(span, 0x1000, 0x1000));
-        assert!(super::covered(span, 0x1100, 0x100));
-        assert!(!super::covered(span, 0x0fff, 0x200));
-        assert!(!super::covered(span, 0x1f00, 0x101));
-        assert!(!super::covered(span, 0x1000, 0));
-        assert!(!super::covered((0x1000, usize::MAX), usize::MAX - 5, 6));
-    }
-    #[test]
-    fn by_address_sources_are_the_shaders_only_when_asked() {
-        // (written, in place, stores kept, switch)
-        assert!(super::owned(true, false, false, false));
-        assert!(!super::owned(true, true, false, false));
-        assert!(!super::owned(false, false, true, false));
-        assert!(super::owned(false, false, true, true));
-        assert!(!super::owned(false, true, true, true));
-        assert!(!super::owned(false, false, false, true));
-    }
-
-    /// What copies with two sides cost to make (ignored: a measurement for
-    /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
-    /// memory.
-    #[test]
-    #[ignore]
-    fn small_buffers_cost() {
-        let Some(host) = super::host() else {
-            return;
-        };
-        const N: usize = 1000;
-        let used = || host.video_memory().map_or(0, |m| m[1] >> 20);
-        let before = used();
-        let t = std::time::Instant::now();
-        let card: Vec<_> = (0..N).map(|_| host.uav_buffer(1 << 16)).collect();
-        let card_us = t.elapsed().as_micros() as f64 / N as f64;
-        let after = used();
-        let t = std::time::Instant::now();
-        let pc: Vec<_> = (0..N).map(|_| host.shared_buffer(1 << 16)).collect();
-        let pc_us = t.elapsed().as_micros() as f64 / N as f64;
-        println!(
-            "{N} buffers of 64 KiB: on the card {card_us:.0} us each, {} MB of its memory; in the PC's memory {pc_us:.0} us each",
-            after.saturating_sub(before)
-        );
-        drop((card, pc));
-    }
-}
-
 /// The exact source/destination of a native, title-commanded Shadow -> Shadow
 /// CopyBufferRegion already emitted earlier on this same recording. This is a
 /// *recorded edge*, not a last-writer/content/instance certificate. CPU uploads
@@ -724,4 +674,54 @@ impl HostList{
   }
   tracing::info!(target:"victory_gpu::native_taa",arm,frame,epoch,list=self.list.as_raw()as usize,shadow=sh.id(),off,n,count,opaque,clipped,"NTINST_PLAN_END absence is not absence of writes");
  }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_placed_copy_must_cover_the_whole_constant() {
+        let span = (0x1000, 0x2000);
+        assert!(super::covered(span, 0x1000, 0x1000));
+        assert!(super::covered(span, 0x1100, 0x100));
+        assert!(!super::covered(span, 0x0fff, 0x200));
+        assert!(!super::covered(span, 0x1f00, 0x101));
+        assert!(!super::covered(span, 0x1000, 0));
+        assert!(!super::covered((0x1000, usize::MAX), usize::MAX - 5, 6));
+    }
+    #[test]
+    fn by_address_sources_are_the_shaders_only_when_asked() {
+        // (written, in place, stores kept, switch)
+        assert!(super::owned(true, false, false, false));
+        assert!(!super::owned(true, true, false, false));
+        assert!(!super::owned(false, false, true, false));
+        assert!(super::owned(false, false, true, true));
+        assert!(!super::owned(false, true, true, true));
+        assert!(!super::owned(false, false, false, true));
+    }
+
+    /// What copies with two sides cost to make (ignored: a measurement for
+    /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
+    /// memory.
+    #[test]
+    #[ignore]
+    fn small_buffers_cost() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        const N: usize = 1000;
+        let used = || host.video_memory().map_or(0, |m| m[1] >> 20);
+        let before = used();
+        let t = std::time::Instant::now();
+        let card: Vec<_> = (0..N).map(|_| host.uav_buffer(1 << 16)).collect();
+        let card_us = t.elapsed().as_micros() as f64 / N as f64;
+        let after = used();
+        let t = std::time::Instant::now();
+        let pc: Vec<_> = (0..N).map(|_| host.shared_buffer(1 << 16)).collect();
+        let pc_us = t.elapsed().as_micros() as f64 / N as f64;
+        println!(
+            "{N} buffers of 64 KiB: on the card {card_us:.0} us each, {} MB of its memory; in the PC's memory {pc_us:.0} us each",
+            after.saturating_sub(before)
+        );
+        drop((card, pc));
+    }
 }

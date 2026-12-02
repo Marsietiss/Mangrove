@@ -4,7 +4,6 @@
 use super::{HostList, State, native_sr_finish::FinishPass};
 use crate::streamline::native_sr::surfaces::PrimarySurfaces;
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource, D3D12_COMMAND_LIST_TYPE_DIRECT};
-use windows::core::Interface;
 
 #[path="native_sr_graphics_first.rs"] pub(crate) mod first;
 
@@ -25,7 +24,6 @@ pub(crate) enum Issued { Tone, Finish }
 pub(crate) struct GraphicsReceipt {
     pub sequence: u64,
     pub list: ID3D12GraphicsCommandList,
-    pub recording: u64,
     pub issued: Issued,
     prospect:Option<first::Site>,
     pub native_scene:Option<ID3D12Resource>,
@@ -83,6 +81,6 @@ impl State {
                 (Issued::Finish, a.surfaces.packed.clone(), expected_pre_hud.clone())
             }
         };
-        Ok(GraphicsReceipt {sequence:a.sequence,recording:self.recording,list:list.list.clone(),issued,source,dest,native_scene,prospect:first::capture(a.sequence,pipeline)})
+        Ok(GraphicsReceipt {sequence:a.sequence,list:list.list.clone(),issued,source,dest,native_scene,prospect:first::capture(a.sequence,pipeline)})
     }
 }

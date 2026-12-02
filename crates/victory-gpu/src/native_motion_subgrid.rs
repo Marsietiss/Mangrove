@@ -1,16 +1,23 @@
 //! Predeclared parent-tile strata. Coordinates are top-left texel indices, not UVs.
 pub(crate) const OFFSETS:[[i32;2];9]=[[0,0],[-5,-5],[0,-5],[5,-5],[-5,0],[5,0],[-5,5],[0,5],[5,5]];
+#[cfg(any(feature="diagnostics",test))]
 #[path="native_motion_grid.rs"]pub(crate) mod grid;
+#[cfg(any(feature="diagnostics",test))]
 pub(crate) const TILES:usize=48;
+#[cfg(any(feature="diagnostics",test))]
 pub(crate) const SITES:usize=TILES*OFFSETS.len();
+#[cfg(feature="diagnostics")]
 pub(crate) const SIDE:u32=11;
 // 11 rows at 256-byte row pitch, rounded up to a 512-byte copy-placement boundary.
+#[cfg(any(feature="diagnostics",test))]
 pub(crate) const STRIDE:usize=3072;
+#[cfg(any(feature="diagnostics",test))]
 pub(crate) fn texel(center:[u32;2],sub:usize)->Option<[u32;2]>{
     let [dx,dy]=*OFFSETS.get(sub)?;
     Some([center[0].checked_add_signed(dx)?,center[1].checked_add_signed(dy)?])
 }
-pub(crate) fn holdout(index:usize)->bool{(index/OFFSETS.len())%3==0}
+pub(crate) fn holdout(index:usize)->bool{(index / OFFSETS.len()).is_multiple_of(3)}
+#[cfg(any(feature="diagnostics",test))]
 pub(crate) fn read_bits(data:&[u8],tile:usize,sub:usize)->Option<[u32;2]>{
     if tile>=TILES{return None}
     let [x,y]=*OFFSETS.get(sub)?;
@@ -18,6 +25,7 @@ pub(crate) fn read_bits(data:&[u8],tile:usize,sub:usize)->Option<[u32;2]>{
     let b=data.get(off..off+8)?;
     Some([u32::from_le_bytes(b[..4].try_into().ok()?),u32::from_le_bytes(b[4..].try_into().ok()?)])
 }
+#[cfg(any(feature="diagnostics",test))]
 pub(crate) fn valid_layout(centers:&[[u32;2]],samples:&[([u32;2],[u32;2])],extent:[u32;2])->bool{
     // The previously proven raw center must name the same fixed 8x6 parent.
     let Some(grid)=grid::active(extent) else{return false};

@@ -28,7 +28,7 @@ pub(crate) fn register(dev:&ID3D12Device,original:&ID3D12PipelineState,d:&D3D12_
  // D3D12 borrows root-signature/data references for the duration of this call.
  let mut x=std::mem::ManuallyDrop::new(unsafe{std::ptr::read(d)});
  x.NumRenderTargets=3;x.RTVFormats[1]=FMT;x.RTVFormats[2]=FMT;x.PS=D3D12_SHADER_BYTECODE{pShaderBytecode:w.as_ptr().cast(),BytecodeLength:w.len()};
- x.BlendState.IndependentBlendEnable=true.into();x.BlendState.RenderTarget[1]=*desc;x.BlendState.RenderTarget[2]=*desc;
+ x.BlendState.IndependentBlendEnable=true.into();x.BlendState.RenderTarget[1]= *desc;x.BlendState.RenderTarget[2]= *desc;
  let tagged=crate::list::coverage_on()&&coverage::taggable(ix,desc);if tagged{coverage::enable_tag(&mut x.BlendState.RenderTarget[2])}
  match unsafe{dev.CreateGraphicsPipelineState::<ID3D12PipelineState>(&*x)}{Ok(sp)=>{b.push((original.clone(),sp,ix,tagged));tracing::info!(target:"victory_gpu::native_taa",%host,alternate_private_alpha_coverage_tag=tagged,"NTTGAIN_PSO reference uses native blending; alternate uses native RGB blending and same source alpha");},Err(why)=>tracing::info!(target:"victory_gpu::native_taa",%host,%why,"NTTGAIN_PSO_REFUSED")}
 }

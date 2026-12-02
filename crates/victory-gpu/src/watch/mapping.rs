@@ -58,6 +58,7 @@ impl MappingRanges {
     pub(super) fn nonempty(self) -> Self {
         Self(self.0.max(1))
     }
+    #[expect(dead_code, reason = "retain stripe-set union for the separate guard-lock work")]
     pub(super) fn include(&mut self, other: Self) {
         self.0 |= other.0;
     }

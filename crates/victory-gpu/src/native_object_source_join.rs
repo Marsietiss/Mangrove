@@ -3,11 +3,8 @@
 //! does not provide a complete writer census across submissions/alias heaps.
 use super::*;
 use std::collections::HashMap;
-type Content=([(u16,[u32;3]);3],u32);
-fn content(s:&source::Footprint)->Content{(std::array::from_fn(|i|(s.vertices[i].selected_index,s.vertices[i].bits)),s.packed)}
 #[derive(Default)]pub(super) struct Audit{built:bool,pairs:HashMap<(usize,usize),(usize,usize)>,calls:u64,arithmetic:u64,visible:u64}
 impl Audit{pub(super)fn built(&self)->bool{self.built}}
-fn id(k:&geom::Key)->Id{[k.root,k.instance,k.index]}
 pub(super)fn valid(t:&Ticket,s:ImageSite)->bool{!t.bad&&t.done&&t.f==s.frame&&t.rt.as_raw()as usize==s.velocity&&t.submit.as_ref().is_some_and(|(q,v,_)|*q==s.queue&&*v<s.fence)}
 fn z_ok(a:f64,b:f32)->bool{b.is_finite()&&a.is_finite()&&a>0.&&a<1.&&b>0.&&b<1.&&(a-f64::from(b)).abs()<=a.abs().min(f64::from(b).abs())*0.005}
 
@@ -36,7 +33,8 @@ fn prepare(b:&mut Book,old:ImageSite,new:ImageSite){
  let mut counts=[[0usize;6];2];let mut old_retained=[0usize;2];let mut largest=[0usize;2];let mut matches=[0usize;14];let mut roles=[0usize;8];let mut transform=[0usize;2];let mut edges=0;
  for t in &b.tickets {let k=if valid(t,old){0}else if valid(t,new){1}else{continue};let x=&mut counts[k];x[0]+=1;
    if let Some(s)=t.source_count{old_retained[k]+=s.supported.min(2049);x[1]+=s.nondeg;x[2]+=s.supported;x[3]+=s.unsupported;x[4]+=usize::from(s.supported>2048);largest[k]=largest[k].max(s.supported)}else{x[5]+=1}
-   if (k==0&&t.transform.current.is_some())||(k==1&&t.transform.previous.is_some()){transform[k]+=1}if k==1&&t.edge.is_some(){edges+=1}
+   if (k==0&&t.transform.current.is_some())||(k==1&&t.transform.previous.is_some()){transform[k]+=1}
+   if k==1&&t.edge.is_some(){edges+=1}
  }
  // Nested loops run over at most 24+24 issued captures. A pair must be one-to-one
  // in the *complete submitted census*, not just unique among captured tickets.

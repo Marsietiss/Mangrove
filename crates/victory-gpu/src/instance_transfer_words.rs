@@ -166,8 +166,7 @@ mod tests {
     }
     #[test]
     fn r14v_transfer_fenced_lane_must_match_guarded_cpu_upload_and_real_branch() {
-        let mut r = Words::default();
-        r.copy = 3;
+        let mut r = Words { copy: 3, ..Words::default() };
         r.v[0] = 9;
         r.v[1] = 12;
         let mut cpu = [8; 24];

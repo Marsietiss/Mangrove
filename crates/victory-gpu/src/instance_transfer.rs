@@ -62,9 +62,7 @@ pub(super) fn register(
     list: usize,
     sh: &Shadow,
     off: usize,
-    title: usize,
-    mapped: usize,
-    kind: &str,
+    (title, mapped, kind): (usize, usize, &str),
 ) {
     if !enabled()
         || kind != "ordinary_card_mirror_cpu_staging"
@@ -350,11 +348,8 @@ pub(crate) fn complete(
     list: usize,
     sh: &Shadow,
     off: u64,
-    q: usize,
-    f: u64,
-    done: u64,
-    cur: Option<&[u32; 12]>,
-    prev: Option<&[u32; 12]>,
+    (q, f, done): (usize, u64, u64),
+    [cur, prev]: [Option<&[u32; 12]>; 2],
 ) {
     if !enabled() {
         return;

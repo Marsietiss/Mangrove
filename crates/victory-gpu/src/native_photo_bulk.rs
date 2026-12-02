@@ -59,6 +59,7 @@ impl Ticket {
             l.cut(queue, fence, count)
         }
     }
+    #[expect(clippy::too_many_arguments, reason="attributes readback bits to the exact frame, copy generation, slot and queue fence")]
     pub(crate) fn report(
         &self,
         frame: u64,

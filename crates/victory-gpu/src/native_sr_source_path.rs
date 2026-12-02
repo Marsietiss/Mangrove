@@ -25,7 +25,7 @@ pub(super) fn submitted(s:cam::Stamp,p:Path,q:&ID3D12CommandQueue)->bool{
 pub(super) fn declined(frame:u64,reason:&str){
     static N:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
     let n=N.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-    if n<40||n%256==0{tracing::info!(target:"victory_gpu::streamline",frame,reason,"NTS_SOURCE_DECLINED before SDK")}
+    if n<40||n.is_multiple_of(256){tracing::info!(target:"victory_gpu::streamline",frame,reason,"NTS_SOURCE_DECLINED before SDK")}
 }
 pub(super) fn motion(p:Path,k:super::Key,g:&crate::draw::native_sr_direct::late::Gap,bound:cam::MotionId)->bool{
     let Some((issued,m,raw,out,digest))=g.selected_motion_binding()else{return false};

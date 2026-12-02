@@ -4,7 +4,10 @@ use super::*;
 #[must_use]
 pub(crate) struct FilledLens {
     pub(crate) lens_bits:[u64;4], pub(crate) recording:u64,
-    pub(crate) motion:MotionId, pub(crate) bind:u64, pub(crate) fill:u64, pub(crate) site:calibration::Site,
+    #[cfg(feature="diagnostics")] pub(crate) motion:MotionId,
+    #[cfg(feature="diagnostics")] pub(crate) bind:u64,
+    #[cfg(feature="diagnostics")] pub(crate) fill:u64,
+    pub(crate) site:calibration::Site,
     history:Option<HistoryReceipt>,
     life:Arc<Life>,
 }
@@ -57,7 +60,10 @@ impl Handle {
         let lens_bits=peek(s.armed,s.epoch,s.nfill,&state,s.pose.as_ref())?;
         let history=self.exact_history(&g,s);
         Ok(FilledLens{history,lens_bits,recording:s.epoch,
-            motion:self.motion,bind:self.bind,fill:self.fill_generation,site:self.site,life:s.life.clone()})
+            #[cfg(feature="diagnostics")] motion:self.motion,
+            #[cfg(feature="diagnostics")] bind:self.bind,
+            #[cfg(feature="diagnostics")] fill:self.fill_generation,
+            site:self.site,life:s.life.clone()})
     }
 }
 #[cfg(test)] mod test{

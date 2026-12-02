@@ -5,14 +5,6 @@ use windows_sys::Win32::{Foundation::{HMODULE,FreeLibrary},System::LibraryLoader
 
 #[path="native_object_read_projection.rs"]mod projection;
 fn hash(b:&[u8],pin:&str)->bool{blake3::hash(b).to_hex().as_str()==pin}
-#[cfg(test)]mod tests{use super::*;
- #[test]fn r14p_object_rust_sidecar_rejects_other_shader(){assert!(generate(b"not this mesh").is_err())}
- #[test]fn r14p_object_rust_sidecar_from_exact_cache_when_present(){
-  let Some(path)=std::env::var_os("VICTORY_TEST_OBJECT_MESH_CACHE")else{return};
-  let v=std::fs::read(path).unwrap();assert_eq!(&v[0..4],b"VSH2");assert_eq!(&v[12..16],&19725u32.to_le_bytes());
-  let b=generate(&v[16..16+19725]).expect("actual compiled MS and official CPU validator");assert_eq!(b.len(),18909);
- }}
-
 struct Library(HMODULE);
 impl Drop for Library {fn drop(&mut self){unsafe{FreeLibrary(self.0);}}}
 impl Library {
@@ -83,4 +75,14 @@ pub(super) fn generate(src:&[u8])->Result<Vec<u8>,String>{ if src.len()!=19725 |
         let r=unsafe{a.AssembleToContainer(&b)}.map_err(|e|e.to_string())?;let code=result(&r)?;
         let r=unsafe{v.Validate(&code,0)}.map_err(|e|e.to_string())?;let signed=result(&r)?;Ok(bytes(&signed)?.to_vec())
     };
-let t=dis(src)?;if !hash(t.as_bytes(),"e2ba1a0d569b167f785b10470ef35b7ba7147f0dda3345da994955f313dcb0f2"){return Err("mesh SDK source text mismatch".into())}let mut out=String::new();for(i,l)in t.lines().enumerate(){for (_,s)in INSERT.iter().filter(|x|x.0==i){out.push_str(s)} out.push_str(l);out.push('\n');}if out.ends_with('\n'){out.pop();}if !hash(out.as_bytes(),"a10032c579a1f9cc338a0497e8b94fad9dd08341b449731fe4f91b64a04b49b4"){return Err("mesh projection digest".into())} if super::source::on(){let v=projection::apply(&out);if !hash(v.as_bytes(),"ce6e2dc24ccd150532c477fc051c499dc36af3970540484e80c611903f1968c5"){return Err("mesh source projection mismatch".into())}let b=assemble(&v)?;if b.len()!=20813||!hash(dis(&b)?.as_bytes(),"0fbec4dfc44699b8ef1b71fdccc977f71620e37ca71f5288c2b1d3c99dee632b"){return Err("mesh source validation mismatch".into())}return Ok(b)} let b=assemble(&out)?;if b.len()!=18909 || !hash(dis(&b)?.as_bytes(),"557e6e85306f2abd7e2367473385895f2a5032af89e72187b52d255b64fcb480"){return Err("signed mesh observer differs from measured artifact".into())}Ok(b)}
+let t=dis(src)?;if !hash(t.as_bytes(),"e2ba1a0d569b167f785b10470ef35b7ba7147f0dda3345da994955f313dcb0f2"){return Err("mesh SDK source text mismatch".into())}let mut out=String::new();for(i,l)in t.lines().enumerate(){for (_,s)in INSERT.iter().filter(|x|x.0==i){out.push_str(s)} out.push_str(l);out.push('\n');}if out.ends_with('\n'){out.pop();}
+if !hash(out.as_bytes(),"a10032c579a1f9cc338a0497e8b94fad9dd08341b449731fe4f91b64a04b49b4"){return Err("mesh projection digest".into())}
+ if super::source::on(){let v=projection::apply(&out);if !hash(v.as_bytes(),"ce6e2dc24ccd150532c477fc051c499dc36af3970540484e80c611903f1968c5"){return Err("mesh source projection mismatch".into())}let b=assemble(&v)?;if b.len()!=20813||!hash(dis(&b)?.as_bytes(),"0fbec4dfc44699b8ef1b71fdccc977f71620e37ca71f5288c2b1d3c99dee632b"){return Err("mesh source validation mismatch".into())}return Ok(b)} let b=assemble(&out)?;if b.len()!=18909 || !hash(dis(&b)?.as_bytes(),"557e6e85306f2abd7e2367473385895f2a5032af89e72187b52d255b64fcb480"){return Err("signed mesh observer differs from measured artifact".into())}Ok(b)}
+
+#[cfg(test)]mod tests{use super::*;
+ #[test]fn r14p_object_rust_sidecar_rejects_other_shader(){assert!(generate(b"not this mesh").is_err())}
+ #[test]fn r14p_object_rust_sidecar_from_exact_cache_when_present(){
+  let Some(path)=std::env::var_os("VICTORY_TEST_OBJECT_MESH_CACHE")else{return};
+  let v=std::fs::read(path).unwrap();assert_eq!(&v[0..4],b"VSH2");assert_eq!(&v[12..16],&19725u32.to_le_bytes());
+  let b=generate(&v[16..16+19725]).expect("actual compiled MS and official CPU validator");assert_eq!(b.len(),18909);
+ }}

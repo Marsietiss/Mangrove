@@ -10,11 +10,11 @@ pub(crate)fn before_revoke(f:&Arc<AtomicBool>){
  if !ENABLED.load(Acquire){return}
  let Ok(mut w)=WATCHED.lock()else{return};w.retain(|(flag,row)|{
  let(Some(k),Some(s))=(flag.upgrade(),row.upgrade())else{return false};
- if Arc::ptr_eq(&k,f){if let Ok(mut l)=s.lock(){if l.first.is_none(){
+ if Arc::ptr_eq(&k,f){if let Ok(mut l)=s.lock()&& l.first.is_none(){
   l.first=Some(!l.invalid && f.load(Acquire) && l.signal.as_ref().is_some_and(|(q,goal)|{
     let done=unsafe{q.GetCompletedValue()};done!=u64::MAX&&*goal!=0&&done>=*goal
   }));
- }}false}else{true}});ENABLED.store(!w.is_empty(),Release)
+ }false}else{true}});ENABLED.store(!w.is_empty(),Release)
 }
 #[derive(Clone)]pub(crate) struct Capture{life:Arc<Mutex<Life>>,back:ID3D12Resource,guard:Arc<AtomicBool>,centers:[[u32;2];48],pub frame:u64,pub bind:u64}
 fn buf(d:&ID3D12Device,len:usize,ty:D3D12_HEAP_TYPE,state:D3D12_RESOURCE_STATES)->Result<ID3D12Resource,String>{
@@ -58,7 +58,8 @@ impl Capture{
 // A companion reserves ONLY a new destination, never rebuilds or consumes that capture again.
 fn occupied(inputs:&[(u32,usize)],primary:u32,twin:u32)->Option<std::collections::BTreeSet<u32>>{
  let mut ids=std::collections::BTreeSet::new();for &i in inputs.iter().map(|p|&p.0).chain(std::iter::once(&primary)){
-  if !ids.insert(i){return None}if twin!=0&&!ids.insert(i.checked_add(twin)?){return None}
+  if !ids.insert(i){return None}
+  if twin!=0&&!ids.insert(i.checked_add(twin)?){return None}
  }Some(ids)
 }
 fn guarded_slots(used:&std::collections::BTreeSet<u32>,dst:u32,twin:u32)->Option<Vec<u32>>{
@@ -113,7 +114,8 @@ pub(super) fn record(s:&State,l:&HostList,p:&HostPipeline,k:Key,groups:[u32;3],m
  let dev=&crate::host::host().ok_or("no host")?.device;let seed=buf(dev,subgrid::STRIDE,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ)?;
  let back=buf(dev,LEN,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST)?;
  let mut ptr=std::ptr::null_mut();unsafe{seed.Map(0,Some(&D3D12_RANGE{Begin:0,End:0}),Some(&mut ptr))}.map_err(|e|e.to_string())?;
- if ptr.is_null(){unsafe{seed.Unmap(0,None)};return Err("null poison upload".into())}unsafe{std::ptr::write_bytes(ptr.cast::<u8>(),0xff,subgrid::STRIDE);seed.Unmap(0,None)}
+ if ptr.is_null(){unsafe{seed.Unmap(0,None)};return Err("null poison upload".into())}
+ unsafe{std::ptr::write_bytes(ptr.cast::<u8>(),0xff,subgrid::STRIDE);seed.Unmap(0,None)}
  s.validate_aux_plan(l,k,main)?;
  let current=crate::descriptor::with_heap(main.registered,|g|g.native_trace_host_if_made().is_some_and(|h|h.heap==main.heap&&h.finish_retained(dest.slot,true).as_ref()==Some(&dest.image))).unwrap_or(false);
  if !current||!dest.guard.load(Acquire){return Err("tap: own publication changed".into())}

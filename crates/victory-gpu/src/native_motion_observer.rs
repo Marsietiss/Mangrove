@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool,Ordering::{Acquire,Release,Relaxed}};
 #[path="native_motion_depth_tracks.rs"]mod depth_tracks;
 use crate::streamline::native_sr::collector as geom;
 const COLOR_STRIDE:u64=6656;const MV_BASE:u64=COLOR_STRIDE*track::COUNT as u64;const BYTES:u64=MV_BASE+512*track::COUNT as u64;
-const _:()=assert!(BYTES==344064 && COLOR_STRIDE%512==0);
+const _:()=assert!(BYTES==344064 && COLOR_STRIDE.is_multiple_of(512));
 static ACTIVE:AtomicBool=AtomicBool::new(false);
 static HINT:[std::sync::atomic::AtomicU64;16]=[const{std::sync::atomic::AtomicU64::new(0)};16];
 fn hint(h:usize,i:u32)->(usize,u64){let v=((h>>5)^(i as usize).wrapping_mul(0x9e3779b1))&1023;(v>>6,1u64<<(v&63))}
@@ -38,13 +38,14 @@ struct Origin{frame:u64,list:usize,epoch:u64,heap:usize,native:usize,idx:u32,cpu
 #[derive(Default)]struct Aux{full:u8,joined:bool,issue:Option<(u64,u64)>,invalid:bool,words:Option<[u32;52]>}
 pub(crate) fn selected_on()->bool{static ON:OnceLock<bool>=OnceLock::new();*ON.get_or_init(||on() && std::env::var("VICTORY_NATIVE_SELECTED_READBACK").as_deref()==Ok("1"))}
 const SELECT_BYTES:u64=BYTES + (subgrid::STRIDE*track::COUNT) as u64;
-const _:()=assert!(subgrid::TILES==track::COUNT && subgrid::SIDE as u64*8<=256 && subgrid::STRIDE%512==0);
+const _:()=assert!(subgrid::TILES==track::COUNT && subgrid::SIDE as u64*8<=256 && subgrid::STRIDE.is_multiple_of(512));
 struct Selected{tap:Option<crate::draw::native_sr_aux_issue::taps::Capture>,image:ID3D12Resource,bind:u64,motion:crate::draw::native_camera_frame::MotionId,guard:Arc<AtomicBool>,digest:[u8;32]}
 struct P{#[cfg(feature="diagnostics")] pan_ticket:Option<crate::ab_pan_study::Tag>,selected:Option<Selected>,depth:Option<geom::Capture>,frame:u64,token:u64,seq:u64,list:ID3D12CommandList,back:ID3D12Resource,color:ID3D12Resource,velocity:ID3D12Resource,
  extent:[u32;2],heap:usize,slots:[u32;2],aux:Option<Arc<Mutex<Aux>>>,bad:bool,queue:Option<(usize,u64,ID3D12Fence)>}
 pub(crate) fn touch(heap:usize,start:u32,n:u32){
  crate::draw::object_motion::touch(heap,start,n);if !native_active(){return}
- if !active(){return}if n==1{let(w,b)=hint(heap,start);if HINT[w].load(Acquire)&b==0{return}}let inside=|i:u32|i.checked_sub(start).is_some_and(|x|x<n);
+ if !active(){return}
+ if n==1{let(w,b)=hint(heap,start);if HINT[w].load(Acquire)&b==0{return}}let inside=|i:u32|i.checked_sub(start).is_some_and(|x|x<n);
  for o in ORIGIN.lock().unwrap_or_else(|e|e.into_inner()).iter().filter(|o|o.native==heap && inside(o.idx)){
     o.data.lock().unwrap_or_else(|e|e.into_inner()).invalid=true;
  }
@@ -62,10 +63,11 @@ pub(crate) fn b18(s:&State,list:&HostList,h:&crate::descriptor::host::HostHeap,h
  let Some(p)=crate::pipeline::host_pipeline(s.pipeline as super::This)else{return};
  let f=crate::passframe::list_frame();if !p.compute || p.stages.len()!=1 || p.stages[0].shader.hash!="df11dcd012cd7382" || !super::window(f){return}
  let Some(k)=super::list_key(list)else{return};let (base,d)=unsafe{(b.GetGPUVirtualAddress(),b.GetDesc())};
- if d.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER || base==0 || gpu%256!=0 || !gpu.checked_sub(base).and_then(|v|v.checked_add(256)).is_some_and(|x|x<=d.Width){return}
+ if d.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER || base==0 || !gpu.is_multiple_of(256) || !gpu.checked_sub(base).and_then(|v|v.checked_add(256)).is_some_and(|x|x<=d.Width){return}
  let mut v=ORIGIN.lock().unwrap_or_else(|e|e.into_inner());if v.len()>=8{return}
  mark(h.heap.as_raw()as usize,idx);v.push(Origin{frame:f,list:k,epoch:s.recording,heap,native:h.heap.as_raw()as usize,idx,cpu:cpu as usize,gpu,backing:b.as_raw()as usize,data:Arc::new(Mutex::new(Aux::default()))});ACTIVE.store(true,Release);
 }
+#[expect(clippy::too_many_arguments, reason="matches the physical slot fill's backing, addresses and completeness independently")]
 pub(crate) fn fill(list:&HostList,heap:usize,idx:u32,b:&ID3D12Resource,gpu:u64,dst:usize,n:usize,full:bool){
  if !active() || n!=208{return}let Some(k)=super::list_key(list)else{return};
  for o in ORIGIN.lock().unwrap_or_else(|e|e.into_inner()).iter().filter(|o|o.list==k && o.heap==heap && o.idx==idx){
@@ -106,7 +108,7 @@ fn qualify(list:&HostList,r:&ID3D12Resource,fmt:i32,e:[u32;2])->Option<D3D12_RES
  let state=list.motion_observer_state(r)?;let allow=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0|D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0;
  (state.0&D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0!=0 && state.0&!allow==0).then_some(state)
 }
-pub(crate) fn issued(s:&State,list:&HostList,p:&HostPipeline,f:u64,token:u64,seq:u64,shape:[u32;3],projection:Option<&crate::draw::native_sr_aux_issue::WarmSelected>)->bool{
+pub(crate) fn issued(s:&State,list:&HostList,p:&HostPipeline,f:u64,(token,seq):(u64,u64),shape:[u32;3],projection:Option<&crate::draw::native_sr_aux_issue::WarmSelected>)->bool{
  if !on() || FIN.load(Relaxed){return false}
  let mut rebound=false;
  let result=(||->Result<(),&'static str>{
@@ -269,7 +271,7 @@ fn poll(){
         let (c,zz)=if selected_on(){track::sub_tracks(&a,&tiles,&da,&db)}else{(vec![],vec![])};
         let donors=if let Some((samples,taps))=&tap_inputs{
          let mut colors:Vec<_>=matched.iter().map(|v|v.1).collect();colors.extend_from_slice(&c);let mut depths=z.clone();depths.extend_from_slice(&zz);
-         track::tap_nine::report(f,&a,&tiles,&da,&db,&colors,&depths,samples,taps).into_iter()
+         track::tap_nine::report(f,[&a,&tiles],[&da,&db],&colors,&depths,samples,taps).into_iter()
             .map(|r| evidence::Donor{parent:r.parent,sub:r.sub,holdout:r.holdout,dest:r.dest,source:r.source,
                 color:r.color,depth:r.depth,selected:r.selected,cur:r.current_depth,prior:r.previous_depth_2x2,
                 fraction:r.previous_fraction}).collect()

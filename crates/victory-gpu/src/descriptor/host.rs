@@ -5082,7 +5082,7 @@ fn buffer_srv(
             .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
     };
     #[cfg(feature="diagnostics")]
-    if (crate::draw::native_trace::photo::on() || crate::draw::object_motion::on()){photo_book::authored(at,&shadow,&desc);}
+    if crate::draw::native_trace::photo::on() || crate::draw::object_motion::on() {photo_book::authored(at,&shadow,&desc);}
     if crate::draw::native_sr_encoder::on(){crate::draw::native_sr_encoder::authored_srv(at.ptr,&shadow,&desc);}
     #[cfg(feature="diagnostics")]
     if crate::draw::object_motion::binding::enabled(){crate::draw::object_motion::binding::authored(at,&shadow,&desc);}

@@ -7,7 +7,8 @@ const INVALID:usize=usize::MAX;
 pub(super) struct PendingMotion {
     pub(super) path:cal::Path,
     pub(super) rows:Vec<(Reference,cal::Observation)>,
-    pub(super) report:cal::FitReport,
+    #[cfg(test)]
+    report:cal::FitReport,
     revision:usize,
     _queue:ID3D12CommandQueue,
 }
@@ -74,7 +75,11 @@ impl MotionBank {
                 tracing::info!(target:"victory_gpu::native_taa",frame=stamp.sequence,?controls,?samples,
                     scale=?report.scale,jittered=report.jittered,holdout_rms_px=report.holdout_rms_px,runner_up_rms_px=report.runner_up_rms_px,
                     bound_path=path.is_some(),revision,"NTSELECT_GEOMETRY_FIT measured units; not a profile or SDK evaluation");
-                path.filter(|_|retained.iter().any(|(r,_)|r.pair()==a)).map(|path|PendingMotion{revision,path,rows:retained,report,_queue:queue})
+                path.filter(|_|retained.iter().any(|(r,_)|r.pair()==a)).map(|path|PendingMotion{
+                    revision,path,rows:retained,
+                    #[cfg(test)] report,
+                    _queue:queue,
+                })
               },
               Err(reason)=>{
                 tracing::info!(target:"victory_gpu::native_taa",frame=stamp.sequence,?controls,?samples,reason,revision,

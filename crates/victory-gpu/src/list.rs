@@ -1649,6 +1649,7 @@ static SAID_FORMAT: std::sync::Once = std::sync::Once::new();
 /// memory is the title's, written by shaders on the card, and a clear at
 /// the right place in the list's order is not made yet (counted, said once).
 /// shortcut: buffers; the ring's slots are reused after 512 clears.
+#[expect(clippy::too_many_arguments, reason = "Shared implementation mirrors both D3D clear-UAV calls and their format selector")]
 fn clear_uav(this: This, gpu: u64, cpu: u64, resource: This, values: *const [u32; 4], count: u32, rects: *const Rect, float: bool) {
     UAV_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
@@ -1856,8 +1857,7 @@ fn sr_dispatch(this:This,xyz:[u32;3],flags:u32)->bool{
     let _scope=r::director::staged::scope(keep);
 
     let staged=r::director::staged::get(frame.frame);
-    if staged.is_some() && (!matches!(kind,crate::draw::Candidate::Taa)||site.is_none()||!thin::on()||!crate::queue::line_on()||!crate::queue::cuts()){
-       let t=staged.unwrap();
+    if let Some(t)=&staged && (!matches!(kind,crate::draw::Candidate::Taa)||site.is_none()||!thin::on()||!crate::queue::line_on()||!crate::queue::cuts()){
        t.edge(Edge::dispatch_preconditions,format_args!("TAA={} physical_site={} thin={} queue_line={} cuts={}",
            matches!(kind,crate::draw::Candidate::Taa),site.is_some(),thin::on(),crate::queue::line_on(),crate::queue::cuts()));
        t.poison();t.native();return false

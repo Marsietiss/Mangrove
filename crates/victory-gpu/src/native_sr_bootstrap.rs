@@ -17,6 +17,8 @@ pub(crate) fn start()->Result<(),String>{
 pub(crate) struct Reference(Pair);
 impl Reference{pub(crate) fn pair(self)->Pair{self.0}}
 static REFS:Mutex<VecDeque<Reference>>=Mutex::new(VecDeque::new());
+#[cfg(feature="diagnostics")]
+#[expect(dead_code, reason="reserved for a compiled independent reference consumer")]
 pub(crate) fn drain_references()->Vec<Reference>{REFS.lock().unwrap().drain(..).collect()}
 pub(crate) struct LiveView{
     pub stamp:cam::Stamp,pub path:Path,pub lens:[u64;4],pub valid:Arc<AtomicBool>,
@@ -32,6 +34,7 @@ static SERVICES:OnceLock<Services>=OnceLock::new();
 static QUALIFY:Mutex<()>=Mutex::new(());
 /// Only a compiled authoritative renderer service can qualify from independent
 /// observations joined to our physical references; a new key requires fresh startup.
+#[cfg_attr(not(feature="diagnostics"), expect(dead_code, reason="standard builds have no compiled independent calibration authority"))]
 pub(crate) fn qualify(sem:Semantics,rows:Vec<(Reference,Observation)>,
     scene:&'static dyn SceneWitness,light:&'static dyn lighting::Provider)->Result<cal::FitReport,&'static str>{
     let _g=QUALIFY.lock().map_err(|_|"calibration lock poisoned")?;
@@ -88,7 +91,7 @@ impl cal::Source for Source{
         drop(refs);
         static N:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
         let count=N.fetch_add(1,Ordering::Relaxed)+1;
-        if count<=8 || count%256==0{
+        if count<=8 || count.is_multiple_of(256){
             let (prev,cur)=p.stamps();let (site,bind,fill,queue)=p.scope();
             tracing::info!(target:"victory_gpu::streamline",count,frame=cur.sequence,previous=prev.sequence,
                 viewport=cur.viewport,epoch=cur.history_epoch,?site,bind,fill,queue,motion=?p.motion(),

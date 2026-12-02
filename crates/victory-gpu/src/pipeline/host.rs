@@ -1899,8 +1899,7 @@ mod tests {
         assert!(none.depth.DepthEnable.as_bool());
         none.default_depth(false);
         assert!(!none.depth.DepthEnable.as_bool());
-        let mut with_format = GraphicsState::default();
-        with_format.depth_format = DXGI_FORMAT_D32_FLOAT;
+        let mut with_format = GraphicsState { depth_format: DXGI_FORMAT_D32_FLOAT, ..GraphicsState::default() };
         with_format.default_depth(false);
         assert!(with_format.depth.DepthEnable.as_bool());
         let mut explicit = GraphicsState::default();

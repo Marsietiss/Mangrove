@@ -17,11 +17,13 @@ static NATIVE_RECORDED: AtomicU64 = AtomicU64::new(0);
 /// Extents come from the exact bound view. No sparse/tiled mappings or pooled unknown aliases.
 pub(crate) enum Backing<'a> {
     DedicatedCommitted,
+    #[expect(dead_code, reason = "the compiled renderer supplies committed views; retain placed-range validation for future producers")]
     Placed {
         heap: &'a ID3D12Heap,
         offset: u64,
         bytes: u64,
     },
+    #[expect(dead_code, reason = "reserved for explicit rejection if a future producer cannot prove provenance")]
     Unknown,
 }
 

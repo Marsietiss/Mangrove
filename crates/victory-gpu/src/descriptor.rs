@@ -2251,10 +2251,7 @@ mod tests {
         let null = std::ptr::null();
         let resource = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
         let desc = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, 0x2000, 0x6, 0, 0, 0, 0];
-        for (unordered, create) in [
-            (false, create_placed_srv as extern "system" fn(_, _, _, _)),
-            (true, create_placed_uav),
-        ] {
+        for create in [create_placed_srv as extern "system" fn(_, _, _, _), create_placed_uav] {
             create(null, &resource, &desc, handle);
             let first = slot;
             let mut noisy = desc;

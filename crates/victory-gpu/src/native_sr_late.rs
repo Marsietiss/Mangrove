@@ -97,7 +97,9 @@ impl NativeScene {
 /// tracks mutations to resources and is NOT a persistent recording ID.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Key {pub frame:u64, pub recording:u64, pub issue:u64, pub parent:usize}
+#[expect(clippy::large_enum_variant, reason = "Calls borrow and carry admission records on the dispatch stack rather than allocating")]
 pub(crate) enum Call<'a,'b> {
+    #[expect(dead_code, reason = "Only the live selected-source route constructs calls now; the direct probe remains available internally")]
     Direct(Admitted<'b>, &'a mut Result<Produced,String>),
     Late(Reservation<'b>, &'a mut Result<Gap,String>),
 }

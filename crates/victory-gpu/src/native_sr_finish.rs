@@ -291,11 +291,15 @@ mod native_raster_tests {
         println!("authored DXIL compiled and root created on WARP");
     }
     #[test] fn stock_colour_only_finish_retains_native_depth_state_and_culling(){
-        let mut d=D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
-        d.NumRenderTargets=1;d.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut d=D3D12_GRAPHICS_PIPELINE_STATE_DESC{
+            NumRenderTargets:1,
+            SampleMask:u32::MAX,
+            PrimitiveTopologyType:D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ..Default::default()
+        };
+        d.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
         d.BlendState.RenderTarget[0].RenderTargetWriteMask=15;
-        d.SampleDesc.Count=1;d.SampleMask=u32::MAX;
-        d.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.SampleDesc.Count=1;
         d.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
         d.RasterizerState.CullMode=D3D12_CULL_MODE_BACK;
         d.RasterizerState.FrontCounterClockwise=true.into();

@@ -1,7 +1,7 @@
 //! Optional private geometry producer. Its only new GPU writes target its own raw UAV/readback.
 use super::*;
 use std::sync::{Arc,LazyLock,Mutex,OnceLock};
-use std::sync::atomic::{AtomicBool,Ordering::{Acquire,Relaxed}};
+use std::sync::atomic::{AtomicBool,Ordering::Acquire};
 use windows::Win32::Graphics::Dxgi::Common::*;
 #[path="native_object_shader.rs"]mod shader;
 #[path="native_object_source.rs"]mod source;
@@ -18,7 +18,7 @@ pub(super) fn uploaded(s:&mut State,p:&HostPipeline,st:&crate::pipeline::host::S
  let f=crate::passframe::list_frame();if !p.mesh || st.shader.stage!="mesh"{return}
  s.obj_mesh_args=None;if native_trace::admission_sample(f).is_none() || st.shader.hash!=M || st.user_data!=Some((0,12))||v.len()!=12||v[11]!=0{return}
  let mut it=made.iter().filter(|(a,_)|*a==1);let first=it.next();
- let valid=it.next().is_none()&&first.is_none_or(|v1|v1.1==v[9])&&v[9]%32==0;
+ let valid=it.next().is_none()&&first.is_none_or(|v1|v1.1==v[9])&&v[9].is_multiple_of(32);
  s.obj_mesh_args=Some(Args{frame:f,epoch:s.recording,pso:p.pso.as_raw()as usize,base:v[9],direct:first.is_none(),valid})
 }
 #[derive(Clone)]struct Range{r:ID3D12Resource,off:u64,n:u64}
@@ -128,7 +128,8 @@ pub(super) fn direct(s:&mut State,list:&HostList,l:&ID3D12GraphicsCommandList6,x
   let ps=private(p)?;let host=crate::host::host().ok_or("host")?;
   let(ret,depth,field,_cpu_heaps,targets)=restore_om(s,host).ok_or("nonrestorable_om")?;
   let size=source::header()as u64+u64::from(x)*128*(source::stride() as u64);let dest=host.uav_buffer(size).ok_or("private_uav")?;let back=host.read_back_buffer(size).ok_or("private_readback")?;
-  let (zero,ptr)=host.upload_buffer(size).ok_or("private_init")?;if ptr.is_null(){return Err("private_init_map".into())}unsafe{std::ptr::write_bytes(ptr,0,size as usize)}
+  let (zero,ptr)=host.upload_buffer(size).ok_or("private_init")?;if ptr.is_null(){return Err("private_init_map".into())}
+  unsafe{std::ptr::write_bytes(ptr,0,size as usize)}
   let holding=list.list.cast::<ID3D12CommandList>().map_err(|e|e.to_string())?;
   let slot=crate::descriptor::with_heap(registered,|g|{let h=g.native_trace_host_if_made()?;if h.heap.as_raw()as usize!=native||g.samplers(){return None}
     let k=h.dynamic(1)?;s.dynamic.push((std::ptr::from_ref(g)as usize,k,1));h.raw_uav_at(k,&dest,0,size);Some(k)}).flatten().ok_or("private_descriptor")?;

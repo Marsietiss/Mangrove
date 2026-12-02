@@ -1,8 +1,11 @@
 //! Renderer-owned native reference collector. No ETW/log importer, external ids,
 //! env calibration, readback dispatch, synthetic vectors, or implicit exposure.
-use super::{cal,lighting,cam,Reference,LiveView,SceneWitness};
+use super::{cal,cam,Reference,LiveView,SceneWitness};
+#[cfg(feature="diagnostics")]
+use super::lighting;
 use std::{collections::VecDeque,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 use windows::{core::{Interface,IUnknown},Win32::Graphics::Direct3D12::*};
+#[cfg(any(feature="diagnostics",test))]
 #[path="native_df11_field_layout.rs"] pub(crate) mod field_layout;
 #[path="native_motion_subgrid.rs"] pub(crate) mod subgrid;
 #[path="native_image_anchor.rs"] mod image_anchor;
@@ -22,11 +25,18 @@ struct Ack{#[cfg(feature="diagnostics")] path:Option<cal::Path>,r:Reference,q:ID
 /// Not a calibration Pair, permission for an SDK call, or evidence for N-2.
 struct ImageAck{stamp:cam::Stamp,identity:(cam::MotionId,u64,u64,cal::Site),pos:SitePos,list:ID3D12CommandList,
     #[cfg(feature="diagnostics")] trial:Option<cam::OriginTrial>}
+#[cfg(any(feature="diagnostics",test))]
 pub(crate) struct Pixel{pub xy:[u32;2],pub bits:[u16;2]}
 /// Never reinterpret raw half floats as the selected field. These bits come from
 /// a separate CopyTextureRegion of the sidecar's dedicated RG32F output.
-pub(crate) struct SelectedPixels{pub tap_expected:bool,pub taps:Vec<([u32;2],[u32;2])>,pub resource:ID3D12Resource,pub bind:u64,pub motion:cam::MotionId,
-    pub grid:Option<field_layout::Grid>,pub digest:[u8;32],pub samples:Vec<([u32;2],[u32;2])>}
+pub(crate) struct SelectedPixels{
+    #[cfg(feature="diagnostics")] pub tap_expected:bool,
+    pub taps:Vec<([u32;2],[u32;2])>,
+    #[cfg(feature="diagnostics")] pub resource:ID3D12Resource,
+    pub bind:u64,pub motion:cam::MotionId,
+    #[cfg(feature="diagnostics")] pub grid:Option<field_layout::Grid>,
+    pub digest:[u8;32],pub samples:Vec<([u32;2],[u32;2])>,
+}
 impl SelectedPixels {
     fn at(&self,xy:[u32;2])->Option<[f32;2]>{
         selected_at(&self.samples,xy)
@@ -58,14 +68,20 @@ impl ImageSite{
         previous.queue==self.queue && previous.fence<self.fence}
 }
 #[derive(Clone,Copy)]
-pub(crate) struct ImageTrack{pub texel:[u32;2],pub previous_minus_current:[f64;2],pub ncc:[f64;2]}
+pub(crate) struct ImageTrack{pub texel:[u32;2],pub previous_minus_current:[f64;2],
+    #[cfg(feature="diagnostics")] pub ncc:[f64;2]}
+#[cfg(feature="diagnostics")]
 #[derive(Clone,Copy)]
 pub(crate) struct DepthTrack{pub texel:[u32;2],pub color_delta:[f64;2],pub current_depth:f32,
     pub previous_depth_2x2:[f32;4],pub previous_fraction:[f64;2],pub holdout:bool}
+#[cfg(feature="diagnostics")]
 pub(crate) struct Donor{pub parent:usize,pub sub:usize,pub holdout:bool,pub dest:[u32;2],pub source:[u32;2],
  pub color:ImageTrack,pub depth:Option<ImageTrack>,pub selected:[f32;2],pub cur:f32,pub prior:[f32;4],pub fraction:[f64;2]}
-struct Optical{donors:Vec<Donor>,previous:ImageSite,current:ImageSite,points:Vec<ImageTrack>,geometry:Vec<ImageTrack>,
-    sub_color:Vec<ImageTrack>,sub_depth:Vec<ImageTrack>,depth_inputs:Vec<DepthTrack>,
+struct Optical{
+    #[cfg(feature="diagnostics")] donors:Vec<Donor>,
+    previous:ImageSite,current:ImageSite,points:Vec<ImageTrack>,geometry:Vec<ImageTrack>,
+    sub_color:Vec<ImageTrack>,sub_depth:Vec<ImageTrack>,
+    #[cfg(feature="diagnostics")] depth_inputs:Vec<DepthTrack>,
     #[cfg(feature="diagnostics")] static_seed:Option<StaticSeed>}
 #[cfg(feature="diagnostics")]
 struct StaticSeed{trace:[u8;32],points:Vec<([u32;2],[f32;2],[f32;2])>}
@@ -128,7 +144,8 @@ fn save_object_control(f:&Frame,trace:[u8;32],rows:&[([u32;2],[f64;2])])->Option
         "NTSELECT_OBJECT_ROW retaining fenced independently tracked mesh control; not an SDK evaluation");
     Some(())
 }
-struct Pixels{site:ImageSite,list:ID3D12CommandList,rt:ID3D12Resource,q:usize,goal:u64,done:u64,slot:u32,v:Vec<Pixel>,selected:Option<SelectedPixels>}
+struct Pixels{site:ImageSite,list:ID3D12CommandList,rt:ID3D12Resource,q:usize,goal:u64,done:u64,slot:u32,
+    #[cfg(feature="diagnostics")] v:Vec<Pixel>,selected:Option<SelectedPixels>}
 #[cfg(feature="diagnostics")]
 #[path="native_pan_search.rs"]pub(crate) mod pan;
 struct Frame{#[cfg(feature="diagnostics")] pan:pan::Pending,f:u64,w:Vec<Draw>,src:[Option<Read>;2],ack:Option<Ack>,image_ack:Option<ImageAck>,pixels:Option<Pixels>,optical:Option<Optical>,announced:bool,bad:bool,
@@ -280,7 +297,8 @@ fn object_controls(g:&VecDeque<Frame>,k:usize){
  if !rows.is_empty(){let digest=*trace.finalize().as_bytes();let _=save_object_control(f,digest,&rows);}
 }
 #[cfg(feature="diagnostics")]
-pub(crate) fn object_refresh(){if !crate::draw::object_motion::on(){return}if let Ok(g)=FRAMES.lock(){for k in 0..g.len(){object_controls(&g,k)}} FIELD_CONTROLS.after_frame_unlock();}
+pub(crate) fn object_refresh(){if !crate::draw::object_motion::on(){return}
+if let Ok(g)=FRAMES.lock(){for k in 0..g.len(){object_controls(&g,k)}} FIELD_CONTROLS.after_frame_unlock();}
 fn access(f:u64,create:bool,fun:impl FnOnce(&mut Frame)){
     if f==0{return} let Ok(mut g)=FRAMES.lock()else{return};
     let i=match g.iter().position(|r|r.f==f){Some(i)=>i,None if create && g.len()<16=>{
@@ -312,15 +330,14 @@ fn access(f:u64,create:bool,fun:impl FnOnce(&mut Frame)){
           let mut joint=0usize;let mut displaced=0usize;
           let mut counts=[0usize;2];let mut sum=[[0.;2];2];let mut axis_motion=[[0usize;2];2];
           for (z,img) in agreeing_geometry(o).chain(agreeing_tracks(sz,sc)){
-            if let Some(s)=frame.pixels.as_ref().and_then(|p|p.selected.as_ref()) {
-              if let Some((_,q))=s.taps.iter().find(|(xy,_)|*xy==z.texel) {
+            if let Some(s)=frame.pixels.as_ref().and_then(|p|p.selected.as_ref())
+              && let Some((_,q))=s.taps.iter().find(|(xy,_)|*xy==z.texel) {
                 // Locate the comparison independently. We never choose the best-fitting neighbor, or use
                 // the numeric selected vector to determine where the native shader sampled.
                 let mut physical=agreeing_geometry(o).chain(agreeing_tracks(sz,sc)).filter(|(d,_)|d.texel==*q);
                 let a=physical.next();let unique=physical.next().is_none();let field=s.at(z.texel);
                 let at_source=a.filter(|_|unique).and_then(|(zz,_)|selected_errors(field?,zz.previous_minus_current,shift));
                 tracing::info!(target:"victory_gpu::native_taa",frame=frame.f,texel=?z.texel,actual_tap=?q,center=q==&z.texel,?at_source,"NTTAP_MATCH independent reference at actual source if present; no calibration");
-              }
             }
             joint+=1;let v=std::array::from_fn::<_,2,_>(|a|z.previous_minus_current[a]-(shift[0][a]-shift[1][a]));
             let travel=v[0].hypot(v[1]); if travel>=0.8{displaced+=1;}
@@ -360,9 +377,11 @@ fn access(f:u64,create:bool,fun:impl FnOnce(&mut Frame)){
     drop(g);
     #[cfg(feature="diagnostics")] FIELD_CONTROLS.after_frame_unlock();
 }
+#[cfg(feature="diagnostics")]
 pub(crate) fn draw(f:u64,pos:SitePos,rt:&ID3D12Resource,serial:u64,id:[u8;32],ps:[u8;32]){
     access(f,true,|r|{if r.w.len()>=64 || serial==0{r.bad=true}else{r.w.push(Draw{pos,rt:rt.clone(),serial,id,ps})}});
 }
+#[cfg(feature="diagnostics")]
 pub(crate) fn source(f:u64,idx:usize,pos:SitePos,rt:&ID3D12Resource,slot:u32){
     if idx>1{return}access(f,true,|r|{if r.src[idx].replace(Read{pos,rt:rt.clone(),slot}).is_some(){r.bad=true}});
 }
@@ -444,6 +463,8 @@ pub(crate) fn reference(p:cal::Pair,q:&ID3D12CommandQueue,f:u64,i:usize,l:&ID3D1
 }
 /// Called after the existing sparse observer's private readback was mapped at a real fence.
 /// This copies only the completed raw RG16F texels, never relies on luma matching or a previous run's id.
+#[cfg(feature="diagnostics")]
+#[expect(clippy::too_many_arguments, reason="checks the fence receipt against the physical list, queue and resource separately")]
 pub(crate) fn completed(site:ImageSite,list:&ID3D12CommandList,rt:&ID3D12Resource,q:usize,slot:u32,goal:u64,
     fence:&ID3D12Fence,v:Vec<Pixel>,selected:Option<SelectedPixels>){
     let done=unsafe{fence.GetCompletedValue()};
@@ -485,6 +506,8 @@ fn joined(r:&Frame)->Option<[u8;32]>{
     Some(*h.finalize().as_bytes())
 }
 // Attach to the previously completed frame without creating a row from late or duplicate results.
+#[cfg(feature="diagnostics")]
+#[expect(clippy::too_many_arguments, reason="keeps independent optical, geometry, and depth observations distinct")]
 pub(crate) fn optical(previous:ImageSite,current:ImageSite,points:Vec<ImageTrack>,geometry:Vec<ImageTrack>,
     mut sub_color:Vec<ImageTrack>,mut sub_depth:Vec<ImageTrack>,mut depth_inputs:Vec<DepthTrack>,mut donors:Vec<Donor>){
     if !current.follows(previous) || points.len()>64{return}
@@ -564,17 +587,26 @@ fn optically_joined(frames:&VecDeque<Frame>,index:usize,selected:bool)->bool{
         f.pixels.as_ref().is_some_and(|px|px.site==o.current)
 }
 /// Off-thread: remove only a complete non-replayed row and mint an opaque control input.
+#[cfg(feature="diagnostics")]
 pub(crate) struct Joined{optical:Option<Optical>,r:Reference,px:Pixels,writer:[u8;32],selected_pair:bool}
+#[cfg(feature="diagnostics")]
+#[expect(dead_code, reason="reserved for a compiled independent reference consumer")]
 pub(crate) fn take_ready()->Vec<Joined>{drain(false,false)}
 /// For an imagery-controlled campaign, don't drain the first frame or beat the match worker.
+#[cfg(feature="diagnostics")]
+#[expect(dead_code, reason="reserved for a compiled independent image control consumer")]
 pub(crate) fn take_tracked()->Vec<Joined>{drain(true,false)}
+#[cfg(feature="diagnostics")]
+#[expect(dead_code, reason="reserved for a compiled independent selected-field control consumer")]
 pub(crate) fn take_selected_tracked()->Vec<Joined>{drain(true,true)}
+#[cfg(feature="diagnostics")]
 fn drain(require_tracks:bool,selected:bool)->Vec<Joined>{
     let Ok(mut g)=FRAMES.lock()else{return vec![]};let mut out=Vec::new();let mut i=0;
     while i<g.len(){let tracked=optically_joined(&g,i,selected);let writer=if selected{selected_writer(&g[i])}else{joined(&g[i])};if let Some(writer)=writer && (!require_tracks || tracked){
         let Some(mut f)=g.remove(i)else{break};let optical=if tracked{f.optical.take()}else{None};out.push(Joined{optical,r:f.ack.take().unwrap().r,px:f.pixels.take().unwrap(),writer,selected_pair:selected&&tracked});
     }else{i+=1}}out
 }
+#[cfg(feature="diagnostics")]
 pub(crate) fn close_window(first:u64){
     let Ok(mut g)=FRAMES.lock()else{return};let prior=g.len();
     g.retain(|f| f.f<first || f.f>first.saturating_add(4) || joined(f).is_some() || selected_writer(f).is_some() || (f.f==first && f.pixels.as_ref().is_some_and(|px|physical_image_reference(f,px.site).is_some())));
@@ -589,6 +621,8 @@ fn agreeing_tracks<'a>(z:&'a [ImageTrack],c:&'a [ImageTrack])->impl Iterator<Ite
    (e<=0.55).then_some((z,img))
  })
 }
+#[cfg(feature="diagnostics")]
+#[expect(dead_code, reason="landmark/control accessors require a compiled independent producer")]
 impl Joined{
     /// Use the actual frame pair's projection translation, not an externally
     /// supplied jitter phase or a sign inferred from the velocity residual.
@@ -639,9 +673,12 @@ impl Joined{
 }
 /// Independent geometry, expressed in unjittered top-left input pixels. A tracked
 /// object/landmark or an actual independent transform, not an NCC confidence bit.
+#[cfg(feature="diagnostics")]
 pub(crate) struct Track{pub texel:[u32;2],pub now:[f32;2],pub before:[f32;2]}
+#[cfg(feature="diagnostics")]
 pub(crate) struct Control{pub clip:u64,pub split:cal::Clip,pub control:cal::Control,pub trace:[u8;32],
     pub sampling:[[f32;2];2],pub points:Vec<Track>}
+#[cfg(any(feature="diagnostics",test))]
 fn half(v:u16)->f32{
     let sign=if v&0x8000==0{1.0}else{-1.0};let e=(v>>10)&31;let m=u32::from(v&1023);
     match e{0=>sign*(m as f32)*2f32.powi(-24),31=>if m==0{sign*f32::INFINITY}else{f32::NAN},
@@ -649,16 +686,21 @@ fn half(v:u16)->f32{
 }
 // Use the representation actually sampled at this landmark. The off-center
 // selected sites do not have (and must not synthesize) a raw half-float sample.
+#[cfg(any(feature="diagnostics",test))]
 fn field_at(raw:&[Pixel],selected:Option<&[([u32;2],[u32;2])]>,xy:[u32;2])->Option<[f32;2]>{
     if let Some(samples)=selected{return selected_at(samples,xy)}
     let mut found=raw.iter().filter(|p|p.xy==xy);let result=found.next()?.bits.map(half);
     (found.next().is_none() && result.iter().all(|c|c.is_finite())).then_some(result)
 }
+#[cfg(feature="diagnostics")]
+#[expect(dead_code, reason="no compiled independent raw-field coverage authority yet")]
 pub(crate) fn qualify_controls(sem:cal::Semantics,inputs:Vec<(Joined,Control,SurfaceProof)>,light:&'static dyn lighting::Provider)
     ->Result<cal::FitReport,&'static str>{
     if !matches!(sem.path.field,cal::FieldContract::ApplicationRaw{..}){return Err("not a raw application field")}
     qualify_field(sem,inputs.into_iter().map(|(j,c,p)|(j,c,Some(p))).collect(),light)
 }
+#[cfg(feature="diagnostics")]
+#[expect(dead_code, reason="no compiled independent selected-field control authority yet")]
 pub(crate) fn qualify_selected_controls(sem:cal::Semantics,inputs:Vec<(Joined,Control)>,light:&'static dyn lighting::Provider)
     ->Result<cal::FitReport,&'static str>{
     if !matches!(sem.path.field,cal::FieldContract::NativeSelectedPixels{..}){return Err("not a selected field")}
@@ -671,6 +713,7 @@ pub(crate) fn qualify_selected_controls(sem:cal::Semantics,inputs:Vec<(Joined,Co
     }
     qualify_field(sem,inputs.into_iter().map(|(j,c)|(j,c,None)).collect(),light)
 }
+#[cfg(feature="diagnostics")]
 fn qualify_field(sem:cal::Semantics,inputs:Vec<(Joined,Control,Option<SurfaceProof>)>,light:&'static dyn lighting::Provider)
     ->Result<cal::FitReport,&'static str>{
     let path=sem.path;
@@ -796,6 +839,7 @@ fn measured_selected_semantics(bank:&[SavedFieldControl],path:cal::Path,lens_pro
 /// order to seed qualification. The anchor is an acknowledged original, not
 /// an env/profile override. Both kinds of control and both splits still pass fit.
 #[cfg(feature="diagnostics")]
+#[expect(dead_code, reason="historical observations cannot supply independent lens and lighting authority")]
 pub(crate) fn qualify_banked_selected(lens_proof:[u8;32],anchor:Reference,light:&'static dyn lighting::Provider)->Result<cal::FitReport,&'static str>{
     if lens_proof==[0;32]{return Err("missing independent lens evidence")}
     // Historical motion is not a lens or light permit. Only the full qualifier
@@ -806,12 +850,14 @@ pub(crate) fn qualify_banked_selected(lens_proof:[u8;32],anchor:Reference,light:
     })
 }
 
+#[cfg(feature="diagnostics")]
 pub(crate) struct SurfaceProof{
     /// A verified geometry/raster coverage authority constructs this physical receipt; the
     /// collector cannot infer it from sparse pixels. Content token is issued at a real writer.
     pub stamp:cam::Stamp,pub owner:ID3D12Resource,pub serial:u64,pub generation:u64,
     pub writer:[u8;32],pub coverage:[u8;32],pub independent_reprojection:[u8;32],
 }
+#[cfg(feature="diagnostics")]
 impl SurfaceProof{
     fn matches(&self,path:cal::Path,stamp:cam::Stamp,serial:u64,resource:&ID3D12Resource)->bool{
         if self.stamp!=stamp || self.owner!=*resource || self.serial!=serial || serial==0 || self.generation==0{return false}

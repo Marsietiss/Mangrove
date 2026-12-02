@@ -42,20 +42,18 @@ impl<'a> Batch<'a>{
  }
  pub(crate) fn inspect(runs:&[&'a HostList],late:bool,publish:bool,q:&ID3D12CommandQueue,fence:&ID3D12Fence)->Result<Option<Self>,String>{
    use director::staged::Edge;
-   if director::staged::enabled(){
-     if let Some(t)=runs.iter().find_map(|l|l.sr_mark.ticket()){
+   if director::staged::enabled()
+     && let Some(t)=runs.iter().find_map(|l|l.sr_mark.ticket()){
        if t.choice()==Some(director::staged::Way::Native) &&
            Self::staged_native_runs(runs,Edge::queue_tentative_shape,"native already selected for first ticket"){return Ok(None)}
        // Whole/mixed/graphics-first cannot reserve the observed two distinct sends.
        let roles=runs.iter().filter_map(|l|l.sr_mark.staged_frame().map(|f|(l,f))).collect::<Vec<_>>();
        let has_side=roles.iter().any(|(l,_)|matches!(l.sr_mark.0.lock().unwrap().as_deref(),Some(Role::Side(_))));
        let has_graphics=roles.iter().any(|(l,_)|matches!(l.sr_mark.0.lock().unwrap().as_deref(),Some(Role::Graphics(_))));
-       if t.choice().is_none()&& (!has_side||has_graphics||!late||publish||roles.iter().any(|(_,f)|*f!=t.primary.frame)){
-           if Self::staged_native_runs(runs,Edge::queue_tentative_shape,
+       if t.choice().is_none()&& (!has_side||has_graphics||!late||publish||roles.iter().any(|(_,f)|*f!=t.primary.frame))
+           && Self::staged_native_runs(runs,Edge::queue_tentative_shape,
                format_args!("side={has_side} graphics={has_graphics} late={late} publish={publish}")){return Ok(None)}
-       }
      }
-   }
    match Self::inspect_inner(runs,late,publish,q,fence) {
        Err(e) if Self::staged_native_runs(runs,Edge::queue_batch_error,&e)=>Ok(None),
        Ok(Some(v))=>{
@@ -105,7 +103,8 @@ impl<'a> Batch<'a>{
  pub(crate) fn after_deferred_before_prelude(&mut self,l:&HostList,q:&ID3D12CommandQueue)->Result<(),String>{match self{
   Self::Whole(w)=>w.after_deferred_before_prelude(l,q),
   Self::Consumer(_)=>Ok(()),
-  Self::Producer(p)=>{if !std::ptr::eq(l,p.b){return Ok(())}if *q!=p.q||p.out.is_some()||p.camera.is_some()||p.window.is_some(){return Err("wrong or repeated SDK sidecar".into())}
+  Self::Producer(p)=>{if !std::ptr::eq(l,p.b){return Ok(())}
+  if *q!=p.q||p.out.is_some()||p.camera.is_some()||p.window.is_some(){return Err("wrong or repeated SDK sidecar".into())}
    let m=l.sr_mark.0.lock().unwrap();let Some(Role::Side(g))=m.as_deref()else{return Err("missing SDK sidecar".into())};
    if let Some(t)=p.b.sr_mark.ticket(){
       let ready=if t.choice().is_some(){Err("route_already_chosen")}else{

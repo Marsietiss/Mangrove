@@ -920,12 +920,10 @@ const CONSUMER_SIGNAL_PREFIX:usize=16;
 fn after_same_lane_signals<'a,T:'a>(
     entries:impl Iterator<Item=(usize,&'a T)>, lane:usize, fence_only:impl Fn(&T)->bool
 )->Result<(&'a T,usize),&'static str>{
-    let mut signals=0;
-    for (owner,work) in entries{
+    for (signals, (owner, work)) in entries.enumerate() {
         if owner!=lane{return Err("consumer_head_foreign_queue")}
         if !fence_only(work){return Ok((work,signals))}
         if signals==CONSUMER_SIGNAL_PREFIX{return Err("consumer_signal_prefix_limit")}
-        signals+=1;
     }
     Err("consumer_head_absent")
 }
@@ -985,7 +983,7 @@ pub(super) fn next_owned_sr_graphics(frame:u64,t:&(windows::Win32::Graphics::Dir
  if signals>0{
      static OBSERVED:AtomicU64=AtomicU64::new(0);
      let n=OBSERVED.fetch_add(1,Relaxed);
-     if n<24 || n%128==0{
+     if n<24 || n.is_multiple_of(128){
          tracing::info!(target:"victory_gpu::streamline",frame,signals,
            "NTS_CONSUMER_AFTER_SIGNAL exact graphics behind unchanged fence-only work");
      }
@@ -1673,8 +1671,8 @@ mod tests {
             let state = lane.lock();
             assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
             drop(state);
-            let log = log.lock().unwrap().clone();
-            log
+
+            log.lock().unwrap().clone()
         };
         assert_eq!(order(false), ["frame 1 draw", "frame 2 first", "frame 1 compute", "present 1"]);
         assert_eq!(order(true), ["frame 1 draw", "frame 1 compute", "present 1", "frame 2 first"]);
@@ -1698,8 +1696,8 @@ mod tests {
             look(&lane);
             DRAINS_HERE.set(false);
             MERGES_HERE.set(false);
-            let log = log.lock().unwrap().clone();
-            log
+
+            log.lock().unwrap().clone()
         };
         assert_eq!(order(false, false), ["a+b", "present", "c"]);
         assert_eq!(order(false, true), ["a+b", "present", "c"]);

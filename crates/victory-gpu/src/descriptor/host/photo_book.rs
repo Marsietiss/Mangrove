@@ -59,7 +59,8 @@ static SEQ:AtomicU64=AtomicU64::new(1);
 impl Book{
  pub(super) fn inner_ready(&self)->bool{self.inner.get().is_some()}
  pub(super) fn forget(&self,idx:u32){if let Some(m)=self.inner.get(){
-   let (w,b)=bucket(idx);if m.hints[w].load(Acquire)&b==0{return}if let Some(e)=m.map.lock().unwrap_or_else(|p|p.into_inner()).remove(&idx){e.current.store(false,Release)}
+   let (w,b)=bucket(idx);if m.hints[w].load(Acquire)&b==0{return}
+   if let Some(e)=m.map.lock().unwrap_or_else(|p|p.into_inner()).remove(&idx){e.current.store(false,Release)}
  }}
  pub(super) fn publish(&self,idx:u32,count:u32,key:u64,observation:Option<Observation>){
    if idx>=count || key==0{return}
@@ -97,9 +98,9 @@ pub(super) struct RExtra{shadow:Weak<crate::shadow::Shadow>,offset:u64,bytes:u64
 fn r_seen(at:D3D12_CPU_DESCRIPTOR_HANDLE,sh:&Arc<crate::shadow::Shadow>,first:u64,count:u32,step:u64,typed:bool){
  let width=unsafe{sh.buffer.GetDesc()}.Width;let Some(off)=first.checked_mul(step)else{return};let bytes=u64::from(count)*step;
  if bytes<8||off.checked_add(bytes).is_none_or(|e|e>width){return}
- WATCH.with(|w|{let mut w=w.borrow_mut();if let Some((dst,seen))=w.as_mut(){if *dst==at.ptr{
+ WATCH.with(|w|{let mut w=w.borrow_mut();if let Some((dst,seen))=w.as_mut()&& *dst==at.ptr{
   *seen=Some(Observation::RExtra(RExtra{shadow:Arc::downgrade(sh),offset:off,bytes,typed}));
- }}});
+ }});
 }
 pub(super) fn r_uav(at:D3D12_CPU_DESCRIPTOR_HANDLE,sh:&Arc<crate::shadow::Shadow>,d:&D3D12_UNORDERED_ACCESS_VIEW_DESC){
  if !crate::draw::native_trace::history::r_buffer::on()||d.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER||d.Format!=DXGI_FORMAT_R32G32B32A32_FLOAT{return}

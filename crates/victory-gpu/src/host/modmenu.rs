@@ -319,6 +319,7 @@ pub(crate) struct Settings {
 impl Settings {
     /// As the variables `var` gives would set them at launch: the values the
     /// switches start from.
+    #[cfg(test)]
     pub(crate) fn from_vars(var: impl Fn(&str) -> Option<String>) -> Settings {
         Settings {
             lists: crate::host::parse_late_most(var("VICTORY_LATE_WAIT_LISTS").as_deref()),
@@ -1430,7 +1431,7 @@ mod tests {
     /// Keys pressed one after the other, each only while it is held.
     #[test]
     fn pressed_keys_are_held_in_turn() {
-        let took = press(&[b'Q', b'Z'], Duration::from_millis(150), Duration::from_millis(50));
+        let took = press(b"QZ", Duration::from_millis(150), Duration::from_millis(50));
         assert_eq!(took, Duration::from_millis(400));
         let now = injected_keys();
         assert!(now.contains(&b'Q') && !now.contains(&b'Z'), "{now:?}");
@@ -1438,7 +1439,7 @@ mod tests {
         let later = injected_keys();
         assert!(later.contains(&b'Z') && !later.contains(&b'Q'), "{later:?}");
         std::thread::sleep(Duration::from_millis(250));
-        assert!(injected_keys().iter().all(|k| ![b'Q', b'Z'].contains(k)));
+        assert!(injected_keys().iter().all(|k| !b"QZ".contains(k)));
     }
 
     /// The tests that publish frames, one at a time.

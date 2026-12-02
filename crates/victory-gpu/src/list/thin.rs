@@ -709,6 +709,7 @@ fn view_words(handle: u64) -> [u64; 2] {
     }
     words
 }
+#[expect(clippy::too_many_arguments, reason = "Serializes the D3D clear-UAV call and its format selector without changing the wire layout")]
 fn clear_uav_put(this: This, gpu: u64, cpu: u64, resource: This, values: *const [u32; 4], count: u32, rects: *const Rect, float: bool) {
     if values.is_null() {
         return;
@@ -1095,6 +1096,7 @@ mod tests {
         let kept = record(slot.as_ptr() as u64);
         slot[1] = 99;
         assert_eq!(kept[1], 2);
+        assert_ne!(kept[1], slot[1]);
         assert_eq!(record(0), [0; RECORD]);
     }
 }

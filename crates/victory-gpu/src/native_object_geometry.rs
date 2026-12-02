@@ -2,7 +2,7 @@
 pub type Range=(usize,u64,u64);
 #[derive(Clone,Copy,Eq,PartialEq,Hash,Debug)]pub struct Key{pub root:Range,pub instance:Range,pub index:Range,pub vertices:[(u32,u32);3],pub selector:u32}
 impl Key{pub fn valid(&self)->bool{[self.root,self.instance,self.index].iter().all(|r|r.0!=0 && r.2!=0 && r.1.checked_add(r.2).is_some()) &&
- self.instance.2>=124 && (0..3).all(|i|self.vertices[i].0<=65535 && self.vertices[i].1%4==0 &&
+ self.instance.2>=124 && (0..3).all(|i|self.vertices[i].0<=65535 && self.vertices[i].1.is_multiple_of(4) &&
    u64::from(self.vertices[i].1)+12<=self.root.2 && self.vertices[i]!=self.vertices[(i+1)%3])}}
 pub type Tri=[[f64;4];3];
 fn project(v:[f64;4],size:[u32;2])->Option<[f64;3]>{let [x,y,z,w]=v;if !v.into_iter().all(f64::is_finite)||w<=1e-8||z<0.||z>w||x.abs()>w||y.abs()>w{return None}

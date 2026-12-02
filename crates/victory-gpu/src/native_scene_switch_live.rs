@@ -48,7 +48,7 @@ impl Ticket {
  }
  pub(crate) fn note(&self,why:&'static str){
    static COUNT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-   let n=COUNT.fetch_add(1,Ordering::Relaxed);if n<40 || n%256==0 {
+   let n=COUNT.fetch_add(1,Ordering::Relaxed);if n<40 || n.is_multiple_of(256) {
      tracing::info!(target:"victory_gpu::streamline",frame=self.primary.frame,reason=why,choice=?self.choice(),"NTS_LATE_ROUTE queue/recording stage; not acceptance");
    }
  }
@@ -57,7 +57,7 @@ impl Ticket {
  pub(crate) fn edge(&self,edge:Edge,why:impl std::fmt::Display){
    static COUNTS:[std::sync::atomic::AtomicU64;BLOCKS]=[const {std::sync::atomic::AtomicU64::new(0)};BLOCKS];
    let n=COUNTS[edge as usize].fetch_add(1,Ordering::Relaxed);
-   if n<24 || n%128==0 {
+   if n<24 || n.is_multiple_of(128) {
      tracing::info!(target:"victory_gpu::streamline",frame=self.primary.frame,edge=?edge,reason=%why,
        choice=?self.choice(),"NTS_ROUTE_EDGE before Streamline");
    }

@@ -29,7 +29,11 @@ fn lens(p:M)->Option<Lens>{
  Some(Lens{near,far,vertical_fov:2.*(1./p[1][1]).atan(),aspect:p[1][1]/p[0][0],zero,j:[p[2][0],p[2][1]]})
 }
 #[derive(Clone)]
-pub(crate) struct Pose{vp_digest:[[u8;32];2],v:M,p:M,prev_v:M,prev_p:M,position:[f64;3],pub lens:Lens}
+pub(crate) struct Pose{
+ #[cfg(any(test, feature = "diagnostics"))]
+ vp_digest:[[u8;32];2],
+ v:M,p:M,prev_v:M,prev_p:M,position:[f64;3],pub lens:Lens,
+}
 pub(crate) fn decode(b:&[u8])->Option<Pose>{
  if b.len()!=480{return None} let word=|o:usize|f32::from_le_bytes(b[o..o+4].try_into().unwrap())as f64;
  let mat=|o|std::array::from_fn(|i:usize|std::array::from_fn(|j:usize|word(o+16*i+4*j)));
@@ -42,7 +46,11 @@ pub(crate) fn decode(b:&[u8])->Option<Pose>{
  // inv(previous view) * rounded VP unnecessarily contaminates the principal
  // with cancellation. Reject incoherent fills instead of synthesizing a matrix.
  let prev_p=mat(288usize);lens(prev_p)?;if !same(mul(prev_v,prev_p),pvp){return None}let lens=lens(p)?;
- Some(Pose{vp_digest:[*blake3::hash(&b[352..416]).as_bytes(),*blake3::hash(&b[416..480]).as_bytes()],v,p,prev_v,prev_p,position:pos,lens})
+ Some(Pose{
+  #[cfg(any(test, feature = "diagnostics"))]
+  vp_digest:[*blake3::hash(&b[352..416]).as_bytes(),*blake3::hash(&b[416..480]).as_bytes()],
+  v,p,prev_v,prev_p,position:pos,lens,
+ })
 }
 /// Conservative: exact equality of observed unjittered projection, view and camera location.
 /// Changing raster phase is allowed; a held input or equal reported yaw isn't a pose witness.
@@ -53,14 +61,21 @@ pub(super) fn fixed_pose(a:&Pose,b:&Pose)->bool{
     // fixed-pose witness is worse than omitting an optical calibration point.
     a.position==b.position && a.v==b.v && a.lens.zero==b.lens.zero && b.p==b.prev_p
 }
-pub(crate) fn continuous(prev:&Pose,cur:&Pose)->bool{
+#[cfg(test)]
+fn continuous(prev:&Pose,cur:&Pose)->bool{
  continuity(prev,cur).is_ok()
 }
 #[cfg(any(test,feature="diagnostics"))]
 #[derive(Debug)]
 pub(super) struct OriginResiduals{
     pub world_travel:f64,pub embedded_length:f64,pub previous_basis:f64,
-    pub reversed_previous_basis:f64,pub current_basis:f64,pub previous_transpose:f64,pub tolerance_per_axis:f64
+    pub reversed_previous_basis:f64,
+    #[cfg(feature = "diagnostics")]
+    pub current_basis:f64,
+    #[cfg(feature = "diagnostics")]
+    pub previous_transpose:f64,
+    #[cfg(feature = "diagnostics")]
+    pub tolerance_per_axis:f64,
 }
 /// Compare origin conventions without accepting any alternate one. The armed
 /// trace reports lengths/errors only, never a camera position or matrix.
@@ -72,12 +87,19 @@ pub(super) fn origin_residuals(prev:&Pose,cur:&Pose)->OriginResiduals{
     let error=|m:M,sign:f64,transpose:bool|norm(std::array::from_fn(|j|v[j]-sign*
         (0..3).map(|i|d[i]*if transpose{m[j][i]}else{m[i][j]}).sum::<f64>()));
     OriginResiduals{world_travel:norm(d),embedded_length:norm(v),previous_basis:error(prev.v,1.,false),
-        reversed_previous_basis:error(prev.v,-1.,false),current_basis:error(cur.v,1.,false),
-        previous_transpose:error(prev.v,1.,true),tolerance_per_axis:origin_tolerance(prev,cur)}
+        reversed_previous_basis:error(prev.v,-1.,false),
+        #[cfg(feature = "diagnostics")]
+        current_basis:error(cur.v,1.,false),
+        #[cfg(feature = "diagnostics")]
+        previous_transpose:error(prev.v,1.,true),
+        #[cfg(feature = "diagnostics")]
+        tolerance_per_axis:origin_tolerance(prev,cur),
+    }
 }
 fn origin_tolerance(prev:&Pose,cur:&Pose)->f64{
     0.0005+(0..3).map(|i|cur.position[i].abs().max(prev.position[i].abs())*f32::EPSILON as f64).sum::<f64>()*2.
 }
+#[cfg(any(test, feature = "diagnostics"))]
 pub(super) fn continuity(prev:&Pose,cur:&Pose)->Result<(),&'static str>{
  encoded_continuity(prev,cur,false)
 }
@@ -135,6 +157,7 @@ pub(super) fn raster(p:&Pose,e:[u32;2])->[f64;2]{[-0.5*p.lens.j[0]*e[0]as f64,0.
 /// Recover that operation from the filled title matrix; never look at motion
 /// samples or fit these sampling positions to the velocity convention being tested.
 /// Conditional on the separately required symmetric/unwarped lens contract.
+#[cfg(any(test, feature = "diagnostics"))]
 pub(super) fn projected_phase(p:&Pose,e:[u32;2])->Option<[f32;2]> {
     if e.contains(&0){return None}
     let z=p.lens.zero;
@@ -153,6 +176,7 @@ pub(super) fn projected_phase(p:&Pose,e:[u32;2])->Option<[f32;2]> {
 // A geometric reference independent of the temporal shader and of the motion image.
 // Frame N's previous view contains translation relative to N's origin; the actual
 // previous projection/jitter is from frame N-1, not N's embedded previous VP.
+#[cfg(any(test, feature = "diagnostics"))]
 #[derive(Clone,Copy,PartialEq,Debug)]
 pub(super) struct RasterMap { pub(super) mesh_vp:Option<[[u8;32];2]>,clip:M, prev_z:[f64;2] }
 #[cfg(any(feature="diagnostics",test))]
@@ -183,9 +207,11 @@ impl OriginModels{
         Some([self.0[0].project_depth(e,xy,d,prior)?,self.0[1].project_depth(e,xy,d,prior)?])
     }
 }
-pub(super) fn paired_raster_map(a:&Pose,b:&Pose)->Option<RasterMap>{
+#[cfg(test)]
+fn paired_raster_map(a:&Pose,b:&Pose)->Option<RasterMap>{
     reference_raster_map(a,b,false)
 }
+#[cfg(any(test, feature = "diagnostics"))]
 pub(super) fn reference_raster_map(a:&Pose,b:&Pose,df11_reverse:bool)->Option<RasterMap>{
     if encoded_continuity(a,b,df11_reverse).is_err(){return None}
     let clip=mul(inv(mul(b.v,b.p))?,mul(b.prev_v,a.p));
@@ -194,6 +220,7 @@ pub(super) fn reference_raster_map(a:&Pose,b:&Pose,df11_reverse:bool)->Option<Ra
         (df11_reverse && fixed_pose(a,b) && a.v==b.prev_v && b.vp_digest[0]==b.vp_digest[1])
           .then_some([a.vp_digest[0],b.vp_digest[1]]),clip,prev_z:[a.p[2][2],a.p[3][2]]})
 }
+#[cfg(any(test, feature = "diagnostics"))]
 impl RasterMap {
     pub(super) fn corroborate(&self,e:[u32;2],xy:[u32;2],d:f32,optical:[f64;2],prior:[f32;4])->Option<[f64;2]>{
         let delta=self.project_depth(e,xy,d,prior)?;
@@ -233,7 +260,8 @@ fn validate(c:&ConventionEvidence,prev:&Pose,cur:&Pose,e:[u32;2])->Option<[f32;2
  for axis in 0..2{
   let sign=c.sampling_from_raster_sign[axis];if !matches!(sign,-1|1) || !c.mvec_scale[axis].is_finite() || c.mvec_scale[axis]==0.{return None}
   for f in 0..2{let refpx=c.sdk_jitter_pixels[f][axis]as f64;let actual=observed[f][axis]*(sign as f64);
-    if !refpx.is_finite() || (actual-refpx).abs()>0.001 || actual.abs()>2.{return None}if f==1{jitter[axis]=actual as f32;}}
+    if !refpx.is_finite() || (actual-refpx).abs()>0.001 || actual.abs()>2.{return None}
+    if f==1{jitter[axis]=actual as f32;}}
   // A zero-to-zero axis alone cannot establish either sign.
   if (observed[0][axis]-observed[1][axis]).abs()<0.004{return None}
   if !c.samples.iter().any(|s|(s.previous_px[axis]-s.current_px[axis]).abs()>=0.25){return None}
@@ -254,21 +282,21 @@ pub(crate) fn constants(prev:&Pose,cur:&Pose,e:[u32;2],c:&ConventionEvidence,res
  constants_from_values(prev,cur,e,&ConventionValues{world_origin:c.world_origin,mvec_scale:c.mvec_scale,invalid_mv:c.invalid_mv,dilated:c.dilated,jittered:c.jittered},jitter,reset)
 }
 pub(super) fn constants_from_values(prev:&Pose,cur:&Pose,e:[u32;2],c:&ConventionValues,jitter:[f32;2],reset:bool)->Option<abi::Constants>{
- make_constants(prev,cur,e,c,jitter,reset,None,None)
+ make_constants([prev,cur],e,c,jitter,reset,None,None)
 }
 /// Camera-relative world, not an assertion about title map coordinates. The fixed
 /// anchor is the encoded location of a real, scoped reference camera; it does not
 /// follow the current camera. Embedded old view is independently checked against
 /// previous raster geometry before this convention may reach an SDK evaluation.
 pub(super) fn embedded_constants(prev:&Pose,cur:&Pose,e:[u32;2],c:&ConventionValues,jitter:[f32;2],reset:bool,anchor:[f64;3])->Option<abi::Constants>{
- make_constants(prev,cur,e,c,jitter,reset,Some(anchor),None)
+ make_constants([prev,cur],e,c,jitter,reset,Some(anchor),None)
 }
 /// The input phases are the two physical authored b18 fills, not numbers derived
 /// by assuming a centered lens. The current camera always uses the real prior
 /// projection, even if the old view embedded in b0 uses today's phase.
 pub(super) fn selected_constants(prev:&Pose,cur:&Pose,e:[u32;2],c:&ConventionValues,phase:[[f32;2];2],reset:bool,anchor:Option<[f64;3]>)->Option<abi::Constants>{
  let projections=camera_phase::split([prev.p,cur.p],cur.prev_p,phase,e)?;
- make_constants(prev,cur,e,c,phase[1],reset,anchor,Some(projections))
+ make_constants([prev,cur],e,c,phase[1],reset,anchor,Some(projections))
 }
 pub(super) fn native_anchor(p:&Pose)->[f64;3]{p.position}
 /// This is the narrower source-driven variant, not the fitted-profile path.
@@ -280,7 +308,7 @@ pub(super) fn native_common_phase_constants(prev:&Pose,cur:&Pose,e:[u32;2],c:&Co
  if cur.p!=cur.prev_p||c.jittered{return None}
  selected_constants(prev,cur,e,c,phase,reset,Some(anchor))
 }
-fn make_constants(prev:&Pose,cur:&Pose,e:[u32;2],c:&ConventionValues,jitter:[f32;2],reset:bool,anchor:Option<[f64;3]>,projections:Option<[M;2]>)->Option<abi::Constants>{
+fn make_constants([prev,cur]:[&Pose;2],e:[u32;2],c:&ConventionValues,jitter:[f32;2],reset:bool,anchor:Option<[f64;3]>,projections:Option<[M;2]>)->Option<abi::Constants>{
  if encoded_continuity(prev,cur,anchor.is_some()).is_err() || e.contains(&0) || (cur.lens.aspect-e[0]as f64/e[1]as f64).abs()>0.001 ||
   !c.world_origin.iter().all(|x|x.is_finite()) || !c.mvec_scale.iter().all(|x|x.is_finite()&&*x!=0.) ||
   !abi::motion_invalid_ok(c.invalid_mv,true) || !jitter.iter().all(|j|j.is_finite()&&j.abs()<=2.){return None}
@@ -381,7 +409,7 @@ mod tests {
        let a=decode(&block([7.,9.,11.],[7.,9.,11.],[0.;2],[0.;2])).unwrap();
        let mut b=decode(&block([7.+dx,9.,11.],[7.,9.,11.],[0.;2],[0.;2])).unwrap();
        assert!(encoded_continuity(&a,&b,true).is_err());
-       b.prev_v[3][0]=-dx;
+       b.prev_v[3][0]= -dx;
        assert!(encoded_continuity(&a,&b,true).is_ok());
        assert!(continuity(&a,&b).is_err()); // no generic sign fallback
        b.prev_v[3][0]+=0.02;assert!(encoded_continuity(&a,&b,true).is_err());
@@ -469,8 +497,8 @@ mod tests {
   assert!((c.camera_near-0.05).abs()<1e-6 && (c.camera_far-10000.).abs()<0.02);
   assert_eq!(c.jitter_offset,[0.,0.]);assert_eq!(c.camera_pos,[3.,3.,4.]);assert_eq!(c.camera_fwd,[0.,0.,-1.]);
   assert_eq!(c.camera_view_to_clip[2][0],0.);assert!(c.clip_to_prev_clip[3][0].abs()>0.01 || c.clip_to_prev_clip[2][0].abs()>0.01);
-  e.sampling_from_raster_sign[1]=-1;assert!(constants(&a,&b,e.extent,&e,false).is_none());e.sampling_from_raster_sign[1]=1;
-  e.mvec_scale[0]=-e.mvec_scale[0];assert!(constants(&a,&b,e.extent,&e,false).is_none());
+  e.sampling_from_raster_sign[1]= -1;assert!(constants(&a,&b,e.extent,&e,false).is_none());e.sampling_from_raster_sign[1]=1;
+  e.mvec_scale[0]= -e.mvec_scale[0];assert!(constants(&a,&b,e.extent,&e,false).is_none());
   let wrong=decode(&block([4.,3.,4.],[2.,3.,4.],[0.;2],j)).unwrap();
   assert!(!continuous(&b,&wrong));let mut corrupt=now;corrupt[352..356].copy_from_slice(&12f32.to_le_bytes());
   assert!(decode(&corrupt).is_none());assert!(decode(&now[..479]).is_none());
@@ -480,7 +508,7 @@ mod tests {
   for dx in [-0.25,0.25]{
    let a=decode(&block(anchor,anchor,j,[0.;2])).unwrap();
    let mut b=decode(&block([anchor[0]+dx,anchor[1],anchor[2]],anchor,[0.;2],[0.;2])).unwrap();
-   b.prev_v[3][0]=-dx;
+   b.prev_v[3][0]= -dx;
    let values=ConventionValues{world_origin:anchor,mvec_scale:[1./2560.,1./1440.],invalid_mv:f32::MAX,dilated:false,jittered:false};
    assert!(constants_from_values(&a,&b,[2560,1440],&values,[0.;2],false).is_none());
    let c=embedded_constants(&a,&b,[2560,1440],&values,[0.;2],false,anchor).unwrap();
@@ -519,7 +547,7 @@ mod tests {
   assert_eq!(c.camera_view_to_clip[2][0],0.);assert_eq!(c.camera_view_to_clip[2][1],0.);
   let mut wrong=b.clone();wrong.p[0][0]*=1.1;wrong.prev_p=wrong.p;wrong.lens=lens(wrong.p).unwrap();
   assert!(continuity(&a,&wrong).is_err(),"a changed lens is not a phase convention");
-  let mut wrong=b.clone();wrong.prev_v[0][0]=-1.;assert!(continuity(&a,&wrong).is_err());
+  let mut wrong=b.clone();wrong.prev_v[0][0]= -1.;assert!(continuity(&a,&wrong).is_err());
   let mut wrong=b.clone();wrong.prev_v[3][0]+=1.;assert!(continuity(&a,&wrong).is_err());
   let mut wrong=b.clone();wrong.prev_p=projection([-0.001,0.001]);assert!(continuity(&a,&wrong).is_err());
  }

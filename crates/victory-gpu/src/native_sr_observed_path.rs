@@ -69,14 +69,31 @@ impl Recorded{
                 &self.site.view_fmt.to_le_bytes(),&self.site.storage_fmt.to_le_bytes(),&b.Format.0.to_le_bytes(),&s.Format.0.to_le_bytes()])})
     }
 }
+#[cfg(any(feature="diagnostics",test))]
 type Sample=(cam::Stamp,Path,usize);
+#[cfg(any(feature="diagnostics",test))]
 fn join(old:Option<Sample>,new:Option<Sample>)->Option<Path>{
     let (a,p,q)=old?;let (b,c,k)=new?;
     (q!=0 && q==k && p==c && a.viewport==p.viewport && b.viewport==p.viewport && a.history_epoch!=0 &&
         a.history_epoch==b.history_epoch && a.sequence.checked_add(1)==Some(b.sequence)).then_some(c)
 }
+#[cfg(any(feature="diagnostics",test))]
 fn forward(f:&mut u64,next:u64)->bool{
     if next<=*f{return false}*f=next;true
+}
+#[cfg(feature="diagnostics")]
+pub(super) fn advance(st:cam::Stamp,p:Option<Path>,q:&ID3D12CommandQueue)->Option<Path>{
+    // Only called after a real native commit and accepted base. No unbounded
+    // history, no backfill. Missing or out-of-order submission cannot join.
+    // passframe sequence is process-wide. An old callback must not replace a
+    // newer sample and make a subsequent replay look like a fresh pair.
+    static LAST:Mutex<(u64,Option<(cam::Stamp,Path,ID3D12CommandQueue)>)>=Mutex::new((0,None));
+    let mut state=LAST.lock().ok()?;
+    let old=state.1.take();
+    if !forward(&mut state.0,st.sequence){return None}
+    let new=p.map(|p|(st,p,q.clone()));
+    let key=|v:&(cam::Stamp,Path,ID3D12CommandQueue)|Some((v.0,v.1,v.2.cast::<IUnknown>().ok()?.as_raw() as usize));
+    let result=join(old.as_ref().and_then(key),new.as_ref().and_then(key));state.1=new;result
 }
 #[cfg(test)]
 mod tests{
@@ -99,17 +116,4 @@ mod tests{
         let mut high=0;
         for (f,ok) in [(100,true),(101,true),(100,false),(101,false),(102,true)]{assert_eq!(forward(&mut high,f),ok)}
     }
-}
-pub(super) fn advance(st:cam::Stamp,p:Option<Path>,q:&ID3D12CommandQueue)->Option<Path>{
-    // Only called after a real native commit and accepted base. No unbounded
-    // history, no backfill. Missing or out-of-order submission cannot join.
-    // passframe sequence is process-wide. An old callback must not replace a
-    // newer sample and make a subsequent replay look like a fresh pair.
-    static LAST:Mutex<(u64,Option<(cam::Stamp,Path,ID3D12CommandQueue)>)>=Mutex::new((0,None));
-    let mut state=LAST.lock().ok()?;
-    let old=state.1.take();
-    if !forward(&mut state.0,st.sequence){return None}
-    let new=p.map(|p|(st,p,q.clone()));
-    let key=|v:&(cam::Stamp,Path,ID3D12CommandQueue)|Some((v.0,v.1,v.2.cast::<IUnknown>().ok()?.as_raw() as usize));
-    let result=join(old.as_ref().and_then(key),new.as_ref().and_then(key));state.1=new;result
 }

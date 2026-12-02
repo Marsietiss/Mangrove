@@ -28,7 +28,6 @@ pub(crate)fn begin(f:u64){if enabled()&&let Ok(mut s)=book().lock(){s.begin(f)}}
 #[allow(clippy::too_many_arguments)]
 pub(crate)fn accept(f:u64,prev:u64,q:usize,v:u64,h:u64,cf:u64,pf:u64,fixed:bool){if enabled()&&let Ok(mut s)=book().lock(){s.accept(f,prev,q,v,h,cf,pf,fixed,now())}}
 pub(crate)fn latest()->Option<Row>{if !enabled(){return None}book().lock().ok()?.snapshot(now())}
-pub(crate)fn same(start:u64,img:u64)->bool{enabled()&&book().lock().ok().is_some_and(|s|s.matches(start,img,now()))}
 pub(crate)fn while_same<T>(start:u64,image:u64,f:impl FnOnce()->Result<T,&'static str>)->Result<T,&'static str>{
  let s=book().lock().map_err(|_|"pose receipt lock")?;
  if !s.matches(start,image,now()){return Err("reviewed renderer pose no longer current")}

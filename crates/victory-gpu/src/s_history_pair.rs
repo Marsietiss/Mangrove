@@ -8,7 +8,8 @@ pub fn compare(pre:[f32;4],post:[f32;4])->(bool,Option<bool>){
 #[derive(Debug,Clone,Copy,Default)]pub struct Submission{pub pos:Option<(usize,u64,usize)>,retired:bool,pub invalid:bool}
 impl Submission{
  pub fn reset(&mut self){self.retired=true}
- pub fn mark(&mut self,q:usize,f:u64,idx:usize){if self.retired{return}if self.pos.is_some()||q==0||f==0||f==u64::MAX{self.invalid=true}else{self.pos=Some((q,f,idx))}}
+ pub fn mark(&mut self,q:usize,f:u64,idx:usize){if self.retired{return}
+ if self.pos.is_some()||q==0||f==0||f==u64::MAX{self.invalid=true}else{self.pos=Some((q,f,idx))}}
  pub fn complete(&self,q:usize,done:u64)->bool{!self.invalid&&done!=u64::MAX&&self.pos.is_some_and(|(x,f,_)|x==q&&f<=done)}
  pub fn abandoned(&self)->bool{self.retired&&self.pos.is_none()}
 }

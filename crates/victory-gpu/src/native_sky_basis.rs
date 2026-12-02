@@ -117,7 +117,7 @@ fn retire(b:&mut Book){
   if done!=u64::MAX&&done<*goal{return true}
   if p.role.writer(){
    if !p.bad && done!=u64::MAX && let Some(v)=payload(&p.read).and_then(logic::lux){
-     complete_encoder(p.frame,p.recording,p.role,&p.view,*queue,*goal,own,v);
+     complete_encoder(p.frame,p.recording,p.role,&p.view,(*queue,*goal),own,v);
    } else {tracing::info!(target:"victory_gpu::native_taa",frame=p.frame,recording=p.recording,"NTLUX_ENCODER_DROP");}
   } else if p.role==Role::Read{
     if !p.bad&&done!=u64::MAX && let Some(v)=payload(&p.read).and_then(logic::lux){
@@ -163,7 +163,8 @@ fn r14ao_software_dispatch_reads_only_the_selected_sky_and_lux_payloads(){
     c.CopyBufferRegion(&back,0,&out,0,if lux{16}else{SIZE});c.Close().unwrap();
     let cmd=c.cast::<ID3D12CommandList>().unwrap();let key=i as u64+1;
     q.ExecuteCommandLists(&[Some(cmd)]);if q.Signal(&f,key).is_err(){std::process::abort()}
-    let end=Instant::now()+Duration::from_secs(10);loop{let v=f.GetCompletedValue();if v==u64::MAX||Instant::now()>=end{std::process::abort()}if v>=key{break}std::thread::sleep(Duration::from_millis(2));}
+    let end=Instant::now()+Duration::from_secs(10);loop{let v=f.GetCompletedValue();if v==u64::MAX||Instant::now()>=end{std::process::abort()}
+    if v>=key{break}std::thread::sleep(Duration::from_millis(2));}
     if lux{assert_eq!(payload::<4>(&back).unwrap(),data[4..8]);}
     else{assert_eq!(payload::<11>(&back).unwrap(),logic::OFFSETS.map(|v|data[4+v as usize/4]));}
   }
@@ -180,7 +181,8 @@ fn r14ao_software_dispatch_reads_only_the_selected_sky_and_lux_payloads(){
   c.ResourceBarrier(&[crate::host::transition(&copy,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
   c.CopyBufferRegion(&back,0,&copy,0,16);c.Close().unwrap();q.ExecuteCommandLists(&[Some(c.cast::<ID3D12CommandList>().unwrap())]);
   if q.Signal(&f,3).is_err(){std::process::abort()}
-  let end=Instant::now()+Duration::from_secs(10);loop{let n=f.GetCompletedValue();if n==u64::MAX||Instant::now()>=end{std::process::abort()}if n>=3{break}std::thread::sleep(Duration::from_millis(2));}
+  let end=Instant::now()+Duration::from_secs(10);loop{let n=f.GetCompletedValue();if n==u64::MAX||Instant::now()>=end{std::process::abort()}
+  if n>=3{break}std::thread::sleep(Duration::from_millis(2));}
   assert_eq!(payload::<4>(&back).unwrap(),data[4..8]);
  }
 }

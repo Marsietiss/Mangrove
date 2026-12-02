@@ -6,10 +6,16 @@ use windows::core::IUnknown;
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]pub(crate) enum Interpretation{
  VerifiedSdkAuto,
+ #[expect(dead_code, reason = "no independently calibrated host-exposure provider is registered")]
  KnownHostExposure, // actual current-frame CPU-side exposure, NOT a GPU readback
+ #[cfg_attr(not(test), expect(dead_code, reason = "the independent raw exposure authority has no registered provider"))]
  T90{byte:u8,reciprocal:bool}, // only after independently calibrated exposure, NOT preExposure
 }
-#[derive(Clone,Copy,PartialEq,Eq)]pub(crate) enum SceneDomain{LinearHdrBeforeNativeTemporalAndTonemap,Unknown}
+#[derive(Clone,Copy,PartialEq,Eq)]pub(crate) enum SceneDomain{
+ LinearHdrBeforeNativeTemporalAndTonemap,
+ #[cfg_attr(not(test), expect(dead_code, reason = "negative fixture for providers without scene-domain evidence"))]
+ Unknown,
+}
 #[derive(Clone,Copy)]pub(crate) struct Domain{
  pub scene:SceneDomain,
  pub scene_radiometry:[u8;32],pub independent_reference:[u8;32],pub heldout_validation:[u8;32],
@@ -19,8 +25,10 @@ impl Domain{fn ok(&self)->bool{let h=[self.scene_radiometry,self.independent_ref
  && h[0]!=h[1]&&h[1]!=h[2]&&h[2]!=h[0]&& !matches!(self.interpretation,Interpretation::T90{byte,..} if !matches!(byte,0|4))}}
 #[derive(Clone)]pub(crate) enum PreExposure{
  // Separately established source-domain convention, *not* absence of a value.
+ #[cfg_attr(not(test), expect(dead_code, reason = "no registered provider certifies an unscaled scene domain"))]
  ProvenUnscaled{authority:[u8;32]},
  // Actual contemporaneous authoritative producer frame value after ordinary CPU fills.
+ #[cfg_attr(not(test), expect(dead_code, reason = "no registered provider supplies an authoritative per-frame CPU value"))]
  HostFrame{key:Key,stamp:cam::Stamp,generation:u64,value:f32,authority:[u8;32]},
  // Only an independently authenticated scene provider can elect this ABI route.
  // The tag identifies its original color storage contract, not a captured value.
@@ -49,15 +57,37 @@ pub(crate) trait PixelWriter:Send+Sync{
 }
 /// All non-destination GPU resources used by a writer (including heap/PSO/upload if used).
 /// The callback must list-keep them before recording. The owner takes these through the real fence as well.
-#[derive(Clone)]pub(crate) enum Pin{Resource(ID3D12Resource),Heap(ID3D12DescriptorHeap),Allocation(ID3D12Heap),Root(ID3D12RootSignature),Pipeline(ID3D12PipelineState)}
+#[derive(Clone)]pub(crate) enum Pin{
+ Resource(ID3D12Resource),
+ #[expect(dead_code, reason = "retains the unregistered GPU writer's descriptor heap through the fence")]
+ Heap(ID3D12DescriptorHeap),
+ #[expect(dead_code, reason = "retains the unregistered GPU writer's placed allocation through the fence")]
+ Allocation(ID3D12Heap),
+ #[expect(dead_code, reason = "retains the unregistered GPU writer's root signature through the fence")]
+ Root(ID3D12RootSignature),
+ #[expect(dead_code, reason = "retains the unregistered GPU writer's pipeline through the fence")]
+ Pipeline(ID3D12PipelineState),
+}
 impl Pin{fn keep(&self,l:&HostList){match self{Self::Resource(x)=>l.keep(x),Self::Heap(x)=>l.keep(x),Self::Allocation(x)=>l.keep(x),Self::Root(x)=>l.keep(x),Self::Pipeline(x)=>l.keep(x)}}}
 pub(crate) struct Pins(pub Vec<Pin>);
-pub(crate) enum Payload{Auto,HostValue(f32),Gpu(Arc<dyn PixelWriter>)}
+pub(crate) enum Payload{
+ Auto,
+ #[expect(dead_code, reason = "no independently calibrated host-exposure provider is registered")]
+ HostValue(f32),
+ #[expect(dead_code, reason = "no independently calibrated GPU exposure writer is registered")]
+ Gpu(Arc<dyn PixelWriter>),
+}
 pub(crate) struct Measurement{pub id:Identity,pub proof:Domain,pub pre:PreExposure,pub payload:Payload}
 pub(crate) struct Request<'a>{pub key:Key,pub stamp:cam::Stamp,pub prefix:&'a HostList,pub queue:&'a ID3D12CommandQueue}
-pub(crate) struct Prefix<'a>{pub key:Key,pub stamp:cam::Stamp,pub state:&'a State,pub list:&'a HostList,pub pso:&'a HostPipeline,
- pub groups:[u32;3],pub scene:&'a ID3D12Resource,pub scene_generation:u64}
+pub(crate) struct Prefix<'a>{pub key:Key,pub stamp:cam::Stamp,pub state:&'a State,pub list:&'a HostList,
+ #[expect(dead_code, reason = "passed to an independent provider to verify the original pipeline identity")]
+ pub pso:&'a HostPipeline,
+ pub groups:[u32;3],
+ #[expect(dead_code, reason = "passed to an independent provider to verify the original scene resource identity")]
+ pub scene:&'a ID3D12Resource,
+ pub scene_generation:u64}
 impl Prefix<'_>{
+ #[expect(dead_code, reason = "reserved for an independent scene provider; the live native route acquires its own binding")]
  pub(crate) fn native_encoder(&self,generation:u64,authority:[u8;32])->Option<PreExposure>{
    if generation==0||authority==[0;32]||self.groups!=[320,180,1]||self.key.frame!=self.stamp.sequence||
       self.key.recording==0||self.scene_generation==0{return None}

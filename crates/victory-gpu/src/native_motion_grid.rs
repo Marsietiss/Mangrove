@@ -48,6 +48,7 @@ impl Grid{
   Some(Self{xs:axis(e[0],r.map(|p|(p[0],p[2])),2)?,ys:axis(e[1],r.map(|p|(p[1],p[3])),1)?})
  }
  pub(crate) fn at(&self,i:usize)->Option<[u32;2]>{(i<48).then(||[self.xs[i%8],self.ys[i/8]])}
+ #[cfg(feature="diagnostics")]
  pub(crate) fn constants(&self,ticket:[u32;2])->[u32;16]{
    let mut w=[0;16];w[..8].copy_from_slice(&self.xs);w[8..14].copy_from_slice(&self.ys);w[14..].copy_from_slice(&ticket);w
  }

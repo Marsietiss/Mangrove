@@ -66,7 +66,8 @@ impl Cut{
   if q==0||signals[0]==0||signals[0]>=signals[1]||self.last.get(&q).is_none_or(|&s|s<signals[1]){return None}
   let mut f=Frozen{blocked:self.overflow,..Default::default()};let mut ids:BTreeMap<Id,[(usize,bool);2]>=Default::default();let mut excluded=BTreeSet::new();let mut regions=BTreeSet::new();
   for((_,_,k),r)in &self.lists{
-   let k=*k;let Some((queue,v))=r.sent else{continue};if queue==q&&v>signals[k]{continue}if queue!=q||v==0{f.blocked=true;continue}
+   let k=*k;let Some((queue,v))=r.sent else{continue};if queue==q&&v>signals[k]{continue}
+   if queue!=q||v==0{f.blocked=true;continue}
    f.submitted[k]+=r.rows.len();
    // Same-fence list/command order is not established. It can invalidate a candidate, never support it.
    let ambiguous=v==signals[k]||r.repeat||k==1&&v<=signals[0];if v==signals[k]{f.same_cut[k]+=r.rows.len()}

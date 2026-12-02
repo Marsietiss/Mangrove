@@ -46,12 +46,13 @@ pub(super) fn resolve(p:&Published,h:&crate::descriptor::host::HostHeap,idx:u32,
 /// The caller separately authenticates the stage/role, queue submission, and completed fence.
 pub(crate) struct PhotoRaw{pub(crate) sh:Arc<crate::shadow::Shadow>,pub(crate) offset:u64,pub(crate) bytes:u64,pub(crate) generation:u64,pub(crate) guard:generation::Stamp}
 pub(super) fn photo_site(table:u8,base:u32,word:u32,slot:u32)->Result<usize,&'static str>{
- if table!=0||base%32!=0{return Err("raw_scene_table_or_recording")}
+ if table!=0||!base.is_multiple_of(32){return Err("raw_scene_table_or_recording")}
  let j=match word{8=>0,168=>1,304=>2,_=>return Err("raw_scene_word")};
  if (base/32).checked_add(word/8)!=Some(slot){return Err("raw_scene_dynamic_slot")}Ok(j)
 }
+#[expect(clippy::too_many_arguments, reason="authenticates the raw binding against independent heap, table, slot and recording witnesses")]
 pub(crate) fn photo_final_raw(s:&State,h:&crate::descriptor::host::HostHeap,heap_key:usize,table:u8,base:u32,word_dw:u32,slot:u32,recording:u64)->Result<PhotoRaw,&'static str>{
- if table!=0||recording==0||s.recording!=recording||base%32!=0{return Err("raw_scene_table_or_recording")}
+ if table!=0||recording==0||s.recording!=recording||!base.is_multiple_of(32){return Err("raw_scene_table_or_recording")}
  let j=photo_site(table,base,word_dw,slot)?;
  if slot<h.count(){return Err("raw_scene_dynamic_slot")}
  let Some(Root::Table(handle))=s.roots_ref(false).first()else{return Err("raw_scene_table_absent")};

@@ -1685,10 +1685,11 @@ mod host {
         if menu && cursor::captured() {
             cursor::MENU_FREED.store(true, Ordering::Relaxed);
             cursor::release();
-        } else if !menu && cursor::MENU_FREED.swap(false, Ordering::Relaxed) {
-            if !cursor::USER_OFF.load(Ordering::Relaxed) {
-                cursor::capture();
-            }
+        } else if !menu
+            && cursor::MENU_FREED.swap(false, Ordering::Relaxed)
+            && !cursor::USER_OFF.load(Ordering::Relaxed)
+        {
+            cursor::capture();
         }
     }
 }

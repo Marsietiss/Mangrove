@@ -3,7 +3,9 @@ use super::HostHeap;
 use crate::resource::HostTexture;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(test, feature = "diagnostics"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
@@ -16,6 +18,7 @@ pub(crate) fn on() -> bool {
 
 /// Independent opt-in; does not make a fourth SR view globally eligible.
 pub(crate) fn t146_on()->bool{static FLAG:OnceLock<bool>=OnceLock::new();*FLAG.get_or_init(||cfg!(feature="diagnostics") && on() && std::env::var("VICTORY_NATIVE_TAA_T146_READ").as_deref()==Ok("1"))}
+#[cfg(any(test, feature = "diagnostics"))]
 fn mapping_red(v:u32)->bool{v&7==0 && v&(1<<12)!=0 && v&!0x1fff==0 && (0..4).all(|k|((v>>(3*k))&7)<=5)}
 #[derive(Clone)]
 pub(super) struct Source {
@@ -42,12 +45,15 @@ struct Stamp {
     write_gen: u64,
     view: Option<Source>,
     sealed: bool,
+    #[cfg(any(test, feature = "diagnostics"))]
     red_cert: Option<Arc<AtomicBool>>,
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 impl Stamp{
  fn revoke_red(&mut self){if let Some(c)=self.red_cert.take(){c.store(false,Ordering::Release)}}
 }
+#[cfg(any(test, feature = "diagnostics"))]
 impl Drop for Stamp{fn drop(&mut self){self.revoke_red();}}
 // Only the recording thread inside the original table-entry materializer can
 // originate a proof. Other writers may invalidate it, never republish it.
@@ -81,7 +87,11 @@ impl HostHeap {
         let mut slots = self.sr.slots.lock().unwrap_or_else(|e| e.into_inner());
         if slots.len() >= 8192 && !slots.contains_key(&idx) { return None; }
         let write_gen = self.sr.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        slots.insert(idx, Stamp { owner, dword, write_gen, view: None, sealed: false,red_cert:None });
+        slots.insert(idx, Stamp {
+            owner, dword, write_gen, view: None, sealed: false,
+            #[cfg(any(test, feature = "diagnostics"))]
+            red_cert: None,
+        });
         Some(Writer(WRITER.replace(Some((std::ptr::from_ref(self) as usize,idx,owner)))))
     }
     pub(crate) fn sr_seal(&self, base: u32, owner: u64) {
@@ -97,6 +107,7 @@ impl HostHeap {
         crate::draw::native_sr_aux_issue::touch(self.heap.as_raw() as usize,idx,1);
         if !on() || idx < self.count || idx - self.count >= self.dynamic { return; }
         if let Some(s) = self.sr.slots.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&idx) {
+            #[cfg(any(test, feature = "diagnostics"))]
             s.revoke_red();
             s.view = None;
             s.write_gen = self.sr.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -122,11 +133,14 @@ impl HostHeap {
     pub(super) fn sr_publish(&self, t: Ticket, actual: Source) {
         let mut slots = self.sr.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = slots.get_mut(&t.index) && s.write_gen == t.write_gen && t.write_gen != 0 && !s.sealed {
+            #[cfg(any(test, feature = "diagnostics"))]
             s.revoke_red();
+            #[cfg(feature = "diagnostics")]
             if s.dword==72&&t146_on(){s.red_cert=Some(Arc::new(AtomicBool::new(true)))}
             s.view = Some(actual);
         }
     }
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn sr_t146(&self, owner:u64, base:u32)->Option<(BoundSrv,Arc<AtomicBool>)>{
         if !t146_on()||self.sampler||owner==0||base<self.count{return None}
         let idx=base.checked_add(9)?;if idx-self.count>=self.dynamic{return None}
@@ -158,12 +172,16 @@ impl HostHeap {
 /// owners don't prevent GPU writes, establish depth/jitter conventions, or retire lists.
 pub(crate) struct PreparedNativeTaa {
     pub(crate) inputs: Inputs,
+    #[cfg(feature = "diagnostics")]
     pub(crate) group_count: [u32;3],
     /// Dispatch grid, verified equal to all three *authored* single-mip mip-0 extents.
     /// No assertion about the required output resolution or actual shader coverage.
     pub(crate) grid_extent: [u32;2],
+    #[cfg(feature = "diagnostics")]
     pub(crate) list_id: usize,
+    #[cfg(feature = "diagnostics")]
     pub(crate) pipeline_id: usize,
+    #[cfg(feature = "diagnostics")]
     pub(crate) root_id: usize,
     pub(crate) bind_id: u64,
 }

@@ -576,7 +576,7 @@ extern "system" fn size_bytes(this: This) -> u64 {
 
 /// Slot 0x20 `GetResourceBaseAlignmentBytes`.
 extern "system" fn base_alignment_bytes(this: This) -> u64 {
-    u64::from(computer(this).texture.alignment)
+    computer(this).texture.alignment
 }
 
 /// Slot 0x28 `GetMipLevelOffsetBytes(plane, mip)`: the mip's offset from the

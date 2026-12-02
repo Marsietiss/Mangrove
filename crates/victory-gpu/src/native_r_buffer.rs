@@ -96,9 +96,12 @@ pub(crate) fn begin(s:&State,l:&HostList,kind:&'static str,a:u32,b:u32)->(Option
 pub(crate) fn end(l:&HostList,(p,h):(Option<Packet>,Option<measured_history::Ticket>)){
  if let Some(om::Ticket::Blend(w))=p.as_ref().and_then(|v|v.witness.as_ref()){blend::finish_query(l,w)}
  measured_history::end(l,h);end_original(l,p)}
-fn end_original(l:&HostList,p:Option<Packet>){if let Some(mut p)=p{if let Some(w)=&p.witness{om::end(l,w)}if let(Some(t),Some(rb))=(&p.tar,&p.rb){p.bad|=!stripes(l,t,rb,true)}if let Ok(mut b)=BOOK.lock(){if !b.done{b.rows.push(p)}}}}
+fn end_original(l:&HostList,p:Option<Packet>){if let Some(mut p)=p{if let Some(w)=&p.witness{om::end(l,w)}
+if let(Some(t),Some(rb))=(&p.tar,&p.rb){p.bad|=!stripes(l,t,rb,true)}
+if let Ok(mut b)=BOOK.lock()&& !b.done{b.rows.push(p)}}}
 pub(crate) fn dispatched(s:&State,l:&HostList,kind:&'static str,n:[u32;3]){if kind=="dispatch"&&n.iter().all(|&x|x!=0){end_original(l,prepare(s,l,kind));}}
-pub(crate) fn reset(l:&HostList){measured_history::reset(l);if !on(){return}if let Some(k)=super::super::list_key(l)&&let Ok(mut b)=BOOK.lock(){for p in &mut b.rows{if p.key==k{p.active=false}}}}
+pub(crate) fn reset(l:&HostList){measured_history::reset(l);if !on(){return}
+if let Some(k)=super::super::list_key(l)&&let Ok(mut b)=BOOK.lock(){for p in &mut b.rows{if p.key==k{p.active=false}}}}
 fn pixels(p:&Packet)->Option<usize>{let rb=p.rb.as_ref()?;let mut ptr=std::ptr::null_mut();unsafe{rb.Map(0,Some(&D3D12_RANGE{Begin:0,End:(2*HALF)as usize}),Some(&mut ptr)).ok()?;}
  let out=if ptr.is_null(){None}else{let bytes=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>(),(2*HALF)as usize)};let(a,b)=bytes.split_at(HALF as usize);logic::ink(a,b)};unsafe{rb.Unmap(0,Some(&D3D12_RANGE{Begin:0,End:0}))};out}
 pub(crate) fn send(q:usize,fence:u64,lists:&[Option<ID3D12CommandList>],from:usize){measured_history::send(q,fence,lists,from);if !on(){return}let first=super::super::FIRST.load(Acquire);if first==0{return}let Ok(mut book)=BOOK.lock()else{return};if book.done{return}

@@ -22,9 +22,9 @@ fn decode(g:&[u8],lane:usize,r:[geom::Range;3])->Option<Footprint>{
  if ids!=decoded||ids[0]==ids[1]||ids[1]==ids[2]||ids[2]==ids[0]{return None}
  let selector=word(at(ids[0]as usize),56);
  let vertex=|id:u32|->Option<Vertex>{let v=at(id as usize);let i=word(v,76);
- if word(v,112)!=1396919346||word(v,60)!=2||word(v,56)!=selector||i%2!=0{return None}
+ if word(v,112)!=1396919346||word(v,60)!=2||word(v,56)!=selector||!i.is_multiple_of(2){return None}
  let data=word(v,80);let index=((data>>(8*(i%4)))&0xffff)as u16;
- if word(v,48)!=u32::from(index){return None}let dst=word(v,52);if dst%4!=0{return None}
+ if word(v,48)!=u32::from(index){return None}let dst=word(v,52);if !dst.is_multiple_of(4){return None}
  let _=read(r[2],u64::from(i&!3),4)?; // the shader actually loaded an entire aligned word.
  Some(Vertex{src:read(r[0],dst.into(),12)?,bits:[word(v,64),word(v,68),word(v,72)],index_src:read(r[2],i.into(),2)?,selected_index:index})};
  let vv=[vertex(ids[0])?,vertex(ids[1])?,vertex(ids[2])?];

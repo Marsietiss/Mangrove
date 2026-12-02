@@ -262,7 +262,7 @@ fn shed_refresh(physical: u64, commit: u64) {
         ShedEvent::Paused(ms) => {
             count(PAUSES, 1);
             let n = c[PAUSES] + 1;
-            if n <= 20 || n % 50 == 0 {
+            if n <= 20 || n.is_multiple_of(50) {
                 tracing::info!(
                     physical_free_mib = physical >> 20,
                     pass_freed_mib = freed >> 20,
@@ -412,7 +412,7 @@ pub(crate) fn note_let_go(moment: u64) {
 pub(crate) fn note_draw_skipped(len: u64) {
     count(DRAWS_SKIPPED, 1);
     let n = LOW_RAM_COUNTS[DRAWS_SKIPPED].load(Ordering::Relaxed);
-    if n <= 20 || n % 1000 == 0 {
+    if n <= 20 || n.is_multiple_of(1000) {
         tracing::warn!(len, n, low_ram = low_ram_on(), "low RAM: a window could not be made; the draw goes without it");
     }
 }
@@ -507,7 +507,7 @@ pub(crate) fn allocation_error(error: &windows::core::Error) {
     }
     // Which memory ran out: said at the first refusal and every 2,000th after.
     let n = OOM_SEEN.fetch_add(1, Ordering::Relaxed);
-    if n % 2000 == 0 {
+    if n.is_multiple_of(2000) {
         let pc = memory_status();
         let card = crate::host::host().and_then(|h| h.video_memory_groups());
         tracing::warn!(
@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn shedding_never_takes_what_was_used_in_the_last_frames() {
         // Sweep: at most 500 ms, never fewer than SHED_IDLE_FRAMES (>= 3) frames.
-        assert!(SHED_IDLE_FRAMES >= 3);
+        const { assert!(SHED_IDLE_FRAMES >= 3) };
         assert_eq!(window_sweep_idle(false, 10_000, 4), (10_000, 4));
         assert_eq!(window_sweep_idle(true, 10_000, 4), (SHED_IDLE_MS, SHED_IDLE_FRAMES));
         assert_eq!(window_sweep_idle(true, 10_000, 1), (SHED_IDLE_MS, SHED_IDLE_FRAMES));

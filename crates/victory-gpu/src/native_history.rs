@@ -73,7 +73,8 @@ pub(crate) fn invalidate(h:usize,first:u32,n:u32){
     let mut g=GUARDS.lock().unwrap_or_else(|p|p.into_inner());
     if n==1{if let Some(v)=g.remove(&(h,first)).and_then(|w|w.upgrade()){v.store(false,Release)}}else{
         g.retain(|&(k,i),w|{if k==h && i.checked_sub(first).is_some_and(|d|d<n){if let Some(v)=w.upgrade(){v.store(false,Release)} false}else{w.strong_count()>0}});
-    } if g.is_empty(){MON.store(false,Release)}
+    }
+     if g.is_empty(){MON.store(false,Release)}
 }
 #[derive(Clone)]
 pub(crate) struct Row{hash:String,scene_code:Option<(blake3::Hash,usize)>,stage:&'static str,role:&'static str,access:&'static str,root:u8,offset:u32,reg:u32,

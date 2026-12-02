@@ -29,6 +29,7 @@ pub(super) fn reserve(arm:u64,f:u64,list:usize,epoch:u64,id:Id)->bool{let Ok(mut
  let Some(k)=open(&mut b,arm,f)else{return false};if b.seal.is_some(){return false}let yes=b.cohort.admit(k,id);b.cut.note(k,list,epoch,cut::Seen::Known(id,yes));if yes{b.count[k]+=1}yes
 }
 pub(super) fn failed(arm:u64,f:u64,id:Id){if let Ok(mut b)=BOOK.lock() && b.arm==arm && f.checked_sub(arm).is_some_and(|d|d<2){b.abstain.insert(id);}}
+#[expect(clippy::too_many_arguments, reason="the GPU ticket binds distinct recording, readback and target witnesses")]
 pub(super) fn new_ticket(arm:u64,f:u64,x:u32,epoch:u64,list:ID3D12CommandList,back:ID3D12Resource,rt:ID3D12Resource,owners:Option<Owners>)->Result<Ticket,String>{
  if epoch==0||x==0||x>64{return Err("bad_ticket".into())}
  Ok(Ticket{arm,f,x,epoch,list,back,rt,owners,submit:None,bad:false,reset:false,done:false,rows:Vec::new(),source_count:None,transform:Default::default(),edge:None})
@@ -37,28 +38,30 @@ pub(super) fn issued(mut t:Ticket){if let Ok(mut b)=BOOK.lock() && b.arm==t.arm{
  if t.owners.as_ref().is_none_or(|o|!o.current()){t.bad=true}
  tracing::info!(target:"victory_gpu::native_taa",frame=t.f,groups=t.x,epoch=t.epoch,identity=t.owners.is_some(),list=t.list.as_raw()as usize,"NTOBJECT_ISSUE private mesh recorded; not yet a completed object");
  b.tickets.push(t);LIVE.store(true,std::sync::atomic::Ordering::Release)}}
-pub(crate) fn reset(list:&HostList){if !LIVE.load(Acquire){return}if let Ok(mut b)=BOOK.lock(){if b.seal.is_none(){b.cut.reset(list.list.as_raw()as usize)}for t in b.tickets.iter_mut().filter(|t|t.list.as_raw()==list.list.as_raw()){
+pub(crate) fn reset(list:&HostList){if !LIVE.load(Acquire){return}
+if let Ok(mut b)=BOOK.lock(){if b.seal.is_none(){b.cut.reset(list.list.as_raw()as usize)}for t in b.tickets.iter_mut().filter(|t|t.list.as_raw()==list.list.as_raw()){
  if t.submit.is_none(){t.bad=true}t.reset=true;}}}
 pub(crate) fn touch(heap:usize,start:u32,n:u32){if !LIVE.load(Acquire){return}
  if let Ok(mut b)=BOOK.lock(){for t in b.tickets.iter_mut().filter(|t|!t.bad&&!t.done){
- if t.owners.as_ref().is_some_and(|o|o.heap==heap && o.indices.iter().any(|&i|i.checked_sub(start).is_some_and(|z|z<n))){
-   if t.submit.as_ref().is_none_or(|(_,v,h)|{let d=unsafe{h.GetCompletedValue()};d==u64::MAX||d<*v}){t.bad=true}
- }}}}
+ if t.owners.as_ref().is_some_and(|o|o.heap==heap && o.indices.iter().any(|&i|i.checked_sub(start).is_some_and(|z|z<n)))
+   && t.submit.as_ref().is_none_or(|(_,v,h)|{let d=unsafe{h.GetCompletedValue()};d==u64::MAX||d<*v}){t.bad=true}}}}
 pub(crate) fn queue(fence:&ID3D12Fence,q:usize,value:u64,lists:&[Option<ID3D12CommandList>]){
  if !LIVE.load(Acquire){return}let Ok(mut b)=BOOK.lock()else{return};let mut changed=false;
  if b.seal.is_none(){for list in lists.iter().flatten(){b.cut.sent(list.as_raw()as usize,q,value)}b.cut.front(q,value);}
  for t in &mut b.tickets{
   if !t.reset{let n=lists.iter().flatten().filter(|l|l.as_raw()==t.list.as_raw()).take(2).count();
-   if n!=0{if n!=1||t.submit.is_some()||q==0||value==0||unsafe{fence.GetCompletedValue()}>=value{t.bad=true}
-    else if t.owners.as_ref().is_none_or(|o|!o.current()){t.bad=true}else{t.submit=Some((q,value,fence.clone()))}}}
+   if n!=0{if n!=1||t.submit.is_some()||q==0||value==0||unsafe{fence.GetCompletedValue()}>=value
+     || t.owners.as_ref().is_none_or(|o|!o.current()){t.bad=true}else{t.submit=Some((q,value,fence.clone()))}}}
   if t.done||t.bad{continue}let Some((queue,goal,h))=&t.submit else{continue};let complete=unsafe{h.GetCompletedValue()};
-  if complete==u64::MAX{t.bad=true;continue}if complete<*goal{continue}
+  if complete==u64::MAX{t.bad=true;continue}
+  if complete<*goal{continue}
   let n=source::header()+t.x as usize*128*source::stride();let region=D3D12_RANGE{Begin:0,End:n};let mut ptr=std::ptr::null_mut();
   if unsafe{t.back.Map(0,Some(&region),Some(&mut ptr))}.is_err()||ptr.is_null(){t.bad=true;continue}
   let bytes=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>(),n)};
   let (header,bytes)=bytes.split_at(source::header());if source::on(){t.transform=source::transform(header);}
   if let Some(o)=&t.owners && let Some(sh)=o.inst_writer.as_ref().and_then(std::sync::Weak::upgrade) && sh.buffer==o.ranges[1].r{
-   crate::instance_writer::transfer::complete(t.f,t.epoch,t.list.as_raw()as usize,&sh,o.ranges[1].off,*queue,*goal,complete,t.transform.current.as_ref(),t.transform.previous.as_ref());
+   crate::instance_writer::transfer::complete(t.f,t.epoch,t.list.as_raw()as usize,&sh,o.ranges[1].off,
+       (*queue,*goal,complete),[t.transform.current.as_ref(),t.transform.previous.as_ref()]);
   }
   let raw_prims=bytes.chunks_exact(source::stride()).filter(|v|v[44..48]==1u32.to_le_bytes()&&v[32..36]!=v[36..40]&&v[36..40]!=v[40..44]&&v[32..36]!=v[40..44]).count();
   if let Some(s)=&t.owners{let ranges=std::array::from_fn(|i|s.ranges[i].key());if source::on(){if let Some(rows)=source::geometry(bytes,t.x,ranges){t.rows=rows;t.source_count=source::scan(bytes,t.x,ranges,|_|{});}}else{t.rows=geom::parse(bytes,t.x,ranges).unwrap_or_default()}}
@@ -87,9 +90,12 @@ pub(crate) fn queue(fence:&ID3D12Fence,q:usize,value:u64,lists:&[Option<ID3D12Co
  }drop(b);if changed{crate::streamline::strict_router::director::bootstrap::collector::object_refresh();}
 }
 /// This function returns unit; its observations are neither strict controls nor SDK inputs.
+#[expect(clippy::too_many_arguments, reason="preserves the collector boundary between separately observed image, depth and camera inputs")]
 pub(crate)fn precopy_compare(old:ImageSite,new:ImageSite,xy:[u32;2],sample:(f32,[f32;4]),color:[f64;2],
  holdout:bool,phase:[[f64;2];2],n:usize,selected:impl FnOnce()->(usize,Option<[f32;2]>)){
- if precopy_on()&&let Ok(mut b)=BOOK.lock(){precopy::report(&mut b,old,new,xy,sample,color,holdout,phase,n,selected)}
+ if precopy_on()&&let Ok(mut b)=BOOK.lock(){
+  precopy::report(&mut b,precopy::Observation{frames:[old,new],xy,sample,color,holdout,phase,n},selected)
+ }
 }
 pub(crate) struct GeometryObservation{pub delta:[f64;2],pub depth:[f64;2],pub trace:[u8;32]}
 pub(crate) fn joined(old:ImageSite,now:ImageSite,xy:[u32;2],sample:(f32,&[f32]),mesh_basis:Option<geom::MeshBasis>)->Option<GeometryObservation>{

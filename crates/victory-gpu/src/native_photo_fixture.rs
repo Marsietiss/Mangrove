@@ -58,7 +58,8 @@ fn t90_offset_and_rebind(){
  struct InFlight(bool);impl Drop for InFlight{fn drop(&mut self){if self.0{std::process::abort()}}}
  let mut guard=InFlight(true);let until=Instant::now()+Duration::from_secs(8);
  unsafe{queue.ExecuteCommandLists(&[Some(cmd)]);if queue.Signal(&fence,1).is_err(){std::process::abort()}}
- loop{let v=unsafe{fence.GetCompletedValue()};if v==u64::MAX||Instant::now()>=until{std::process::abort()}if v>=1{break}std::thread::sleep(Duration::from_millis(2));}
+ loop{let v=unsafe{fence.GetCompletedValue()};if v==u64::MAX||Instant::now()>=until{std::process::abort()}
+ if v>=1{break}std::thread::sleep(Duration::from_millis(2));}
  guard.0=false;assert_eq!(bits(&read),Some(expected),"observer must capture exactly offsets 64/68, not 0/4");
  assert_eq!(bits(&regular_read[0]),Some(expected.map(|x|x^a)),"real SRV descriptor pre-reader");
  assert_eq!(bits(&regular_read[1]),Some(expected.map(|x|x^b)),"real SRV descriptor post-reader/PSO/root");

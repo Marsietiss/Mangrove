@@ -483,7 +483,9 @@ fn alloc_guarded_unwatched() -> Option<*mut c_void> {
             CloseHandle(section);
             return None;
         }
-        if (view.Value as usize) % PAGE != 0 || VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE).is_null() {
+        if !(view.Value as usize).is_multiple_of(PAGE)
+            || VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE).is_null()
+        {
             UnmapViewOfFile(view);
             CloseHandle(section);
             return None;
@@ -1922,9 +1924,11 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     lift_thread();
     let _urgent = victory_gpu::urgent_guards();
     if page_map_coalesce()
-        && ranges
-            .iter()
-            .all(|&(to, from, len)| to as usize % PAGE == 0 && (from == 0 || from as usize % PAGE == 0) && len as usize % PAGE == 0)
+        && ranges.iter().all(|&(to, from, len)| {
+            (to as usize).is_multiple_of(PAGE)
+                && (from == 0 || (from as usize).is_multiple_of(PAGE))
+                && (len as usize).is_multiple_of(PAGE)
+        })
     {
         if victory_gpu::map_decouple() != 0 {
             // `map_decouple`: the views' lock and the stripes one range at
@@ -2930,7 +2934,7 @@ mod tests {
                 } else {
                     (XMemAllocDefault(size, attributes), std::ptr::null_mut())
                 };
-                assert!(!p.is_null() && p as usize % align == 0, "field {field:#x}");
+                assert!(!p.is_null() && (p as usize).is_multiple_of(align), "field {field:#x}");
                 // SAFETY: first and last bytes of the allocation.
                 unsafe {
                     p.cast::<u8>().write(0xab);
@@ -3577,7 +3581,7 @@ mod tests {
         assert_eq!(physical().views.get(&(to as usize)).map(|(sz, _)| *sz), Some(4 * PAGE));
         // Unmapping via from=0 clears the view.
         assert!(map_aliases(&[(to, 0, len)]));
-        assert!(physical().views.get(&(to as usize)).is_none());
+        assert!(!physical().views.contains_key(&(to as usize)));
         assert_eq!(XMemMapPhysicalPages(at(0), 4, std::ptr::null()), at(0));
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }

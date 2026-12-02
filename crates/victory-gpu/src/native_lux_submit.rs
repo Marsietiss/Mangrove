@@ -51,7 +51,7 @@ fn kind(p:&HostPipeline)->Option<Role>{
 #[derive(Default)]pub(crate) struct Prep{pub(crate) role:Option<Role>,resolved:Option<(u32,usize,usize,bool)>,pso:usize}
 pub(super) fn begin(s:&mut State,p:&HostPipeline){s.native_encoder=Prep::default();let f=crate::passframe::list_frame();if tracked(f){
  s.native_encoder.role=kind(p).filter(|r|!r.survey()||(trace_on()&&capture(f)));s.native_encoder.pso=p.pso.as_raw()as usize;}}
-fn index(base:u32,k:u32)->Option<u32>{let o=base.checked_add(k.checked_mul(32)?)?;if base%32!=0||o/32>999999{return None}Some(o/32)}
+fn index(base:u32,k:u32)->Option<u32>{let o=base.checked_add(k.checked_mul(32)?)?;if !base.is_multiple_of(32)||o/32>999999{return None}Some(o/32)}
 pub(super) fn bound(s:&mut State,p:&HostPipeline,st:&crate::pipeline::host::Stage,values:&[u32],made:&[(u8,u32)]){
  let Some(r)=s.native_encoder.role else{return};s.native_encoder.resolved=None;
  if s.recording==0||s.tables_gone||!s.host_heaps_set||s.heaps!=s.host_heaps||s.native_encoder.pso!=p.pso.as_raw()as usize{return}
@@ -59,9 +59,9 @@ pub(super) fn bound(s:&mut State,p:&HostPipeline,st:&crate::pipeline::host::Stag
  let words:Vec<_>=tr.host.user_data.iter().filter(|v|v.root==RootType::Table&&v.slot==t).collect();
  if words.len()!=1||words[0].index!=word||words[0].dword!=0{return}
  let access=if r.srv(){ResourceType::Srv}else{ResourceType::Uav};
- if let Some(out)=r.scene_slot(){if tr.used.iter().filter(|u|u.slot==t&&u.root==RootType::Table&&u.kind==ResourceType::Uav&&u.table_offset_dwords==out*8).count()!=1{return}}
+ if let Some(out)=r.scene_slot()&& tr.used.iter().filter(|u|u.slot==t&&u.root==RootType::Table&&u.kind==ResourceType::Uav&&u.table_offset_dwords==out*8).count()!=1{return}
  if tr.used.iter().filter(|u|u.root==RootType::Table&&u.kind==access&&u.slot==t&&u.table_offset_dwords==k*8&&(r!=Role::Read||u.lower_bound==90)).count()!=1{return}
- if let Some(c)=r.cb(){if tr.used.iter().filter(|u|u.root==RootType::Table&&u.kind==ResourceType::Cbv&&u.slot==t&&u.table_offset_dwords==8*c).count()!=1{return}}
+ if let Some(c)=r.cb()&& tr.used.iter().filter(|u|u.root==RootType::Table&&u.kind==ResourceType::Cbv&&u.slot==t&&u.table_offset_dwords==8*c).count()!=1{return}
  let Some(&base)=values.get(word as usize)else{return};let Some(i)=index(base,k)else{return};let Some((h,n))=s.native_slot_heap else{return};
  let ok=crate::descriptor::with_heap(h,|g|{
  let host=g.native_trace_host_if_made()?;if host.heap.as_raw()as usize!=n||g.samplers(){return None}
@@ -118,12 +118,13 @@ fn slot(s:&State,l:&HostList,h:&HostHeap,title:usize,i:u32)->Option<Slot>{
  let r=s.native_encoder.role?;let f=crate::passframe::list_frame();if !tracked(f)||s.recording==0||!s.dynamic.iter().any(|&(key,lo,len)|key==title&&i.checked_sub(lo).is_some_and(|z|z<len))||i<h.count(){return None}
  let heap=h.heap.as_raw()as usize;Some(Slot{r,list:l.list.cast().ok()?,f,e:s.recording,title,heap,i,id:stamp(),guard:slot_guard(heap,i)?,v:None,cb:None})}
 pub(crate) fn raw(s:&State,l:&HostList,h:&HostHeap,title:usize,i:u32,v:Option<Raw>){
- let Some((sh,off,bytes))=v else{return};let Some(mut a)=slot(s,l,h,title,i)else{return};if a.r==Role::Read&&(bytes!=16||sh.width()!=65536){return}if h.finish_retained(i,true).as_ref()!=Some(&sh.buffer){return}
+ let Some((sh,off,bytes))=v else{return};let Some(mut a)=slot(s,l,h,title,i)else{return};if a.r==Role::Read&&(bytes!=16||sh.width()!=65536){return}
+ if h.finish_retained(i,true).as_ref()!=Some(&sh.buffer){return}
  a.v=Some(View{sh,off,bytes,generation:a.id,guard:a.guard.clone()});if let Ok(mut b)=B.lock()&&live_book(&mut b,a.f){put(&mut b,a)}
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cb(s:&State,l:&HostList,h:&HostHeap,title:usize,i:u32,res:&ID3D12Resource,gpu:u64,dst:*mut u8,n:usize){
- if !l.native_frame_cpu_lane()||dst.is_null()||!(84..=65536).contains(&n)||gpu%256!=0||h.finish_retained(i,true).as_ref()!=Some(res){return}
+ if !l.native_frame_cpu_lane()||dst.is_null()||!(84..=65536).contains(&n)||!gpu.is_multiple_of(256)||h.finish_retained(i,true).as_ref()!=Some(res){return}
  let base=unsafe{res.GetGPUVirtualAddress()};if base==0||gpu.checked_sub(base).and_then(|x|x.checked_add(n as u64)).is_none_or(|e|e>unsafe{res.GetDesc()}.Width){return}
  let Some(mut a)=slot(s,l,h,title,i)else{return};a.cb=Some(Cb{res:res.clone(),gpu,dst:dst as usize,size:n,seen:0,words:None});if let Ok(mut b)=B.lock()&&live_book(&mut b,a.f){put(&mut b,a)}
 }
@@ -193,6 +194,7 @@ pub(crate) fn survey_issued(s:&State,l:&HostList,p:&HostPipeline,shape:[u32;3],f
  true
 }
 static BARRIER:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="diagnostics")]
 pub(crate) fn other(){if on()&&capture(crate::passframe::list_frame()){BARRIER.fetch_add(1,Relaxed);}}
 pub(crate) fn reset(l:&HostList){sky::reset(l);if !on(){return}let Ok(id)=l.list.cast::<ID3D12CommandList>()else{return};if let Ok(mut b)=B.lock(){
  for v in &mut b.rows{if v.list==id&&v.pos.is_none(){v.invalid=true}}
@@ -204,7 +206,8 @@ fn adjacent_writer(wf:u64,w:(usize,u64,u64,usize),ws:u64,rf:u64,r:(usize,u64,u64
 pub(crate) fn sent(q:usize,fence:u64,lists:&[Option<ID3D12CommandList>],from:usize){
  if !on(){return}let Ok(mut b)=B.lock()else{return};if b.rows.is_empty()||b.overflow{return}b.call+=1;let call=b.call;
  for (n,l) in lists.iter().enumerate(){let Some(l)=l else{continue};let ix=from+n;
- for x in &mut b.rows{if x.list!=*l||x.invalid{continue}if x.pos.is_some()||q==0||fence==0||lists.iter().flatten().filter(|v|*v==l).count()!=1{x.invalid=true;continue}x.pos=Some((q,fence,call,ix));
+ for x in &mut b.rows{if x.list!=*l||x.invalid{continue}
+ if x.pos.is_some()||q==0||fence==0||lists.iter().flatten().filter(|v|*v==l).count()!=1{x.invalid=true;continue}x.pos=Some((q,fence,call,ix));
  // Preserve the actual validated submit after unrelated descriptor-slot reuse.
  // View still pins the allocation; a duplicate execute makes the row invalid.
  x.sealed=x.v.as_ref().and_then(|v|Some((addr(v)?,v.generation)));}
@@ -308,7 +311,7 @@ fn publish_scales(b:&mut Book){
    }
  }
 }
-fn complete_encoder(frame:u64,e:u64,r:Role,v:&View,q:usize,signal:u64,fence:&ID3D12Fence,val:[f32;4]){
+fn complete_encoder(frame:u64,e:u64,r:Role,v:&View,(q,signal):(usize,u64),fence:&ID3D12Fence,val:[f32;4]){
  let Ok(mut b)=B.lock()else{return};let done=unsafe{fence.GetCompletedValue()};if b.overflow||done<signal||done==u64::MAX{return}
  let mut events=b.rows.iter().filter(|w|!w.invalid&&w.f==frame&&w.e==e&&w.r==r&&
    w.pos.is_some_and(|p|p.0==q&&p.1==signal)&&w.sealed.is_some_and(|(a,g)|g==v.generation && a.owner==v.sh.buffer.as_raw()as usize && a.shadow==Arc::as_ptr(&v.sh)as usize&&a.byte==v.off));

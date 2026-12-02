@@ -1145,6 +1145,7 @@ impl<T> Default for HeapRanges<T> {
 }
 
 /// Descriptor-derived references belong to the heap that produced them.
+#[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
@@ -1153,16 +1154,6 @@ pub(crate) struct BufferSweep {
     last_spans: usize,
 }
 
-impl Default for BufferSweep {
-    fn default() -> Self {
-        Self {
-            passes: 0,
-            ranges: HeapRanges::default(),
-            unwatched: Default::default(),
-            last_spans: 0,
-        }
-    }
-}
 
 impl<T> HeapRanges<T> {
     fn clear(&mut self) {
@@ -2527,7 +2518,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     self.drop_why = Why::BindMemoryNoHeap;
                     return false;
@@ -2583,15 +2574,14 @@ impl State {
                         if let Some(a)=self.aux_capture.as_mut(){a.uploaded(t,values,&made);}
                         if sr_stage {
                             let mut tables = t.host.user_data.iter().filter(|u| u.root == RootType::Table && u.slot == 1);
-                            if let Some(u) = tables.next() && tables.next().is_none() {
-                                if u.dword==0 && let Some(&sent)=values.get(u.index as usize)
+                            if let Some(u) = tables.next() && tables.next().is_none()
+                                && u.dword==0 && let Some(&sent)=values.get(u.index as usize)
                                     && made.iter().filter(|m|m.0==1).count()==1
                                     && made.iter().any(|m| m.0 == 1 && m.1 == sent) {
                                     static NEXT_SR_BIND: AtomicU64=AtomicU64::new(1);
                                     self.sr_bind_id=NEXT_SR_BIND.fetch_add(1,Ordering::Relaxed);
                                     self.sr_base = Some((l.as_raw() as usize, self.recording, sent));
                                 }
-                            }
                         }
                     } else {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
@@ -4340,6 +4330,7 @@ impl State {
     /// The scheduler uses this entry *instead of* dispatch for one admitted TAA.
     /// Every early exit or failed partial recording remains an explicit failure.
     /// Neither success nor failure can fall through to the original dispatch.
+    #[expect(dead_code, reason = "Retained entry for the isolated direct-issue route; the shipped path admits a paired sidecar")]
     pub(crate) fn dispatch_strict_native_taa(&mut self, list: &HostList, groups: [u32;3], flags: u32,
         admit: native_sr_direct::Admitted<'_>) -> Result<native_sr_direct::Produced,String> {
         let mut outcome = Err("strict TAA did not reach its verified issue point; do not submit this frame".into());
@@ -5023,7 +5014,7 @@ impl State {
             let draws: u32 = census.1.values().sum();
             if draws > 0 {
                 let mut rects: Vec<([i32; 4], u32)> = census.1.iter().map(|(r, n)| (*r, *n)).collect();
-                rects.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                rects.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
                 let scissors: Vec<String> = rects
                     .iter()
                     .take(5)
@@ -5169,12 +5160,18 @@ impl State {
         for slot in [&inputs.color,&inputs.depth,&inputs.motion]{if slot.exact_extent()!=Some(grid_extent){return None}}
         let r=[inputs.color.copy.texture.as_raw(),inputs.depth.copy.texture.as_raw(),inputs.motion.copy.texture.as_raw()];
         if r[0]==r[1] || r[0]==r[2] || r[1]==r[2]{return None}
-        Some(PreparedNativeTaa{inputs,group_count:groups,grid_extent,list_id:list.list.as_raw() as usize,
-            pipeline_id:p.pso.as_raw() as usize,root_id:p.root.as_raw() as usize,bind_id:self.sr_bind_id})
+        Some(PreparedNativeTaa{
+            inputs, grid_extent, bind_id:self.sr_bind_id,
+            #[cfg(feature="diagnostics")] group_count:groups,
+            #[cfg(feature="diagnostics")] list_id:list.list.as_raw() as usize,
+            #[cfg(feature="diagnostics")] pipeline_id:p.pso.as_raw() as usize,
+            #[cfg(feature="diagnostics")] root_id:p.root.as_raw() as usize,
+        })
     }
 
     /// Recheck in the renderer's ownership critical section, never cache success across a
     /// rebinding, submission or descriptor rewrite. This method does not itself lock the queue.
+    #[cfg(feature="diagnostics")]
     pub(crate) fn native_taa_prepared_current(&self,list:&HostList,p:&HostPipeline,groups:[u32;3],
         prior:&crate::descriptor::host::sr_provenance::PreparedNativeTaa)->bool {
         if prior.list_id!=list.list.as_raw() as usize || prior.pipeline_id!=p.pso.as_raw() as usize

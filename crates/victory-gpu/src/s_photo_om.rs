@@ -66,11 +66,12 @@ pub(super) fn end_old(l:&HostList,t:&Legacy){unsafe{
  l.list.CopyTextureRegion(&dst,0,0,0,&src,None);}}
 pub(super) fn counts_old(t:&Legacy)->Option<[usize;4]>{let mut ptr=std::ptr::null_mut();unsafe{t.read.Map(0,Some(&D3D12_RANGE{Begin:0,End:BYTES as usize}),Some(&mut ptr)).ok()?};
  let result=(!ptr.is_null()).then(||mask_counts(unsafe{std::slice::from_raw_parts(ptr.cast::<u8>(),BYTES as usize)})).flatten();unsafe{t.read.Unmap(0,Some(&D3D12_RANGE{Begin:0,End:0}))};result}
-fn mask_counts(data:&[u8])->Option<[usize;4]>{if data.len()%4!=0{return None}let mut c=[0;4];for p in data.chunks_exact(4){if p.iter().any(|v|!matches!(v,0|255))||p[3]==0&&p[..3]!=[0;3]{return None}for k in 0..4{c[k]+=usize::from(p[k]!=0)}}Some(c)}
-#[cfg(test)]mod tests{use super::*;#[test]fn r14s_gain_mask_om_coverage_and_bad_readback(){assert_eq!(mask_counts(&[0,0,0,0,255,0,255,255,0,0,0,255]),Some([1,0,1,2]));assert_eq!(mask_counts(&[255,0,0,0]),None);assert_eq!(mask_counts(&[0,7,0,255]),None);assert_eq!(mask_counts(&[1]),None);}}
+fn mask_counts(data:&[u8])->Option<[usize;4]>{if !data.len().is_multiple_of(4){return None}let mut c=[0;4];for p in data.chunks_exact(4){if p.iter().any(|v|!matches!(v,0|255))||p[3]==0&&p[..3]!=[0;3]{return None}for k in 0..4{c[k]+=usize::from(p[k]!=0)}}Some(c)}
 
 pub(super) enum Ticket{Legacy(Legacy),Blend(super::blend::Ticket)}
 pub(super) fn begin(s:&State,l:&HostList,p:&HostPipeline,t:&Target)->Result<Ticket,&'static str>{
  if super::blend::enabled(){super::blend::begin(s,l,p,t).map(Ticket::Blend)}else{begin_old(s,l,p,t).map(Ticket::Legacy)}}
 pub(super) fn end(l:&HostList,t:&Ticket){match t{Ticket::Legacy(w)=>end_old(l,w),Ticket::Blend(w)=>super::blend::end(l,w)}}
 pub(super) fn counts(t:&Ticket)->Option<[usize;4]>{match t{Ticket::Legacy(w)=>counts_old(w),Ticket::Blend(w)=>super::blend::counts(w)}}
+
+#[cfg(test)]mod tests{use super::*;#[test]fn r14s_gain_mask_om_coverage_and_bad_readback(){assert_eq!(mask_counts(&[0,0,0,0,255,0,255,255,0,0,0,255]),Some([1,0,1,2]));assert_eq!(mask_counts(&[255,0,0,0]),None);assert_eq!(mask_counts(&[0,7,0,255]),None);assert_eq!(mask_counts(&[1]),None);}}

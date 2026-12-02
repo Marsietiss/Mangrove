@@ -28,10 +28,6 @@ pub(crate) fn queued(frame:u64,q:usize,texture:Option<&Arc<HostTexture>>,overlay
     if r.len()>=N{sr::fatal("base present backlog at capacity; never evict an active frame")}
     r.push(Row{frame,guest_queue:q,base:base.clone(),sent:None});
 }
-pub(crate) fn target(frame:u64)->Option<ID3D12Resource>{
-    let r=ROWS.lock().unwrap(); let b=r.iter().find(|b|b.frame==frame && b.sent.is_none())?;
-    Some(b.base.texture.clone())
-}
 pub(crate) fn bind(frame:u64,target:&ID3D12Resource)->Result<(),String>{
     let q=ACTUAL_LANE.get();if q==0{return Err("not the original behind::Job's queue lane".into())}
     let r=ROWS.lock().unwrap();let b=r.iter().find(|b|b.frame==frame && b.guest_queue==q && b.sent.is_none()).ok_or("no matching already-enqueued base at queue admission")?;
@@ -48,16 +44,28 @@ pub(crate) fn before_display(frame:u64,texture:Option<&Arc<HostTexture>>,overlay
        sr::fatal("active frame reached Present without an accepted complete protected submit; no mixed/native fallback")
     }
 }
-pub(crate) fn committed(k:Key,queue:&ID3D12CommandQueue,signal:sr::live::Signal){
+pub(super) fn committed(k:Key,queue:&ID3D12CommandQueue,signal:sr::live::Signal){
     let lane=ACTUAL_LANE.get();let mut r=ROWS.lock().unwrap();let b=r.iter_mut().find(|b|b.frame==k.frame && b.guest_queue==lane)
        .unwrap_or_else(||sr::fatal("lost sealed base at host signal"));
     if b.sent.is_some() || signal.value==0 || signal.sequence!=k.frame{sr::fatal("duplicate/invalid signal for primary base")}
     b.sent=Some((k,queue.clone(),signal));
 }
+/// Actual back-buffer, source, and ordering evidence after DXGI returned.
+pub(crate) struct Returned<'a> {
+    pub(crate) frame: u64,
+    pub(crate) queue: &'a ID3D12CommandQueue,
+    pub(crate) src: &'a ID3D12Resource,
+    pub(crate) size: [u32; 2],
+    pub(crate) composed: bool,
+    pub(crate) back: &'a ID3D12Resource,
+    pub(crate) swap: &'a windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
+    pub(crate) timeline: &'a ID3D12Fence,
+    pub(crate) ahead_fence: u64,
+    pub(crate) hr: i32,
+}
 /// On an unadmitted regular frame remove its escrow too. This is post-DXGI,
 /// not a test used to guess admission or re-render a frame after submission.
-pub(crate) fn returned(frame:u64,queue:&ID3D12CommandQueue,src:&ID3D12Resource,size:[u32;2],composed:bool,
-    back:&ID3D12Resource, swap:&windows::Win32::Graphics::Dxgi::IDXGISwapChain3, timeline:&ID3D12Fence, ahead_fence:u64,hr:i32){
+pub(crate) fn returned(Returned { frame, queue, src, size, composed, back, swap, timeline, ahead_fence, hr }: Returned<'_>) {
     if !sr::requested(){return}
     let row={let mut g=ROWS.lock().unwrap();g.iter().position(|b|b.frame==frame).map(|i|g.remove(i))};let bd=unsafe{back.GetDesc()};
     let ok=hr==0 && !composed && size==[3840,2160] && bd.Width==3840 && bd.Height==2160 && src!=back;

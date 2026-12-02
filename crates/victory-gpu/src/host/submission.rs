@@ -593,7 +593,7 @@ impl Host {
             };
             taken
         };
-        let gear = capture.and_then(|_| work.capture.as_ref());
+        let gear = capture.and(work.capture.as_ref());
         let sync_prelude = if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -2033,12 +2033,13 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
+    #[cfg(test)]
     fn execute_own(&self, list: &HostList) -> u64 {
         self.execute_own_marked(list).0
     }
 
-    /// [`Host::execute_own`], and the line's count of things (with
-    /// [`relay`]: `Line::landed_items`) once it has landed (`drain::gate`).
+    /// Sends a closed list of ours as a flight and returns its landing mark
+    /// (with [`relay`]: `Line::landed_items`, for `drain::gate`).
     fn execute_own_marked(&self, list: &HostList) -> (u64, u64, u64) {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true, None, false) else {
@@ -2452,7 +2453,7 @@ impl Host {
     /// still holds ([`plan_holds`]); if the line moved, decided again once
     /// from what is in the air now (nothing under others any more: neither
     /// copies nor a wait). Waits where it does not hold.
-    fn from_writers_checked(&self, submitted: &mut u64, runs: &[&HostList], parts: &[usize], plan: FromWriters) -> Option<FromWriters> {
+    fn check_from_writers(&self, submitted: &mut u64, runs: &[&HostList], parts: &[usize], plan: FromWriters) -> Option<FromWriters> {
         let flow = checked_flow(
             plan,
             |plan| plan_holds(plan.3, line_moves, || Self::from_writers_stale(&plan.0)),
@@ -2861,7 +2862,7 @@ impl Host {
             if let Some(plan) = from_writers.take() {
                 lap.stage(crate::prepsplit::stage::UNDER);
                 let settling = std::time::Instant::now();
-                from_writers = self.from_writers_checked(&mut submitted, runs, &parts, plan);
+                from_writers = self.check_from_writers(&mut submitted, runs, &parts, plan);
                 // (Flights may have landed: title memory written.)
                 if from_writers.is_none() {
                     crate::watch::ask_once(&ranges);
@@ -3108,7 +3109,9 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
-            if signalled.is_ok(){if let Some(span)=strict_span.as_mut(){span.sent(&self.queue,*submitted);}}
+            if signalled.is_ok() && let Some(span) = strict_span.as_mut() {
+                span.sent(&self.queue, *submitted);
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -3802,7 +3805,7 @@ impl HostList {
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
             if scratch_pool() {
-                give_chunks(std::mem::take(&mut scratch.chunks));
+                give_chunks(std::mem::take(&mut scratch.chunks).into_iter());
             }
         }
         // SAFETY: the list is not executing.
@@ -4262,7 +4265,7 @@ impl HostList {
         const PRELUDE_TRIES: u32 = 8;
         let mut last: Option<windows::core::Error> = None;
         for tries in 0..=PRELUDE_TRIES {
-            match self.prelude.record(&prelude_pool::IDLE, &record) {
+            match self.prelude.record(&prelude_pool::IDLE, record) {
                 Some(Ok(list)) => {
                     if tries > 0 {
                         tracing::warn!(tries, frame = crate::frame::current(), "a state prelude made after a memory shortage");
@@ -4381,10 +4384,6 @@ impl HostList {
     pub(crate) fn reopen_planned_sr_side(&self,copy:&std::sync::Arc<crate::resource::HostTexture>)->Result<(),String>{
         if !self.planned_sr_scene(copy){return Err("private side prelude changed".into())}
         unsafe{self.list.Reset(&self.allocator,None)}.map_err(|e|format!("planned side reset: {e}"))
-    }
-    pub(crate) fn reopen_unsent_sr_side(&self)->Result<(),String>{
-        if !self.untouched(){return Err("staged sidecar not empty".into())}
-        unsafe{self.list.Reset(&self.allocator,None)}.map_err(|e|format!("staged side reset: {e}"))
     }
     pub(crate) fn untouched(&self) -> bool {
         {

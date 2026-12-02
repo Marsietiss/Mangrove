@@ -1,3 +1,4 @@
+#[cfg(test)]
 pub(super) const OFFSETS:[u32;11]=[16,20,24,28,32,36,40,44,48,76,80];
 pub(super) fn visible<const NEED:u64>(base:u64,off:u64,len:u64,width:u64)->Option<u64>{
     let addr=base.checked_add(off)?;

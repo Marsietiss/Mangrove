@@ -26,7 +26,7 @@ fn raw_at(old:&[f32],now:&[f32],tile:P,p:P,color:ImageTrack)->Option<(f32,[f32;4
  let current=now[q[1]as usize*SIDE+q[0]as usize];let prior=[old[j],old[j+1],old[j+SIDE],old[j+SIDE+1]];
  (prior.iter().chain([&current]).all(|v|(0.0..=1.0).contains(v))).then_some((current,prior,to.map(|v|v-v.floor())))
 }
-pub(in super::super)fn report(frame:u64,a:&[Tile],b:&[Tile],da:&[f32],db:&[f32],points:&[ImageTrack],z:&[ImageTrack],
+pub(in super::super)fn report(frame:u64,[a,b]:[&[Tile];2],[da,db]:[&[f32];2],points:&[ImageTrack],z:&[ImageTrack],
  samples:&[(P,[u32;2])],taps:&[(P,P)])->Vec<DonorRow>{
  let mut rows=Vec::with_capacity(COUNT);
  if a.len()!=COUNT||b.len()!=COUNT||da.len()!=COUNT*PATCH||db.len()!=COUNT*PATCH||samples.len()!=COUNT*9||taps.len()>COUNT*9{return rows}
@@ -92,7 +92,7 @@ pub(in super::super)fn report(frame:u64,a:&[Tile],b:&[Tile],da:&[f32],db:&[f32],
   assert!(sub_track(&pa,&pb,[0,0],base).is_none(),"the center has no admissible two-way match");
   let donor=[200,161];
   assert!(sub_track(&pa,&pb,[0,1],donor).is_some(),"the extra row is trackable");
-  let run=|t:&[(P,P)]|report(99,&a,&b,&da,&db,&[],&[],&samples,t);
+  let run=|t:&[(P,P)]|report(99,[&a,&b],[&da,&db],&[],&[],&samples,t);
   let good=run(&[(base,donor)]);assert_eq!(good.len(),1);let g=&good[0];
   assert_eq!((g.parent,g.sub,g.holdout,g.dest,g.source),(0,0,true,base,donor));assert_eq!(g.selected,[1.,-2.]);
   assert!(g.color.previous_minus_current[0]>1.5 && g.depth.unwrap().previous_minus_current[0]>1.5);
@@ -110,7 +110,7 @@ pub(in super::super)fn report(frame:u64,a:&[Tile],b:&[Tile],da:&[f32],db:&[f32],
   let mk=|i:usize,v:&[f32]|Tile{xy:[base[0]+100*i as u32,base[1]],mv:[0.;2],bits:[0;2],luma:v.to_vec()};
   let a=(0..COUNT).map(|i|mk(i,&pa)).collect::<Vec<_>>();let b=(0..COUNT).map(|i|mk(i,&pb)).collect::<Vec<_>>();
   let z=vec![0.375;COUNT*PATCH];let samples=(0..COUNT).flat_map(|i|(0..9).map({let b=&b;move |sub|(super::super::super::evidence::subgrid::texel(b[i].xy,sub).unwrap(),[0,0])})).collect::<Vec<_>>();
-  let rows=report(49,&a,&b,&z,&z,&[],&[],&samples,&[(base,donor)]);assert_eq!(rows.len(),1);
+  let rows=report(49,[&a,&b],[&z,&z],&[],&[],&samples,&[(base,donor)]);assert_eq!(rows.len(),1);
   assert_eq!(rows[0].source,donor);assert!(rows[0].depth.is_none());assert_eq!(rows[0].previous_depth_2x2,[0.375;4]);assert!(rows[0].color.previous_minus_current[0]>1.5);
  }
  #[test]fn r14aj_donor_schedule_covers_grid_and_splits_before_values(){
@@ -138,7 +138,7 @@ pub(in super::super)fn report(frame:u64,a:&[Tile],b:&[Tile],da:&[f32],db:&[f32],
    a.push(Tile{xy,luma:v(0,12),bits:[0;2],mv:[0.;2]});b.push(Tile{xy,luma:v(1,12),bits:[0;2],mv:[0.;2]});
    da.extend(v(0,100));db.extend(v(1,100));for sub in 0..9{let p=super::super::super::evidence::subgrid::texel(xy,sub).unwrap();samples.push((p,[0,0]));taps.push((p,[p[0]+1,p[1]]));}
   }
-  let timer=Instant::now();let rows=report(101,&a,&b,&da,&db,&[],&[],&samples,&taps);
+  let timer=Instant::now();let rows=report(101,[&a,&b],[&da,&db],&[],&[],&samples,&taps);
   eprintln!("48-tile full budget (all 432 original taps valid): {:?}, accepted {}",timer.elapsed(),rows.len());
   assert_eq!(rows.len(),48);assert_eq!(rows.iter().filter(|r|r.holdout).count(),16);
   assert_eq!(rows.iter().map(|r|r.parent).collect::<std::collections::HashSet<_>>().len(),48);

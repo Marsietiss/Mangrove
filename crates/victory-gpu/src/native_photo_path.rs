@@ -121,7 +121,7 @@ pub(super) fn bound(s:&mut State,p:&HostPipeline,stage:&crate::pipeline::host::S
      if role==1 && !heap.photo_source_checked(i).ok().is_some_and(|v|v.current() && v.generation==generation && v.resource==r){return None}
      if !lease.load(Acquire){return None}
      Some(Bind{param,role,access:if role==0{"cs_uav_owner"}else{"srv_owner"},reg:u.lower_bound,slot:i,word:word.index,dw:u.table_offset_dwords,
-       table:u.slot,width:w,generation:generation,owner:r,lease:Some(lease),stage:name.into(),host:*blake3::hash(&t.host.dxil).as_bytes(),bytes:t.host.dxil.len()})
+       table:u.slot,width:w,generation,owner:r,lease:Some(lease),stage:name.into(),host:*blake3::hash(&t.host.dxil).as_bytes(),bytes:t.host.dxil.len()})
    };
    if let Some(r)=one(){if s.history.photo.len()<12{s.history.photo.push(r)}else{TRUNC[fi].fetch_add(1,Relaxed);}}
  }
@@ -153,9 +153,8 @@ pub(super) fn issue(s:&State,list:&HostList,kind:&'static str,shape:[u32;3]){
      || !matches!(kind,"dispatch"|"draw"|"indexed"){return}
  let viewport=kind!="dispatch" && target_view(s);
  if s.history.photo.is_empty() && (kind=="dispatch" || !viewport){return}
- let mut v=s.history.photo.clone();if kind!="dispatch" && viewport{
-    if let Some(p)=crate::pipeline::host_pipeline(s.pipeline as crate::object::This) && p.pso.as_raw() as usize==s.host_pipeline {v.extend(rtv(s,p).unwrap_or_default())}
- }
+ let mut v=s.history.photo.clone();if kind!="dispatch" && viewport
+    && let Some(p)=crate::pipeline::host_pipeline(s.pipeline as crate::object::This) && p.pso.as_raw() as usize==s.host_pipeline {v.extend(rtv(s,p).unwrap_or_default())}
  if v.is_empty(){return}
  if v.iter().any(|r|r.role==6){
     // Inputs are only meaningful for the original single-group u12 writer bound to a 5x1 target.

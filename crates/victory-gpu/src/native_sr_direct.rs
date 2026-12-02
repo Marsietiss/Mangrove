@@ -26,6 +26,7 @@ pub(crate) struct Calibrated<'a> {
 /// Supplied ONLY by the strict frame owner. Besides this producer the owner must
 /// have reserved the secondary history/mask effects, final color path, and spatial
 /// pass suppression for precisely this frame, all before any partial submission.
+#[expect(dead_code, reason = "the direct probe is deliberately fail-closed; the shipped renderer uses the owned late gap")]
 pub(crate) struct Admitted<'a> {
     pub sequence: u64,
     pub list: &'a HostList,
@@ -36,6 +37,7 @@ pub(crate) struct Admitted<'a> {
 }
 
 #[must_use]
+#[expect(dead_code, reason = "a direct SDK output is never minted without a selected-motion producer")]
 pub(crate) struct Produced {
     pub sdk: RecordedOutput,
     pub inputs: Inputs,
@@ -45,6 +47,7 @@ pub(crate) struct Produced {
 impl Produced {
     /// Check under the submission owner's lock while the original table lease
     /// is held. Distinct from actual ordered submission, completion and Present.
+    #[expect(dead_code, reason = "reserved for a direct SDK output; the late gap owns its separate input lease")]
     pub(crate) fn input_lease_current(&self, list: &HostList) -> bool {
         list.list.as_raw() as usize == self.list_id && lease(self.registered_heap, &self.inputs)
     }

@@ -86,6 +86,7 @@ struct Binding{path:Option<observed_path::Recorded>,seen:Option<splice::Seen>,li
 struct Graphic{list:ID3D12GraphicsCommandList,generation:u64,target:ID3D12Resource,send:Option<(ID3D12CommandQueue,u64,usize)>}
 struct Original{list:ID3D12CommandList,spatial:bool,recorded:u32,sent:u32}
 #[path="strict_frame_route.rs"] mod routes;
+#[cfg(test)]
 #[path="native_scene_staged_packets.rs"] pub(crate) mod staged_packets;
 type Decision=routes::FrameRoute<Arc<sr::Primary>>;
 impl Decision{fn recording(&self)->sr::Recording{match self{Self::Reference=>sr::Recording::Native,Self::Strict(v)=>sr::Recording::Strict(v.clone())}}}
@@ -159,6 +160,7 @@ pub(crate) fn temporal_source(site:&crate::draw::native_sr_direct::late::Tempora
     if let Some(st)=stamp(crate::passframe::list_frame()){bootstrap::collector::observe_authored(st,site.authored_motion())}
 }
 #[derive(Clone,Copy)]
+#[expect(clippy::large_enum_variant, reason = "The predecessor route is a stack-local Copy witness; an indirection would change ownership")]
 enum PredecessorRoute {
     Legacy,
     Live(cam::calibration::Path),
@@ -398,6 +400,7 @@ fn unique_live(mut ids:impl Iterator<Item=u64>)->Result<u64,&'static str>{
 }
 /// Only this director maps the retained camera binding to a logical stamp.
 /// This non-consuming reference route stage is not a published scene receipt.
+#[cfg(feature="diagnostics")]
 fn current_filled_lens(frame:u64,l:&HostList,ids:&[Option<ID3D12CommandList>],index:usize)
     ->Result<(cam::Stamp,cam::FilledLens),&'static str>{
     let st=stamp(frame).ok_or("missing_current_viewport")?;
@@ -410,12 +413,14 @@ fn current_filled_lens(frame:u64,l:&HostList,ids:&[Option<ID3D12CommandList>],in
     let lens=a.handle.as_ref().ok_or("native_handle_already_consumed")?.stage_filled_lens(ids,index)?;
     Ok((st,lens))
 }
+#[expect(dead_code, reason = "The optional filled-scene provider is not registered by the shipped renderer")]
 pub(crate) struct FilledScene<'a>{
  #[cfg(feature="diagnostics")] pub measured_path:cam::calibration::Path,
  pub stamp:cam::Stamp,pub previous:cam::Stamp,pub camera:&'a cam::FilledLens,
  pub key:Key,pub queue:&'a ID3D12CommandQueue,pub inputs:&'a crate::descriptor::host::sr_provenance::Inputs}
 pub(crate) trait FilledSceneOwner:Send+Sync{fn capture(&self,current:FilledScene<'_>)->Option<bootstrap::collector::Published>;}
 static FILLED_SCENE:OnceLock<&'static dyn FilledSceneOwner>=OnceLock::new();
+#[expect(dead_code, reason = "Reserved for an alternate filled-scene provider; the shipped route uses the live source")]
 pub(crate) fn install_filled_scene(owner:&'static dyn FilledSceneOwner)->Result<(),&'static str>{
  FILLED_SCENE.set(owner).map_err(|_|"deferred scene owner already installed")
 }

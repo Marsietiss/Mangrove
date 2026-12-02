@@ -120,6 +120,7 @@ pub(crate) fn note(site: Site, size: u64) {
     SITES[site as usize].fetch_add(size, Relaxed);
 }
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn made_by() -> [u64; 6] {
     std::array::from_fn(|i| SITES[i].load(Relaxed))
 }
@@ -270,9 +271,11 @@ pub(crate) fn floor_cap(budget: u64) -> u64 {
     (budget / 4).min(256 * MIB)
 }
 
+#[cfg(feature = "diagnostics")]
 static SNAP: std::sync::Mutex<(u64, u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0, 0));
 
 /// "creates, frees, waits per frame" since the last call, for the memory line.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn churn_line(frame: u64) -> String {
     let (c, f, w) = (CREATES.load(Relaxed), FREES.load(Relaxed), WAITS.load(Relaxed));
     let mut s = SNAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,6 +290,7 @@ pub(crate) fn churn_line(frame: u64) -> String {
     out
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn per(n: u64, frames: u64) -> String {
     let t = n * 100 / frames.max(1);
     format!("{}.{:02}", t / 100, t % 100)

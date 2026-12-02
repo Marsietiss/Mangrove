@@ -4,7 +4,7 @@ pub(super) struct Pos { pub(super) queue:usize,pub(super) fence:u64,pub(super) c
 pub(super) struct Site {pub(super) frame:u64,pub(super) owner:usize,pub(super) kind:u8,pub(super) pos:Option<Pos>,pub(super) bad:bool}
 #[derive(PartialEq,Eq,Debug)]pub(super) enum Table{Direct(u32),Rebuilt(u32)}
 pub(super) fn uploaded_table(offset:u32,rebuilt:&[(u8,u32)],slot:u8)->Option<Table>{
- if offset%32!=0{return None}let mut it=rebuilt.iter().filter(|v|v.0==slot);let first=it.next();
+ if !offset.is_multiple_of(32){return None}let mut it=rebuilt.iter().filter(|v|v.0==slot);let first=it.next();
  if it.next().is_some(){return None}match first{None=>Some(Table::Direct(offset)),Some(v)if v.1==offset=>Some(Table::Rebuilt(offset)),_=>None}
 }
 #[cfg(test)]mod ntests{

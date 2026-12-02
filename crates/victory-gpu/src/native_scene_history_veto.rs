@@ -24,6 +24,7 @@ impl Anchor {
         !DONE.load(Acquire) && self.rows.iter().all(|r| r.guard.load(Acquire))
     }
 }
+#[expect(clippy::large_enum_variant, reason = "Bounded diagnostic list stores its anchor inline without one allocation per record")]
 enum Event {
     Edit(ID3D12Resource, Op),
     Mark(Anchor),
@@ -35,7 +36,7 @@ struct Book3 {
     past: Window<ID3D12Resource, ID3D12CommandQueue>,
     invalid: bool,
 }
-static S: LazyLock<Mutex<Book3>> = LazyLock::new(|| Default::default());
+static S: LazyLock<Mutex<Book3>> = LazyLock::new(Default::default);
 fn stop(b: &mut Book3) {
     b.invalid = true;
     b.lists.clear();
