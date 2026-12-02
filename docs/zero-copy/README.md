@@ -1,9 +1,10 @@
 # Zero-copy title-memory DMA: contracts, design, findings, roadmap
 
-The L0 experiment is opt-in. The card copies dirty runs directly from title memory,
-avoiding the CPU upload copy. With the optional `VICTORY_L0_EPOCH_CLASS=1` check, a live
-source needs an explicit immutable declaration. Production code currently declares none.
-The per-range completion and reuse ordering remains open.
+The L0 experiment is opt-in. A direct copy requires a source proven immutable through
+the consuming fence (PB-18). GPU-read-only intervals can still be rewritten by the CPU.
+Production code currently declares no immutable sources, so ordinary sends use the upload
+path. The earlier opt-in measurements predate mandatory immutability. Per-range completion
+and reuse ordering remains open.
 
 Idea source: an external contributor's native renderer investigation (foxhound issue #413)
 and a sanitized native speed-run snapshot; re-implemented here behind switches, never
@@ -74,7 +75,6 @@ visibility, consumption and title-visible completion.
 - VICTORY_LOW_PRIVATE_WATCH (0): the substrate.
 - VICTORY_LOW_L0_DMA (unset): per-run heap, containment, offset, lease, probe, let-go, record
   retry counters.
-- VICTORY_L0_EPOCH_CLASS (unset): require an immutable-source declaration for direct L0.
 - VICTORY_WC_BAR (unset; 3 = smart): WC buffers in CPU-mapped card memory.
 - VICTORY_ASK_FLUSH (0): the per-reservation per-flush asking loop.
 

@@ -1025,12 +1025,9 @@ fn windows_own() -> bool {
 // the title made shader-writable (a D3D12 resource with
 // ALLOW_UNORDERED_ACCESS) opens the heap only if some part is GPU read-only
 // by the title's own protection, and only those GPU-RO subranges go straight
-// (a contributor's hardened per-range gate, foxhound #413); a run is not sent directly
-// when the copy sends only changed dwords. What it trades, and why it is off by
-// default: the copy reads title memory when the submission runs, not when it
-// was prepared, so a title CPU store after the submit call reaches that
-// submission (CP-A25 is weaker; `VICTORY_SEND_OWN`'s snapshot is what the
-// other path gives).
+// (a contributor's hardened per-range gate, foxhound #413). Direct runs use
+// whole pages and require a source proven immutable through the consuming
+// fence (PB-18): the GPU reads title memory when the submission runs.
 // ---------------------------------------------------------------------------
 
 /// The smallest dirty run sent straight from the title's memory. Shorter
@@ -1056,7 +1053,7 @@ thread_local! {
     pub(crate) static L0_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-victory_core::launch_var!("VICTORY_LOW_L0_DMA", "", "Send a card copy's large dirty runs straight from the title's own memory to the card (needs private, unguarded title memory; default off)");
+victory_core::launch_var!("VICTORY_LOW_L0_DMA", "", "Send large dirty runs directly from immutable title memory (needs private, unguarded memory; default off)");
 
 /// `VICTORY_L0_PROMPT=1` (`VICTORY_LOW_L0_DMA` on, default off): a
 /// submission's direct runs are recorded into a list of their own and sent
@@ -1150,10 +1147,8 @@ pub(crate) struct L0Dma {
     /// The copy's source is declared provably immutable: never rewritten
     /// between a run's layout and its flight's fence. Set only by an explicit
     /// declaration ([`Shadow::declare_l0_stable`]); nothing in tree is known
-    /// stable (EPOCH-1-REFUTE-A P0-1: `memclass` is protection, `written` and
-    /// the write watch are history). The epoch classifier
-    /// ([`l0_epoch_class`]) admits a direct run only for it; mutable and
-    /// unknown fail closed to the snapshot path.
+    /// stable in production. GPU read-only protection and past write-watch
+    /// results cannot establish this property (PB-18).
     pub(crate) stable: AtomicBool,
 }
 
@@ -1612,11 +1607,13 @@ fn wait_prompt(mut completed: impl FnMut() -> u64, target: u64, until: std::time
 /// store, so a copy sending only changed dwords would keep a stale value.
 ///
 /// The run must also lie inside the heap's span `[off, off + span_len)`:
-/// GPU-RO is necessary, not sufficient (PB-12). A GPU-RO run outside the
-/// span goes as pairs; refusing it is not a violation.
+/// GPU-RO is necessary, not sufficient (PB-15). A GPU-RO run outside the
+/// span goes as pairs. `immutable_source` is required even for GPU-RO runs,
+/// because the title can still write them.
 #[allow(clippy::too_many_arguments)]
-fn l0_run_allowed(
+pub(crate) fn l0_run_allowed(
     has_heap: bool,
+    immutable_source: bool,
     allow_uav: bool,
     changes_only: bool,
     send_changed: bool,
@@ -1629,6 +1626,7 @@ fn l0_run_allowed(
     span_len: u64,
 ) -> bool {
     has_heap
+        && immutable_source
         && !changes_only
         && !send_changed
         && (gpu_ro || (!allow_uav && !written))
@@ -1644,39 +1642,6 @@ fn l0_run_allowed(
 #[inline]
 fn l0_is_ring(allow_uav: bool, off: u64, span_len: u64, len: u64) -> bool {
     allow_uav && span_len >= L0_DMA_MIN && !(off == 0 && span_len >= len)
-}
-
-/// `VICTORY_L0_EPOCH_CLASS=1` (default off): the epoch classifier gates the
-/// direct send. PB-23 says every direct copy must consume its submission
-/// epoch's bytes; a source the title may rewrite between the layout and the
-/// flight's fence does not, so only a source explicitly declared immutable
-/// may go straight (EPOCH-1-REFUTE-A P0-1: no reuse metadata exists in tree,
-/// so the declaration is the only source of truth and mutable is the
-/// default). Off: today's route, byte-identical.
-pub(crate) fn l0_epoch_class() -> bool {
-    #[cfg(test)]
-    if let Some(on) = L0_CLASS_IN_TEST.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_L0_EPOCH_CLASS").is_some_and(|v| v == "1"))
-}
-victory_core::launch_var!("VICTORY_L0_EPOCH_CLASS", "", "Send straight from title memory only for sources declared immutable; any other source takes the snapshot copy (PB-23; with no declarations L0 is off; default off)");
-
-#[cfg(test)]
-thread_local! {
-    /// Tests: [`l0_epoch_class`] for this thread
-    /// (the `L0_IN_TEST` pattern).
-    pub(crate) static L0_CLASS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// The classifier rule, pure for its test: a run may go straight from the
-/// title's memory only from a source declared immutable. Mutable and unknown
-/// fail closed to the snapshot path. This is the predicate
-/// [`Shadow::card_l0_dma_allows`] uses (REFUTE B P1-3: one predicate, not a
-/// parallel copy), and the card canary drives the same one.
-pub(crate) fn l0_epoch_permits(stable: bool) -> bool {
-    stable
 }
 
 /// Whether the title's protection for `[start + from, start + to)` says the
@@ -8406,11 +8371,8 @@ impl Shadow {
         self.card.as_ref().is_some_and(|c| c.l0_dma.is_some())
     }
 
-    /// `VICTORY_L0_EPOCH_CLASS`: declare this copy's L0 source provably
-    /// immutable. Only an explicit declaration says so; nothing in tree is
-    /// known stable (REFUTE A P0-1), so without it the classifier refuses the
-    /// direct send and the run goes the snapshot way. Used by the tests and
-    /// by any future source a runtime guarantee proves (WT-A1).
+    /// Declare that the source cannot be rewritten through the consuming fence.
+    /// Only tests supply this guarantee today (PB-18).
     #[allow(dead_code, reason = "the classifier's test and a future proven-stable source (WT-A1) declare it")]
     pub(crate) fn declare_l0_stable(&self) {
         if let Some(l0) = self.card.as_ref().and_then(|c| c.l0_dma.as_ref()) {
@@ -8506,7 +8468,8 @@ impl Shadow {
     ///   elsewhere in the buffer;
     /// - the run must lie inside the opened heap span `[off, off + span_len)`
     ///   (the whole buffer, or one run of the per-run fallback). A GPU-RO run
-    ///   outside the span goes as pairs; refusing it is not a violation.
+    ///   outside the span goes as pairs;
+    /// - the source must be immutable through the consuming fence (PB-18).
     #[inline]
     pub(crate) fn card_l0_dma_allows(&self, from: usize, to: usize) -> bool {
         let Some(l0) = self.card.as_ref().and_then(|c| c.l0_dma.as_ref()) else {
@@ -8519,27 +8482,22 @@ impl Shadow {
         // Only a shader-writable buffer needs the per-range GPU-RO look: an
         // ordinary read-only buffer takes the `!allow_uav && !written` branch,
         // so the memclass record is not consulted for it (the common case).
-        let gpu_ro = l0.allow_uav && range_is_gpu_readonly(self.start, from, to);
-        // `VICTORY_L0_EPOCH_CLASS`: PB-23. A source the title may rewrite
-        // between the layout and the flight's fence does not carry its
-        // submission epoch, so it fails closed to the snapshot path; only an
-        // explicit declaration ([`Shadow::declare_l0_stable`]) admits it.
-        // Off: today's route, byte-identical.
-        let epoch_ok = !l0_epoch_class() || l0_epoch_permits(l0.stable.load(Ordering::Relaxed));
-        epoch_ok
-            && l0_run_allowed(
-                has_heap,
-                l0.allow_uav,
-                self.changes_only.load(Ordering::Relaxed),
-                send_changed(),
-                self.written.load(Ordering::Relaxed),
-                gpu_ro,
-                from,
-                to,
-                self.len,
-                l0.off,
-                l0.span_len,
-            )
+        let immutable_source = l0.stable.load(Ordering::Relaxed);
+        let gpu_ro = immutable_source && l0.allow_uav && range_is_gpu_readonly(self.start, from, to);
+        l0_run_allowed(
+            has_heap,
+            immutable_source,
+            l0.allow_uav,
+            self.changes_only.load(Ordering::Relaxed),
+            send_changed(),
+            self.written.load(Ordering::Relaxed),
+            gpu_ro,
+            from,
+            to,
+            self.len,
+            l0.off,
+            l0.span_len,
+        )
     }
 
     /// Of a copy in the card's memory: where its CPU side is.
@@ -13153,16 +13111,16 @@ mod fox_zerocopy_tests {
     #[test]
     fn l0_dma_refuses_anything_a_shader_writes() {
         let ok = |allow_uav, changes_only, send_changed, written, gpu_ro| {
-            l0_run_allowed(true, allow_uav, changes_only, send_changed, written, gpu_ro, 0, 4096, 1 << 20, 0, 1 << 20)
+            l0_run_allowed(true, true, allow_uav, changes_only, send_changed, written, gpu_ro, 0, 4096, 1 << 20, 0, 1 << 20)
         };
         assert!(ok(false, false, false, false, false));
         assert!(!ok(true, false, false, false, false), "a shader-written buffer's non-GPU-RO run must not use the direct send (MUST FAIL)");
         assert!(!ok(false, true, false, false, false), "a copy keeping stores must not (an X->Y->X store is invisible)");
         assert!(!ok(false, false, true, false, false), "a copy sending changed dwords must not");
         assert!(!ok(false, false, false, true, false), "a copy with a declared shader write must not (non-GPU-RO run)");
-        assert!(!l0_run_allowed(false, false, false, false, false, false, 0, 4096, 1 << 20, 0, 1 << 20), "no heap, no direct send");
-        assert!(!l0_run_allowed(true, false, false, false, false, false, 4096, 4096, 1 << 20, 0, 1 << 20), "an empty run");
-        assert!(!l0_run_allowed(true, false, false, false, false, false, 0, (1 << 20) + 1, 1 << 20, 0, 1 << 20), "past the copy");
+        assert!(!l0_run_allowed(false, true, false, false, false, false, false, 0, 4096, 1 << 20, 0, 1 << 20), "no heap, no direct send");
+        assert!(!l0_run_allowed(true, true, false, false, false, false, false, 4096, 4096, 1 << 20, 0, 1 << 20), "an empty run");
+        assert!(!l0_run_allowed(true, true, false, false, false, false, false, 0, (1 << 20) + 1, 1 << 20, 0, 1 << 20), "past the copy");
     }
 
     /// MUST FAIL on a build that keeps the blanket `allow_uav` refusal at the
@@ -13175,23 +13133,27 @@ mod fox_zerocopy_tests {
     #[test]
     fn l0_dma_routes_the_gpu_ro_subrange_of_a_shader_writable_buffer() {
         assert!(
-            l0_run_allowed(true, true, false, false, false, true, 0, 4096, 1 << 20, 0, 1 << 20),
+            !l0_run_allowed(true, false, true, false, false, false, true, 0, 4096, 1 << 20, 0, 1 << 20),
+            "a GPU-RO range may be rewritten by the CPU and needs the upload path until its immutability is established"
+        );
+        assert!(
+            l0_run_allowed(true, true, true, false, false, false, true, 0, 4096, 1 << 20, 0, 1 << 20),
             "a GPU-RO run of a shader-writable buffer must go straight (MUST FAIL with the blanket allow_uav refusal)"
         );
         assert!(
-            l0_run_allowed(true, true, false, false, true, true, 0, 4096, 1 << 20, 0, 1 << 20),
+            l0_run_allowed(true, true, true, false, false, true, true, 0, 4096, 1 << 20, 0, 1 << 20),
             "a GPU-RO run cannot receive shader writes: a declared write elsewhere in the copy does not block it"
         );
         assert!(
-            !l0_run_allowed(true, true, false, false, false, false, 0, 4096, 1 << 20, 0, 1 << 20),
+            !l0_run_allowed(true, true, true, false, false, false, false, 0, 4096, 1 << 20, 0, 1 << 20),
             "a non-GPU-RO run of a shader-writable buffer must not go straight (MUST FAIL if the GPU-RO gate is dropped)"
         );
         assert!(
-            !l0_run_allowed(true, true, true, false, false, true, 0, 4096, 1 << 20, 0, 1 << 20),
+            !l0_run_allowed(true, true, true, true, false, false, true, 0, 4096, 1 << 20, 0, 1 << 20),
             "changes_only refuses even a GPU-RO run"
         );
         assert!(
-            !l0_run_allowed(true, true, false, true, false, true, 0, 4096, 1 << 20, 0, 1 << 20),
+            !l0_run_allowed(true, true, true, false, true, false, true, 0, 4096, 1 << 20, 0, 1 << 20),
             "send_changed refuses even a GPU-RO run"
         );
     }
@@ -13656,7 +13618,7 @@ mod l0_dma_tests {
         let len = 48u64 << 20;
         let (off, span) = (16u64 << 20, 16u64 << 20);
         let allows = |from: usize, to: usize| {
-            l0_run_allowed(true, true, false, false, false, true, from, to, len, off, span)
+            l0_run_allowed(true, true, true, false, false, false, true, from, to, len, off, span)
         };
         assert!(!allows(0, 4096), "MUST FAIL if containment is dropped: a run before the span");
         assert!(
@@ -13665,8 +13627,9 @@ mod l0_dma_tests {
         );
         assert!(allows((off + 4096) as usize, (off + 8192) as usize), "a GPU-RO run inside the span goes straight");
         // Positive control: the whole-buffer rule (off 0, span_len = len).
-        assert!(l0_run_allowed(true, true, false, false, false, true, 4096, 8192, len, 0, len));
+        assert!(l0_run_allowed(true, true, true, false, false, false, true, 4096, 8192, len, 0, len));
         assert!(l0_run_allowed(
+            true,
             true,
             true,
             false,
@@ -13681,10 +13644,9 @@ mod l0_dma_tests {
         ));
     }
 
-    /// T4 (REFUTE B P2-2): with a whole-buffer heap (off 0, span_len = len)
-    /// the new gate is EXACTLY the old rule, over every boolean combination
-    /// and a grid of (from, to, len). MUST FAIL if the span terms change the
-    /// whole-buffer answer.
+    /// T4 (REFUTE B P2-2): for an immutable source with a whole-buffer heap
+    /// (off 0, span_len = len), the span gate matches the old rule over the
+    /// remaining flags and a grid of (from, to, len).
     #[test]
     fn the_span_rule_is_exactly_the_old_rule_for_a_whole_buffer_heap() {
         fn old(
@@ -13713,7 +13675,7 @@ mod l0_dma_tests {
                 for &from in &edges {
                     for &to in &edges {
                         assert_eq!(
-                            l0_run_allowed(b(0), b(1), b(2), b(3), b(4), b(5), from, to, len, 0, len),
+                            l0_run_allowed(b(0), true, b(1), b(2), b(3), b(4), b(5), from, to, len, 0, len),
                             old(b(0), b(1), b(2), b(3), b(4), b(5), from, to, len),
                             "bits {bits:06b}, from {from}, to {to}, len {len}"
                         );
@@ -13981,22 +13943,6 @@ mod l0_dma_tests {
         (Arc::new(shadow), rig)
     }
 
-    /// This thread's [`l0_epoch_class`] set to `on`; put back when dropped.
-    struct Class;
-
-    impl Class {
-        fn set(on: bool) -> Class {
-            L0_CLASS_IN_TEST.set(Some(on));
-            Class
-        }
-    }
-
-    impl Drop for Class {
-        fn drop(&mut self) {
-            L0_CLASS_IN_TEST.set(None);
-        }
-    }
-
     /// This thread's [`l0_ring_count`] on; put back when dropped.
     struct RingCount;
 
@@ -14013,16 +13959,8 @@ mod l0_dma_tests {
         }
     }
 
-    /// The epoch classifier (EPOCH-COUNT-1, SCOPE 2; MUST FAIL each way),
-    /// driven through `card_l0_dma_allows`, the gate production uses:
-    /// - with the class on, a MUTABLE source (the default: nothing declared)
-    ///   is NOT admitted (fail closed to the snapshot path); a source
-    ///   declared immutable IS (the positive control);
-    /// - with the class off, the mutable source takes today's route
-    ///   (byte-identical: zero routing change);
-    /// - a run outside the heap span is refused either way.
-    /// The pure predicate is the one `card_l0_dma_allows` calls (REFUTE B
-    /// P1-3), not a parallel copy.
+    /// The production gate refuses an undeclared source and admits an
+    /// immutable source only within its heap span (PB-18).
     #[test]
     fn epoch_classifier_admits_only_a_stable_source() {
         let _turn = crate::indirect::tests::warp_turn();
@@ -14044,26 +13982,15 @@ mod l0_dma_tests {
         let (shadow, rig) = carded_shadow(&device, base, MIB, l0(false));
         let (declared, rig2) = carded_shadow(&device, base, MIB, l0(false));
         declared.declare_l0_stable();
-        // The rule itself: mutable is not a licence.
-        assert!(!l0_epoch_permits(false), "a mutable source is never a stable one");
-        assert!(l0_epoch_permits(true), "the immutable positive");
-        let _class = Class::set(true);
         assert!(
             !shadow.card_l0_dma_allows(0, 4096),
-            "MUST FAIL if a mutable source is admitted to live L0: PB-23 needs the future, not the past"
+            "MUST FAIL if a mutable source is admitted to live L0 (PB-18)"
         );
         assert!(
             declared.card_l0_dma_allows(0, 4096),
             "MUST FAIL if a declared-immutable source is excluded from L0 (positive control)"
         );
-        assert!(!shadow.card_l0_dma_allows(MIB as usize, MIB as usize + 4096), "outside the heap's span, refused");
-        drop(_class);
-        let _off = Class::set(false);
-        assert!(
-            shadow.card_l0_dma_allows(0, 4096),
-            "with the class off, today's route stands: the mutable source still goes straight, byte-identical"
-        );
-        drop(_off);
+        assert!(!declared.card_l0_dma_allows(MIB as usize, MIB as usize + 4096), "outside the heap's span, refused");
         drop(shadow);
         drop(declared);
         drop(rig);

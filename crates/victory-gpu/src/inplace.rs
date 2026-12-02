@@ -2429,17 +2429,11 @@ pub(crate) mod tests {
         assert_eq!(placed.bias, 0, "a 64 KiB aligned start: bias 0");
         let mut rig = Rig::new(&device).expect("a rig of the canary's own");
 
-        // The gate's decision, from the SAME predicate production uses
-        // (`card_l0_dma_allows` -> `l0_epoch_permits`; EPOCH-1-REFUTE-B
-        // P1-3). The class is on here, as `VICTORY_L0_EPOCH_CLASS=1` turns
-        // it: only a source declared immutable is routed direct, and a
-        // mutable one (the default: no reuse metadata) fails closed to the
-        // snapshot path. Every readback below is in this test's own rig, at
-        // its own submission's fence: test/diag only, never the frame path
-        // (EPOCH-1-REFUTE-B P2-1).
-        let class_on = true;
-        let routes_l0 = |stable_source: bool| !class_on || crate::shadow::l0_epoch_permits(stable_source);
-        assert!(!routes_l0(false), "MUST FAIL if the classifier admits a mutable source to live L0 (PB-23)");
+        // Use the production predicate with an otherwise eligible GPU-RO range.
+        let routes_l0 = |immutable_source| {
+            crate::shadow::l0_run_allowed(true, immutable_source, true, false, false, false, true, SLOT, SLOT + N, BYTES as u64, 0, BYTES as u64)
+        };
+        assert!(!routes_l0(false), "MUST FAIL if the classifier admits a mutable source to live L0 (PB-18)");
         assert!(routes_l0(true), "MUST FAIL if the classifier excludes an immutable source (positive control)");
 
         // ---- A: the MUTABLE source (the default). It is NOT routed direct:
@@ -2481,7 +2475,7 @@ pub(crate) mod tests {
         let stable_ok = got2 == recorded2;
         eprintln!("CASE A2 (immutable source routed to L0; not rewritten): destination holds the recording: {stable_ok}");
 
-        // ---- A3: the PB-23 pin. A source LABELLED stable but rewritten
+        // ---- A3: the PB-18 pin. A source LABELLED stable but rewritten
         // between record and execute reaches the card at the newer epoch, so
         // the label is load-bearing and a wrong one corrupts: the gate, not
         // history, is what makes L0 legal.
@@ -2498,7 +2492,7 @@ pub(crate) mod tests {
         let got3 = rig.fetch(&dest3, 0, N).expect("the labelled-stable source's readback");
         let pin = got3 != recorded3 && got3 == rewritten;
         eprintln!(
-            "CASE A3 (PB-23 pin: LABELLED stable but rewritten between record and execute): destination holds the rewrite: {pin}; the classifier is what prevents this, not history"
+            "CASE A3 (PB-18 pin: LABELLED stable but rewritten between record and execute): destination holds the rewrite: {pin}; the classifier is what prevents this, not history"
         );
 
         // ---- B: two flights on one ring slot, both recorded before either
@@ -2529,7 +2523,7 @@ pub(crate) mod tests {
         let b_snap = got_cn == s1 && got_cn1 == s2;
         eprintln!("CASE B (two mutable flights, one snapshot each): both flights hold their own epoch: {b_snap}");
 
-        // ---- B2: the PB-23 pin for two flights. Two DIRECT copies on one
+        // ---- B2: the PB-18 pin for two flights. Two DIRECT copies on one
         // slot, both recorded before either ran: the later epoch reaches both
         // (flight N reads the next flight's bytes). The fail-closed
         // classifier is what keeps this shape off.
@@ -2554,7 +2548,7 @@ pub(crate) mod tests {
         let b_direct_n = got_n == n_bytes;
         let b_direct_n1 = got_n1 == n1_bytes;
         eprintln!(
-            "CASE B2 (PB-23 pin: two direct flights on one slot, both recorded before either ran): flight N holds its own epoch: {b_direct_n}; flight N+1 holds its own epoch: {b_direct_n1}"
+            "CASE B2 (PB-18 pin: two direct flights on one slot, both recorded before either ran): flight N holds its own epoch: {b_direct_n}; flight N+1 holds its own epoch: {b_direct_n1}"
         );
 
         // ---- F: a CPU store and a GPU write to one byte, in a stated order.
@@ -2598,7 +2592,7 @@ pub(crate) mod tests {
         );
         assert!(
             pin,
-            "CANARY FAIL (pin): a source labelled stable but rewritten between record and execute did not read the newer epoch; the PB-23 violation is no longer modelled"
+            "CANARY FAIL (pin): a source labelled stable but rewritten between record and execute did not read the newer epoch; the PB-18 violation is no longer modelled"
         );
         assert!(b_snap, "CANARY FAIL: the two snapshots did not hold their epochs");
         assert!(
