@@ -30,7 +30,16 @@ tree.
 
 ## Run
 
-Use the normal Series X launcher option with the [experimental settings profile](series-x-dlss-settings.txt).
+In the Mangrove launcher window, choose **X**, turn off ray-traced lighting,
+and enable **DLSS Super Resolution** under **Picture**. The toggle is off by
+default for Series X and requires the normal Play preset, the NVIDIA SR files,
+and the app-local Microsoft DXC pair. For this route the launcher turns off
+frame generation and fast copy without changing your saved choices for either.
+Series S keeps its separate setting (on by default); turning it off restores
+the title's own upscaler.
+
+If you launch by command line instead, use the normal Series X launcher option
+with the [experimental settings profile](series-x-dlss-settings.txt).
 The command launcher reads settings files with CRLF line endings; this example
 writes a new private copy with Windows line endings:
 
