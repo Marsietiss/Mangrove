@@ -77,13 +77,38 @@ Every rule has a must-fail test (named in the canary/test suite).
 - PB-18 (FLIGHT-SNAPSHOT / source-epoch) every direct L0 copy consumes bytes of its
   submission epoch; a title write after that epoch belongs to a later flight and must not
   alter the earlier destination. A live-memory read at GPU execution violates this when the
-  source ring is reused between record and execution. MEASURED (card canary FAIL for live
-  L0; upload-snapshot control PASS); THEIRS native assumed serialized flights; IMPOSSIBILITY:
-  no mechanism lets the title overwrite a live ring while a delayed GPU copy reads previous
-  contents. => mutable sources use a flight-private epoch-frozen snapshot (exact offsets,
-  retain to consuming fence, recheck before submit / refuse+rebuild, never refresh while
-  active); L0 live only provably-immutable. Must-fail: record, pause, reuse ring, resume;
-  earlier destination holds later bytes.
+  source is reused between record and execution. MEASURED (card canary FAIL for live L0; upload-snapshot control PASS); THEIRS native assumed serialized flights.
+  Classification (HARD rule): NOT H_Lim. I_Lim (our placed-heap VA fixed at open, protect/
+  release fail under a standing heap, queue backlog, guard cost) + U_Lim (epoch route below
+  not measured). A source is legal only by ONE of:
+  (a) SNAPSHOT: flight-private bytes frozen before the submit call returns (exact offsets,
+      kept to the consuming fence, recheck before submit / refuse+rebuild, never refreshed
+      while active). A GPU copy RECORDED from live memory and read at execution is NOT a
+      snapshot (a recorded copy is the measured FAIL config).
+  (b) IMMUTABLE: memory provably unchanged until the consuming fence (GPU-RO alone is not
+      proof: the title rewrites GPU-RO ring slots).
+  (c) EPOCH (ring book; U_Lim, NOT MEASURED): a ring chunk may be read live only if the book
+      proves it is not given back and taken again before the reading submission finished.
+      The book is an OBSERVER, not an authority, until its COVERAGE is established: zero
+      observed premature reuses is not zero premature reuses. Coverage = every path that
+      takes, writes, gives back, releases or reads a ring chunk is enumerated and hooked
+      (today: two give-backs hooked, a third release site not; chunks read through the watch
+      record no reader), each with a positive control (an injected premature reuse on that
+      path MUST be reported), and the book cross-checked against an independent detector
+      (card canary / destination byte compare): canary FAIL while the book reports 0 =
+      coverage gap, route closed. Also: the reader-vs-finished boundary pinned by a test.
+      The one live ring-book run logged no book line: no reuse figure exists.
+      Holding a give-back until the fence changes title-visible timing: SILENT, counted
+      first, needs sign-off.
+  FRAME-LEVEL SYNC IS TOO COARSE: PB-18 is a per-chunk rule. Pacing (PresentX hold, origin
+  gating, present drain) bounds frames, not chunks: with even one frame of CPU lead a ring
+  chunk can be rewritten before the card reads it (CODE/GUESS: holds whenever a chunk is
+  given back and taken again inside one frame; not measured). MEASURED (one launch, shop spot): the
+  title is at most 1 present ahead at the origin, no early tokens, so no PresentX hold
+  could have closed it there; road not measured. Must-fail: record, pause, reuse ring,
+  resume -> earlier destination holds later bytes; a queued live GPU copy offered as (a);
+  (c) with a re-take before the reader's fence; (c) accepted while any coverage path lacks
+  its positive control.
 - PB-19 (overlap identity) descriptor/table and buffer views sharing backing use one backing
   identity + generation, exact inner offsets. Keeps AL-1/3, MEM-A16, PB-1/2/5. Must-fail:
   overlapping views resolve different bytes or wrongly invalidate each other.
