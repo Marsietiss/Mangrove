@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 static PATH:Mutex<scope::Scope<Path,ID3D12CommandQueue>>=Mutex::new(scope::Scope::new());
 pub(super) fn enabled()->bool{
     static E:OnceLock<bool>=OnceLock::new();
-    *E.get_or_init(||sr::provisional()&&staged::enabled()&&crate::draw::native_trace::history::lux::runtime_on()
+    *E.get_or_init(||sr::provisional()&&staged::enabled()&&crate::draw::native_sr_encoder::runtime_on()
         && crate::switch::on("VICTORY_NATIVE_SR_SOURCE_ADAPTER"))
 }
 fn stamp(s:cam::Stamp)->scope::Stamp{scope::Stamp{seq:s.sequence,viewport:s.viewport,epoch:s.history_epoch}}

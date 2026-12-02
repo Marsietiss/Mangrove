@@ -216,8 +216,7 @@ impl Chain {
  }
  /// The stamp must originate with the renderer's primary-view/base-present authority, not
  /// an estimated display frame, list epoch or our generation. No previous sample => warmup.
- #[cfg(feature="diagnostics")]
- pub(crate) fn prepare_native_source(&self,s:&Sample,stamp:Stamp,q:&ID3D12CommandQueue,key:crate::draw::native_sr_direct::late::Key)->Result<Ready,&'static str>{
+  pub(crate) fn prepare_native_source(&self,s:&Sample,stamp:Stamp,q:&ID3D12CommandQueue,key:crate::draw::native_sr_direct::late::Key)->Result<Ready,&'static str>{
   let p=self.prior.as_ref().ok_or("no_native_camera_predecessor")?;
   if !s.df11_pinned||!p.df11_pinned||key.frame!=stamp.sequence||key.issue==0||key.recording==0||key.parent==0||
      !s.life.0.lock().is_ok_and(|r|matches!(*r,Status::Taken)){return Err("native_camera_binding_not_current")}

@@ -5,11 +5,21 @@ use crate::streamline::native_sr::surfaces::PrimarySurfaces;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 use victory_shader::dxbc::{Container,FourCC};
-use std::{ffi::{CStr,CString},sync::Mutex};
+use std::{ffi::{CStr,CString},sync::{Mutex,OnceLock}};
 const PS: &str = "4f4ec7b16673362f";
 const VS: &str = "0309a446e1a48352";
-const FINISH_PS_DXIL:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/native_sr_finish.ps.dxil"));
-const FINISH_ROOT:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/native_sr_finish.rsig"));
+struct Shader { pixel:Vec<u8>, root:Vec<u8> }
+fn shader()->Result<&'static Shader,String>{
+    static SHADER:OnceLock<Result<Shader,String>>=OnceLock::new();
+    SHADER.get_or_init(||{
+        let (pixel,root)=crate::native_dxc_runtime::compile_finish(include_bytes!("native_sr_finish.hlsl"))?;
+        if !is_dxil(&pixel)||root.len()<32{return Err("DXC did not produce the authored finish shader and paired root".into())}
+        Ok(Shader{pixel,root})
+    }).as_ref().map_err(Clone::clone)
+}
+pub(crate) fn preflight()->Result<(),String>{
+    shader().map(|_|()).map_err(|e|format!("native SR finish needs the verified runtime DXC compiler and validator: {e}"))
+}
 fn is_dxil(data:&[u8])->bool{
     Container::parse(data).ok().is_some_and(|c|c.part(FourCC::DXIL).is_some())
 }
@@ -56,6 +66,7 @@ impl FinishRaster {
 }
 pub(crate) struct FinishPass {
     root:ID3D12RootSignature, device:ID3D12Device,
+    pixel:&'static [u8],
     cache:Mutex<Vec<(ID3D12PipelineState,Result<ID3D12PipelineState,String>)>>,
 }
 struct FinishBuilder<'a>{pass:&'a FinishPass,raster:&'a FinishRaster}
@@ -69,7 +80,7 @@ impl FinishBuilder<'_>{
         let mut d=D3D12_GRAPHICS_PIPELINE_STATE_DESC{
             pRootSignature:std::mem::ManuallyDrop::new(Some(p.root.clone())),
             VS:D3D12_SHADER_BYTECODE{pShaderBytecode:native_vs.as_ptr().cast(),BytecodeLength:native_vs.len()},
-            PS:D3D12_SHADER_BYTECODE{pShaderBytecode:FINISH_PS_DXIL.as_ptr().cast(),BytecodeLength:FINISH_PS_DXIL.len()},
+            PS:D3D12_SHADER_BYTECODE{pShaderBytecode:p.pixel.as_ptr().cast(),BytecodeLength:p.pixel.len()},
             RasterizerState:self.raster.raster,DepthStencilState:self.raster.depth,DSVFormat:self.raster.dsv,
             SampleMask:self.raster.sample_mask,PrimitiveTopologyType:D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             InputLayout:D3D12_INPUT_LAYOUT_DESC{pInputElementDescs:input.as_ptr(),NumElements:input.len() as u32},
@@ -85,13 +96,13 @@ impl FinishBuilder<'_>{
 }
 impl FinishPass {
     pub(crate) fn new(host: &crate::host::Host) -> windows::core::Result<Self> {
-        if !is_dxil(FINISH_PS_DXIL) || FINISH_ROOT.is_empty(){
-            return Err(windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL,
-                "Native SR finish requires build-time PC DXC shader model 6"));
-        }
-        // PC DXC produced this serialized root from the same authored PS.
-        let root=unsafe{crate::pipeline::create_root_signature(&host.device,FINISH_ROOT,"native_sr_finish")?};
-        Ok(Self{root,device:host.device.clone(),cache:Mutex::new(Vec::new())})
+        Self::for_device(&host.device)
+    }
+    fn for_device(device:&ID3D12Device)->windows::core::Result<Self>{
+        let shader=shader().map_err(|e|windows::core::Error::new(windows::Win32::Foundation::E_FAIL,e))?;
+        // DXC produced this serialized root from the same authored PS.
+        let root=unsafe{crate::pipeline::create_root_signature(device,&shader.root,"native_sr_finish")?};
+        Ok(Self{root,device:device.clone(),pixel:&shader.pixel,cache:Mutex::new(Vec::new())})
     }
     fn pso_for(&self,p:&crate::pipeline::host::HostPipeline)->Result<ID3D12PipelineState,String>{
         let raster=p.native_finish_raster.as_ref().ok_or("finish PSO semantics: stock raster not captured")?;
@@ -265,11 +276,19 @@ impl State {
 #[cfg(test)]
 mod native_raster_tests {
     use super::*;
-    #[test] fn authored_finish_translates_to_dxil_and_creates_its_paired_root(){
-        if FINISH_PS_DXIL.is_empty() && std::env::var_os("VICTORY_PC_DXC").is_none(){return}
-        assert!(is_dxil(FINISH_PS_DXIL));
-        let host=crate::host::host().expect("D3D12 / WARP for native finish root regression");
-        FinishPass::new(host).unwrap_or_else(|e|panic!("authored DXIL root rejected: {e}"));
+    #[test] fn authored_finish_translates_to_dxil_without_build_time_dxc(){
+        use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0,Dxgi::*};
+        // Normal unit tests need no SDK install. The integration run supplies the pinned pair
+        // beside this test executable, the same lookup exercised by a launcher build.
+        let exe=std::env::current_exe().unwrap();
+        if !exe.parent().unwrap().join("dxc-runtime").try_exists().unwrap(){return}
+        let factory=unsafe{CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))}.unwrap();
+        let warp=unsafe{factory.EnumWarpAdapter::<IDXGIAdapter>()}.unwrap();
+        let mut device=None::<ID3D12Device>;
+        unsafe{D3D12CreateDevice(&warp,D3D_FEATURE_LEVEL_12_0,&mut device)}.unwrap();
+        let finish=FinishPass::for_device(&device.unwrap()).expect("authored DXIL and paired root on WARP");
+        assert!(is_dxil(finish.pixel));
+        println!("authored DXIL compiled and root created on WARP");
     }
     #[test] fn stock_colour_only_finish_retains_native_depth_state_and_culling(){
         let mut d=D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();

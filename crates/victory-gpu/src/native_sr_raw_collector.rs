@@ -6,7 +6,7 @@ use windows::{core::{Interface,IUnknown},Win32::Graphics::Direct3D12::*};
 #[path="native_df11_field_layout.rs"] pub(crate) mod field_layout;
 #[path="native_motion_subgrid.rs"] pub(crate) mod subgrid;
 #[path="native_image_anchor.rs"] mod image_anchor;
-#[cfg(feature="diagnostics")]
+#[cfg(any(feature="diagnostics",test))]
 #[path="native_static_landmarks.rs"] mod static_landmarks;
 #[cfg(feature="diagnostics")]
 #[path="native_object_control_points.rs"] mod object_points;

@@ -106,7 +106,7 @@ pub(crate) fn filled(list:&HostList,title_heap:usize,index:u32,buffer:&ID3D12Res
         // extent is never reused before list reset. No source/title pointer reaches here.
         let prefix=unsafe{std::slice::from_raw_parts(dst as *const u8,192)};
         x.result=decode(prefix);
-        if super::history::lux::sky::enabled(){
+        if crate::draw::native_sr_encoder::sky::enabled(){
             let mat=std::array::from_fn(|i|std::array::from_fn(|j|{let off=16*i+4*j;f32::from_le_bytes(prefix[off..off+4].try_into().unwrap())}));
             x.rotation=mat.iter().flatten().all(|v|v.is_finite()).then_some(mat);
         }

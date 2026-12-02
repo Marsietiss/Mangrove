@@ -78,20 +78,17 @@ pub(crate) struct Gap {
     pub key:Key, pub surfaces:Arc<Surfaces>, inputs:Inputs, depth:PrivateDepth,
     authored:AuthoredMotion, aux:Arc<crate::draw::native_sr_aux_issue::Receipt>,
     registered:usize, parent:ID3D12GraphicsCommandList,
-    #[cfg(feature="diagnostics")]
     pub(crate) native_scene:Option<Arc<NativeScene>>,
 }
 /// Source-domain authority from the actual prepared temporal command. The exact
 /// host shader selected by `bound_scale` decodes T129 with T90[0] and uses T90[1]
 /// to encode both main RGB outputs. This is not the title's eye-adaptation texture.
-#[cfg(feature="diagnostics")]
 pub(crate) struct NativeScene {
     pub(crate) key:Key,
-    pub(crate) binding:crate::draw::native_trace::history::lux::NativeReadBinding,
+    pub(crate) binding:crate::draw::native_sr_encoder::NativeReadBinding,
     inputs:Inputs,
     registered:usize,
 }
-#[cfg(feature="diagnostics")]
 impl NativeScene {
     pub(crate) fn color(&self)->&BoundSrv{&self.inputs.color}
     pub(crate) fn current(&self)->bool{lease(self.registered,&self.inputs)}
@@ -138,9 +135,8 @@ impl State {
         // sample is invented: the owner must revalidate actual F-1 after CPU fills.
         crate::streamline::strict_router::director::provisional_site(key,r.site.hash())?;
         crate::streamline::strict_router::owner()?.capture_camera_binding(self,list,p,groups,key)?;
-        #[cfg(feature="diagnostics")]
-        let native_scene=if crate::draw::native_trace::history::lux::runtime_on(){
-            crate::draw::native_trace::history::lux::bound_scale(self,list,key.frame,key.recording)
+        let native_scene=if crate::draw::native_sr_encoder::runtime_on(){
+            crate::draw::native_sr_encoder::bound_scale(self,list,key.frame,key.recording)
                 .map(|binding|Arc::new(NativeScene{key,binding,inputs:inputs.clone(),registered}))
         }else{None};
         let aux=self.auxiliary_at_issue(list,p,key,groups)?;
@@ -149,7 +145,7 @@ impl State {
             serial:b.copy.serial,actual_resource:&b.copy.texture,actual_srv:&b.srv},INPUT,|l| self.replay(l)).map_err(str::to_string)?;
         if !lease(registered,&inputs){return Err("table invalidated at prefix".into())}
         Ok(Gap{key,authored:r.site.authored_motion.clone(),aux,parent:list.list.clone(),surfaces:r.surfaces,inputs,depth,registered,
-            #[cfg(feature="diagnostics")] native_scene})
+            native_scene})
     }
 }
 impl Gap {

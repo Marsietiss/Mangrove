@@ -9,9 +9,7 @@ use windows::{core::Interface,Win32::Graphics::{Direct3D12::*,Dxgi::{IDXGISwapCh
 #[path="strict_admission_timing.rs"] pub(crate) mod admission_timing;
 #[path="native_scene_indirect_switch.rs"] pub(crate) mod indirect_switch;
 #[path="native_scene_switch_live.rs"] pub(crate) mod staged;
-#[cfg(feature="diagnostics")]
 #[path="native_sr_observed_path.rs"] mod observed_path;
-#[cfg(feature="diagnostics")]
 #[path="native_sr_source_path.rs"] mod native_source;
 #[path="strict_provisional.rs"] mod splice;
 #[path="strict_issue_queue_window.rs"] mod issue_queue;
@@ -33,9 +31,58 @@ pub(crate) fn install(measurements:Inputs)->Result<(),&'static str>{
     INPUT.set(measurements).map_err(|_|"strict measurements already installed")?;
     sr::install(&DIRECTOR)
 }
+pub(super) fn preflight_source()->Result<(),String>{
+    if native_source::enabled(){crate::draw::native_sr_finish::preflight()?;}
+    Ok(())
+}
+
+#[cfg(test)]
+mod runtime_source_tests {
+    use super::*;
+
+    #[test]
+    fn exact_source_route_is_opt_in_in_standard_builds() {
+        const CHILD: &str = "MANGROVE_TEST_SOURCE_EXPECTED";
+        if let Some(expected) = std::env::var_os(CHILD) {
+            let live = native_source::enabled();
+            assert_eq!(live, expected == "1");
+            return;
+        }
+
+        const FLAGS: &[&str] = &[
+            "VICTORY_NATIVE_SR_STRICT",
+            "VICTORY_NATIVE_SR_PROVISIONAL",
+            "VICTORY_NATIVE_SR_LATE_SELECT",
+            "VICTORY_NATIVE_SR_ENCODER",
+            "VICTORY_NATIVE_SR_SOURCE_ADAPTER",
+        ];
+        let name = format!(
+            "{}::exact_source_route_is_opt_in_in_standard_builds",
+            module_path!().split_once("::").unwrap().1,
+        );
+        for missing in std::iter::once(None).chain(FLAGS.iter().copied().map(Some)) {
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            run.args(["--exact", &name])
+                .env(CHILD, if missing.is_none() { "1" } else { "0" });
+            for &flag in FLAGS {
+                if Some(flag) == missing {
+                    run.env_remove(flag);
+                } else {
+                    run.env(flag, "1");
+                }
+            }
+            let result = run.output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "omitted {missing:?}: {stdout}",
+            );
+        }
+    }
+}
 struct Director;static DIRECTOR:Director=Director;
 struct Viewport{swap:IDXGISwapChain3,id:u64,epoch:u64}
-struct Binding{#[cfg(feature="diagnostics")] path:Option<observed_path::Recorded>,seen:Option<splice::Seen>,list:ID3D12GraphicsCommandList,handle:Option<cam::Handle>,key:Option<Key>}
+struct Binding{path:Option<observed_path::Recorded>,seen:Option<splice::Seen>,list:ID3D12GraphicsCommandList,handle:Option<cam::Handle>,key:Option<Key>}
 struct Graphic{list:ID3D12GraphicsCommandList,generation:u64,target:ID3D12Resource,send:Option<(ID3D12CommandQueue,u64,usize)>}
 struct Original{list:ID3D12CommandList,spatial:bool,recorded:u32,sent:u32}
 #[path="strict_frame_route.rs"] mod routes;
@@ -114,15 +161,12 @@ pub(crate) fn temporal_source(site:&crate::draw::native_sr_direct::late::Tempora
 #[derive(Clone,Copy)]
 enum PredecessorRoute {
     Legacy,
-    #[cfg(feature="diagnostics")]
     Live(cam::calibration::Path),
 }
 impl PredecessorRoute {
     fn live_for(self,st:Option<cam::Stamp>,q:&ID3D12CommandQueue)->bool{
-        #[cfg(not(feature="diagnostics"))] let _=(st,q);
         match self {
             Self::Legacy=>true,
-            #[cfg(feature="diagnostics")]
             Self::Live(path)=>st.is_some_and(|st|native_source::submitted(st,path,q)),
         }
     }
@@ -131,7 +175,6 @@ fn verified_predecessor(e:&splice::Expected,st:Option<cam::Stamp>,prior:Option<(
     q:&ID3D12CommandQueue,route:PredecessorRoute)->Result<(),String>{
     match route {
         PredecessorRoute::Legacy=>splice::checked(e,st,prior,q),
-        #[cfg(feature="diagnostics")]
         PredecessorRoute::Live(path)=>splice::checked_with_route(e,st,prior,q,
             path.site.taa==e.site && route.live_for(st,q)),
     }
@@ -167,7 +210,6 @@ impl sr::Owner for Director {
       let held=trial.as_ref().filter(|x|x.e.lookahead).map(|x|&x.e);
       let timing=issue_queue::allocation(prior,stamp,held.is_some());
       let path_ready=stamp.is_some_and(|st|{
-        #[cfg(feature="diagnostics")]
         if native_source::enabled(){return native_source::prospective(st).is_some_and(|p|Some(p.site.taa)==site)}
         bootstrap::stage_path(st,site)
       });
@@ -211,8 +253,7 @@ impl sr::Owner for Director {
     let st=stamp(k.frame).ok_or("no primary lighting stamp")?;
     let i=s.native_taa_inputs(l,p).ok_or("no physical TAA scene color for lighting")?;
     if i.recording!=k.recording||i.color.generation==0{return Err("unverifiable lighting source generation".into())}
-    #[cfg(feature="diagnostics")]
-    if crate::draw::native_trace::history::lux::runtime_on(){return Ok(())}
+    if crate::draw::native_sr_encoder::runtime_on(){return Ok(())}
     INPUT.get().ok_or("no verified lighting source")?.lighting.prefix(lighting::Prefix{
         key:k,stamp:st,state:s,list:l,pso:p,groups,scene:&i.color.copy.texture,scene_generation:i.color.generation})
  }
@@ -225,7 +266,6 @@ impl sr::Owner for Director {
     bootstrap::collector::selected_after_fill(stamp,k,gap)?;
     let expected=if let Some(t)=staged::get(k.frame){t.lookahead.clone()}else{splice::claim(k,l,stamp)?};
     let facts=INPUT.get().ok_or("missing independent measurements")?;let lock=CHAIN.lock().unwrap();
-    #[cfg(feature="diagnostics")]
     let route=if gated&&native_source::enabled(){
         let path=native_source::prospective(stamp).ok_or("no live source path")?;
         let (motion,_,_,site)=sample.original_image_identity();
@@ -234,8 +274,6 @@ impl sr::Owner for Director {
         }
         PredecessorRoute::Live(path)
     }else{PredecessorRoute::Legacy};
-    #[cfg(not(feature="diagnostics"))]
-    let route=PredecessorRoute::Legacy;
     if let Some(e)=&expected{
         verified_predecessor(e,Some(stamp),lock.as_ref().and_then(|x|x.2.as_ref().map(|a|(x.1,a))),q,route)?;
         splice::report_fill(e,k);
@@ -243,22 +281,17 @@ impl sr::Owner for Director {
     let chain=&lock.as_ref().ok_or("no camera chain after original fill")?.0;
     let ready=match route{
         PredecessorRoute::Legacy=>chain.prepare(&sample,stamp,q,facts.convention).ok_or("unproved current/previous transforms or signed motion")?,
-        #[cfg(feature="diagnostics")]
         PredecessorRoute::Live(_)=>chain.prepare_native_source(&sample,stamp,q,k)?,
     };
     if !ready.still_valid(&sample){return Err("camera changed after fill".into())}
     drop(lock); // No camera-chain lock across independent lighting resource acquisition.
     let request=lighting::Request{key:k,stamp,prefix:l,queue:q};
-    #[cfg(feature="diagnostics")]
-    let light=if crate::draw::native_trace::history::lux::runtime_on(){
+    let light=if crate::draw::native_sr_encoder::runtime_on(){
         lighting::Owned::from_native(gap.native_scene.clone().ok_or("missing exact native HDR descriptor")?,request)?
     }else{lighting::Owned::acquire(facts.lighting,request)?};
-    #[cfg(not(feature="diagnostics"))]
-    let light=lighting::Owned::acquire(facts.lighting,request)?;
     Ok((ready,light,expected,route))})();
     match outcome{Ok((ready,light,expected,route))=>Ok(Prepared{sample,ready,stamp,light,expected,route}),
       Err(e)=>{if gated{
-          #[cfg(feature="diagnostics")]
           if native_source::enabled(){native_source::declined(k.frame,&e)}
           restore_staged_native_sample(k,sample,stamp)
       }Err(e)}}
@@ -330,11 +363,11 @@ fn capture(s:&State,l:&HostList,p:&HostPipeline,groups:[u32;3],frame:u64,key:Opt
    if seen.bind_id!=bind || m.copy!=v.copy.serial || m.generation!=v.generation || m.slot!=v.slot{return Err("collector TAA binding changed".into())}
    bootstrap::collector::binding(st,m,bind,fill,site,&seen.inputs)?;
  }
- #[cfg(feature="diagnostics")] let observed=observed_path::record(p,h.collector_identity().3);
+ let observed=if native_source::enabled() || cfg!(feature="diagnostics"){observed_path::record(p,h.collector_identity().3)}else{None};
  let mut b=BOOK.lock().unwrap();let r=entry(frame,&mut b).ok_or("camera frame budget exceeded")?;
  if r.cam.is_some(){r.bad=true;return Err("duplicate TAA binding for frame".into())}
  let seen=splice::seen(frame,&h,l,key);r.cam=Some(Binding{
- #[cfg(feature="diagnostics")] path:observed,seen,list:l.list.clone(),handle:Some(h),key});Ok(())
+ path:observed,seen,list:l.list.clone(),handle:Some(h),key});Ok(())
 }
 // Only report the already-open physical trace window. Not an admission switch, not a receipt.
 #[inline] fn ref_gate(_frame:u64,_stage:&str,_reason:&str){
@@ -409,7 +442,7 @@ pub(crate) fn deferred_camera_check(k:Key,l:&HostList,ids:&[Option<ID3D12Command
  let info={let Ok(rows)=BOOK.lock()else{return Err("director_lock")};let Some(r)=rows.iter().find(|r|r.frame==k.frame && !r.bad && r.taken.is_none() && r.originals.is_empty())else{return Err("ineligible_camera_row")};
     let Some(c)=&r.cam else{return Err("no_camera")};if c.key!=Some(k)||c.list!=l.list{return Err("wrong_prefix")}
     let Some(handle)=&c.handle else{return Err("handle_consumed")};let Ok(x)=handle.stage_filled_lens(ids,idx)else{return Err("current_original_fill_unavailable")};
-    if !x.open()||x.recording!=k.recording{return Err("stale_fill_or_recording")} (x,handle.collector_identity(),#[cfg(feature="diagnostics")] c.path)};
+    if !x.open()||x.recording!=k.recording{return Err("stale_fill_or_recording")} (x,handle.collector_identity(),c.path)};
  // This path would use the previous frame. Respect the title's actual source
  // selection even if view, queue and resources otherwise appear continuous.
  match info.0.title_history().map(|v|v.1){
@@ -421,31 +454,29 @@ pub(crate) fn deferred_camera_check(k:Key,l:&HostList,ids:&[Option<ID3D12Command
  // Do not stamp a new frame with a renderer/profile remembered from a previous run.
  // The finish texture is retained by the exact live same-lane consumer and HUD.
  // This is the intended output resource, not proof that DXGI accepted it.
- #[cfg(feature="diagnostics")] let measured_path={
+ let source=native_source::enabled();
+ let measured_path=if source || cfg!(feature="diagnostics"){
     let swap={let v=VIEW.lock().map_err(|_|"viewport_lock")?;let view=v.as_ref().filter(|v|v.id==st.viewport && v.epoch==st.history_epoch)
          .ok_or("viewport_changed_before_submit")?;view.swap.clone()};
-    info.2.ok_or("current_pipeline_path_missing")?.path_for_target(st,&swap,_finish,q).ok_or("current_finish_path_unmeasured")?
- };
- #[cfg(feature="diagnostics")] let source=native_source::enabled();
- #[cfg(not(feature="diagnostics"))] let source=false;
+    Some(info.2.ok_or("current_pipeline_path_missing")?.path_for_target(st,&swap,_finish,q).ok_or("current_finish_path_unmeasured")?)
+ }else{None};
  if !source{
  if let Some(owner)=FILLED_SCENE.get(){
    let Some(previous)=CHAIN.lock().ok().and_then(|c|c.as_ref().map(|v|v.1))else{return Err("no_previous_acknowledgement")};
-   let Some(p)=owner.capture(FilledScene{#[cfg(feature="diagnostics")] measured_path,stamp:st,previous,camera:&info.0,key:k,queue:q,inputs:g.deferred_inputs()})else{return Err("no_title_scene_receipt")};
-   #[cfg(feature="diagnostics")] if p.path!=measured_path{return Err("scene_receipt_not_for_bound_pipeline_and_finish")}
+   let Some(p)=owner.capture(FilledScene{#[cfg(feature="diagnostics")] measured_path:measured_path.ok_or("current_pipeline_path_missing")?,stamp:st,previous,camera:&info.0,key:k,queue:q,inputs:g.deferred_inputs()})else{return Err("no_title_scene_receipt")};
+   #[cfg(feature="diagnostics")] if Some(p.path)!=measured_path{return Err("scene_receipt_not_for_bound_pipeline_and_finish")}
    if p.stamp!=st || p.previous!=previous || p.lens!=info.0.lens_bits || p.path.site!=info.0.site || !info.0.open() || bootstrap::collector::publish(p).is_err(){return Err("invalid_scene_receipt")}
  }
  if g.attach_deferred_input(st,info.1).is_err(){return Err("physical_motion_bind_declined")}
  let Some(v)=bootstrap::view(st)else{return Err("no_published_scene_and_lens")};
- #[cfg(feature="diagnostics")] if v.path!=measured_path{return Err("qualified_reference_differs_from_current_bound_path")}
+ #[cfg(feature="diagnostics")] if Some(v.path)!=measured_path{return Err("qualified_reference_differs_from_current_bound_path")}
  if v.lens!=info.0.lens_bits||!info.0.open()||!bootstrap::admitted_site(st,Some(info.0.site.taa))||
  !INPUT.get().is_some_and(|i|i.convention.calibrated_for(st)&&{
-   #[cfg(feature="diagnostics")]
-   if crate::draw::native_trace::history::lux::runtime_on(){return g.native_scene.as_ref().is_some_and(|x|x.current())}
+   if crate::draw::native_sr_encoder::runtime_on(){return g.native_scene.as_ref().is_some_and(|x|x.current())}
    i.lighting.calibrated_for(st)
  }){return Err("camera_motion_or_exposure_not_calibrated")}
  }else{
-  #[cfg(feature="diagnostics")]
+  let measured_path=measured_path.ok_or("current_pipeline_path_missing")?;
   if !native_source::submitted(st,measured_path,q)||measured_path.site!=info.0.site||
       !native_source::motion(measured_path,k,g,info.1.0)||!g.native_scene.as_ref().is_some_and(|x|x.current()){
       return Err("native_source_path_motion_or_scene_declined")
@@ -456,10 +487,7 @@ pub(crate) fn deferred_camera_check(k:Key,l:&HostList,ids:&[Option<ID3D12Command
    // Never advance from the issue-time F-2 anchor. The expected F-1 must have
    // actually reached Present on this DIRECT queue with the same list/bind/fill.
    let ack=chain.as_ref().and_then(|x|x.2.as_ref().map(|a|(x.1,a)));
-   #[cfg(feature="diagnostics")]
-   let route=if source{PredecessorRoute::Live(measured_path)}else{PredecessorRoute::Legacy};
-   #[cfg(not(feature="diagnostics"))]
-   let route=PredecessorRoute::Legacy;
+   let route=if source{PredecessorRoute::Live(measured_path.ok_or("current_pipeline_path_missing")?)}else{PredecessorRoute::Legacy};
    verified_predecessor(e,Some(st),ack,q,route).map_err(|_|"pending_predecessor_not_exactly_acknowledged")?;
  }
  chain.as_ref().is_some_and(|(_,p,ack)|p.viewport==st.viewport && p.history_epoch==st.history_epoch&&p.sequence.checked_add(1)==Some(st.sequence)&&ack.as_ref().is_none_or(|a|a.queue==*q)).then_some(()).ok_or("prior_stamp_or_queue_mismatch")
@@ -585,8 +613,8 @@ pub(super) fn actual_present(frame:u64,q:&ID3D12CommandQueue,base:&ID3D12Resourc
   && pair.scope().3!=0 && pair.scope().1!=0 && pair.scope().2!=0 {
      crate::ac_pose::accept(frame,pair.stamps().0.sequence,pair.scope().3,view.0,view.1,*sf,fence,pair.fixed_pose);
  }
- #[cfg(feature="diagnostics")] let v=committed.then(||r.cam.as_ref().and_then(|c|c.path).and_then(|x|x.path_for_target(st,swap,base,q))).flatten();
- #[cfg(feature="diagnostics")] native_source::presented(st,v,q,p.is_none());
+ let v=committed.then(||r.cam.as_ref().and_then(|c|c.path).and_then(|x|x.path_for_target(st,swap,base,q))).flatten();
+ native_source::presented(st,v,q,p.is_none());
  #[cfg(feature="diagnostics")] let path=if committed && p.is_none(){
    let joined=observed_path::advance(st,v,q);
    ref_gate(frame,"path",if joined.is_some(){"measured_native_path_across_two_presents"}else if v.is_some(){"path_has_no_matching_predecessor"}

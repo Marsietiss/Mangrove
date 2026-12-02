@@ -2,7 +2,6 @@
 use super::{HostList,HostPipeline,State,RootType,ResourceType};
 #[path="native_raw_velocity.rs"] mod raw_velocity;
 #[path="native_r_buffer.rs"] pub(crate) mod r_buffer;
-#[path="native_lux_submit.rs"]pub(crate) mod lux;
 #[path="native_photo_path.rs"] pub(crate) mod photo_path;
 use std::collections::HashMap;
 use std::sync::{Arc,Weak,OnceLock,Mutex,LazyLock};
@@ -80,15 +79,15 @@ pub(crate) fn invalidate(h:usize,first:u32,n:u32){
 pub(crate) struct Row{hash:String,scene_code:Option<(blake3::Hash,usize)>,stage:&'static str,role:&'static str,access:&'static str,root:u8,offset:u32,reg:u32,
     index:u32,epoch:u64,param:u32,word:u32,owner:ID3D12Resource,heap:ID3D12DescriptorHeap,guard:Guard,w:u64,h:u32,fmt:i32}
 #[derive(Default)]
-pub(crate) struct Prepared{pub(crate) lux:lux::Prep,frame:u64,pso:usize,rows:Vec<Row>,photo:Vec<photo_path::Bind>,rbuf:Vec<r_buffer::Binding>}
+pub(crate) struct Prepared{frame:u64,pso:usize,rows:Vec<Row>,photo:Vec<photo_path::Bind>,rbuf:Vec<r_buffer::Binding>}
 pub(crate) fn begin(s:&mut State,p:&HostPipeline){
-    lux::begin(s,p);s.history.rbuf.clear();s.history.photo.clear();s.history.rows.clear();s.history.pso=p.pso.as_raw() as usize;s.history.frame=frame().map_or(0,|x|x.0);
+    s.history.rbuf.clear();s.history.photo.clear();s.history.rows.clear();s.history.pso=p.pso.as_raw() as usize;s.history.frame=frame().map_or(0,|x|x.0);
 }
 fn watched(p:usize)->bool{p!=0 && (TRACK.iter().chain(RAW.iter()).any(|a|a.load(Acquire)==p) || scene_active(p))}
 pub(crate) fn is_target(r:&ID3D12Resource)->bool{watched(r.as_raw() as usize)}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bound(s:&mut State,p:&HostPipeline,stage:&crate::pipeline::host::Stage,values:&[u32],made:&[(u8,u32)]){
-    lux::bound(s,p,stage,values,made);photo_path::bound(s,p,stage,values,made);r_buffer::bound(s,p,stage,values,made);
+    photo_path::bound(s,p,stage,values,made);r_buffer::bound(s,p,stage,values,made);
     let Some((f,fi))=frame()else{return};if s.history.frame!=f || s.history.pso!=p.pso.as_raw() as usize
       || s.tables_gone || !s.host_heaps_set || s.heaps!=s.host_heaps || s.heaps[0]==0{return}
     let Some((param,_))=stage.user_data else{return};
@@ -228,9 +227,9 @@ pub(crate) fn issue(s:&State,list:&HostList,kind:&'static str,shape:[u32;3]){
     if picked.is_empty() && rt.is_none(){return}
     b.pending.entry(k).or_default().push(Event{frame:f,seq:ISS.fetch_add(1,Relaxed),kind,rows:picked,rt,xfer:None});b.count+=1;
 }
-pub(crate) fn reset(list:&HostList){lux::reset(list);s3::reset(list);r_buffer::reset(list);photo_path::reset(list);if on() && super::FIRST.load(Acquire)!=0 && !DONE.load(Relaxed) && let Some(k)=super::list_key(list){BOOK.lock().unwrap_or_else(|p|p.into_inner()).pending.remove(&k);}}
+pub(crate) fn reset(list:&HostList){s3::reset(list);r_buffer::reset(list);photo_path::reset(list);if on() && super::FIRST.load(Acquire)!=0 && !DONE.load(Relaxed) && let Some(k)=super::list_key(list){BOOK.lock().unwrap_or_else(|p|p.into_inner()).pending.remove(&k);}}
 pub(crate) fn send(queue:usize,fence:u64,lists:&[Option<ID3D12CommandList>],from:usize){
-    lux::send(queue,fence,lists,from);r_buffer::send(queue,fence,lists,from);photo_path::send(queue,fence,lists,from);
+    r_buffer::send(queue,fence,lists,from);photo_path::send(queue,fence,lists,from);
     if !on() || DONE.load(Relaxed){return}let first=super::FIRST.load(Acquire);if first==0{return}
     let mut b=BOOK.lock().unwrap_or_else(|p|p.into_inner());
     if crate::passframe::issued_frame()>first.saturating_add(FR+2){

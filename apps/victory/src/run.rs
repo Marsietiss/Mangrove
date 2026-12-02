@@ -82,6 +82,9 @@ pub fn run(
     } else {
         None
     };
+    if startup_va.is_some() {
+        victory_hle::streamline::strict_router::preflight_runtime().map_err(anyhow::Error::msg)?;
+    }
     let available = victory_hle::streamline::init(&asked);
     if !available.dlss {
         drop(startup_va.take());

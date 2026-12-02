@@ -70,10 +70,7 @@ pub(super) fn admitted_site(st:cam::Stamp,site:Option<[u8;32]>)->bool{
 /// of the still-unrecorded TAA issue. The real dispatch must match it at issue.
 pub(crate) fn graphics_expectation(frame:u64)->Option<(cam::Stamp,[u8;32])>{
     let st=super::stamp(frame)?;
-    #[cfg(feature="diagnostics")]
     let path=if super::native_source::enabled(){super::native_source::prospective(st)?}else{view(st)?.path};
-    #[cfg(not(feature="diagnostics"))]
-    let path=view(st)?.path;
     if path.site.extent!=[2560,1440]||path.output!=[3840,2160]{return None}
     let g=AUX.lock().ok()?;let a=g.as_ref()?;
     (a.hash==path.site.taa && a.result.is_ok() && a.selected.is_ok()).then_some((st,path.site.taa))

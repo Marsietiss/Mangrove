@@ -2006,6 +2006,8 @@ impl Host {
                 crate::draw::native_trace::sent(self.queue.as_raw() as usize,h.fence,&h.lists[from..to],from);
                 #[cfg(feature="diagnostics")]
                 if crate::draw::native_trace::motion::active(){crate::draw::native_trace::motion::queue(&self.fence,self.queue.as_raw() as usize,h.fence,&h.lists[from..to]);}
+                crate::draw::native_sr_encoder::sent(self.queue.as_raw() as usize,h.fence,&h.lists[from..to],from);
+                crate::draw::native_sr_encoder::fenced(&self.fence,self.queue.as_raw() as usize,h.fence,&h.lists[from..to]);
                 #[cfg(feature="diagnostics")]
                 if crate::draw::native_trace::photo::active(){crate::draw::native_trace::photo::queue(&self.fence,self.queue.as_raw() as usize,h.fence,&h.lists[from..to]);}
                 from = to;
@@ -3095,6 +3097,8 @@ impl Host {
                     crate::draw::native_trace::sent(self.queue.as_raw() as usize,*submitted,&lists[from..to],from);
                     #[cfg(feature="diagnostics")]
                     if crate::draw::native_trace::motion::active(){crate::draw::native_trace::motion::queue(&self.fence,self.queue.as_raw() as usize,*submitted,&lists[from..to]);}
+                    crate::draw::native_sr_encoder::sent(self.queue.as_raw() as usize,*submitted,&lists[from..to],from);
+                    crate::draw::native_sr_encoder::fenced(&self.fence,self.queue.as_raw() as usize,*submitted,&lists[from..to]);
                     #[cfg(feature="diagnostics")]
                     if crate::draw::native_trace::photo::active(){crate::draw::native_trace::photo::queue(&self.fence,self.queue.as_raw() as usize,*submitted,&lists[from..to]);}
                     from = to;
@@ -3173,6 +3177,8 @@ impl Host {
                 crate::draw::native_trace::sent(self.queue.as_raw() as usize,*submitted,group,0);
                 #[cfg(feature="diagnostics")]
                 if crate::draw::native_trace::motion::active(){crate::draw::native_trace::motion::queue(&self.fence,self.queue.as_raw() as usize,*submitted,group);}
+                crate::draw::native_sr_encoder::sent(self.queue.as_raw() as usize,*submitted,group,0);
+                crate::draw::native_sr_encoder::fenced(&self.fence,self.queue.as_raw() as usize,*submitted,group);
                 #[cfg(feature="diagnostics")]
                 if crate::draw::native_trace::photo::active(){crate::draw::native_trace::photo::queue(&self.fence,self.queue.as_raw() as usize,*submitted,group);}
                 if i + 1 == groups.len() && let Some(check) = &check {
@@ -3767,6 +3773,7 @@ impl HostList {
         self.sr_choice_generation.store(0,std::sync::atomic::Ordering::Release);
         if crate::streamline::strict_router::requested(){self.sr_mark.reset();}
         if crate::draw::native_camera_frame::active(){crate::draw::native_camera_frame::reset(self);}
+        crate::draw::native_sr_encoder::reset(self);
         #[cfg(feature = "diagnostics")]
         crate::draw::native_trace::reset(self);
         self.changed_something();
@@ -5082,8 +5089,7 @@ impl HostList {
                     let _whole=copy_mapped_receipt(dst as *mut u8, src as *const u8, len, false);
                     #[cfg(feature="diagnostics")]
                     if len==208 && crate::draw::native_trace::motion::active() && self.camera_cpu_lane() && let Some(card_steps::FillTo::Slot(slot))=to{slot.motion_fill(self,dst,len,_whole);}
-                    #[cfg(feature="diagnostics")]
-                    if crate::draw::native_trace::history::lux::on() && (84..=65536).contains(&len) && self.native_frame_cpu_lane() && let Some(card_steps::FillTo::Slot(slot))=to{slot.lux_fill(self,dst,len,_whole);}
+                    if crate::draw::native_sr_encoder::on() && (84..=65536).contains(&len) && self.native_frame_cpu_lane() && let Some(card_steps::FillTo::Slot(slot))=to{slot.lux_fill(self,dst,len,_whole);}
                     if matches!(len,480|208) && crate::draw::native_camera_frame::active() && self.native_frame_cpu_lane() && let Some(card_steps::FillTo::Slot(slot))=to{slot.frame_fill(self,dst,len,_whole);}
                     #[cfg(feature="diagnostics")]
                     if len==480 && crate::draw::native_trace::camera::active() && self.camera_cpu_lane() && let Some(card_steps::FillTo::Slot(slot))=to {

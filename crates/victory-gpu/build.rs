@@ -3,7 +3,6 @@
 //! only until the next build of anything.
 
 use std::path::{Path, PathBuf};
-use std::{env,fs,process::Command};
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -16,43 +15,8 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-// This is Mangrove's own tiny post-pass. Only the build host needs DXC;
-// the renderer never runs an external compiler or changes the game's cache.
-fn native_finish_shader(here: &Path) {
-    const SOURCE: &str = "src/native_sr_finish.hlsl";
-    println!("cargo:rerun-if-changed={SOURCE}");
-    println!("cargo:rerun-if-env-changed=VICTORY_PC_DXC");
-    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    let ps = output.join("native_sr_finish.ps.dxil");
-    let rs = output.join("native_sr_finish.rsig");
-    // Only opt-in builds invoke a host compiler. An explicitly configured
-    // compiler that fails is a build error; ordinary builds emit empty markers.
-    let finish_disabled = || {
-        fs::write(&ps, []).expect("empty native finish shader marker");
-        fs::write(&rs, []).expect("empty native finish root marker");
-    };
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        finish_disabled();
-        return;
-    }
-    let Some(dxc) = env::var_os("VICTORY_PC_DXC").map(PathBuf::from) else {
-        finish_disabled();
-        return;
-    };
-    assert!(dxc.is_absolute() && dxc.is_file(), "invalid VICTORY_PC_DXC path: {}", dxc.display());
-    println!("cargo:rerun-if-changed={}",dxc.display());
-    let status = Command::new(&dxc)
-        .args(["-nologo","-T","ps_6_0","-E","ps","-Fo"])
-        .arg(&ps).arg("-Frs").arg(&rs).arg(here.join(SOURCE))
-        .status().expect("run PC DXC for the native SR finish");
-    assert!(status.success(), "PC DXC rejected the native SR finish ps_6_0 shader");
-    assert!(fs::metadata(&ps).is_ok_and(|x| x.len()>=64) && fs::metadata(&rs).is_ok_and(|x|x.len()>=32),
-            "PC DXC did not produce the authored PS and its root signature");
-}
-
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    native_finish_shader(&here);
     let crates = here.join("..");
     let root = crates.join("..");
     // The translator, what it is built from, and the form entries are kept in.

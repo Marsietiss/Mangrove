@@ -57,7 +57,7 @@ struct Packet { frame:u64,token:u64,seq:u64,epoch:u64,slot:u32,source:Source,
  list:ID3D12CommandList,read:ID3D12Resource,bulk:Option<std::sync::Arc<crate::shadow::photo_bulk::Ticket>>,bad:bool,queue:Option<(usize,u64,ID3D12Fence)> }
 static BOOK:Mutex<Vec<Packet>>=Mutex::new(Vec::new());
 static ATTEMPT:Mutex<[bool;2]>=Mutex::new([false;2]);static ACTIVE:AtomicBool=AtomicBool::new(false);
-pub(crate) fn active()->bool{ACTIVE.load(Acquire)||super::history::lux::sky::active()}
+pub(crate) fn active()->bool{ACTIVE.load(Acquire)||crate::draw::native_sr_encoder::sky::active()}
 pub(crate) fn issued(s:&State,l:&HostList,p:&HostPipeline,f:u64,tok:u64,n:u64)->bool{
  let res=(||->Result<(),&'static str>{
    let k=f.checked_sub(super::FIRST.load(Relaxed)).filter(|x|*x<2).ok_or("outside_arm")?as usize;
@@ -92,7 +92,7 @@ pub(crate) fn issued(s:&State,l:&HostList,p:&HostPipeline,f:u64,tok:u64,n:u64)->
    b.push(Packet{frame:f,token:tok,seq:n,epoch:s.recording,slot,source,list:id,read:back,bulk,bad:false,queue:None});ACTIVE.store(true,Release);Ok(())
  })();match res{Ok(())=>true,Err(reason)=>{tracing::info!(target:"victory_gpu::native_taa","NTPHOTO_SKIP frame={f} list={tok} seq={n} reason={reason}");false}}
 }
-pub(crate) fn reset(l:&HostList){super::history::lux::sky::reset(l);if !ACTIVE.load(Acquire){return}
+pub(crate) fn reset(l:&HostList){if !ACTIVE.load(Acquire){return}
  let Some(id)=super::list_key(l)else{return};let mut b=BOOK.lock().unwrap_or_else(|e|e.into_inner());
  b.retain(|p|p.queue.is_some()||p.list.as_raw()as usize!=id);if b.is_empty(){ACTIVE.store(false,Release)}
 }
@@ -103,7 +103,7 @@ fn bits(back:&ID3D12Resource)->Option<[u32;2]>{
 }
 /// Seal at the real ExecuteCommandLists boundary, not at a later polling callback.
 pub(crate) fn before_execute(q:usize,goal:u64,lists:&[Option<ID3D12CommandList>]){
- super::history::lux::before_execute(q,goal,lists);
+ crate::draw::native_sr_encoder::before_execute(q,goal,lists);
  if !ACTIVE.load(Acquire) || !crate::shadow::photo_bulk::enabled(){return}
  let Ok(b)=BOOK.lock()else{return};
  for p in b.iter(){
@@ -114,7 +114,6 @@ pub(crate) fn before_execute(q:usize,goal:u64,lists:&[Option<ID3D12CommandList>]
  }
 }
 pub(crate) fn queue(fence:&ID3D12Fence,q:usize,value:u64,lists:&[Option<ID3D12CommandList>]){
- super::history::lux::sky::queue(fence,q,value,lists);
  if !ACTIVE.load(Acquire){return}
  let mut b=BOOK.lock().unwrap_or_else(|e|e.into_inner());let mut i=0;
  while i<b.len(){let p=&mut b[i];let count=lists.iter().flatten().filter(|x|x.as_raw()==p.list.as_raw()).take(2).count();

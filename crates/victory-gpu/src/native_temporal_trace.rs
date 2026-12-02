@@ -52,7 +52,7 @@ struct Book {
 }
 static BOOK:LazyLock<Mutex<Book>>=LazyLock::new(||Mutex::new(Book::default()));
 static SERIAL:AtomicU64=AtomicU64::new(1);
-static FIRST:AtomicU64=AtomicU64::new(0);
+pub(super) static FIRST:AtomicU64=AtomicU64::new(0);
 #[path="native_clip_assignment.rs"] mod assignment;
 static WINDOWS:Mutex<assignment::Windows>=Mutex::new(assignment::Windows::new());
 pub(crate) fn control_holdout(previous:u64,current:u64)->Option<bool>{

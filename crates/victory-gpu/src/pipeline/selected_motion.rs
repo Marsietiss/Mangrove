@@ -1,9 +1,7 @@
 //! Private selected-motion helper for one exact translated df11, built from its actual
 //! renderer DXIL, using either the pinned packaged SDK pair or the installed SDK.
-use std::{ffi::c_void, os::windows::ffi::OsStrExt};
-use windows::core::{GUID, HRESULT, Interface};
+use crate::native_dxc_runtime::{Library, blob_bytes as bytes};
 use windows::Win32::Graphics::Direct3D::Dxc::*;
-use windows_sys::Win32::{Foundation::{HMODULE,FreeLibrary},System::LibraryLoader::*};
 
 const SOURCE: &str = "7e8c6766ff376821a38ec4a01a54772d316650b437c88b193330085afb32eac7";
 const ASM: &str = "9cebe3cf518033f2552b2348a912d1ed7065622792d58853aa5d072cd4a69502";
@@ -12,32 +10,9 @@ const REF_DXIL: &str = "703ce870b869b019bb703f28a23f02b6a96f0a00c214ec63a132300c
 pub(crate) const SELECTED_MOTION_BLAKE3:[u8;32]=[0x6b,0x7f,0xb7,0x87,0x90,0xa9,0x69,0x07,0xbf,0x54,0x52,0x3f,0x10,0xcb,0xde,0x7a,0x37,0xac,0xc6,0x58,0x9f,0x9d,0x35,0x36,0xb0,0x41,0x1b,0xbd,0x96,0x11,0xa8,0xeb];
 fn hash(b:&[u8],pin:&str)->bool{blake3::hash(b).to_hex().as_str()==pin}
 
-struct Library(HMODULE);
-impl Drop for Library {fn drop(&mut self){unsafe{FreeLibrary(self.0);}}}
-impl Library {
-    fn open(file:&str)->Result<Self,String>{
-        let path=crate::native_dxc_runtime::path(file,false)?;
-        let wide:Vec<_>=path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let module=unsafe{LoadLibraryExW(wide.as_ptr(),std::ptr::null_mut(),LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32)};
-        if module.is_null(){Err(format!("DXC could not load {}: {}",path.display(),std::io::Error::last_os_error()))}else{Ok(Self(module))}
-    }
-    fn interface<T:Interface>(&self,class:&GUID)->Result<T,String>{
-        type Create=unsafe extern "system" fn(*const GUID,*const GUID,*mut *mut c_void)->HRESULT;
-        let f=unsafe{GetProcAddress(self.0,c"DxcCreateInstance".as_ptr().cast())}.ok_or("missing DxcCreateInstance")?;
-        let f:Create=unsafe{std::mem::transmute(f)};let mut p=std::ptr::null_mut();
-        unsafe{f(class,&T::IID,&mut p)}.ok().map_err(|e|e.to_string())?;
-        if p.is_null(){return Err("motion: null SDK interface".into())}
-        Ok(unsafe{T::from_raw(p)})
-    }
-}
 fn result(r:&IDxcOperationResult)->Result<IDxcBlob,String>{
     unsafe{r.GetStatus()}.map_err(|e|e.to_string())?.ok().map_err(|e|e.to_string())?;
     unsafe{r.GetResult()}.map_err(|e|e.to_string())
-}
-fn bytes(b:&IDxcBlob)->Result<&[u8],String>{
-    let (p,n)=unsafe{(b.GetBufferPointer(),b.GetBufferSize())};
-    if p.is_null()||n==0||n>16*1024*1024{return Err("motion: SDK blob bounds".into())}
-    Ok(unsafe{std::slice::from_raw_parts(p.cast(),n)})
 }
 fn project(txt:&str)->Result<String,String>{
     // Original store predicates/coordinates and exactly the two history-selected values;

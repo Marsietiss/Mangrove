@@ -247,10 +247,9 @@ impl SlotFill {
         SlotFill { heap, index, scratch: scratch.clone(), gpu, size, ours: Arc::default() }
     }
 
-    #[cfg(feature="diagnostics")]
     pub(super) fn lux_fill(&self,list:&super::HostList,dst:usize,n:usize,full:bool){
         {let full=full&&n==self.size as usize&&!self.ours.load(std::sync::atomic::Ordering::Acquire);
-           crate::draw::native_trace::history::lux::filled(list,self.heap,self.index,&self.scratch,self.gpu,dst,n,full);
+           crate::draw::native_sr_encoder::filled(list,self.heap,self.index,&self.scratch,self.gpu,dst,n,full);
         }
     }
     pub(super) fn frame_fill(&self,list:&super::HostList,dst:usize,n:usize,full:bool){

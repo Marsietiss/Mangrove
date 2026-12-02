@@ -13,20 +13,19 @@ Install DLSS with Mangrove's usual `play-coolfox/Get-DLSS.cmd` step. Download th
 The compiler and the validator must come from the same archive. No game or
 vendor binaries are included with this source.
 
-Set `VICTORY_PC_DXC` to the full path to the archive's extracted
-`bin/x64/dxc.exe` and build the diagnostics renderer:
+Build the standard renderer and launcher. Neither the diagnostics Cargo
+feature nor a build-time DXC installation is needed:
 
 ```powershell
-$env:VICTORY_PC_DXC = 'C:\path\to\dxc\bin\x64\dxc.exe'
-cargo build --locked --release -p victory --features diagnostics --bin victory
+cargo build --locked --release -p victory -p mangrove
 ```
 
 Use that `victory.exe` in a separate Mangrove play folder with the usual D3D12
 Agility runtime. Next to the executable, create a `dxc-runtime` directory
 containing the release's x64 `dxcompiler.dll` and `dxil.dll`. The renderer
-accepts the downloaded pair only if both match the expected hashes. Do not
-replace Windows SDK files. Keep game data, settings and caches outside the source
-tree.
+checks both hashes and uses this local pair to compile its own finish shader
+when Series X DLSS is selected. Do not replace Windows SDK files. Keep game
+data, settings and caches outside the source tree.
 
 ## Run
 
@@ -40,7 +39,7 @@ Series S keeps its separate setting (on by default); turning it off restores
 the title's own upscaler.
 
 If you launch by command line instead, use the normal Series X launcher option
-with the [experimental settings profile](series-x-dlss-settings.txt).
+with the [same settings profile](series-x-dlss-settings.txt).
 The command launcher reads settings files with CRLF line endings; this example
 writes a new private copy with Windows line endings:
 
@@ -59,8 +58,8 @@ path for frames that cannot enter the protected route; it doesn't try to mix bot
 routes after committing the protected frame. Test the feature separately from
 other launcher changes.
 
-In gameplay the diagnostics renderer reports GPU-completed DLSS frames accepted
-by the matching DXGI Present in `strict_primary.dxgi_accepted_gpu_completed_total`.
+In gameplay the renderer reports GPU-completed DLSS frames accepted by the
+matching DXGI Present in `strict_primary.dxgi_accepted_gpu_completed_total`.
 With the control port enabled (`VICTORY_CONTROL=1`), send
 `{"id":1,"cmd":"get_stats"}` followed by a newline to loopback port 47800. Read
 the counter under `result.strict_primary` in the JSON response while in-world.

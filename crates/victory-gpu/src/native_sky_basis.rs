@@ -51,7 +51,7 @@ static BOOK:LazyLock<Mutex<Book>>=LazyLock::new(Default::default);
 static ACTIVE:AtomicBool=AtomicBool::new(false);
 pub(crate) fn active()->bool{ACTIVE.load(Acquire)}
 pub(super) fn record(s:&State,l:&HostList,p:&HostPipeline,role:Role,v:View,scene:Option<ID3D12Resource>)->Result<(),&'static str>{
- let frame=crate::passframe::list_frame();let arm=super::super::super::FIRST.load(Acquire);
+ let frame=crate::passframe::list_frame();let arm=arm_frame();
  let j=match role{Role::Sky=>0,Role::Scatter=>1,Role::Read=>2,Role::Set|Role::Compute|Role::Smooth=>3};
  let(mut slots, list)=(BOOK.lock().map_err(|_|"book")?,l.list.cast::<ID3D12CommandList>().map_err(|_|"list")?);
  let duplicate=if role.writer()&&runtime_on(){

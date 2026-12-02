@@ -270,14 +270,12 @@ pub(super) fn selected_constants(prev:&Pose,cur:&Pose,e:[u32;2],c:&ConventionVal
  let projections=camera_phase::split([prev.p,cur.p],cur.prev_p,phase,e)?;
  make_constants(prev,cur,e,c,phase[1],reset,anchor,Some(projections))
 }
-#[cfg(feature="diagnostics")]
 pub(super) fn native_anchor(p:&Pose)->[f64;3]{p.position}
 /// This is the narrower source-driven variant, not the fitted-profile path.
 /// Native geometry writes its current/previous projected endpoints using the
 /// two b0 matrices from one fill. Equal full projection here makes that common
 /// clip translation cancel after division by w. The previous rendered image
 /// still used the previous b18; use *its* de-jittered projection for SDK reprojection.
-#[cfg(feature="diagnostics")]
 pub(super) fn native_common_phase_constants(prev:&Pose,cur:&Pose,e:[u32;2],c:&ConventionValues,phase:[[f32;2];2],reset:bool,anchor:[f64;3])->Option<abi::Constants>{
  if cur.p!=cur.prev_p||c.jittered{return None}
  selected_constants(prev,cur,e,c,phase,reset,Some(anchor))

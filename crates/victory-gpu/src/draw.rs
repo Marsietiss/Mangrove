@@ -27,6 +27,8 @@ use crate::dropwhy::{Op, Why};
 #[cfg(feature = "diagnostics")]
 #[path = "native_temporal_trace.rs"]
 pub(crate) mod native_trace;
+#[path="native_lux_submit.rs"]
+pub(crate) mod native_sr_encoder;
 #[cfg(feature="diagnostics")]
 #[path="native_object_motion.rs"] pub(crate) mod object_motion;
 #[path="native_camera_frame.rs"]
@@ -835,8 +837,8 @@ pub(crate) struct State {
     finish_cb: Option<u32>,
     #[cfg(feature = "diagnostics")]
     native_tables: Vec<(usize, u8, u32, bool)>, // sampled shader, slot, uploaded base, freshly synthesized
-    #[cfg(feature = "diagnostics")]
     native_slot_heap: Option<(usize, usize)>, // registered handle + actual native view heap
+    native_encoder: native_sr_encoder::Prep,
     #[cfg(feature="diagnostics")]
     history: native_trace::history::Prepared,
     /// What the host list has: pipeline, root signature, heaps.
@@ -2367,7 +2369,8 @@ impl State {
     /// `prep_split` 2; else nothing is read).
     fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool, lap: &mut crate::prepsplit::DrawLap) -> bool {
         #[cfg(feature="diagnostics")]
-        if native_trace::history::on()||native_trace::history::lux::runtime_on(){native_trace::history::begin(self,p);}
+        if native_trace::history::on(){native_trace::history::begin(self,p);}
+        if native_sr_encoder::on(){native_sr_encoder::begin(self,p);}
         use crate::prepsplit::draw as part;
         let l = &list.list;
         // Drop reasons (`crate::dropwhy`): set on each way out below.
@@ -2393,8 +2396,7 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
         if !self.host_heaps_set || self.host_heaps != self.heaps {
-            #[cfg(feature = "diagnostics")]
-            { self.native_slot_heap = None; }
+            self.native_slot_heap = None;
             self.sr_heap = None;
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
@@ -2407,8 +2409,10 @@ impl State {
                     if title_heap.samplers() {
                         sampler_heap = Some(host_heap.heap.clone());
                     } else {
-                        #[cfg(feature = "diagnostics")]
-                        if native_trace::on() || native_trace::history::lux::runtime_on() {
+                        let needs_heap = native_sr_encoder::on();
+                        #[cfg(feature="diagnostics")]
+                        let needs_heap = needs_heap || native_trace::on();
+                        if needs_heap {
                             self.native_slot_heap = Some((h, host_heap.heap.as_raw() as usize));
                         }
                         if crate::descriptor::host::sr_provenance::on() {
@@ -2594,7 +2598,8 @@ impl State {
                     }
                 }
                 #[cfg(feature="diagnostics")]
-                if native_trace::history::on()||native_trace::history::lux::runtime_on(){native_trace::history::bound(self,p,stage,values,&made);}
+                if native_trace::history::on(){native_trace::history::bound(self,p,stage,values,&made);}
+                if native_sr_encoder::on(){native_sr_encoder::bound(self,p,stage,values,&made);}
                 #[cfg(feature="diagnostics")]
                 if object_motion::on(){object_motion::uploaded(self,p,stage,values,&made);}
             }
@@ -4460,9 +4465,10 @@ impl State {
         }else{None};
         #[cfg(feature="diagnostics")] native_trace::history::photo_path::sampled::before(self,list,p,[host_x,y,z],flags);
         unsafe { list.list.Dispatch(host_x, y, z) };
-        #[cfg(feature="diagnostics")] {
-            if self.history.lux.role.is_some(){native_trace::history::lux::issued(self,list,p,[host_x,y,z],flags);}
-            else{native_trace::history::lux::other();}
+        if self.native_encoder.role.is_some(){native_sr_encoder::issued(self,list,p,[host_x,y,z],flags);}
+        else{
+            #[cfg(feature="diagnostics")]
+            native_sr_encoder::other();
         }
         #[cfg(feature="diagnostics")] if flags==0{native_trace::history::s3::anchor(self,list,p,[host_x,y,z],None);}
         if crate::streamline::strict_router::requested() && matches!(p.stages.as_slice(),[c] if c.shader.hash=="df11dcd012cd7382"){
@@ -4470,10 +4476,10 @@ impl State {
         }
         #[cfg(feature="diagnostics")]
         if native_trace::history::on(){native_trace::history::issue(self,list,"dispatch",[host_x,y,z]);}
-        #[cfg(feature = "diagnostics")]
-        let input_witness=native_trace::history::lux::survey_issued(self,list,p,[host_x,y,z],flags);
+        let input_witness=native_sr_encoder::survey_issued(self,list,p,[host_x,y,z],flags);
         #[cfg(feature="diagnostics")]
-        if native_trace::issue_projected(self,list,p,"dispatch",[host_x,y,z],projected.as_ref())||input_witness{self.host_rebound();}
+        let input_witness=native_trace::issue_projected(self,list,p,"dispatch",[host_x,y,z],projected.as_ref())||input_witness;
+        if input_witness{self.host_rebound();}
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.reflection(list, p);
@@ -5431,7 +5437,7 @@ impl State {
             let photo_tab=native_trace::history::r_buffer::on() && !compute && slot==0 && self.aux_capture.is_none() && scene.is_none();
             #[cfg(feature="diagnostics")] let mut photo:[Option<object_motion::binding::Raw>;3]=[None,None,None];
             #[cfg(feature="diagnostics")] let photo_j=|k:u32|match k{1=>Some(0usize),21=>Some(1),38=>Some(2),_=>None};
-            #[cfg(feature="diagnostics")] let mut lux_listed=None;
+            let mut lux_listed=None;
             let mut copies = crate::descriptor::host::ListCopies::new(host, crate::perf::list_copy_batch());
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
@@ -5468,13 +5474,11 @@ impl State {
                 }
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                #[cfg(feature="diagnostics")]let lux_want=compute && native_trace::history::lux::interested(self,slot,k,false);
-                #[cfg(not(feature="diagnostics"))]let lux_want=false;
+                let lux_want=compute && native_sr_encoder::interested(self,slot,k,false);
                 if self.aux_capture.is_none() && list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed_lux(recording, words, index, &mut copies,lux_want)
                 {
-                    #[cfg(feature="diagnostics")]
                     if lux_want{lux_listed=Some((index,crate::descriptor::host::lux_listed(recording,words)));}
                     #[cfg(feature="diagnostics")]
                     if obj_tab && matches!(k,1|3){obj[usize::from(k==3)]=crate::descriptor::host::object_listed(recording,words);}
@@ -5554,12 +5558,10 @@ impl State {
                         let frame = self.sr_collect && compute && slot==1 && k==21 && size==480 && native_camera_frame::on();
                         let history=self.sr_collect && compute && slot==1 && k==22 && size==208 &&
                             native_camera_frame::on() && crate::streamline::temporal_build_is_bound();
-                        #[cfg(feature="diagnostics")]let lux=compute&&native_trace::history::lux::interested(self,slot,k,true);
-                        #[cfg(not(feature="diagnostics"))]let lux=false;
+                        let lux=compute&&native_sr_encoder::interested(self,slot,k,true);
                         if observe || frame || motion || history || lux {
                             if host.install_constant_at(index, &buffer, gpu, size) {
-                                #[cfg(feature="diagnostics")]
-                                if lux{native_trace::history::lux::cb(self,list,host,dest.0,index,&buffer,gpu,to,size as usize);}
+                                if lux{native_sr_encoder::cb(self,list,host,dest.0,index,&buffer,gpu,to,size as usize);}
                                 #[cfg(feature="diagnostics")]
                                 if observe{native_trace::camera::publication(self,list,dest.0,host,index,host.camera_cpu_handle(index),&buffer,gpu,to);}
                                 #[cfg(feature="diagnostics")]
@@ -5572,23 +5574,17 @@ impl State {
                         if let (Some(a),Some(u))=(&mut self.aux_capture,used){a.add(index,u,crate::descriptor::host::aux_views::Live::cb(host,index))}
                     }
                     Some(view) => {
-                        #[cfg(feature="diagnostics")]
-                        let lux_watch=compute&&native_trace::history::lux::interested(self,slot,k,false);
+                        let lux_watch=compute&&native_sr_encoder::interested(self,slot,k,false);
                         if let (Some(a),Some(u))=(&mut self.aux_capture,used){
-                            #[cfg(feature="diagnostics")]
                             let (v,raw)=if lux_watch{host.lux_make_at_aux(index,&view,Some(u))}else{(host.make_at_aux(index,&view,Some(u)),None)};
-                            #[cfg(not(feature="diagnostics"))]
-                            let v=host.make_at_aux(index,&view,Some(u));
                             a.add_view(index,u,v,&view);
-                            #[cfg(feature="diagnostics")]
-                            if lux_watch{native_trace::history::lux::raw(self,list,host,std::ptr::from_ref(heap)as usize,index,raw);}
+                            if lux_watch{native_sr_encoder::raw(self,list,host,std::ptr::from_ref(heap)as usize,index,raw);}
+                        } else if lux_watch {
+                            let v=host.lux_make_at(index,&view);
+                            native_sr_encoder::raw(self,list,host,std::ptr::from_ref(heap)as usize,index,v);
                         } else {
                             #[cfg(feature="diagnostics")]
                             if obj_tab && matches!(k,1|3){obj[usize::from(k==3)]=host.object_make_at(index,&view);}
-                            else if lux_watch{
-                                let v=host.lux_make_at(index,&view);
-                                native_trace::history::lux::raw(self,list,host,std::ptr::from_ref(heap)as usize,index,v);
-                            }
                             else if photo_tab && let Some(j)=photo_j(k){photo[j]=host.object_make_at(index,&view);}
                             else{host.make_at(index,&view);}
                             #[cfg(not(feature="diagnostics"))] host.make_at(index,&view);
@@ -5624,7 +5620,7 @@ impl State {
                 }
             }
             copies.flush();
-            #[cfg(feature="diagnostics")]if let Some((i,Some(v)))=lux_listed{native_trace::history::lux::raw(self,list,host,std::ptr::from_ref(heap)as usize,i,Some(v));}
+            if let Some((i,Some(v)))=lux_listed{native_sr_encoder::raw(self,list,host,std::ptr::from_ref(heap)as usize,i,Some(v));}
             // A new list-owned immutable table only. Never replace a cached table or change its draws for a probe.
             #[cfg(feature="diagnostics")]
             if obj_tab && let Some(tab)=self.fresh_tables.get_mut(&key) && tab.first==first{
@@ -5936,7 +5932,7 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
-        #[cfg(feature="diagnostics")] native_trace::history::lux::other();
+        #[cfg(feature="diagnostics")] native_sr_encoder::other();
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
@@ -5944,7 +5940,7 @@ impl State {
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
-        #[cfg(feature="diagnostics")] native_trace::history::lux::other();
+        #[cfg(feature="diagnostics")] native_sr_encoder::other();
         self.window = None;
         self.batch = None;
     }
@@ -6288,7 +6284,7 @@ impl State {
             )
         };
         #[cfg(feature="diagnostics")]
-        if native_trace::history::on(){native_trace::history::lux::other();native_trace::history::issue(self,list,"indirect_arguments_unknown",[max,0,0]);}
+        if native_trace::history::on(){native_sr_encoder::other();native_trace::history::issue(self,list,"indirect_arguments_unknown",[max,0,0]);}
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

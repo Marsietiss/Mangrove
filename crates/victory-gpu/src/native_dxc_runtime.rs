@@ -1,10 +1,85 @@
 //! Use the known compiler + validator together for the private native SR shader variants.
 use std::{
+    ffi::c_void,
     fs,
-    os::windows::fs::MetadataExt,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
+use windows::core::{GUID, HRESULT, Interface, w};
+use windows::Win32::Graphics::Direct3D::Dxc::*;
+use windows_sys::Win32::{
+    Foundation::{FreeLibrary, HMODULE},
+    System::LibraryLoader::*,
+};
+
+pub(crate) struct Library(HMODULE);
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe { FreeLibrary(self.0); }
+    }
+}
+impl Library {
+    pub(crate) fn open(file: &str) -> Result<Self, String> {
+        Self::open_path(&path(file, false)?)
+    }
+    fn open_path(path: &Path) -> Result<Self, String> {
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let module = unsafe {
+            LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+        };
+        if module.is_null() {
+            Err(format!("DXC could not load {}: {}", path.display(), std::io::Error::last_os_error()))
+        } else {
+            Ok(Self(module))
+        }
+    }
+    pub(crate) fn interface<T: Interface>(&self, class: &GUID) -> Result<T, String> {
+        type Create = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+        let f = unsafe { GetProcAddress(self.0, c"DxcCreateInstance".as_ptr().cast()) }
+            .ok_or("missing DxcCreateInstance")?;
+        let f: Create = unsafe { std::mem::transmute(f) };
+        let mut p = std::ptr::null_mut();
+        unsafe { f(class, &T::IID, &mut p) }.ok().map_err(|e| e.to_string())?;
+        if p.is_null() { return Err("null DXC interface".into()); }
+        Ok(unsafe { T::from_raw(p) })
+    }
+}
+
+pub(crate) fn blob_bytes(b: &IDxcBlob) -> Result<&[u8], String> {
+    let (p, n) = unsafe { (b.GetBufferPointer(), b.GetBufferSize()) };
+    if p.is_null() || n == 0 || n > 16 * 1024 * 1024 { return Err("DXC blob bounds".into()); }
+    Ok(unsafe { std::slice::from_raw_parts(p.cast(), n) })
+}
+
+/// Only the renderer-authored finish program, with no external includes or file output.
+pub(crate) fn compile_finish(source: &'static [u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let package = packaged_pair()?.ok_or("no app-local dxc-runtime directory beside the renderer")?;
+    let compiler = Library::open_path(&package.join("dxcompiler.dll"))?;
+    let signer = Library::open_path(&package.join("dxil.dll"))?;
+    let c: IDxcCompiler3 = compiler.interface(&CLSID_DxcCompiler)?;
+    let v: IDxcValidator = signer.interface(&CLSID_DxcValidator)?;
+    let buffer = DxcBuffer { Ptr: source.as_ptr().cast(), Size: source.len(), Encoding: DXC_CP_UTF8.0 };
+    let args = [w!("-T"), w!("ps_6_0"), w!("-E"), w!("ps"),
+        w!("-Frs"), w!("native_sr_finish.rsig")];
+    let r: IDxcResult = unsafe { c.Compile(&buffer, Some(&args), None::<&IDxcIncludeHandler>) }
+        .map_err(|e| e.to_string())?;
+    let status = unsafe { r.GetStatus() }.map_err(|e| e.to_string())?;
+    if status.is_err() {
+        let error = unsafe { r.GetErrorBuffer() }.ok();
+        let error = error.as_ref().and_then(|b| blob_bytes(b).ok()).map(String::from_utf8_lossy);
+        return Err(format!("finish shader rejected ({status:?}): {}", error.as_deref().unwrap_or("no DXC details")));
+    }
+    let code = unsafe { r.GetResult() }.map_err(|e| e.to_string())?;
+    let signed = unsafe { v.Validate(&code, 0) }.map_err(|e| e.to_string())?;
+    unsafe { signed.GetStatus() }.map_err(|e| e.to_string())?.ok().map_err(|e| e.to_string())?;
+    let image = unsafe { signed.GetResult() }.map_err(|e| e.to_string())?;
+    let mut root = None::<IDxcBlob>;
+    unsafe { r.GetOutput(DXC_OUT_ROOT_SIGNATURE, std::ptr::null_mut(), &mut root) }
+        .map_err(|e| e.to_string())?;
+    Ok((blob_bytes(&image)?.to_vec(), blob_bytes(&root.ok_or("missing paired root signature")?)?.to_vec()))
+}
 
 // Microsoft DirectX Shader Compiler v1.9.2602 Windows x64 release archive.
 const PINS: &[(&str, &str)] = &[
@@ -48,12 +123,9 @@ fn local_pair(package: &Path, pins: &[(&str, &str)]) -> Result<Option<PathBuf>, 
     Ok(Some(package.to_path_buf()))
 }
 
-pub(crate) fn path(file: &str, sdk_redist: bool) -> Result<PathBuf, String> {
-    if !PINS.iter().any(|x| x.0 == file) {
-        return Err("unknown DXC library".into());
-    }
+fn packaged_pair() -> Result<Option<&'static Path>, String> {
     static LOCAL: OnceLock<Result<Option<PathBuf>, String>> = OnceLock::new();
-    if let Some(package) = LOCAL
+    Ok(LOCAL
         .get_or_init(|| {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("cannot identify renderer for private DXC: {e}"))?;
@@ -70,7 +142,14 @@ pub(crate) fn path(file: &str, sdk_redist: bool) -> Result<PathBuf, String> {
         })
         .as_ref()
         .map_err(Clone::clone)?
-    {
+        .as_deref())
+}
+
+pub(crate) fn path(file: &str, sdk_redist: bool) -> Result<PathBuf, String> {
+    if !PINS.iter().any(|x| x.0 == file) {
+        return Err("unknown DXC library".into());
+    }
+    if let Some(package) = packaged_pair()? {
         return Ok(package.join(file));
     }
     // Retain legacy installed SDK discovery when no package was provided.

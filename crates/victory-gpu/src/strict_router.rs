@@ -58,6 +58,10 @@ pub fn preflight(x:bool, asked:&super::Asked)->Result<(),String>{
     director::bootstrap::start()?;
     owner().map(|_|())
 }
+/// May load DXC. Only call after the Series X startup address space is reserved.
+pub fn preflight_runtime()->Result<(),String>{
+    director::preflight_source()
+}
 pub(crate) fn fatal(e:impl std::fmt::Display)->!{REJECT.fetch_add(1,Ordering::Relaxed);crate::host::fail(format_args!("strict SR refused before main-image send; no native retry: {e}"))}
 pub(crate) fn must<T>(r:Result<T,String>)->T{r.unwrap_or_else(|e|fatal(e))}
 static ACTIVE_FROM:AtomicU64=AtomicU64::new(u64::MAX);

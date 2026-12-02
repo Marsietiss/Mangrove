@@ -3576,6 +3576,7 @@ impl HostHeap {
             if crate::draw::native_trace::motion::active(){crate::draw::native_trace::motion::touch(windows::core::Interface::as_raw(&self.heap) as usize,first,n);}
             #[cfg(feature="diagnostics")]
             if crate::draw::native_trace::history::monitor(){crate::draw::native_trace::history::invalidate(windows::core::Interface::as_raw(&self.heap) as usize,first,n);}
+            crate::draw::native_sr_encoder::invalidate(windows::core::Interface::as_raw(&self.heap) as usize,first,n);
             let Some(at) = first.checked_sub(self.count) else {
                 continue;
             };
@@ -3600,16 +3601,14 @@ impl HostHeap {
     }
     #[cfg(feature="diagnostics")]
     fn object_revoke(&self,index:u32,n:u32){if let Some(Some(bank))=self.object_generations.get(){bank.touch(index,n);}}
-    #[cfg(feature="diagnostics")]
     pub(crate) fn lux_make_at(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::shadow::Shadow>,u64,u64)>{
         self.lux_make_at_aux(index,view,None).1
     }
-    #[cfg(feature="diagnostics")]
     pub(crate) fn lux_make_at_aux(&self,index:u32,view:&View,binding:Option<&victory_shader::UsedResource>)->(Option<aux_views::Live>,Option<(std::sync::Arc<crate::shadow::Shadow>,u64,u64)>){
         // Observe the existing make, then return its normal auxiliary result along with the exact raw range.
         // Do not make a second descriptor, look at its raw twin, or reconstruct the range from the owner.
         let at=staged(self.sampler,0).unwrap_or(D3D12_CPU_DESCRIPTOR_HANDLE{ptr:self.cpu+index as usize*self.step as usize});
-        crate::draw::native_trace::history::lux::during(at.ptr,||self.make_at_aux(index,view,binding))
+        crate::draw::native_sr_encoder::during(at.ptr,||self.make_at_aux(index,view,binding))
     }
     #[cfg(feature="diagnostics")]
     pub(crate) fn object_make_at(&self,index:u32,view:&View)->Option<crate::draw::object_motion::binding::Raw>{
@@ -3686,7 +3685,7 @@ impl HostHeap {
         words: [u32; 3],
         index: u32,
         copies: &mut ListCopies<'_>,
-        _lux:bool,
+        lux:bool,
     ) -> Option<Listed> {
         if self.sampler {
             return None;
@@ -3716,11 +3715,13 @@ impl HostHeap {
                 let mut source = None;
                 let mut create=||make_observed(&view, views.slot(at), Some(views.slot(at + 1)),sr_provenance::on().then_some(&mut source));
                 #[cfg(feature="diagnostics")]
-                let ((kept,object_raw),lux_raw)=if _lux {
-                    crate::draw::native_trace::history::lux::during(views.slot(at).ptr,||crate::draw::object_motion::binding::during(views.slot(at),&mut create))
+                let ((kept,object_raw),lux_raw)=if lux {
+                    crate::draw::native_sr_encoder::during(views.slot(at).ptr,||crate::draw::object_motion::binding::during(views.slot(at),&mut create))
                 }else{(crate::draw::object_motion::binding::during(views.slot(at),create),None)};
                 #[cfg(not(feature="diagnostics"))]
-                let kept=create();
+                let (kept,lux_raw)=if lux {
+                    crate::draw::native_sr_encoder::during(views.slot(at).ptr,&mut create)
+                }else{(create(),None)};
                 let kept=kept?;
                 let srv_source = source.map(Box::new);
                 let stride_word = view_stride_word(&view);
@@ -3731,14 +3732,13 @@ impl HostHeap {
                     tabled: None,
                 };
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, srv_source,
-                    #[cfg(feature="diagnostics")] object_raw, #[cfg(feature="diagnostics")] lux_raw });
+                    #[cfg(feature="diagnostics")] object_raw, lux_raw });
             }
             let made = &views.made[&words];
             // A cache hit made before the narrow witness was armed may lack an
             // observed primary range. Re-materialize only this exact descriptor
             // via the ordinary path, rather than guess bytes from its owner.
-            #[cfg(feature="diagnostics")]
-            if _lux && made.lux_raw.is_none(){return None;}
+            if lux && made.lux_raw.is_none(){return None;}
             copies.copy(index, views.slot(made.at));
             if let Some(src) = made.srv_source.as_deref()
                 && let Some(ticket) = self.sr_ticket(index)
@@ -4184,10 +4184,11 @@ impl HostHeap {
         if crate::draw::native_camera_frame::active(){crate::draw::native_camera_frame::touch(windows::core::Interface::as_raw(&self.heap) as usize,index,1);}
         // Conservatively invalidate on all accesses to the shader-visible CPU handle (including reads).
         #[cfg(feature="diagnostics")]
-        if crate::draw::native_trace::on() || crate::draw::native_trace::history::lux::runtime_on(){
+        if crate::draw::native_trace::on(){
             if crate::draw::native_trace::camera::active(){crate::draw::native_trace::camera::touch(windows::core::Interface::as_raw(&self.heap) as usize,index,1);}
             if crate::draw::native_trace::history::monitor(){crate::draw::native_trace::history::invalidate(windows::core::Interface::as_raw(&self.heap) as usize,index,1);}
         }
+        crate::draw::native_sr_encoder::invalidate(windows::core::Interface::as_raw(&self.heap) as usize,index,1);
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
@@ -5082,8 +5083,7 @@ fn buffer_srv(
     };
     #[cfg(feature="diagnostics")]
     if (crate::draw::native_trace::photo::on() || crate::draw::object_motion::on()){photo_book::authored(at,&shadow,&desc);}
-    #[cfg(feature="diagnostics")]
-    if crate::draw::native_trace::history::lux::on(){crate::draw::native_trace::history::lux::authored_srv(at.ptr,&shadow,&desc);}
+    if crate::draw::native_sr_encoder::on(){crate::draw::native_sr_encoder::authored_srv(at.ptr,&shadow,&desc);}
     #[cfg(feature="diagnostics")]
     if crate::draw::object_motion::binding::enabled(){crate::draw::object_motion::binding::authored(at,&shadow,&desc);}
     if let Some(twin) = twin {
@@ -5212,7 +5212,7 @@ fn buffer_uav(
     };
     #[cfg(feature="diagnostics")]
     photo_book::r_uav(at,&shadow,&desc);
-    #[cfg(feature="diagnostics")] crate::draw::native_trace::history::lux::authored(at.ptr,&shadow,&desc);
+    if crate::draw::native_sr_encoder::on(){crate::draw::native_sr_encoder::authored(at.ptr,&shadow,&desc);}
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -7724,7 +7724,7 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
-    #[cfg(feature="diagnostics")]lux_raw:Option<(std::sync::Arc<crate::shadow::Shadow>,u64,u64)>,
+    lux_raw:Option<(std::sync::Arc<crate::shadow::Shadow>,u64,u64)>,
     #[cfg(feature="diagnostics")]object_raw:Option<crate::draw::object_motion::binding::Raw>,
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
@@ -7829,6 +7829,14 @@ impl<'a> ListCopies<'a> {
                     }
                 }
             }
+            if crate::draw::native_sr_encoder::monitor() && self.heap.step!=0 {
+                for to in &self.to[..n] {
+                    if let Some(off)=to.ptr.checked_sub(self.heap.cpu)
+                        && off%(self.heap.step as usize)==0 && let Ok(i)=u32::try_from(off/(self.heap.step as usize)){
+                        crate::draw::native_sr_encoder::invalidate(windows::core::Interface::as_raw(&self.heap.heap) as usize,i,1);
+                    }
+                }
+            }
             #[cfg(feature="diagnostics")]
             if self.heap.object_generations.get().is_some() && self.heap.step!=0{for to in &self.to[..n]{
                 if let Some(d)=to.ptr.checked_sub(self.heap.cpu) && d%self.heap.step as usize==0 && let Ok(i)=u32::try_from(d/(self.heap.step as usize)){self.heap.object_revoke(i,1);}
@@ -7928,7 +7936,6 @@ thread_local! {
 /// The view the record `words` names, as this thread made it for `recording`.
 #[cfg(all(test,feature="diagnostics"))]
 pub(crate) fn object_fixture_record(view:View)->[u32;3]{let [i,g]=super::words_for(view);[super::VIEW_TAG,i,g]}
-#[cfg(feature="diagnostics")]
 pub(crate) fn lux_listed(recording:u64,words:[u32;3])->Option<(std::sync::Arc<crate::shadow::Shadow>,u64,u64)>{
     LIST_VIEWS.with(|v|v.borrow().as_ref().filter(|v|v.recording==recording)?.made.get(&words)?.lux_raw.clone())
 }

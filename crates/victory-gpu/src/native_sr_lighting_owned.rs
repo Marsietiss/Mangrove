@@ -24,9 +24,8 @@ impl Domain{fn ok(&self)->bool{let h=[self.scene_radiometry,self.independent_ref
  HostFrame{key:Key,stamp:cam::Stamp,generation:u64,value:f32,authority:[u8;32]},
  // Only an independently authenticated scene provider can elect this ABI route.
  // The tag identifies its original color storage contract, not a captured value.
- #[cfg(feature="diagnostics")]
  NativeEncoder{key:Key,stamp:cam::Stamp,generation:u64,
-   binding:crate::draw::native_trace::history::lux::NativeReadBinding,authority:[u8;32]},
+   binding:crate::draw::native_sr_encoder::NativeReadBinding,authority:[u8;32]},
 }
 fn pre(p:PreExposure,key:Key,stamp:cam::Stamp,source_generation:u64)->Option<f32>{match p{
  PreExposure::ProvenUnscaled{authority} if authority!=[0;32]=>Some(1.),
@@ -58,12 +57,11 @@ pub(crate) struct Measurement{pub id:Identity,pub proof:Domain,pub pre:PreExposu
 pub(crate) struct Request<'a>{pub key:Key,pub stamp:cam::Stamp,pub prefix:&'a HostList,pub queue:&'a ID3D12CommandQueue}
 pub(crate) struct Prefix<'a>{pub key:Key,pub stamp:cam::Stamp,pub state:&'a State,pub list:&'a HostList,pub pso:&'a HostPipeline,
  pub groups:[u32;3],pub scene:&'a ID3D12Resource,pub scene_generation:u64}
-#[cfg(feature="diagnostics")]
 impl Prefix<'_>{
  pub(crate) fn native_encoder(&self,generation:u64,authority:[u8;32])->Option<PreExposure>{
    if generation==0||authority==[0;32]||self.groups!=[320,180,1]||self.key.frame!=self.stamp.sequence||
       self.key.recording==0||self.scene_generation==0{return None}
-   let binding=crate::draw::native_trace::history::lux::bound_scale(self.state,self.list,self.key.frame,self.key.recording)?;
+   let binding=crate::draw::native_sr_encoder::bound_scale(self.state,self.list,self.key.frame,self.key.recording)?;
    Some(PreExposure::NativeEncoder{key:self.key,stamp:self.stamp,generation,binding,authority})
  }
 }
@@ -79,11 +77,9 @@ pub(crate) trait Provider:Send+Sync{
 }
 struct Checked {
  id:Identity,payload:Payload,interpretation:Interpretation,
- #[cfg(feature="diagnostics")]
- encoder:Option<crate::draw::native_trace::history::lux::NativeReadBinding>,
+ encoder:Option<crate::draw::native_sr_encoder::NativeReadBinding>,
 }
 pub(crate) struct Owned{m:Arc<Checked>,pre:f32,output:Option<ID3D12Resource>,side:Option<ID3D12GraphicsCommandList>,pins:Vec<Pin>,attempted:bool}
-#[cfg(feature="diagnostics")]
 impl Lease for crate::draw::native_sr_direct::late::NativeScene {
  fn current(&self,generation:u64)->bool{generation!=0&&generation==self.color().generation&&self.current()}
 }
@@ -93,7 +89,6 @@ impl Owned{
  }
  /// Strict native adapter: scene identity was minted in `prepared_gap`, not
  /// reconstructed from a previous frame or supplied by an external override.
- #[cfg(feature="diagnostics")]
  pub(super) fn from_native(scene:Arc<crate::draw::native_sr_direct::late::NativeScene>,r:Request<'_>)->Result<Self,String>{
   let key=r.key;let stamp=r.stamp;
   if stamp.sequence!=key.frame||stamp.viewport==0||stamp.history_epoch==0||key!=scene.key||
@@ -115,12 +110,11 @@ impl Owned{
   let key=r.key;let stamp=r.stamp;let queue=r.queue.clone();let prefix=r.prefix.list.clone();
   if !provider.calibrated_for(stamp)||key.frame==0||key.recording==0||key.issue==0||key.frame!=stamp.sequence||
       prefix.cast::<IUnknown>().map_err(|_|"no prefix identity")?.as_raw()as usize!=key.parent{return Err("unqualified lighting request".into())}
-  #[cfg(feature="diagnostics")] let prefix_host=r.prefix;
+  let prefix_host=r.prefix;
   let m=provider.measure(r)?;let id=&m.id;
   if id.key!=key||id.stamp!=stamp||id.queue!=queue||id.prefix!=prefix||id.generation==0||
      !id.lease.current(id.generation)||!m.proof.ok(){return Err("stale or unaudited lighting".into())}
   let pre=match &m.pre{
-   #[cfg(feature="diagnostics")]
    PreExposure::NativeEncoder{key:k,stamp:st,generation,binding,authority}=>{
       if *k!=key||*st!=stamp||*generation!=id.generation||*authority!=m.proof.scene_radiometry{return Err("mismatched encoder scene contract".into())}
       binding.acquire(prefix_host,key.frame,key.recording,&queue)
@@ -132,10 +126,9 @@ impl Owned{
    (Payload::HostValue(v),Interpretation::KnownHostExposure) if v.is_finite()&&*v>0.=>{},
    _=>return Err("exposure source disagrees with calibrated interpretation".into()),
   }
-  #[cfg(feature="diagnostics")]
   let encoder=match m.pre{PreExposure::NativeEncoder{binding,..}=>Some(binding),_=>None};
   Ok(Self::checked(Checked{id:m.id,payload:m.payload,interpretation:m.proof.interpretation,
-      #[cfg(feature="diagnostics")] encoder},pre))
+      encoder},pre))
  }
  // These two builtin recorders only use private resources plus the one shared scene
  // read declared by Gap. An arbitrary GPU writer cannot run behind finalized preludes.
@@ -143,7 +136,6 @@ impl Owned{
  pub(super) fn scene_is(&self,g:&crate::draw::native_sr_direct::late::Gap)->bool{g.lighting_scene_is(&self.m.id.scene,self.m.id.scene_descriptor_generation)}
  pub(super) fn current(&self)->bool{
   if !self.m.id.lease.current(self.m.id.generation){return false}
-  #[cfg(feature="diagnostics")]
   if let Some(binding)=&self.m.encoder{return binding.still_matches(&self.m.id.queue,self.pre)}
   true
  }

@@ -1,4 +1,12 @@
-use super::*;
+//! The strict renderer's original encoder write/read lease. Diagnostic surveys
+//! share the exact bind recorder, but only the preceding fenced writer can
+//! authorize the scale for a live frame.
+use super::{HostList,HostPipeline,State,RootType,ResourceType};
+use std::collections::BTreeMap;
+use std::sync::{Arc,Weak,OnceLock,Mutex,LazyLock};
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering::{Relaxed,Acquire,Release}};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::host::HostHeap;
 use std::cell::RefCell;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
@@ -14,11 +22,20 @@ impl Role{
  fn dest(self)->(u8,u32){match self{Self::Set=>(1,0),Self::Compute|Self::Smooth=>(1,3),Self::Read=>(0,4),Self::Sky|Self::Scatter=>(1,0)}}
  fn cb(self)->Option<u32>{match self{Self::Set=>Some(1),Self::Compute|Self::Smooth=>Some(5),Self::Read|Self::Sky|Self::Scatter=>None}}
 }
-fn trace_on()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||super::on()&&super::super::photo::on()&&crate::switch::on("VICTORY_NATIVE_LUX_PRODUCER"))}
+#[cfg(feature="diagnostics")]
+fn trace_on()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||super::native_trace::history::on()&&super::native_trace::photo::on()&&crate::switch::on("VICTORY_NATIVE_LUX_PRODUCER"))}
+#[cfg(not(feature="diagnostics"))]
+fn trace_on()->bool{false}
+fn arm_frame()->u64{
+ #[cfg(feature="diagnostics")]
+ {super::native_trace::FIRST.load(Acquire)}
+ #[cfg(not(feature="diagnostics"))]
+ {0}
+}
 pub(crate) fn runtime_on()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||
     crate::streamline::strict_router::provisional() && crate::switch::on("VICTORY_NATIVE_SR_ENCODER"))}
 pub(crate) fn on()->bool{trace_on()||runtime_on()}
-fn capture(f:u64)->bool{let a=super::super::FIRST.load(Acquire);a!=0&&f.checked_sub(a).is_some_and(|d|d<2)}
+fn capture(f:u64)->bool{let a=arm_frame();a!=0&&f.checked_sub(a).is_some_and(|d|d<2)}
 fn tracked(f:u64)->bool{if runtime_on(){f!=0}else{trace_on()&&capture(f)}}
 fn kind(p:&HostPipeline)->Option<Role>{
  if !p.compute || p.stages.len()!=1{return None}let st=&p.stages[0];let (r,g,h,n)=match st.shader.hash.as_str(){
@@ -32,12 +49,12 @@ fn kind(p:&HostPipeline)->Option<Role>{
  Some(r)
 }
 #[derive(Default)]pub(crate) struct Prep{pub(crate) role:Option<Role>,resolved:Option<(u32,usize,usize,bool)>,pso:usize}
-pub(super) fn begin(s:&mut State,p:&HostPipeline){s.history.lux=Prep::default();let f=crate::passframe::list_frame();if tracked(f){
- s.history.lux.role=kind(p).filter(|r|!r.survey()||(trace_on()&&capture(f)));s.history.lux.pso=p.pso.as_raw()as usize;}}
+pub(super) fn begin(s:&mut State,p:&HostPipeline){s.native_encoder=Prep::default();let f=crate::passframe::list_frame();if tracked(f){
+ s.native_encoder.role=kind(p).filter(|r|!r.survey()||(trace_on()&&capture(f)));s.native_encoder.pso=p.pso.as_raw()as usize;}}
 fn index(base:u32,k:u32)->Option<u32>{let o=base.checked_add(k.checked_mul(32)?)?;if base%32!=0||o/32>999999{return None}Some(o/32)}
 pub(super) fn bound(s:&mut State,p:&HostPipeline,st:&crate::pipeline::host::Stage,values:&[u32],made:&[(u8,u32)]){
- let Some(r)=s.history.lux.role else{return};s.history.lux.resolved=None;
- if s.recording==0||s.tables_gone||!s.host_heaps_set||s.heaps!=s.host_heaps||s.history.lux.pso!=p.pso.as_raw()as usize{return}
+ let Some(r)=s.native_encoder.role else{return};s.native_encoder.resolved=None;
+ if s.recording==0||s.tables_gone||!s.host_heaps_set||s.heaps!=s.host_heaps||s.native_encoder.pso!=p.pso.as_raw()as usize{return}
  let tr=st.translated();let(t,k)=r.dest();let word=if r==Role::Read{4}else{5};
  let words:Vec<_>=tr.host.user_data.iter().filter(|v|v.root==RootType::Table&&v.slot==t).collect();
  if words.len()!=1||words[0].index!=word||words[0].dword!=0{return}
@@ -51,7 +68,7 @@ pub(super) fn bound(s:&mut State,p:&HostPipeline,st:&crate::pipeline::host::Stag
  let mut m=made.iter().filter(|x|x.0==t);let fresh=m.next().map(|x|x.1);if m.next().is_some(){return None}
  let d=i>=host.count();if d{if fresh!=Some(base)||!s.dynamic.iter().any(|&(a,lo,len)|a==h&&i.checked_sub(lo).is_some_and(|z|z<len)){return None}}
  else{if fresh.is_some(){return None}let crate::draw::Root::Table(v)=s.roots_ref(true).get(t as usize)?else{return None};if v.checked_sub(g.start)!=Some(u64::from(base))||g.index(*v)!=Some(base/32){return None}}
- Some((base,h,n,d))}).flatten();s.history.lux.resolved=ok;
+ Some((base,h,n,d))}).flatten();s.native_encoder.resolved=ok;
 }
 #[derive(Clone)]struct View{sh:Arc<crate::shadow::Shadow>,off:u64,bytes:u64,generation:u64,guard:Arc<AtomicBool>}
 impl View{fn valid(&self)->bool{self.generation!=0&&self.guard.load(Acquire)&&self.bytes>=16&&self.off.checked_add(self.bytes).is_some_and(|e|e<=self.sh.width())}}
@@ -71,7 +88,7 @@ fn live_book(b:&mut Book,f:u64)->bool{
   b.completed.retain(|(id,_,_)|known(id));b.reported.retain(known);b.preflight.retain(known);
   return keep
  }
- if !capture(f){return false}let a=super::super::FIRST.load(Acquire);if b.arm!=a{*b=Book{arm:a,..Default::default()}}!b.overflow
+ if !capture(f){return false}let a=arm_frame();if b.arm!=a{*b=Book{arm:a,..Default::default()}}!b.overflow
 }
 fn put(b:&mut Book,s:Slot){if runtime_on(){if b.slots.iter().filter(|x|x.f==s.f).count()>=20{b.window.poison(s.f);return}}
  else if b.slots.len()>=48{b.overflow=true;return}b.slots.push(s)}
@@ -95,11 +112,11 @@ pub(crate) fn authored_srv(at:usize,sh:&Arc<crate::shadow::Shadow>,d:&D3D12_SHAD
     let Some(off)=v.FirstElement.checked_mul(4) else{return};let n=u64::from(v.NumElements)*4;if off.checked_add(n).is_some_and(|e|e<=sh.width()) {*out=Some((sh.clone(),off,n));}
   });
 }
-pub(crate) fn interested(s:&State,t:u8,k:u32,constant:bool)->bool{s.history.lux.role.is_some_and(|r|if constant{t==1&&r.cb()==Some(k)}else{r.dest()==(t,k)})}
+pub(crate) fn interested(s:&State,t:u8,k:u32,constant:bool)->bool{s.native_encoder.role.is_some_and(|r|if constant{t==1&&r.cb()==Some(k)}else{r.dest()==(t,k)})}
 #[allow(clippy::too_many_arguments)]
 fn slot(s:&State,l:&HostList,h:&HostHeap,title:usize,i:u32)->Option<Slot>{
- let r=s.history.lux.role?;let f=crate::passframe::list_frame();if !tracked(f)||s.recording==0||!s.dynamic.iter().any(|&(key,lo,len)|key==title&&i.checked_sub(lo).is_some_and(|z|z<len))||i<h.count(){return None}
- let heap=h.heap.as_raw()as usize;Some(Slot{r,list:l.list.cast().ok()?,f,e:s.recording,title,heap,i,id:stamp(),guard:super::r_buffer::slot_guard(heap,i)?,v:None,cb:None})}
+ let r=s.native_encoder.role?;let f=crate::passframe::list_frame();if !tracked(f)||s.recording==0||!s.dynamic.iter().any(|&(key,lo,len)|key==title&&i.checked_sub(lo).is_some_and(|z|z<len))||i<h.count(){return None}
+ let heap=h.heap.as_raw()as usize;Some(Slot{r,list:l.list.cast().ok()?,f,e:s.recording,title,heap,i,id:stamp(),guard:slot_guard(heap,i)?,v:None,cb:None})}
 pub(crate) fn raw(s:&State,l:&HostList,h:&HostHeap,title:usize,i:u32,v:Option<Raw>){
  let Some((sh,off,bytes))=v else{return};let Some(mut a)=slot(s,l,h,title,i)else{return};if a.r==Role::Read&&(bytes!=16||sh.width()!=65536){return}if h.finish_retained(i,true).as_ref()!=Some(&sh.buffer){return}
  a.v=Some(View{sh,off,bytes,generation:a.id,guard:a.guard.clone()});if let Ok(mut b)=B.lock()&&live_book(&mut b,a.f){put(&mut b,a)}
@@ -122,11 +139,12 @@ pub(crate) fn filled(l:&HostList,h:usize,i:u32,res:&ID3D12Resource,gpu:u64,dst:u
 #[derive(Copy,Clone,PartialEq,Eq,Debug)]struct Addr{owner:usize,shadow:usize,byte:u64}
 fn addr(v:&View)->Option<Addr>{v.valid().then(||Addr{owner:v.sh.buffer.as_raw()as usize,shadow:Arc::as_ptr(&v.sh)as usize,byte:v.off})}
 pub(crate) fn issued(s:&State,l:&HostList,p:&HostPipeline,shape:[u32;3],flags:u32){
- let Some(role)=s.history.lux.role else{return};if s.history.lux.pso!=p.pso.as_raw()as usize||s.host_pipeline!=s.history.lux.pso{return}
+ let Some(role)=s.native_encoder.role else{return};if s.native_encoder.pso!=p.pso.as_raw()as usize||s.host_pipeline!=s.native_encoder.pso{return}
  let Ok(list)=l.list.cast::<ID3D12CommandList>()else{return};let f=crate::passframe::list_frame();
  if role.survey(){return}
  let (mut view,mut cb)=(None,None);
- if let Some((base,title,n,dynamic))=s.history.lux.resolved{let Some(i)=index(base,role.dest().1)else{return};
+ #[cfg(feature="diagnostics")]
+ if let Some((base,title,n,dynamic))=s.native_encoder.resolved{let Some(i)=index(base,role.dest().1)else{return};
  if flags==0&&role==Role::Read&&!dynamic&&shape==[320,180,1]{
  view=crate::descriptor::with_heap(title,|g|{let h=g.native_trace_host_if_made()?;if h.heap.as_raw()as usize!=n{return None}let x=h.r_primary(i,false)?;
  (x.bytes==16&&x.sh.width()==65536).then_some(View{sh:x.sh,off:x.offset,bytes:x.bytes,generation:x.generation,guard:x.live})}).flatten();}
@@ -134,7 +152,7 @@ pub(crate) fn issued(s:&State,l:&HostList,p:&HostPipeline,shape:[u32;3],flags:u3
  let mut b=match B.lock(){Ok(b)=>b,Err(_)=>return};if !live_book(&mut b,f){return}
  if runtime_on(){if b.rows.iter().filter(|x|x.f==f).count()>=12{b.window.poison(f);return}}
  else if b.rows.len()>=48{b.overflow=true;return}
- if let Some((base,title,n,dynamic))=s.history.lux.resolved{let Some(i)=index(base,role.dest().1)else{return};
+ if let Some((base,title,n,dynamic))=s.native_encoder.resolved{let Some(i)=index(base,role.dest().1)else{return};
  if flags==0&&dynamic&&shape==if role==Role::Read{[320,180,1]}else{[1,1,1]}{
  let get=|i:u32|{let mut it=b.slots.iter().filter(|x|x.list==list&&x.e==s.recording&&x.f==f&&x.r==role&&x.title==title&&x.heap==n&&x.i==i&&x.guard.load(Acquire));let x=it.next()?;it.next().is_none().then_some(x)};
  view=get(i).and_then(|x|x.v.clone()).filter(View::valid);cb=role.cb().and_then(|k|index(base,k)).and_then(get).filter(|x|x.cb.is_some()).map(|x|x.id);
@@ -144,10 +162,10 @@ pub(crate) fn issued(s:&State,l:&HostList,p:&HostPipeline,shape:[u32;3],flags:u3
 pub(crate) fn survey_issued(s:&State,l:&HostList,p:&HostPipeline,shape:[u32;3],flags:u32)->bool{
  let f=crate::passframe::list_frame();
  let diagnostic=trace_on()&&capture(f)&&sky::enabled();
- let Some(role)=s.history.lux.role.filter(|r|diagnostic||(runtime_on()&&r.writer()))else{return false};
+ let Some(role)=s.native_encoder.role.filter(|r|diagnostic||(runtime_on()&&r.writer()))else{return false};
  let result=(||->Result<(),&'static str>{
-   if flags!=0||shape[0]==0||shape[1]==0||shape[2]!=1||s.history.lux.pso!=s.host_pipeline||s.host_pipeline!=p.pso.as_raw()as usize{return Err("dispatch_state")}
-   let (base,title,n,dynamic)=s.history.lux.resolved.ok_or("source_table")?;
+   if flags!=0||shape[0]==0||shape[1]==0||shape[2]!=1||s.native_encoder.pso!=s.host_pipeline||s.host_pipeline!=p.pso.as_raw()as usize{return Err("dispatch_state")}
+   let (base,title,n,dynamic)=s.native_encoder.resolved.ok_or("source_table")?;
    let i=index(base,role.dest().1).ok_or("source_slot")?;
    let is_lux=!role.survey();let grid=if role.writer(){[1,1,1]}else{[320,180,1]};
    if is_lux&&(!dynamic||shape!=grid){return Err("not_the_rebuilt_temporal_table")}
@@ -157,7 +175,10 @@ pub(crate) fn survey_issued(s:&State,l:&HostList,p:&HostPipeline,shape:[u32;3],f
      if dynamic&&!s.dynamic.iter().any(|&(key,lo,len)|key==title&&[Some(i),oi].into_iter().flatten().all(|v|v.checked_sub(lo).is_some_and(|z|z<len))){return None}
      let scene=if let Some(oi)=oi{let scene=h.finish_retained(oi,dynamic)?;let d=unsafe{scene.GetDesc()};
      if d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Width!=2560 || d.Height!=1440 || d.MipLevels!=1 || d.DepthOrArraySize!=1 || d.SampleDesc.Count!=1 || d.Format!=windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT{return None}Some(scene)}else{None};
+     #[cfg(feature="diagnostics")]
      let v=if dynamic{None}else{let x=h.r_primary(i,false)?;Some(View{sh:x.sh,off:x.offset,bytes:x.bytes,generation:x.generation,guard:x.live})};
+     #[cfg(not(feature="diagnostics"))]
+     let v=None;
      Some((scene,v))
    }).flatten().ok_or("scene_shape_or_static_source")?;
    let v=if dynamic{
@@ -173,14 +194,14 @@ pub(crate) fn survey_issued(s:&State,l:&HostList,p:&HostPipeline,shape:[u32;3],f
 }
 static BARRIER:AtomicU64=AtomicU64::new(0);
 pub(crate) fn other(){if on()&&capture(crate::passframe::list_frame()){BARRIER.fetch_add(1,Relaxed);}}
-pub(super) fn reset(l:&HostList){if !on(){return}let Ok(id)=l.list.cast::<ID3D12CommandList>()else{return};if let Ok(mut b)=B.lock(){
+pub(crate) fn reset(l:&HostList){sky::reset(l);if !on(){return}let Ok(id)=l.list.cast::<ID3D12CommandList>()else{return};if let Ok(mut b)=B.lock(){
  for v in &mut b.rows{if v.list==id&&v.pos.is_none(){v.invalid=true}}
  b.slots.retain(|v|v.list!=id||v.cb.as_ref().is_some_and(|c|c.seen==1));}}
 fn ordering(w:(usize,u64,u64,usize),ws:u64,r:(usize,u64,u64,usize),rs:u64)->bool{
  w.0!=0&&w.0==r.0&&w.1>0&&w.1<=r.1&&(w.2,w.3,ws)<(r.2,r.3,rs)&& (w.2!=r.2||w.1==r.1)
 }
 fn adjacent_writer(wf:u64,w:(usize,u64,u64,usize),ws:u64,rf:u64,r:(usize,u64,u64,usize),rs:u64)->bool{(wf==rf||wf.checked_add(1)==Some(rf))&&ordering(w,ws,r,rs)}
-pub(super) fn send(q:usize,fence:u64,lists:&[Option<ID3D12CommandList>],from:usize){
+pub(crate) fn sent(q:usize,fence:u64,lists:&[Option<ID3D12CommandList>],from:usize){
  if !on(){return}let Ok(mut b)=B.lock()else{return};if b.rows.is_empty()||b.overflow{return}b.call+=1;let call=b.call;
  for (n,l) in lists.iter().enumerate(){let Some(l)=l else{continue};let ix=from+n;
  for x in &mut b.rows{if x.list!=*l||x.invalid{continue}if x.pos.is_some()||q==0||fence==0||lists.iter().flatten().filter(|v|*v==l).count()!=1{x.invalid=true;continue}x.pos=Some((q,fence,call,ix));
@@ -206,8 +227,8 @@ pub(super) fn send(q:usize,fence:u64,lists:&[Option<ID3D12CommandList>],from:usi
 /// This never submits or maps anything. The caller still owns the camera/scene lease.
 pub(crate) fn bound_scale(s:&State,l:&HostList,frame:u64,recording:u64)->Option<NativeReadBinding>{
  let b=B.lock().ok()?;let list=l.list.cast::<ID3D12CommandList>().ok()?;
- if b.overflow||s.history.lux.role!=Some(Role::Read)||s.history.lux.pso!=s.host_pipeline||s.recording!=recording||!tracked(frame){return None}
- let (base,title,n,dynamic)=s.history.lux.resolved?;if !dynamic{return None}let i=index(base,4)?;
+ if b.overflow||s.native_encoder.role!=Some(Role::Read)||s.native_encoder.pso!=s.host_pipeline||s.recording!=recording||!tracked(frame){return None}
+ let (base,title,n,dynamic)=s.native_encoder.resolved?;if !dynamic{return None}let i=index(base,4)?;
  let mut rows=b.slots.iter().filter(|x|x.list==list&&x.e==s.recording&&x.f==frame&&x.r==Role::Read&&x.title==title&&x.heap==n&&x.i==i);
  let v=rows.next()?.v.as_ref()?.clone();if rows.next().is_some()||!v.valid(){return None}
  Some(NativeReadBinding{f:frame,recording:s.recording,list,view:v})
@@ -248,6 +269,7 @@ impl NativeReadBinding{
 }
 /// At the true app-owned queue prelude, test the same acquisition without
 /// suppressing the original. Never add a wait to turn a negative into a pass.
+#[cfg(feature="diagnostics")]
 pub(crate) fn before_execute(queue:usize,goal:u64,lists:&[Option<ID3D12CommandList>]){
  if !trace_on()||!sky::enabled()||queue==0||goal==0||goal==u64::MAX{return}
  sky::poll();let Ok(mut b)=B.lock()else{return};
@@ -294,7 +316,51 @@ fn complete_encoder(frame:u64,e:u64,r:Role,v:&View,q:usize,signal:u64,fence:&ID3
  if b.completed.iter().any(|(i,_,_)|*i==seq){if runtime_on(){b.window.poison(frame)}else{b.overflow=true};return}
  b.completed.push((seq,fence.clone(),val));publish_scales(&mut b);
 }
+// Encoder leases are independent of the diagnostic capture's reset and slot
+// budget. Every published generation is revoked on overwrite or release.
+static GUARDS: LazyLock<Mutex<BTreeMap<(usize,u32),Weak<AtomicBool>>>> = LazyLock::new(Default::default);
+static MONITOR: AtomicBool = AtomicBool::new(false);
+fn slot_guard(heap:usize,index:u32)->Option<Arc<AtomicBool>>{
+ let mut m=GUARDS.lock().ok()?;
+ if let Some(guard)=m.get(&(heap,index)).and_then(Weak::upgrade){return Some(guard)}
+ if m.len()>=192{m.retain(|_,g|g.strong_count()!=0);if m.len()>=192{return None}}
+ let guard=Arc::new(AtomicBool::new(true));
+ m.insert((heap,index),Arc::downgrade(&guard));MONITOR.store(true,Release);Some(guard)
+}
+pub(crate) fn monitor()->bool{MONITOR.load(Acquire)}
+pub(crate) fn invalidate(heap:usize,first:u32,count:u32){
+ if !monitor(){return}
+ let mut m=GUARDS.lock().unwrap_or_else(|e|e.into_inner());
+ if count==1{
+  if let Some(g)=m.remove(&(heap,first)).and_then(|g|g.upgrade()){g.store(false,Release)}
+ }else{
+  m.retain(|&(h,i),g|{
+   if h==heap&&i.checked_sub(first).is_some_and(|x|x<count){
+    if let Some(g)=g.upgrade(){g.store(false,Release)}false
+   }else{g.strong_count()!=0}
+  });
+ }
+ if m.is_empty(){MONITOR.store(false,Release)}
+}
+pub(crate) fn fenced(fence:&ID3D12Fence,queue:usize,value:u64,lists:&[Option<ID3D12CommandList>]){
+ sky::queue(fence,queue,value,lists);
+}
+
 #[cfg(test)]mod tests{use super::*;
+ #[test] fn rewritten_slots_revoke_only_overlapping_encoder_leases(){
+  let a=slot_guard(1001,12).unwrap();
+  let adjacent=slot_guard(1001,15).unwrap();
+  let foreign=slot_guard(1002,12).unwrap();
+  invalidate(1001,12,3);
+  assert!(!a.load(Acquire));
+  assert!(adjacent.load(Acquire)&&foreign.load(Acquire));
+  let reused=slot_guard(1001,12).unwrap();
+  assert!(!Arc::ptr_eq(&a,&reused)&&reused.load(Acquire));
+  invalidate(1001,12,1);
+  assert!(!reused.load(Acquire));
+  invalidate(1001,15,1);
+  invalidate(1002,12,1);
+ }
  #[test]fn r14am_reader_can_follow_only_the_direct_prior_frame_at_physical_submit(){
   let written=(4,21,5,0);let read=(4,22,6,4);
   assert!(adjacent_writer(48761,written,1,48762,read,2));
