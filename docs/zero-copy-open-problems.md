@@ -1,0 +1,50 @@
+# Zero-copy open problems (conjecture / unchecked)
+
+These are the live conjectures. None is declared impossible; each is labelled by limitation
+class: H_Lim = proven hardware limit, I_Lim = implementation limit, U_Lim = not yet understood.
+A conjecture stays open until a count, a canary, or a proof closes it.
+
+## OP-1 (U_Lim): the snapshot path / consumption ordering (PB-18, revised)
+A queued GPU copy (CopyBufferRegion) reads LIVE title memory at execution, so it is NOT
+inherently a flight-private snapshot. The revised contract asks for the relevant completion
+signals and the actual consumption ordering. Open: characterize exactly when a direct copy
+is correct (source frozen between record and consumption), and prove or bound it. The
+epoch-frozen snapshot and a consumption-order bound are candidate cures; neither is verified
+on the road picture yet. A Lean formalization of the model is in progress.
+
+## OP-2 (U_Lim): causal frame value of the settle wait
+The ~8-9 ms settle wait is measured, but its CAUSAL frame-ms (what removing it actually buys)
+is unproven. A causal-profiling pass on the settle region is pending. Until then do not credit
+the full wait as fps.
+
+## OP-3 (U_Lim): the refuse-less payoff on the settle wait
+How many title-wrote refusals had ZERO changed bytes (the compare-first candidates)? The
+byte-compare control compared 0 in the first count run; enabling it is pending. This decides
+the "refuse less when bytes are equal" cure (~0.65 waits/frame).
+
+## OP-4 (I_Lim): descriptor pack/prune prize on the translation pool
+Out-of-table buffer views + emit-only-read descriptors: the prize is the translation-pool /
+lane wait, not the submit thread. Count translation ms per kind and per thread, the lane wait
+on recordings, and the present wait first. Prune must keep descriptor-array slots (a shader
+may index past named entries); pack must refuse typed/strided views (format+stride matter).
+
+## OP-5 (I_Lim): the pool census gate + the pool alias rate
+Fix the reservation-shape gate so the real upload-pool placeholder is booked and its 5 pieces
+attach; then read the true alias/unmap/remap rate and the one-allocation residual. The pool
+host-open stage 2 stays parked (see graveyard) regardless; the alias rate is for the record.
+
+## OP-6 (I_Lim): give-back cannot restore a placeholder
+A committed RESERVE|COMMIT region cannot be freed back into placeholder pieces
+(MEM_PRESERVE_PLACEHOLDER needs a placeholder). Any pool host-open give-back must release the
+whole region and re-reserve it as a placeholder at the same base, then split and map views.
+Unbuilt; cost/risk parked.
+
+## OP-7 (U_Lim): GPU-bound shader descriptor-resolve inflation
+On the GPU-bound 1440p RT configuration the frame is shader-instruction inflation
+(descriptor resolve ~25.7% of translated instructions, SALU/SGPR pressure). A different
+subsystem/config from the CPU-bound shop bar; the descriptor-resolve dedup / one-record lever
+is unmeasured here.
+
+## OP-8 (U_Lim): title-blocked time is not fully observed
+The settle census sees only room/present/drain hooks; fences and frame origin are not seen,
+so title-blocked ms is UNKNOWN. Closing this needs the missing hooks.
