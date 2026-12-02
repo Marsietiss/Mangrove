@@ -7826,7 +7826,10 @@ mod late_tests {
     /// the take's goes through [`line_moved`]'s `replan_take` check.
     #[test]
     fn the_rebuild_and_the_settle_still_move_the_line_in_the_code() {
-        let source = include_str!("host.rs");
+        // The submission impls (the rebuild and the settle bumps) live in
+        // host/submission.rs, included into host.rs; the take's bump is here.
+        // The source pin reads both so it follows the split.
+        let source = concat!(include_str!("host.rs"), include_str!("host/submission.rs"));
         let call = |kind: &str| format!("line_moved(crate::replan::{}::{kind})", "Bump");
         assert_eq!(source.matches(&call("Rebuild")).count(), 1, "the relay's rebuild");
         assert_eq!(source.matches(&call("Settle")).count(), 1, "the settle without the relay");

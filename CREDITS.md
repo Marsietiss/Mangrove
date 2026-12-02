@@ -110,6 +110,11 @@ upstream repositories linked below.
 - In 0.4.5-exp2: the plan that the fix makes safe (`VICTORY_REFRESH_FROM_WRITERS`)
   is after **fever308**; the fix is ours.
   stricter `1`.
+- In 0.4.5-exp3: **fever308** (Mangrove PR #12, `codex/series-x-dlss-sr`): the
+  opt-in Series X DLSS Super Resolution route in the standard renderer, the
+  per-console launcher option, the 6.09 GiB reservation before Streamline
+  initializes, the shape-identified shader projection, and the host submission
+  split. Merged whole (addresses issue #8); the Series X option is off by default.
 - After 0.4.5-dev.2: **Robotniq** (trustno1-coder/VIctory-NVIDIA #3807: the unread list-view
   twins on capped heaps), **andrewpozdnakov7-jpg** (#3833: the patch) and **POMXARK**
   (discussion #3556, patch 4a): `VICTORY_SKIP_UNREAD_TWINS=1`, launch only, off.

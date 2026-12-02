@@ -1,5 +1,100 @@
 # Changes
 
+## 0.4.5-exp3 (since 0.4.5-exp2)
+
+Experimental pre-release: 0.4.5-exp2 plus the merged opt-in Series X DLSS Super
+Resolution contributor PR, one confirmed picture fix turned on in the launcher,
+and the switch declarations. **No zero-copy is in this release** (see below).
+With the new options off, every launcher and preset starts as in 0.4.5-exp2.
+
+### New: opt-in DLSS Super Resolution for Series X (merged PR #12, fever308)
+
+- New in the launcher window (`Mangrove.exe`): **Picture -> DLSS Super
+  Resolution**, saved separately for Series X (off by default) and Series S (on
+  by default, the game's own upscaler path). Turning the Series X option on uses
+  NVIDIA DLSS Super Resolution in Quality mode, frame generation off, 32 lists
+  and full copy-back; turning it off uses the game's own upscaler. The Series X
+  path reserves the 6.09 GiB virtual address range before Streamline initializes
+  (the RTX 5090 startup failure reported in issue #8). It needs the app-local,
+  hash-verified Microsoft DXC runtime and NVIDIA files; see
+  `docs/series-x-dlss.md`. The renderer uses the game's selected motion field,
+  validates the frame inputs, and keeps the original path for ineligible frames.
+  No game assets, SDK binaries, saves or captures are included.
+- Contributor verification (their rig, not ours): standard-build RTX 4090 Series
+  X 2560x1440 -> 3840x2160, frame generation off, ten sampled frames matched the
+  presentation trace; 70 launcher tests, 25 focused GPU tests, and the GPU crate
+  serial suite (1139 passed) reported passed; hosted CI passed on the PR head.
+  We re-ran the launcher and GPU tests here (counts in the release notes).
+
+### New: the tree-flicker fix is on in the main launcher (`VICTORY_LAZY_HOLDBACK=1`)
+
+- The send-overlap refactor had dropped the lazy hold-back compare by accident.
+  With a card copy of 64 MB or more, the CPU's send up then overwrote a shader
+  write before the compare saw it, seen as trees flickering for one frame. The
+  restored check leaves the pieces pending since their last compare out of the
+  send's hash passes and forces them into this submission's compare. Eye A/B on
+  our rig (2026-12-01): flickering gone with it on. The exe's own default stays
+  0; the main launcher sets it (it needs `VICTORY_LAZY_COMPARE_MB=64`, already
+  set above it). A must-fail test pins the launcher line.
+
+### Carried confirmed wins (already in 0.4.5-exp2, unchanged)
+
+These are the banked, measured improvements this line carries. Numbers are our
+rig (RTX 5080, Series S, 1080p, shop front, matched draws) unless noted.
+
+- **Copy-back by memory class** (`VICTORY_UNIFIED_BACK=1` +
+  `VICTORY_UNIFIED_KEEP_STORES=0`, batch 11): 34.82 -> 29.65 ms a frame,
+  **-5.17 ms (-14.8%)**, CI [-6.33, -3.92], ABAB x4 at matched draws (judged
+  2026-11-30 16:36). Default on. Contract caveat: only GPU-read-only memory may
+  skip copy-back; this is the upstream #3838 rule, off under ray-traced lighting.
+- **256 command lists in the air** (dev.1 default) and **table reuse**
+  (`VICTORY_TABLE_SAME=1`, dev.2): banked submit-side levers.
+- **Run-based page mapping + in-place reuse** (`VICTORY_PAGE_MAP_COALESCE`,
+  default on): the MAP_CHEAP / MAP_RUNS / UNMAP_LATER core, already on.
+- **Root views + per-list table memo**, and the **Series S render-target reserve
+  (1536 MB)**: banked (below the donor 1792 MB target).
+- **Land on helper** (`VICTORY_LAND_ON_HELPER`): prep -2.8 ms, **-7.5 ms a frame**
+  (18.6 -> 21.6 fps), every pair (judged 2026-11-2x 18:22).
+- **Series S temporal anti-aliasing** (`VICTORY_RENDERER_TEMPORAL=1`): about
+  **-4 ms**, no leaf flicker.
+- **Water fix** (`VICTORY_WAVE_PAIRS_ONLY=tester`): user eye "good" twice (paired
+  tester form, 2026-12-01).
+- **Re-plan fix** (`VICTORY_REPLAN_ASK/TAKE`, under the skip-large-copy-back
+  option): stale bytes 60/85 -> 0/97 log lines (256 lists), 82/85 -> 0/96 (full
+  copy-back); cost within noise with the option, about 1 ms with full copy-back.
+- Guards' lock split (`guard_lock_split`), `send_free_first`, `settle_unlocked`,
+  `texback_same`, `title_raise`, the F8 mod menu (user "menu passes"), and the
+  off-by-default `skip_unread_twins` / `desc_mirror_cap` / thin peephole stage 0.
+
+### Deliberately NOT in this release
+
+- **Zero-copy, whole line.** The in-place L0 DMA / direct-send path, the
+  write-watched private substrate (`VICTORY_LOW_PRIVATE_WATCH`), ring
+  substitution (`VICTORY_RING_SUB`), `placeonion` / `placegarlic` / `placepool`,
+  `HOST_POOLS`, the host-opened onion substrate, `VICTORY_LOW_L0_DMA` /
+  `VICTORY_L0_*`, `VICTORY_WC_BAR`, `VICTORY_L0_EPOCH_CLASS` and the ring book.
+  None is present or enabled. Measured cost of excluding it: the verified
+  zero-copy ready config (run 095849, road spot) was 22.5 fps / 44.5 ms at 10518
+  draws (4.23 us/draw) vs the `UNIFIED_BACK=0` baseline 20.3 fps / 49 ms at 9150
+  draws (5.36 us/draw), copy-back 7.7 -> 3.0 ms. That whole-stack gain is NOT
+  carried here; it is entangled with the substrate and was measured at the road
+  spot, not the shop bar, and its correctness (PB-23 flight snapshot) is open.
+- **Zero-copy dependencies.** Coalesced asking (`VICTORY_ASK_FLUSH`, banked only
+  with placement, ~1-2 ms placement+asking stack), `VICTORY_GPU_RO_LEAVES` (the
+  trim's lost-write fix; net ~0 once PB-23 needs a snapshot), `VICTORY_PACE_COUNT`
+  (a PB-23 pacing diagnostic), the ring-book ARMING-exclusion / any-fault-marks
+  fixes, and the title-wins merge (never intervened in game; the general merge
+  lives in the substrate landing). Excluded with the zero-copy line.
+- **The xmem reservation/placement rewrite.** `VICTORY_SECTION_MB` (2 MiB
+  sections) / `VICTORY_MAP_TIME` and the lobomfz-style placement rewrite. The
+  freeze fix is not confirmed (the in-world stalls were not reproduced fixed),
+  and this release is the state before that rewrite.
+- **Unconfirmed here.** The foxhound #413 port stack (fox-freeze / fox-copyup /
+  fox-prelude / beside): the donor reports +48-59% fps, but our paired off/on A/B
+  was stopped before a baseline (no gain claim on our rig); beside's frame gain
+  is unsettled. The descriptor pack/prune lever (design only, unmeasured). These
+  are not confirmed wins on our rig, so they are not carried.
+
 ## 0.4.5-exp2 (since 0.4.5-exp)
 
 Experimental pre-release: 0.4.5-exp plus a fix that the option **Experimental:
