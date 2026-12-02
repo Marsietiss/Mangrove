@@ -31,3 +31,5 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+      - name: Optimized probe timing budget
+        run: cargo test --release --locked -p victory-gpu --lib prepsplit::tests::a_frames_probes_cost_under_one_percent -- --exact --nocapture --test-threads=1
