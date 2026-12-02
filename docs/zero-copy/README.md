@@ -1,9 +1,9 @@
 # Zero-copy title-memory DMA: contracts, design, findings, roadmap
 
-Status: implemented behind switches (default off = byte-identical old path). The card can
-DMA directly from the title's own memory for proven CPU-owned / GPU-read-only intervals;
-the CPU shuttle is removed for those runs. The frame win is expected to come from DELETING
-GPU-write machinery once ownership is proven, not from DMA volume (see Roadmap).
+The L0 experiment is opt-in. The card copies dirty runs directly from title memory,
+avoiding the CPU upload copy. With the optional `VICTORY_L0_EPOCH_CLASS=1` check, a live
+source needs an explicit immutable declaration. Production code currently declares none.
+The per-range completion and reuse ordering remains open.
 
 Idea source: an external contributor's native renderer investigation (foxhound issue #413)
 and a sanitized native speed-run snapshot; re-implemented here behind switches, never
@@ -25,37 +25,11 @@ from the console SDK contract set; no SDK text is reproduced.
 - Asking loop (`VICTORY_ASK_FLUSH=1`): one write-watch walk per noted reservation per flush;
   every asking in that flush (ahead, more, per-copy) answers from the journal.
 
-## 2. Contracts (normative; each has a must-fail test)
+## 2. Contracts
 
-- PB-1 backing identity = (section, section_generation, 64KiB page offset); a guest VA is a
-  view only. PB-2 every alias of a tuple names one home. PB-3 one live page in at most one
-  imported home; contained request reuses, partial overlap falls back to copy.
-  PB-4 generation changes on destroy/remap/replacement invalidate stale lookups.
-- PB-5 imported outer span expands to containing 64KiB pages; exact inner range via bias;
-  no extra padding.
-- PB-6 home alive until last resource/segment/fence/landing retires; GPU fence and CPU
-  landing are separate edges. PB-7 fence authority = queue order + ordered retirement (not a
-  numeric per-backing fence); a pre-remap borrower keeps its backing, a new lookup sees the
-  new one. PB-8 mapping changes serialized; lock order acyclic.
-- PB-9 holes/scattered/ambiguous/unresolved fail closed to the copy path. PB-10 a write to a
-  held page (storage-by-page, CPU store, GPU landing) loses no bytes.
-- PB-11 L0 only on the 32-bit reservation, start < 4GiB, len >= 16MiB. PB-12 a run goes
-  direct only if !send_changed && !changes_only && (!allow_uav || GPU-RO(run)) AND inside the
-  opened span; GPU-RO is necessary not sufficient. PB-13 restore read-write before opening so
-  a stale guard does not split the region. PB-14 placeholder coalesce inside the reservation
-  is a no-op that KEEPS the standing run's GPU-RO record.
-- PB-15 write-combined registration reads the raw asked WC bit before masking, for committed
-  allocations too. PB-16 WC_BAR=3 needs GPU-upload-heap support + the agility runtime.
-- PB-17 asking coalesces per reservation, journal-cached per flush, re-asked each flush.
-  PB-18 an asking reaching outside a noted reservation asks the outside part, refuses on
-  None; only holes wholly inside may be skipped.
-- PB-19 GPU DMA writes bypass the CPU dirty bit (GetWriteWatch names 0): landings must be
-  DECLARED and the refresh compares landed pages vs title bytes, sending only what differs.
-- PB-20 aliased 64-bit pages stay MEM_MAPPED views with beside copy/store, coherent across
-  aliases; never one-home private.
-- PB-21 a fault+read-back deviation from a GUARANTEE needs sign-off; not tagged kept silently.
-- PB-22 (Preparing lease) a run going back to views holds a going-back note from before the
-  RUNS drop until after the free/restore; prepare must not remove its read-only guard.
+See the [zero-copy contract and must-fail cases](../contracts/zero-copy.md). PB-14 covers
+the full 32-bit address span, PB-15 covers direct-copy admission, and PB-18 covers source
+visibility, consumption and title-visible completion.
 
 ## 3. Design notes (implementation)
 
@@ -68,9 +42,9 @@ from the console SDK contract set; no SDK text is reproduced.
   FINISHED >= target (NOT a lag-subtracted ticket); take slots. Timeout retires and the
   title's mapping call fails and retries (counted). The in-layout guard is taken before the
   first gate look and released at record end or on drop (no leak).
-- Record never silently skips: if the slot is gone at record, the laid-out runs are re-queued
-  to the CPU/pair path (counted), never dropped.
-- Preparing lease (PB-22): back() takes the going-back note before dropping RUNS, clears it
+- If the slot is gone at record, the laid-out runs are counted and marked dirty for the
+  next refresh. The current submission can still see stale bytes.
+- Preparing lease (PB-10): back() takes the going-back note before dropping RUNS, clears it
   after the free or the restore; prepare_rw skips run_covering OR going_back_covering; the
   asking and candidate pick do NOT consult the going-back note.
 - Post-open watch probe: one GetWriteWatch (no reset) over a fully-noted opened span; if it
@@ -91,16 +65,16 @@ from the console SDK contract set; no SDK text is reproduced.
 - Asking cost before the loop: ~4.5 ms / ~4.9 GiB walked / ~95-110 askings per frame; the
   loop targets one walk per reservation per flush. Net frame delta NOT yet measured (the
   OFF->ON->OFF warm-scene A/B is owed); do not claim a win from engagement alone.
-- OPEN correctness gate: a patchy/stale road-tile picture in one play session, matching a
-  known landing-latency / card-fill stale-texture class (card-steps stage 1), possibly
-  exacerbated by copy-back skipping. Must be settled (ownership proof airtight) before any
-  ownership trim ships.
+- OPEN correctness gate: patchy road tiles appeared in one play session. Premature source
+  reuse and stale copy-back are separate candidate mechanisms. The cause of the road
+  defect remains unconfirmed.
 
 ## 5. Switches (all launch-only; off = byte-identical)
 
 - VICTORY_LOW_PRIVATE_WATCH (0): the substrate.
 - VICTORY_LOW_L0_DMA (unset): per-run heap, containment, offset, lease, probe, let-go, record
-  fallback, counters.
+  retry counters.
+- VICTORY_L0_EPOCH_CLASS (unset): require an immutable-source declaration for direct L0.
 - VICTORY_WC_BAR (unset; 3 = smart): WC buffers in CPU-mapped card memory.
 - VICTORY_ASK_FLUSH (0): the per-reservation per-flush asking loop.
 
@@ -123,6 +97,13 @@ Payoff expectation (to verify, not believe): L0 alone modest; + watch-eliminatio
 
 ## 7. Residuals / open
 
+- The L0 classifier covers the send path. Host-opened onion and ring placements and
+  GPU-upload garlic placements bind live backing directly. Their eligibility checks
+  establish placement feasibility. They still need a per-range consumption and reuse
+  guarantee before live reads can be validated.
+- The prompt canary compares the destination with a pre-copy CPU sample. To establish a
+  completion violation, correlate the read with the title-observed completion signal and
+  the reuse of the same backing generation and byte range.
 - The card opening a placeholder-replaced write-watched run is measured; a silently
   answering watch would fail closed via the probe (counted).
 - The road-tile picture gate (section 4) precedes the ownership trim.

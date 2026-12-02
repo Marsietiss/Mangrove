@@ -414,8 +414,8 @@ fn prompt_send(
 }
 
 /// The prompt canary (`VICTORY_L0_PROMPT_CANARY`): wait for the prompt
-/// list, copy the destinations back, and count the runs whose bytes are not
-/// the source's at record. Diagnostic: it stalls the submitting thread.
+/// list, copy the destinations back, and compare with the pre-copy CPU samples.
+/// This stalls the submitting thread and does not observe title completion.
 fn canary(device: &ID3D12Device, queue: &ID3D12CommandQueue, gear: &mut PromptGear, index: usize, runs: &[PromptRun], value: u64) {
     if !crate::shadow::l0_prompt_canary() {
         return;
@@ -518,7 +518,7 @@ fn canary(device: &ID3D12Device, queue: &ID3D12CommandQueue, gear: &mut PromptGe
                     tracing::warn!(
                         at = runs[i].at,
                         len = n,
-                        "prompt L0 canary: the destination is not the source's bytes at record (PB-18: the epoch was reused before the copy ran)"
+                        "prompt L0 canary: destination differs from the pre-copy CPU sample; the title's reuse signal was not measured"
                     );
                 }
             }
@@ -944,10 +944,8 @@ impl Own {
             } else {
                 // The heap was let go between the layout and this record (a
                 // timed-out let-go, or the run went back to views first).
-                // NEVER a silent skip (P1-2): the runs go into the copy's
-                // changed ranges again, so the next refresh sends them the
-                // CPU way, and it is counted. A legitimate state (S2-REVIEW-1
-                // P2-4), so a counter, not an assertion.
+                // Count the missed send and mark the runs dirty for the next
+                // refresh. This leaves the current submission's copy stale.
                 shadow.card_l0_again(direct);
             }
             let copied_any = !copy.runs.is_empty() || !copy.l0_runs.is_empty();

@@ -1077,8 +1077,8 @@ victory_core::launch_var!("VICTORY_L0_PROMPT", "", "Send each submission's direc
 
 /// `VICTORY_L0_PROMPT_CANARY=1` (`VICTORY_L0_PROMPT` on, default off): at
 /// record, sample each direct run's source bytes; after the prompt fence,
-/// read the destination back and count the runs whose bytes differ (PB-18's
-/// mismatch, a wrong epoch). Stalls the submitting thread; diagnostic only.
+/// read the destination back and count the runs whose bytes differ. This
+/// diagnostic stalls the submitting thread without observing title completion.
 pub(crate) fn l0_prompt_canary() -> bool {
     #[cfg(test)]
     if let Some(on) = L0_PROMPT_CANARY_IN_TEST.get() {
@@ -1341,9 +1341,8 @@ pub(crate) static L0_IN_LAYOUT: AtomicU64 = AtomicU64::new(0);
 
 /// Opens a heap on title memory `[start, start + len)` for
 /// [`low_l0_dma`], if the switch is on, the range is in the 32-bit graphics
-/// reservation (`start < 4 GiB`: never the 64-bit copy-back heaps, which are
-/// views and aliased), large enough ([`L0_DMA_MIN`]), and the memory can be
-/// opened ([`crate::inplace::place_part`]).
+/// reservation (exclusive end at or below 4 GiB), is at least [`L0_DMA_MIN`]
+/// bytes, and can be opened ([`crate::inplace::place_part`]).
 ///
 /// A shader-writable buffer (`allow_uav`) is no longer refused here: a contributor's
 /// hardened gate routes only its GPU-read-only subranges straight
@@ -1358,7 +1357,7 @@ pub(crate) static L0_IN_LAYOUT: AtomicU64 = AtomicU64::new(0);
 /// region and `private_whole` refuses); a page inside a noted private run is
 /// left read-only (a run going back to views keeps its guard).
 fn try_open_low_l0_dma(start: u64, len: u64, allow_uav: bool) -> Option<L0Dma> {
-    if !low_l0_dma() || len < L0_DMA_MIN || start >= (1 << 32) {
+    if !low_l0_dma() || !l0_span_allowed(start, len) {
         return None;
     }
     if allow_uav && !buffer_has_gpu_ro(start, len) {
@@ -1366,6 +1365,10 @@ fn try_open_low_l0_dma(start: u64, len: u64, allow_uav: bool) -> Option<L0Dma> {
     }
     let host = host()?;
     try_open_low_l0_dma_on(&host.device, start, len, allow_uav)
+}
+
+fn l0_span_allowed(start: u64, len: u64) -> bool {
+    len >= L0_DMA_MIN && start.checked_add(len).is_some_and(|end| end <= (1 << 32))
 }
 
 /// [`try_open_low_l0_dma`] on `device` (the host's in production, the
@@ -1576,9 +1579,8 @@ pub(crate) fn l0_source_offset(bias: u64, off: u64, a: usize) -> u64 {
     bias + a as u64 - off
 }
 
-/// The prompt canary's one test (`VICTORY_L0_PROMPT_CANARY`): the
-/// destination's bytes are the source's bytes sampled at record. `false` is
-/// a PB-18 mismatch. Pure for its test, whose control must fail.
+/// Compare the prompt copy's destination with the pre-copy CPU sample.
+/// Completion ordering is a separate measurement.
 pub(crate) fn prompt_matches(sample: &[u8], dest: &[u8]) -> bool {
     sample.len() == dest.len() && sample == dest
 }
@@ -12930,7 +12932,7 @@ mod unified_back_tests {
 #[cfg(test)]
 mod fox_zerocopy_tests {
     use super::{
-        Shadow, TEST_MIN_BYTES, WC_PLACED, WC_TURNED_DOWN, buffer_has_gpu_ro, l0_run_allowed, range_is_gpu_readonly,
+        L0_DMA_MIN, Shadow, TEST_MIN_BYTES, WC_PLACED, WC_TURNED_DOWN, buffer_has_gpu_ro, l0_run_allowed, l0_span_allowed, range_is_gpu_readonly,
         wc_bar_allowed_at, wc_bar_decision, wc_bar_report, wc_bar_text, wc_bar_wants_mode, wc_room_ok,
     };
     use crate::wcnoback;
@@ -13139,6 +13141,16 @@ mod fox_zerocopy_tests {
         assert!(wc_room_ok(most - 4, most, 4));
         assert!(!wc_room_ok(most - 3, most, 4), "one byte over the card copies' cap must fall back");
         assert!(!wc_room_ok(u64::MAX - 1, most, 4), "no overflow makes room");
+    }
+
+    #[test]
+    fn l0_dma_refuses_spans_outside_the_32_bit_reservation() {
+        let limit = 1u64 << 32;
+        assert!(l0_span_allowed(limit - L0_DMA_MIN, L0_DMA_MIN));
+        assert!(!l0_span_allowed(limit - L0_DMA_MIN, L0_DMA_MIN + 1));
+        assert!(!l0_span_allowed(limit, L0_DMA_MIN));
+        assert!(!l0_span_allowed(0, L0_DMA_MIN - 1));
+        assert!(!l0_span_allowed(1, u64::MAX));
     }
 
     /// MUST FAIL on a build that sends a run straight from title memory when
