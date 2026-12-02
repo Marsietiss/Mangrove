@@ -140,6 +140,7 @@ impl Composer {
     /// Draws interface plane `over` (in the pixel-shader-resource state) into
     /// `dst` (a render target, back-buffer sized): scaled as the composite
     /// scales it, and with `straight` its colour divided by its alpha.
+    #[expect(clippy::too_many_arguments, reason = "keeps command-list and descriptor context explicit beside the conversion inputs")]
     pub(crate) fn record_convert(
         &mut self,
         host: &Host,

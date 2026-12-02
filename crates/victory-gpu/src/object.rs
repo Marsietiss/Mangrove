@@ -341,8 +341,20 @@ pub(crate) extern "system" fn ignore() -> HRESULT {
     S_OK
 }
 
+// The optional original-draw coverage observer must abstain after any unknown
+// title list operation. Do not change the normal HRESULT, report or other COM ABI.
+#[cfg(all(windows,feature="diagnostics"))]
+extern "system" fn coverage_unknown<const S:usize>(this:This)->HRESULT{
+ crate::list::coverage_note(this,if S==31{2}else if S==27{4}else{8});
+ missing::<LIST,S>()
+}
+const fn missing_at<const K:usize,const S:usize>()->*const (){
+ #[cfg(all(windows,feature="diagnostics"))]
+ if K==LIST{return coverage_unknown::<S> as *const ()}
+ missing::<K,S> as *const ()
+}
 macro_rules! missing {
-    ($kind:ident; $($slot:literal)*) => { [$(missing::<$kind, $slot> as *const ()),*] };
+    ($kind:ident; $($slot:literal)*) => { [$(missing_at::<$kind,$slot>()),*] };
 }
 
 /// A table of `N` slots that log and fail; callers fill in what they have.

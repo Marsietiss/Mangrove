@@ -769,6 +769,18 @@ impl Work for Job {
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
+        if crate::streamline::strict_router::director::staged::enabled(){
+          let marked=|j:&Job|match j{
+            Job::Run(_,ls,order)|Job::Joined(_,ls,order,..)=>order.iter().any(|&i|ls.get(i).is_some_and(|l|l.host().sr_mark.has())),
+            _=>false
+          };if marked(self)||marked(&next){return Err(next)}
+        }
+        if crate::streamline::strict_router::requested() {
+            // Before a protected run is known, disallow crossing any queue or
+            // wait/signal when combining, so an eventual span cannot inherit it.
+            let owner=match &*self {Job::Run(q,..)|Job::Joined(q,..)=>*q,_=>return Err(next)};
+            if !matches!(&next,Job::Run(q,..) if *q==owner){return Err(next)}
+        }
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
             return Err(next);
@@ -829,6 +841,8 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        let sr_q=match &self {Job::Run(q,..)|Job::Joined(q,..)=>*q,_=>0};
+        let _sr_lane=crate::streamline::strict_router::requested().then(||crate::streamline::strict_router::base::enter(sr_q));
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -880,6 +894,7 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                crate::streamline::strict_router::base::before_display(shown.frame,texture.as_ref().map(|(a,_)|a),overlay.is_some());
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -901,6 +916,80 @@ impl Work for Job {
     }
 }
 
+const CONSUMER_SIGNAL_PREFIX:usize=16;
+fn after_same_lane_signals<'a,T:'a>(
+    entries:impl Iterator<Item=(usize,&'a T)>, lane:usize, fence_only:impl Fn(&T)->bool
+)->Result<(&'a T,usize),&'static str>{
+    for (signals, (owner, work)) in entries.enumerate() {
+        if owner!=lane{return Err("consumer_head_foreign_queue")}
+        if !fence_only(work){return Ok((work,signals))}
+        if signals==CONSUMER_SIGNAL_PREFIX{return Err("consumer_signal_prefix_limit")}
+    }
+    Err("consumer_head_absent")
+}
+#[cfg(test)]
+mod consumer_signal_tests {
+ use super::*;
+ #[derive(Clone,Copy,Debug,PartialEq,Eq)] enum Work { Fence, Wait, Present, Graphics }
+ fn probe(jobs:&[(usize,Work)])->Result<(&Work,usize),&'static str>{
+     after_same_lane_signals(jobs.iter().map(|(lane,work)|(*lane,work)),2,|w|*w==Work::Fence)
+ }
+ #[test] fn next_graphics_can_be_after_ordered_fence_signals(){
+     let j=[(2,Work::Fence),(2,Work::Fence),(2,Work::Graphics),(2,Work::Present)];
+     assert_eq!(probe(&j),Ok((&Work::Graphics,2)));
+     assert_eq!(j[0],(2,Work::Fence)); // virtual observation only
+ }
+ #[test] fn lookahead_stops_at_wait_present_or_foreign_lane(){
+     for barrier in [Work::Wait,Work::Present] {
+         assert_eq!(probe(&[(2,Work::Fence),(2,barrier),(2,Work::Graphics)]),Ok((&barrier,1)));
+     }
+     assert_eq!(probe(&[(2,Work::Fence),(3,Work::Fence),(2,Work::Graphics)]),Err("consumer_head_foreign_queue"));
+ }
+ #[test] fn no_consuming_job_is_invented_after_only_signals(){
+     assert_eq!(probe(&[(2,Work::Fence)]),Err("consumer_head_absent"));
+     let mut too_many=vec![(2,Work::Fence);17];too_many.push((2,Work::Graphics));
+     assert_eq!(probe(&too_many),Err("consumer_signal_prefix_limit"));
+ }
+}
+
+// Single line worker. Observe queued same-lane fence-only signal packets
+// without popping, executing, or reordering any. Their bottom-of-pipe fence
+// writes still happen on the normal path, between producer and consumer.
+// The first non-signal item must already prove the exact consumer; never
+// look through waits, graphics, present, opaque joins or a different lane.
+pub(super) fn next_owned_sr_graphics(frame:u64,t:&(windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,u64),f:&(windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,u64),h:&(windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,u64))->Result<(),&'static str>{
+ let q=crate::streamline::strict_router::base::current_lane();
+ if q==0{return Err("consumer_no_producer_line_scope")}
+ if t==f||f==h||t==h{return Err("consumer_aliases_distinct_roles")}
+ let s=LANE.lock();
+ if s.running!=Some(q){return Err("consumer_not_the_running_line")}
+ let (entry,signals)=after_same_lane_signals(s.items.iter().map(|e|(e.queue,&e.what)),q,
+     |job|matches!(job,Job::Signal(fence,_) if *fence!=0))?;
+ let ordered=match entry{
+   Job::Run(lane,ls,order) if *lane==q=>order.iter().map(|&i|
+      ls.get(i).and_then(|l|Some(((l.host().list.clone(),l.host().sr_choice_id()),l.host().sr_mark.peek_staged_kind()?))))
+         .collect::<Option<Vec<_>>>().ok_or("consumer_head_run_unreadable")?,
+   Job::Lists(lane,rec) if *lane==q=>rec.iter().map(|r|r.sr_uncut_once())
+         .collect::<Option<Vec<_>>>().ok_or("consumer_head_folded_not_ready")?,
+   Job::Signal(..)=>return Err("consumer_head_signal"),
+   Job::Wait(..)|Job::Value(..)=>return Err("consumer_head_wait"),
+   Job::Present(..)=>return Err("consumer_head_present"),
+   Job::Joined(..)=>return Err("consumer_head_already_joined"),
+   _=>return Err("consumer_head_lane_changed"),
+ };
+ if !crate::streamline::strict_router::director::staged::consumer_matches(&ordered,frame,t,f,h){
+     return Err("consumer_mismatched_exact_lists")
+ }
+ if signals>0{
+     static OBSERVED:AtomicU64=AtomicU64::new(0);
+     let n=OBSERVED.fetch_add(1,Relaxed);
+     if n<24 || n.is_multiple_of(128){
+         tracing::info!(target:"victory_gpu::streamline",frame,signals,
+           "NTS_CONSUMER_AFTER_SIGNAL exact graphics behind unchanged fence-only work");
+     }
+ }
+ Ok(())
+}
 static LANE: Lane<Job> = Lane::new();
 
 /// Submissions and presents in the line that have not been given to the host
@@ -1132,6 +1221,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
+        if crate::streamline::strict_router::director::staged::enabled(){for r in recordings.iter(){r.sr_on_queue();}}
         LANE.push(queue, [Job::Lists(queue, recordings)]);
         room(before + 1);
         return;
@@ -1218,6 +1308,7 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    crate::streamline::strict_router::base::queued(shown.frame,this as usize,texture.as_ref().map(|(a,_)|a),overlay.is_some());
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
@@ -1580,8 +1671,8 @@ mod tests {
             let state = lane.lock();
             assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
             drop(state);
-            let log = log.lock().unwrap().clone();
-            log
+
+            log.lock().unwrap().clone()
         };
         assert_eq!(order(false), ["frame 1 draw", "frame 2 first", "frame 1 compute", "present 1"]);
         assert_eq!(order(true), ["frame 1 draw", "frame 1 compute", "present 1", "frame 2 first"]);
@@ -1605,8 +1696,8 @@ mod tests {
             look(&lane);
             DRAINS_HERE.set(false);
             MERGES_HERE.set(false);
-            let log = log.lock().unwrap().clone();
-            log
+
+            log.lock().unwrap().clone()
         };
         assert_eq!(order(false, false), ["a+b", "present", "c"]);
         assert_eq!(order(false, true), ["a+b", "present", "c"]);

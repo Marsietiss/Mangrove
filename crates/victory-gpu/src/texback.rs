@@ -858,10 +858,14 @@ mod tests {
             let m = layout.mips[mip as usize];
             let offset = total.next_multiple_of(512);
             let pitch = (m.width as usize * n).next_multiple_of(256);
-            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            footprint.Offset = offset as u64;
-            footprint.Footprint.RowPitch = pitch as u32;
-            footprint.Footprint.Depth = m.depth;
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset as u64,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    RowPitch: pitch as u32,
+                    Depth: m.depth,
+                    ..Default::default()
+                },
+            };
             total = offset + pitch * m.height as usize * m.depth as usize;
             placed.push(Subresource { mip, slice, footprint, rows: m.height });
         }

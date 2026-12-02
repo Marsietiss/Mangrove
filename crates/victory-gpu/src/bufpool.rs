@@ -43,7 +43,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let mut top: Vec<_> = MAKERS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (*v, *k)).collect();
-    top.sort_by(|a, b| b.0.cmp(&a.0));
+    top.sort_by_key(|a| std::cmp::Reverse(a.0));
     let top: Vec<String> = top.iter().take(3).map(|(n, (f, l, k))| format!("{k} {f}:{l} x{n}")).collect();
     tracing::info!(
         "host buffers: {:.1} made, {:.1} reused a second; {new_ms:.2} ms a frame waited for new memory; mapping lock: {map_ms:.2} ms a frame waited over {takings} takings (VICTORY_MAPPING_STRIPES={}); most made so far: {}",

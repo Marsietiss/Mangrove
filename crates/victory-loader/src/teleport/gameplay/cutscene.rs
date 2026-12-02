@@ -417,11 +417,11 @@ pub(in crate::teleport) unsafe fn tick() {
     let script_camera = rendering(s.script_director);
     let skip_asked = victory_core::start::take_skip_request();
     let n = TICKS.fetch_add(1, Ordering::Relaxed);
-    let walk = camera || skip_asked.is_some() || n % WALK_EVERY == 0;
+    let walk = camera || skip_asked.is_some() || n.is_multiple_of(WALK_EVERY);
     // SAFETY: the caller's promise.
     let scenes = walk.then(|| unsafe { cutscene(s) });
     // SAFETY: the caller's promise; the keys were checked at configure.
-    let gap = (CAMERA_READY.load(Ordering::Acquire) && n % CAMERA_EVERY == 0).then(|| unsafe { camera_gap() }).flatten();
+    let gap = (CAMERA_READY.load(Ordering::Acquire) && n.is_multiple_of(CAMERA_EVERY)).then(|| unsafe { camera_gap() }).flatten();
     let event = scene::publish(Read { camera, scenes, script_camera, camera_gap: gap }, now);
     match event {
         Some(Event::Started { scene, camera }) => tracing::info!(

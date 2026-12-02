@@ -33,7 +33,12 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+pub(crate) mod native_sr;
+#[cfg(windows)]
+#[path = "strict_router.rs"]
+pub mod strict_router;
 pub mod plan;
+mod native_quality;
 
 pub use plan::Mode;
 
@@ -262,6 +267,8 @@ static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 /// between frames, one caller at a time.
 #[derive(Default)]
 struct Calls {
+    /// Native and title work must not silently use each other's temporal history.
+    history: SrHistory,
     /// What DLSS answered by output size and mode: the optimal render size and the
     /// mode's minimum and maximum (none where it answered no size). Which size a scene
     /// gets is decided from these each frame, with that frame's render size.
@@ -284,7 +291,16 @@ struct Calls {
     retired: Vec<(u32, u64)>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum SrHistory {
+    #[default]
+    Fresh,
+    Title,
+    Native(u64, bool), // last monotonically accepted primary frame, successful recording
+}
+
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
+    history: SrHistory::Fresh,
     optimal: Vec::new(),
     last: None,
     framegen_on: false,
@@ -1100,21 +1116,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         gpu_stamp(host, id, 1);
     }
     crate::external::output_written(up.resources[OUTPUT].0);
-    EVALUATED.fetch_add(1, Relaxed);
-    let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
-    if recorded.over_budget {
-        OVER_BUDGET.fetch_add(1, Relaxed);
-        if OVER_BUDGET_ALL.fetch_add(1, Relaxed) == 0 {
-            tracing::warn!(
-                id,
-                "DLSS: Streamline recorded an upscaling with the card's memory past its budget (warning: out of VRAM, 39): DLSS goes on, and the frame-rate lines count them. Frame generation with fewer frames, or a smaller DLSS mode, leaves the card room"
-            );
-        }
-    }
-    let still = recorded.jitter == [0.0, 0.0];
-    if still {
-        NO_JITTER.fetch_add(1, Relaxed);
-    }
+    let all = count_recorded(id, &recorded);
     // The jitter the title gave each of the first dispatches (the first read
     // zero), so the frames that follow can be told from a title that never jitters.
     if all <= 16 {
@@ -1149,6 +1151,26 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         );
     }
     true
+}
+
+/// Recording counter only (not a queue submission or present); called only after successful evaluate.
+fn count_recorded(id: u64, recorded: &Recorded) -> u64 {
+    EVALUATED.fetch_add(1, Relaxed);
+    let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
+    if recorded.over_budget {
+        OVER_BUDGET.fetch_add(1, Relaxed);
+        if OVER_BUDGET_ALL.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                id,
+                "DLSS: Streamline recorded an upscaling with the card's memory past its budget (warning: out of VRAM, 39): DLSS goes on, and the frame-rate lines count them. Frame generation with fewer frames, or a smaller DLSS mode, leaves the card room"
+            );
+        }
+    }
+    let still = recorded.jitter == [0.0, 0.0];
+    if still {
+        NO_JITTER.fetch_add(1, Relaxed);
+    }
+    all
 }
 
 /// DLSS's time on the card: a timestamp before and after each upscaling,
@@ -1287,6 +1309,28 @@ fn evaluated(code: i32) -> Option<bool> {
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
 fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+    let plan = PLAN.get().ok_or("Streamline is not ready")?;
+    let frame = RecordingCamera {
+        render: camera.render, output: camera.output, motion: camera.motion_size(),
+        hdr: camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
+        constants: camera.constants(plan.asked.jitter, plan.asked.mvec),
+    };
+    record_frame(list, textures, &frame, pre_exposure, id, None)
+}
+
+struct RecordingCamera {
+    render: [u32; 2],
+    output: [u32; 2],
+    motion: [u32; 2],
+    hdr: bool,
+    constants: abi::Constants,
+}
+
+/// Both callers use the same real Streamline tag, constants and feature-evaluation path.
+fn record_frame(
+    list: *mut c_void, textures: &Textures, camera: &RecordingCamera,
+    pre_exposure: f32, id: u64, native_frame: Option<u64>,
+) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1299,6 +1343,12 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let mut calls = calls();
     if let Some(began) = began {
         spent(T_UPSCALE_LOCK, began);
+    }
+    let history_reset = native_sr::history_decision(calls.history, native_frame)?;
+    match (native_frame, calls.history) {
+        (Some(frame), _) => calls.history = SrHistory::Native(frame, false),
+        (None, SrHistory::Native(frame, _)) => calls.history = SrHistory::Native(frame, false),
+        _ => {}
     }
     let switched = take_up_switch(&mut calls, UPSCALES.load(Relaxed));
     let output = camera.output;
@@ -1337,54 +1387,60 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // Decided here, not cached: the same output and mode see other render sizes.
     let range = std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0");
     let render = camera.render;
-    let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
-        let [opt, min, max] = answered(calls, mode)?;
-        let smaller = opt[0] < render[0] || opt[1] < render[1];
-        let held = min[0] <= render[0] && min[1] <= render[1] && max[0] >= render[0] && max[1] >= render[1];
-        if range && smaller && held {
-            once!(
-                info,
-                ?render,
-                optimal = ?opt,
-                ?max,
-                "DLSS: the scene is larger than the optimal size (a driver override?); offered at the mode's maximum"
-            );
-            return Some(max);
-        }
-        Some(opt)
-    };
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
-    let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
-    let auto = || {
-        plan::pick_mode(camera.render, output, optimal_of_mode)
-            .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))
-    };
-    // `dlss_mode` set to a mode: that one, where its render range holds the
-    // title's scene (the scene's size is the title's); otherwise as launched.
-    let mode = match dlss_live() {
-        plan::LiveMode::Mode(m) => {
-            let wanted = m.sl_mode();
-            if answered(&mut calls, wanted).is_some_and(|s| plan::range_holds(render, s)) {
-                wanted
-            } else {
-                let fallback = auto()?;
-                if switched {
-                    tracing::warn!(
-                        asked = m.live_name(),
-                        ?render,
-                        ?output,
-                        given = plan::sl_mode_name(fallback),
-                        "DLSS: dlss_mode does not take the title's scene at this size; the mode it fits is used"
-                    );
-                }
-                fallback
+    let mode = if native_frame.is_some() {
+        let requested = plan.asked.mode;
+        let sizes = answered(&mut calls, requested.sl_mode());
+        native_quality::select(requested, dlss_live(), render, output, sizes, range)?
+    } else {
+        let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
+            let [opt, min, max] = answered(calls, mode)?;
+            let smaller = opt[0] < render[0] || opt[1] < render[1];
+            let held = min[0] <= render[0] && min[1] <= render[1] && max[0] >= render[0] && max[1] >= render[1];
+            if range && smaller && held {
+                once!(
+                    info,
+                    ?render,
+                    optimal = ?opt,
+                    ?max,
+                    "DLSS: the scene is larger than the optimal size (a driver override?); offered at the mode's maximum"
+                );
+                return Some(max);
             }
+            Some(opt)
+        };
+        let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+        let offered_size = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
+        let auto = || {
+            plan::pick_mode(camera.render, output, offered_size)
+                .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))
+        };
+        // `dlss_mode` set to a mode: that one, where its render range holds the
+        // title's scene (the scene's size is the title's); otherwise as launched.
+        match dlss_live() {
+            plan::LiveMode::Mode(m) => {
+                let wanted = m.sl_mode();
+                if answered(&mut calls, wanted).is_some_and(|s| plan::range_holds(render, s)) {
+                    wanted
+                } else {
+                    let fallback = auto()?;
+                    if switched {
+                        tracing::warn!(
+                            asked = m.live_name(),
+                            ?render,
+                            ?output,
+                            given = plan::sl_mode_name(fallback),
+                            "DLSS: dlss_mode does not take the title's scene at this size; the mode it fits is used"
+                        );
+                    }
+                    fallback
+                }
+            }
+            _ => auto()?,
         }
-        _ => auto()?,
     };
     let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
-    options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
+    options.color_buffers_hdr = abi::boolean(camera.hdr);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
     let viewport = abi::ViewportHandle::new(dlss_viewport(calls.turn));
     // SAFETY: filled options for our viewport.
@@ -1395,8 +1451,8 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
-    if switched {
+    let mut constants = camera.constants;
+    if switched || history_reset || (native_frame.is_some() && changed) {
         // A new feature after a dlss_mode change: no history to blend.
         constants.reset = abi::TRUE;
     }
@@ -1408,7 +1464,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let kinds = [
         (COLOUR, abi::BUFFER_SCALING_INPUT_COLOR, camera.render),
         (DEPTH, abi::BUFFER_DEPTH, camera.render),
-        (MOTION, abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
+        (MOTION, abi::BUFFER_MOTION_VECTORS, camera.motion),
         (EXPOSURE, abi::BUFFER_EXPOSURE, [1, 1]),
         (REACTIVE, abi::BUFFER_BIAS_CURRENT_COLOR_HINT, camera.render),
         (OUTPUT, abi::BUFFER_SCALING_OUTPUT_COLOR, output),
@@ -1431,6 +1487,10 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     };
     calls.used = true;
+    calls.history = match native_frame {
+        Some(frame) => SrHistory::Native(frame, true),
+        None => SrHistory::Title,
+    };
     LAST_SL_MODE.store(mode, Relaxed);
     *lock(&LAST_SIZES) = Some((camera.render, output));
     if let Some(began) = began {
@@ -1438,7 +1498,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     }
     Ok(Recorded {
         mode,
-        optimal: optimal_of_mode(mode),
+        // Read the actual SDK answer for this output and chosen mode. The
+        // generic size offered to the picker may be a *maximum*, not optimal.
+        optimal: calls.optimal.iter()
+            .find(|(o, m, _)| *o == output && *m == mode)
+            .and_then(|entry| entry.2.map(|[optimal, _, _]| optimal)),
         changed,
         jitter: constants.jitter_offset,
         mvec_scale: constants.mvec_scale,
@@ -2027,7 +2091,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     if every > 0 {
         static PRESENTS: AtomicU32 = AtomicU32::new(0);
         let n = PRESENTS.fetch_add(1, Relaxed);
-        if n % every == 0 {
+        if n.is_multiple_of(every) {
             set_framegen([2, 4, 0, 6][(n / every % 4) as usize]);
         }
     }
@@ -2329,7 +2393,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         {
             static ASKED: AtomicU32 = AtomicU32::new(0);
             let n = ASKED.fetch_add(1, Relaxed);
-            if n < 4 || n % 120 == 0 {
+            if n < 4 || n.is_multiple_of(120) {
                 tracing::info!(
                     n,
                     code,
@@ -2803,4 +2867,16 @@ mod ui_tests {
         assert_eq!(UI_CHOICES[UiMode::Off as usize], "off");
         assert_eq!(UI_CHOICES[UiMode::Straight as usize], "straight");
     }
+}
+
+// Verified against the original native temporal author's exact image, not a shader prefix.
+// Do not transfer its CPU-side uniform meanings to another title using the same shader.
+static TITLE_TEMPORAL_BUILD:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0);
+pub fn bind_native_temporal_build(digest:&str,ordinary:bool){
+ use std::sync::atomic::Ordering::AcqRel;
+ let yes=ordinary && digest=="b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+ TITLE_TEMPORAL_BUILD.fetch_or(if yes{1}else{2},AcqRel);
+}
+pub(crate) fn temporal_build_is_bound()->bool{
+ TITLE_TEMPORAL_BUILD.load(std::sync::atomic::Ordering::Acquire)==1
 }

@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 mod class;
-pub(crate) use class::{open_range, reads_after_write_total, reads_per_frame, reads_total, roll};
+#[cfg(feature = "diagnostics")]
+pub(crate) use class::roll;
+pub(crate) use class::{open_range, reads_after_write_total, reads_per_frame, reads_total};
 
 const PAGE: usize = 4096;
 /// Distinct code addresses kept, by hash.

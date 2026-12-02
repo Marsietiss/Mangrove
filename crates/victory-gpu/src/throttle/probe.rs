@@ -210,7 +210,7 @@ impl Probe {
                 (key != 0 && n > 0).then(|| ((key - 1) * BLOCK, n))
             })
             .collect();
-        top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        top.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         top.truncate(4);
         (counts, top)
     }

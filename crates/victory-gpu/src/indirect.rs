@@ -757,8 +757,6 @@ fn with_budget(source: &str, shift: u32) -> String {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    #[cfg(feature = "diagnostics")]
-    let batched = source == batch::SOURCE;
     let source = &with_budget(source, budget_shift());
     let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(runs_wide(device)), rest());
     let mut code: Option<ID3DBlob> = None;
@@ -839,14 +837,8 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// Records, in `list`, the non-destructive clamp of up to `records` records of
-/// `kind` (PC argument numbering) `stride` bytes apart from `src` (and bounded
-/// by the 32-bit count in `count` when given) into a device-local scratch
-/// buffer, at offset `0`. The scratch buffer is left in `INDIRECT_ARGUMENT`
-/// until the next clamp into it: executions read it with no barrier of
-/// their own. Replaces the list's compute root signature and pipeline
-/// (callers bind theirs after). `None` if the clamp or alignment is not
-/// available.
+/// The clamp without any optional flags, for the clamp tests.
+#[cfg(test)]
 pub(crate) fn bound(
     list: &HostList,
     src: (&ID3D12Resource, u64),
@@ -856,8 +848,15 @@ pub(crate) fn bound(
     bound_with(list, src, count, spec, 0)
 }
 
-/// [`bound`] with A0-RIGHT's flags for the records ([`mesh_flags`]; 0:
-/// none, as [`bound`]).
+/// Records, in `list`, the non-destructive clamp of up to `records` records of
+/// `kind` (PC argument numbering) `stride` bytes apart from `src` (and bounded
+/// by the 32-bit count in `count` when given) into a device-local scratch
+/// buffer, at offset `0`. The scratch buffer is left in `INDIRECT_ARGUMENT`
+/// until the next clamp into it: executions read it with no barrier of
+/// their own. Replaces the list's compute root signature and pipeline
+/// (callers bind theirs after). `None` if the clamp or alignment is not
+/// available. `flags` are A0-RIGHT's flags for the records ([`mesh_flags`];
+/// 0 means none).
 pub(crate) fn bound_with(
     list: &HostList,
     src: (&ID3D12Resource, u64),
@@ -870,7 +869,7 @@ pub(crate) fn bound_with(
     clamp_into(list, c, &dst, budget, src, count, spec, flags).then_some(dst)
 }
 
-/// [`bound`] for dispatch records of a program whose console group runs as
+/// [`bound_with`] for dispatch records of a program whose console group runs as
 /// two host groups along X (`HostShader::split_console_group`): X doubled in
 /// the clamped copy (0 past 32,767 groups), the title's records untouched.
 pub(crate) fn bound_split_console_groups(
@@ -890,7 +889,7 @@ pub(crate) fn bound_split_console_groups(
 /// along X.
 const SPLIT_CONSOLE_GROUPS: u32 = 16;
 
-/// [`bound`] for a window of records clamped ahead of the draws that will
+/// [`bound_with`] for a window of records clamped ahead of the draws that will
 /// read them (`crate::draw`'s windows; no count buffer). The records past
 /// the ones the title filled are whatever the buffer holds, and each
 /// record clamped charges the list's budget when it is clamped: a slot of
@@ -1203,7 +1202,7 @@ pub(crate) mod tests {
             assert_eq!(swapped.matches(rule.as_str()).count(), 1);
             assert_eq!(swapped.replace(rule.as_str(), new), source, "nothing else changes");
         }
-        assert!(A0_ADDED >= 20 && A0_END <= 256, "after the notes (words 0-4), inside the buffer");
+        const { assert!(A0_ADDED >= 20 && A0_END <= 256, "after the notes (words 0-4), inside the buffer") };
         assert_eq!(A0_OVER - A0_ADDED, 4 * A0_SLOTS);
         // Flags clear of the clamp of one's own bits (1, 2, 16).
         assert_eq!((A0_OLD | (255 << A0_SLOT_SHIFT)) & (1 | 2 | 16), 0);
@@ -4601,7 +4600,6 @@ void work() {
         heap_pairs: [[Option<ID3D12DescriptorHeap>; 2]; 2],
         tables: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
         targets: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
-        depth_written: D3D12_CPU_DESCRIPTOR_HANDLE,
         depth_tested: D3D12_CPU_DESCRIPTOR_HANDLE,
         stamps: ID3D12QueryHeap,
         back: ID3D12Resource,
@@ -4909,7 +4907,6 @@ void work() {
                     heap_pairs,
                     tables,
                     targets,
-                    depth_written,
                     depth_tested,
                     stamps,
                     back,

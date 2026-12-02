@@ -598,12 +598,14 @@ pub(crate) fn take(host: Option<&crate::host::Host>) -> Snapshot {
 
 /// ", commit {used} of {limit} MB, pipelines {n} compiling / {m} queued", appended to the
 /// memory line after everything it had; "unknown" where a call failed.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn brief_tail() -> String {
     let (_, _, _, limit, free) = system();
     let (compiling, queued) = crate::pipeline::counts();
     format!("; commit {}", commit_text(limit, free)) + &format!(", pipelines {compiling} compiling / {queued} queued")
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn commit_text(limit: Option<u64>, free: Option<u64>) -> String {
     let used = match (limit, free) {
         (Some(l), Some(f)) => Some(l.saturating_sub(f)),

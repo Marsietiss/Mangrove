@@ -111,7 +111,7 @@ fn act(action: Action, o: &Observation, keep: Option<(u8, u64)>) {
         }
         Action::PressLeave => {
             let seat = o.read.map_or("unknown", |r| r.seat.name());
-            super::press(&[b'F'], Duration::from_millis(200), Duration::ZERO);
+            super::press(b"F", Duration::from_millis(200), Duration::ZERO);
             tracing::info!(seat, "start state: in a vehicle: F pressed");
         }
         Action::Teleport { spot, hold_frames } => {

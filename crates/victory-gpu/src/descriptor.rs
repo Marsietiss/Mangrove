@@ -76,6 +76,12 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
+    /// Observation only: never instantiate a heap, allocate descriptors, or flush pending writes.
+    #[cfg(windows)]
+    pub(crate) fn native_trace_host_if_made(&self) -> Option<&host::HostHeap> {
+        self.host.get()?.as_ref()
+    }
+
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
@@ -2245,10 +2251,7 @@ mod tests {
         let null = std::ptr::null();
         let resource = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
         let desc = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, 0x2000, 0x6, 0, 0, 0, 0];
-        for (unordered, create) in [
-            (false, create_placed_srv as extern "system" fn(_, _, _, _)),
-            (true, create_placed_uav),
-        ] {
+        for create in [create_placed_srv as extern "system" fn(_, _, _, _), create_placed_uav] {
             create(null, &resource, &desc, handle);
             let first = slot;
             let mut noisy = desc;

@@ -108,6 +108,7 @@ pub(crate) fn serve(port: u16) {
 }
 
 fn client(stream: TcpStream) -> std::io::Result<()> {
+    #[cfg(feature="diagnostics")] let _normal_pan_owner=crate::ab_pan_study::Client;
     stream.set_read_timeout(Some(IDLE))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let _ = stream.set_nodelay(true);
@@ -180,6 +181,12 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
         "get_position" => Ok(get_position()),
         "teleport" => teleport_command(request),
         "get_camera" => Ok(get_camera()),
+        #[cfg(feature="diagnostics")]
+        "get_render_pose_receipt" => {
+            let r=crate::ac_pose::latest().ok_or("no fresh contiguous fixed native presentation")?;
+            Ok(obj(vec![("start",s(r.start.to_string())),("frame",s(r.frame.to_string())),
+                       ("camera_fence",s(r.camera_fence.to_string())),("present_fence",s(r.present_fence.to_string()))]))
+        },
         "set_camera" => set_camera_command(request),
         "get_stats" => Ok(super::stats().json()),
         "list_switches" => Ok(switches()),
@@ -200,6 +207,24 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
             let path = log_path().ok_or("no log known: VICTORY_RUN_DIR (or VICTORY_CONTROL_LOG) is not set")?;
             let found = tail(&path, lines, text("filter")).map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(obj(vec![("log", s(path.display().to_string())), ("lines", Value::Arr(found.into_iter().map(Value::Str).collect()))]))
+        }
+        #[cfg(feature="diagnostics")]
+        "normal_pan_begin" | "normal_pan_end" => {
+            let integer=|key:&str| number(key).filter(|x|x.is_finite() && x.fract()==0. && *x>=1. && *x<=u32::MAX as f64).map(|x|x as u32).ok_or("missing positive integer");
+            let ticket=u64::from(integer("ticket")?);
+            if cmd=="normal_pan_end"{crate::ab_pan_study::stop_client(ticket)?;}
+            else {
+                let axis=match text("axis"){Some("+x")=>1,Some("-x")=>-1,Some("+y")=>2,Some("-y")=>-2,_=>return Err("unsupported ordinary look direction".into())};
+                let p=u16::try_from(integer("permille")?).map_err(|_|"invalid normal look fraction")?;
+                let caller=integer("pid")?;
+                let start_lease=||crate::ab_pan_study::start(text("token").unwrap_or(""),caller,ticket,axis,p);
+                if crate::ac_pose::enabled(){
+                    let start=text("render_pose_start").and_then(|v|v.parse::<u64>().ok()).ok_or("missing renderer pose start")?;
+                    let frame=text("render_image_frame").and_then(|v|v.parse::<u64>().ok()).ok_or("missing reviewed image frame")?;
+                    crate::ac_pose::while_same(start,frame,start_lease)?;
+                }else{start_lease()?}
+            }
+            Ok(obj(vec![("ticket",n(ticket as f64)),("scope",s("diagnostic normal mouse-count lease; no presentation authority"))]))
         }
         "press_keys" => {
             let names: Vec<String> = match request.get("keys") {
@@ -485,7 +510,7 @@ fn capture_frames(request: &Value) -> Result<Value, String> {
                 ("format", s(t.format)),
                 ("crop", obj(vec![("x", n(t.crop.x)), ("y", n(t.crop.y)), ("w", n(t.crop.w)), ("h", n(t.crop.h))])),
                 ("title_interface_plane_included", Value::Bool(t.composed)),
-                ("flicker_counters", counters.get(i).and_then(|c| json::parse(&c.to_json(thin)).ok()).unwrap_or(Value::Null)),
+                ("flicker_counters", counters.get(i).and_then(|c| json::parse(&c.json(thin)).ok()).unwrap_or(Value::Null)),
             ]));
         }
         let index = obj(vec![
@@ -662,7 +687,7 @@ mod tests {
         counts.add(crate::flicker::C::Draws);
         counts.skip(crate::flicker::C::SkipIndexShadow, 0xfeed);
         let report = crate::flicker::Report { frame: 77, counts, twins: Some([4, 3, 1, 0, 0]), partial_start: true, kept: true };
-        let v = json::parse(&report.to_json(false)).unwrap();
+        let v = json::parse(&report.json(false)).unwrap();
         assert_eq!(v.get("draws"), Some(&n(1)));
         assert_eq!(v.get("skip_index_shadow"), Some(&n(1)));
         assert_eq!(v.get("partial_start"), Some(&Value::Bool(true)));

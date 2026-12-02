@@ -20,6 +20,7 @@ pub mod prepared;
 pub mod presets;
 pub mod runinfo;
 pub mod store;
+pub mod upscale;
 
 /// The warm-up launcher: makes the pipelines earlier runs asked for, no game
 /// window (its run folders are `<time>-mangrove-warm`).

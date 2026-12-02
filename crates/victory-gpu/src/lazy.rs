@@ -738,15 +738,15 @@ pub(crate) enum Who {
     Read,
     /// `host::write_mapped` (putting back what shaders wrote).
     WriteMapped,
-    /// `host::copy_mapped`'s destination.
-    CopyMapped,
-    /// The kernel's write (`watch::kernel_will_write`).
-    KernelWrite,
+    /// The kernel's write (`watch::kernel_will_write`), including `host::copy_mapped`.
+    KernelWrite = 3,
     /// A file read into title memory (`watch::kernel_writing`).
     KernelFile,
     /// Tests.
+    #[cfg(test)]
     Other,
 }
+// Keep slot 2 reserved for the old `copy_mapped` counter so the other slots stay put.
 const WHO: [&str; 6] = ["read", "write_mapped", "copy_mapped", "kernel_write", "kernel_file", "other"];
 /// Since the last line: pages landed for our own readers, by [`Who`].
 static OURS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];

@@ -247,6 +247,28 @@ impl SlotFill {
         SlotFill { heap, index, scratch: scratch.clone(), gpu, size, ours: Arc::default() }
     }
 
+    pub(super) fn lux_fill(&self,list:&super::HostList,dst:usize,n:usize,full:bool){
+        {let full=full&&n==self.size as usize&&!self.ours.load(std::sync::atomic::Ordering::Acquire);
+           crate::draw::native_sr_encoder::filled(list,self.heap,self.index,&self.scratch,self.gpu,dst,n,full);
+        }
+    }
+    pub(super) fn frame_fill(&self,list:&super::HostList,dst:usize,n:usize,full:bool){
+        if matches!(self.size,480|208) && n==self.size as usize && !self.ours.load(std::sync::atomic::Ordering::Acquire){
+            crate::draw::native_camera_frame::filled(list,self.heap,self.index,&self.scratch,self.gpu,dst,n,full);
+        }
+    }
+    #[cfg(feature="diagnostics")]
+    pub(super) fn motion_fill(&self,list:&super::HostList,dst:usize,len:usize,full:bool){
+        if self.size==208 && len==208 && !self.ours.load(std::sync::atomic::Ordering::Acquire){
+            crate::draw::native_trace::motion::fill(list,self.heap,self.index,&self.scratch,self.gpu,dst,len,full);
+        }
+    }
+    #[cfg(feature="diagnostics")]
+    pub(super) fn camera_fill(&self,list:&super::HostList,dst:usize,len:usize,full:bool) {
+        if self.size==480 && len==480 && !self.ours.load(std::sync::atomic::Ordering::Acquire) {
+            crate::draw::native_trace::camera::filled(list,self.heap,self.index,&self.scratch,self.gpu,dst,len,full);
+        }
+    }
     /// The CPU does the fill, into the list's upload memory.
     pub(super) fn on_cpu(&self) {
         let (counted, remake) = on_cpu(&self.ours, fill_remake());
@@ -593,7 +615,7 @@ fn plan(
     // Under `by_order` (`VICTORY_PLACED_ORDER=1`), a taken `Fill` behind a
     // card-sourced placed copy `P` whose source lies wholly inside `P`'s
     // destination can read `P`'s source host copy at the matching offset in
-    // the front list instead of refusing the whole submission — provided no
+    // the front list instead of refusing the whole submission â€” provided no
     // earlier placed copy or copy anywhere in the submission writes `P`'s
     // source, and no intervening step overwrites the fill's bytes.
     let mut redirects = vec![None; does.len()];
@@ -2216,7 +2238,7 @@ mod tests {
     }
 
     /// A copy at its place in a list is in the way of what reads or writes its
-    /// bytes behind it, not of what did ahead of it — except a taken fill
+    /// bytes behind it, not of what did ahead of it â€” except a taken fill
     /// wholly inside a card-sourced placed copy's destination, which redirects
     /// to the placed copy's source host copy when unchained.
     #[test]

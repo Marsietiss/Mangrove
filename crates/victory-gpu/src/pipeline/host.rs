@@ -516,6 +516,8 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    pub(crate) native_finish_raster: Option<crate::draw::native_sr_finish::FinishRaster>,
+    #[cfg(feature="diagnostics")] pub(crate) scene_rt_flags:[u8;8],
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -529,7 +531,59 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+#[path="selected_motion.rs"]
+mod selected_motion;
+pub(crate) use selected_motion::SELECTED_MOTION_BLAKE3;
+
 impl HostPipeline {
+    /// Warm from the selected, actual df11 translation; no external helper blob,
+    /// title cache replacement, root signature mutation, or dispatch.
+    pub(crate) fn make_selected_motion_pso(&self)->Result<(ID3D12PipelineState,[u8;32]),String>{
+        self.make_field_or_tap_pso(false)
+    }
+    #[cfg(feature="diagnostics")]
+    pub(crate) fn make_selected_tap_pso(&self)->Result<(ID3D12PipelineState,[u8;32]),String>{
+        self.make_field_or_tap_pso(true)
+    }
+    fn make_field_or_tap_pso(&self,tap:bool)->Result<(ID3D12PipelineState,[u8;32]),String>{
+        let [cs]=self.stages.as_slice() else{return Err("motion: expected one stage".into())};
+        if !self.compute || cs.shader.hash!="df11dcd012cd7382" || cs.user_data!=Some((0,8)){
+            return Err("motion: native compute root mismatch".into())
+        }
+        let bytes=if tap{
+            #[cfg(feature="diagnostics")]{selected_motion::generate_tap(&cs.translated().host)?}
+            #[cfg(not(feature="diagnostics"))]{return Err("tap: diagnostics disabled".into());}
+        }else{selected_motion::generate(&cs.translated().host)?};
+        let mut desc=D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::ManuallyDrop::new(Some(self.root.clone())),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},..Default::default()
+        };
+        let host=host().ok_or("motion: missing device")?;
+        let pso=unsafe{host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)};
+        unsafe{std::mem::ManuallyDrop::drop(&mut desc.pRootSignature)};
+        Ok((pso.map_err(|e|e.to_string())?,*blake3::hash(&bytes).as_bytes()))
+    }
+    /// Prepare a second compute PSO against this exact original root object.
+    /// The strict issue owner must still prove actual bindings/order and retain
+    /// the PSO through fence completion; this method never records commands.
+    pub(crate) fn make_native_sr_aux_pso(&self)->Result<(ID3D12PipelineState,&victory_shader::emit::native_sr_aux::Variant),String>{
+        let [stage]=self.stages.as_slice() else{return Err("aux: not a single stage".into())};
+        if !self.compute || stage.shader.hash!="df11dcd012cd7382"{return Err("aux: not the expected compute PSO".into())}
+        let v=stage.translated().native_sr_aux.as_ref().ok_or("aux: not requested")?.as_ref().map_err(Clone::clone)?;
+        if stage.shader.full_hash!=v.container_blake3{return Err("aux: container changed".into())}
+        let device=&host().ok_or("aux: no host")?.device;
+        let desc=D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::ManuallyDrop::new(Some(self.root.clone())),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:v.shader.dxil.as_ptr().cast(),BytecodeLength:v.shader.dxil.len()},..Default::default()
+        };
+        let mut desc=desc;
+        // The descriptor owns one explicitly cloned COM reference.
+        let result=unsafe{device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)};
+        unsafe{std::mem::ManuallyDrop::drop(&mut desc.pRootSignature)};
+        let pso=result.map_err(|e|format!("aux PSO: {e}"))?;
+        Ok((pso,v))
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
@@ -755,6 +809,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
+                #[cfg(feature="diagnostics")] scene_rt_flags:[0;8],
                 mesh: false,
                 pso,
                 root,
@@ -764,6 +819,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                native_finish_raster: None,
             });
         }
         let Some(g) = g else {
@@ -785,6 +841,12 @@ impl HostPipeline {
             false
         };
         let state = g.describe();
+        #[cfg(feature="diagnostics")] let scene_rt_flags=if crate::draw::native_trace::history::scene_requested(){
+            let b=host_blend(&g.blend,&g.targets);
+            std::array::from_fn(|i|{if i>=g.targets.NumRenderTargets as usize{return 0}
+                let t=&b.RenderTarget[if b.IndependentBlendEnable.as_bool(){i}else{0}];
+                (t.RenderTargetWriteMask&7)|((t.BlendEnable.as_bool() as u8)<<3)|((t.LogicOpEnable.as_bool() as u8)<<4)})
+        }else{[0;8]};
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -809,6 +871,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                #[cfg(feature="diagnostics")] scene_rt_flags,
                 pso,
                 root,
                 stages: bound,
@@ -817,6 +880,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                native_finish_raster: None,
             });
         }
 
@@ -910,6 +974,11 @@ impl HostPipeline {
                 return None;
             }
         };
+        #[cfg(feature="diagnostics")]crate::draw::native_trace::history::r_buffer::measured_history::register(&pso,&desc);
+        #[cfg(feature="diagnostics")]
+        if crate::draw::native_trace::history::r_buffer::om::enabled(){
+            crate::draw::native_trace::history::r_buffer::om::register(&host.device,&pso,&desc,depth_bounds);
+        }
         tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
@@ -932,6 +1001,11 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            #[cfg(feature="diagnostics")] scene_rt_flags,
+            native_finish_raster: if matches!(shaders,[v,p] if v.hash=="0309a446e1a48352" && p.hash=="4f4ec7b16673362f"){
+                // The creator owns the input strings until this descriptor has been consumed.
+                unsafe{crate::draw::native_sr_finish::FinishRaster::capture(&desc,depth_bounds)}
+            }else{None},
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1513,14 +1587,14 @@ mod tests {
         let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
 
         let mut g = GraphicsState::default();
-        // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
-        // depth test itself off so only depth bounds gates the draw.
+        // This WARP runtime does not enforce bounds with DepthEnable off.
+        // ALWAYS and zero writes leave bounds as the only rejection gate.
         #[repr(C, align(8))]
         struct Sub21(u32, D3D12_DEPTH_STENCIL_DESC1);
         let sub = Sub21(
             21,
             D3D12_DEPTH_STENCIL_DESC1 {
-                DepthEnable: false.into(),
+                DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
                 DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
                 DepthBoundsTestEnable: true.into(),
@@ -1825,8 +1899,7 @@ mod tests {
         assert!(none.depth.DepthEnable.as_bool());
         none.default_depth(false);
         assert!(!none.depth.DepthEnable.as_bool());
-        let mut with_format = GraphicsState::default();
-        with_format.depth_format = DXGI_FORMAT_D32_FLOAT;
+        let mut with_format = GraphicsState { depth_format: DXGI_FORMAT_D32_FLOAT, ..GraphicsState::default() };
         with_format.default_depth(false);
         assert!(with_format.depth.DepthEnable.as_bool());
         let mut explicit = GraphicsState::default();

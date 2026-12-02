@@ -203,6 +203,7 @@ impl Counts {
         self.masked.add(hash, 1);
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, c: C) -> u32 {
         self.v[c as usize]
     }
@@ -253,9 +254,7 @@ impl Ring {
     const EMPTY: Ring = Ring { epoch: 0, first_frame: 0, slots: [Slot::EMPTY; SLOTS], log: Counts::EMPTY, presents: 0 };
 
     fn begin(&mut self, epoch: u64, first_frame: u64) {
-        for s in &mut self.slots {
-            *s = Slot::EMPTY;
-        }
+        self.slots.fill(Slot::EMPTY);
         self.epoch = epoch;
         self.first_frame = first_frame;
         self.log = Counts::EMPTY;
@@ -456,7 +455,7 @@ pub(crate) fn basis(thin: bool) -> &'static str {
 
 impl Report {
     /// The frame's entry for frames.json: one JSON object.
-    pub(crate) fn to_json(&self, thin: bool) -> String {
+    pub(crate) fn json(&self, thin: bool) -> String {
         let c = &self.counts;
         let mut o = String::from("{");
         o.push_str(&format!("\"basis\":\"{}\",", basis(thin)));
@@ -695,7 +694,7 @@ mod tests {
         c.skip(C::SkipIndexShadow, 0x42);
         r.fold(30, &c);
         r.twins(30, [9, 6, 2, 1, 0]);
-        let j = r.report(30).to_json(false);
+        let j = r.report(30).json(false);
         assert!(j.starts_with("{\"basis\":\"lists the title submitted"), "{j}");
         for key in NAMES {
             assert!(j.contains(&format!("\"{key}\":")), "{key} in {j}");
@@ -707,14 +706,14 @@ mod tests {
         assert!(j.contains("\"twins\":{\"queued\":9,\"made\":6,\"refused\":2,\"pending\":1,\"left_out\":0}"), "{j}");
         assert!(j.contains("\"partial_start\":false"), "{j}");
         assert!(j.ends_with('}'));
-        let thin = r.report(30).to_json(true);
+        let thin = r.report(30).json(true);
         assert!(thin.contains("VICTORY_THIN"), "{thin}");
-        let missing = r.report(31).to_json(false);
+        let missing = r.report(31).json(false);
         assert!(missing.contains("\"bucket_found\":false") && missing.contains("\"twins\":null"), "{missing}");
         // Braces and brackets balance.
         for s in [&j, &thin, &missing] {
-            let open = s.matches(|c| c == '{' || c == '[').count();
-            let close = s.matches(|c| c == '}' || c == ']').count();
+            let open = s.matches(['{', '[']).count();
+            let close = s.matches(['}', ']']).count();
             assert_eq!(open, close, "{s}");
         }
     }
