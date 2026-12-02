@@ -1,0 +1,6 @@
+name = "ZeroCopy"
+version = "0.1.0"
+defaultTargets = ["ZeroCopy"]
+
+[[lean_lib]]
+name = "ZeroCopy"
