@@ -3334,6 +3334,29 @@ fn rehash_runs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
 }
 
+/// The hash passes a send up of `ranges` records for `shadow`: a run per
+/// range; with `joins`, a range as long as the one before it is hashed with
+/// it (the caller joins those into touching runs); a copy declared for the
+/// first time (`whole`) is hashed whole.
+fn send_hash_runs(
+    shadow: &crate::shadow::Shadow,
+    ranges: &[(usize, usize)],
+    whole: bool,
+    joins: bool,
+) -> Vec<crate::shadow::CardSpan> {
+    if whole {
+        return vec![shadow.card_run(0, usize::MAX)];
+    }
+    let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
+    for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+        match runs.last_mut() {
+            Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+            _ => runs.push(run),
+        }
+    }
+    runs
+}
+
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
 /// hashed, and compare passes after the lists.

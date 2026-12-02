@@ -463,6 +463,28 @@ impl Host {
         // queue fetches.
         let capturing = flown && flight::on() && !work.capture_failed;
         let capture_now = coarse_ms();
+        // `VICTORY_LAZY_HOLDBACK`: of the copies the send up below brings up
+        // to date, a piece still pending since its last compare is forced
+        // into this submission's compare — here, before the plan below takes
+        // the forced pieces — and left out of that send's hash passes, which
+        // would write the CPU's bytes over what shaders wrote as the hashes
+        // see them.
+        let send_own = taken_own.is_some() || send::own();
+        let mut held_back: Vec<(usize, Vec<crate::shadow::CardSpan>)> = Vec::new();
+        if lazy::holdback() {
+            for (shadow, sent) in &dirty {
+                if whole.iter().any(|s| Arc::ptr_eq(s, shadow))
+                    || !lazy::on(shadow)
+                    || !shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                {
+                    continue;
+                }
+                let joins = rehash_runs() || send_own;
+                let runs = send_hash_runs(shadow, sent.as_slice(), false, joins);
+                let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                held_back.push((Arc::as_ptr(shadow) as usize, lazy::after_send(shadow, runs, false)));
+            }
+        }
         for (shadow, decl_ranges) in &declared {
             let mut sorted = decl_ranges.clone();
             sorted.sort_unstable();
@@ -663,20 +685,18 @@ impl Host {
                     };
                     list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                     list.SetComputeRootUnorderedAccessView(2, shadow.card_before_gpu().unwrap_or_else(|| before.GetGPUVirtualAddress()));
-                    let joins = rehash_runs() || own.is_some();
-                    let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                        vec![shadow.card_run(0, usize::MAX)]
-                    } else {
-                        let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                        for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                            match runs.last_mut() {
-                                Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                _ => runs.push(run),
-                            }
+                    // (`VICTORY_LAZY_HOLDBACK`: a copy in `held_back` had its
+                    // runs made before the plan was built, so its forced
+                    // pieces are this submission's compare's.)
+                    let runs = match held_back.iter().find(|(s, _)| *s == Arc::as_ptr(shadow) as usize) {
+                        Some((_, runs)) => runs.clone(),
+                        None => {
+                            let joins = rehash_runs() || own.is_some();
+                            let whole_copy = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+                            let runs = send_hash_runs(shadow, ranges.as_slice(), whole_copy, joins);
+                            if joins { crate::shadow::joined_piece_runs(runs) } else { runs }
                         }
-                        runs
                     };
-                    let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
                     CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                     CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                     for run in runs {
