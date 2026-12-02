@@ -30,6 +30,19 @@ Died as a quick gate: the upload pool is a multi-allocation placeholder (5 piece
 private_whole fails for the whole ring buffer and no single reservation matches the gate.
 Needs the substrate change (OP-5/OP-6), not a placement-gate tweak.
 
+CORRECTION (2026-12-02): the block this entry describes has been BROKEN on a reference line,
+so it must not be read as a dead end. The route never lets the five pieces exist: when the
+guest asks for the ~185 MB ring reservation (site 1e8649f), the pool maker answers with ONE
+committed allocation of ours, whole, below 2^37, opened as one card heap; the memory module
+then turns the guest's own operations on that block into no-ops (splitting it, its
+VirtualProtect, and mapping physical pages into it). The card then reads the ring where the
+CPU wrote it: nothing copied, nothing asked of the write watch, nothing guarded. Reported
+35 -> ~25 ms on that line, versus a card-side copy route that still pays ~4.5 ms/frame of
+asking and measured ~1-2 ms OVER its no-placement baseline.
+Status: demonstrated on the reference line, NOT re-implemented in our build (our ring gate is
+still blocked by the five-piece substrate). I_Lim, an implementation task behind a switch.
+See OP-6 and OP-9. This is the fourth declared block broken; the class was always I_Lim.
+
 ## G-6: re-porting already-banked donor submit levers (double count)
 Died: run-based mapping + in-place retention, table reuse, root views/memo, and the Series S
 render-target reserve are already present/on; porting them again credits the same win twice.

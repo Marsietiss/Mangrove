@@ -52,6 +52,13 @@ A committed RESERVE|COMMIT region cannot be freed back into placeholder pieces
 whole region and re-reserve it as a placeholder at the same base, then split and map views.
 Unbuilt; cost/risk parked.
 
+CORRECTION (2026-12-02): the give-back problem is AVOIDED, not solved, on a reference line.
+If the five placeholder pieces are never created (one committed allocation answers the
+reservation, and the guest's split / protect / map operations on it are no-ops), there is no
+placeholder to restore and no give-back to perform. The constraint stated above is still true
+for a region that WAS committed as pieces; it is not a wall against the substitution route.
+See G-5 and OP-9.
+
 ## OP-7 (U_Lim): GPU-bound shader descriptor-resolve inflation
 On the GPU-bound 1440p RT configuration the frame is shader-instruction inflation
 (descriptor resolve ~25.7% of translated instructions, SALU/SGPR pressure). A different
@@ -61,3 +68,26 @@ is unmeasured here.
 ## OP-8 (U_Lim): title-blocked time is not fully observed
 The settle census sees only room/present/drain hooks; fences and frame origin are not seen,
 so title-blocked ms is UNKNOWN. Closing this needs the missing hooks.
+
+## OP-9 (I_Lim): re-implement the direct-read ring route behind a switch
+The large prize is the ring block in PC memory read by the card DIRECTLY, not a card-side copy
+of dirty runs. Reported 35 -> ~25 ms on a reference line, and it removes the asking cost
+entirely (~4.5 ms/frame that a copy route still pays). Route: one committed allocation answers
+the ~185 MB ring reservation (site 1e8649f), whole and below 2^37, opened as one card heap; the
+guest's split / VirtualProtect / map-physical operations on that block become no-ops. Nothing
+copied, nothing asked, nothing guarded. Demonstrated on the reference line, NOT in our build;
+our ring gate is still blocked by the five-piece substrate (G-5, OP-6).
+Constraints measured on that line, all of which a re-implementation must keep:
+- PC memory, not card memory: our own CPU reads descriptors out of the ring, and in card
+  memory those reads made frames take 800 ms or more.
+- Cached pages cost the card ~1.7x more per draw than write-combined ones, but the net is
+  still ~10 ms better.
+- The allocation must be below 2^37, or shaders that read memory by address read zeros.
+- Writer coverage: the second allocator (a two-ended ring per buffer kind, cursors at
+  +0x77ae340) held ~60% of the guard faults in the rest of the buffer, and the transform-job
+  writer is a separate source. The reference line covers ~99.9% of guard faults; a partial
+  hook set does not.
+Correctness: for the DIRECT-read route the live read is how the console works, and the guest's
+own fenced reuse of ring chunks is the mechanism that keeps it correct. That is a reported
+mechanism, not yet verified by us, and it is a concrete candidate answer for RelevantDone. For
+the COPY route the consumption-ordering obligation still stands (OP-1).
