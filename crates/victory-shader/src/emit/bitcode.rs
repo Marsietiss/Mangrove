@@ -239,6 +239,13 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    // After normal passes and immediately before serialization. No dependency
+    // on diagnostic env vars or the consumed thread-local census.
+    pub(super) fn native_sr_float_stores(&self)->usize{
+        self.blocks.iter().flat_map(|b|b.body.iter()).filter(|&&i|{
+            matches!(&self.insts[i as usize].op,Op::Call(f,_) if self.funcs[*f as usize].name=="dx.op.textureStore.f32")
+        }).count()
+    }
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

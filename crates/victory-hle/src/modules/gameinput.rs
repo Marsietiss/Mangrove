@@ -1189,7 +1189,7 @@ fn forget(this: This, token: u64) {
 extern "system" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
-/// Stops the callback, then waits up to `timeout` µs for a call of it that
+/// Stops the callback, then waits up to `timeout` Âµs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
@@ -1490,6 +1490,9 @@ pub(crate) fn module() -> HleModule {
         }],
     }
 }
+
+#[cfg(all(windows,feature="diagnostics"))]
+pub(super) fn normal_pan_quiet_foreground()->bool{host::normal_pan_quiet_foreground()}
 
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
@@ -2087,6 +2090,8 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
+    #[cfg(feature="diagnostics")]
+    pub(super) fn normal_pan_quiet_foreground()->bool{focused() && cursor::captured() && !super::native::active()}
     fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.

@@ -968,6 +968,21 @@ impl Stats {
         }
         // The start state, the cutscene watch and the seat (`start_state`), when on.
         start_state::members(&mut members);
+        // A process-session snapshot, not an interval estimate from the FPS meter.
+        let strict=crate::streamline::strict_router::live::snapshot();
+        let dec=|v:u64|json::s(v.to_string()); // preserve full-width IDs through JSON
+        let extent=|v:[u32;2]|json::Value::Arr(vec![n(f64::from(v[0])),n(f64::from(v[1]))]);
+        let last=strict.last.map_or(json::Value::Null,|r|obj(vec![
+            ("frame",dec(r.frame)),("evaluation_id",dec(r.eval)),
+            ("protected_signal",dec(r.protected)),("present_copy_signal",dec(r.copy)),
+            ("render_extent",extent(r.render_extent)),("output_extent",extent(r.output_extent))
+        ]));
+        members.push(("strict_primary",obj(vec![
+            ("schema",n(1.0)),("session",crate::streamline::strict_router::live::session().map_or(json::Value::Null,json::s)),
+            ("dxgi_accepted_gpu_completed_total",dec(strict.completed)),("last",last),
+            ("dxgi_awaiting_gpu",n(strict.pending as f64)),("untracked_capacity_total",dec(strict.untracked)),
+            ("removed_unconfirmed_total",dec(strict.removed)),("sdk_warning_excluded_total",dec(strict.warnings)),
+        ])));
         // The live switches of `crate::perf` as they are now (the `alt`
         // half too), for samples binned by them.
         let perf: Vec<String> = crate::perf::ALL.iter().map(|l| format!("{}={}", l.name, l.now_text())).collect();

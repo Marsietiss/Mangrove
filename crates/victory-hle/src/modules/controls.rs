@@ -569,6 +569,7 @@ pub(super) struct Controls {
     wheel: VecDeque<u8>,
     pulse: Pulse,
     look: Look,
+    #[cfg(all(windows,feature="diagnostics"))] pan_prior:u64,
     left_owner: Owner,
     right_owner: Owner,
     last_used: Option<Owner>,
@@ -591,6 +592,7 @@ impl Controls {
             wheel: VecDeque::new(),
             pulse: Pulse::Idle,
             look: Look::default(),
+            #[cfg(all(windows,feature="diagnostics"))] pan_prior:0,
             left_owner: Owner::Kbm,
             right_owner: Owner::Kbm,
             last_used: None,
@@ -732,7 +734,16 @@ impl Controls {
 
     /// The pad a host poll publishes: `pad` (a host pad, if any) with the
     /// keyboard and mouse on it.
+    #[cfg(all(windows,feature="diagnostics"))]
+    fn pan_clear(&mut self){if self.pan_prior!=0{self.look.value=(0.,0.);self.look.moved=false;self.pan_prior=0;}}
+    #[cfg(all(windows,feature="diagnostics"))]
+    fn pan_idle(&self,pad:Option<PadState>)->bool{
+      self.s.enabled && self.s.deadzone==0. && self.s.curve==1. && self.s.y_scale==1. && !self.s.invert_y && !self.s.carry
+       && self.held.is_empty() && self.latched==0 && self.latched_triggers==(false,false) && self.pulse==Pulse::Idle
+       && pad.is_none_or(|p|p==PadState::default()) && super::gameinput::normal_pan_quiet_foreground()
+    }
     pub(super) fn peek(&mut self, pad: Option<PadState>) -> PadState {
+        #[cfg(all(windows,feature="diagnostics"))] if self.pan_prior!=0 && (!victory_gpu::ab_pan_study::active() || victory_gpu::ab_pan_study::physical_input(self.pan_idle(pad)).is_none_or(|(id,_,_)|id!=self.pan_prior)){self.pan_clear();}
         self.merge(pad)
     }
 
@@ -740,8 +751,36 @@ impl Controls {
     /// become the right stick, and what it has now seen is let go.
     pub(super) fn take(&mut self, now: u64, pad: Option<PadState>, counts: &Counts) -> PadState {
         let before = self.look.last_take;
-        self.look.take(now, counts.drain(), &self.s);
+        let raw=counts.drain();
+        #[cfg(all(windows,feature="diagnostics"))]
+        let (raw,id)={
+          use victory_gpu::ab_pan_study as study;
+          let previous=self.pan_prior;
+          let eligible=study::active() && self.look.pending==(0.,0.) && raw==(0,0) && self.pan_idle(pad);
+          let run=if study::active(){
+            if !eligible {tracing::info!(target:"victory_hle::pan_study",previous,raw_x=raw.0,raw_y=raw.1,held=self.held.len(),pad_input=pad.is_some_and(|p|p!=PadState::default()),focus_and_capture=super::gameinput::normal_pan_quiet_foreground(), "NTABPAN_CANCEL normal input, cursor capture, profile, or focus took precedence");}
+            study::physical_input(eligible)
+          }else{None};
+          let mut got=raw;let mut id=0;
+          if let Some((ticket,axis,p))=run{
+            let dt=before.and_then(|last|now.checked_sub(last)).unwrap_or(FIRST_TAKE_US);
+            if dt<MIN_TAKE_US && self.pan_prior==ticket{id=ticket}
+            else if dt<MIN_TAKE_US{/* first read arrived before the normal mouse update */}
+            else if let Some(v)=study::counts(axis,p,dt,self.s.sensitivity){got=v;id=ticket}
+            else{study::cancel(ticket);}
+          }
+          if self.pan_prior!=id{self.pan_clear()}
+          (got,id)
+        };
+        self.look.take(now, raw, &self.s);
         let state = self.merge(pad);
+        #[cfg(all(windows,feature="diagnostics"))] if id!=0{
+          let first=self.pan_prior!=id;self.pan_prior=id;
+          if first {tracing::info!(target:"victory_hle::pan_study",ticket=id,x=state.right_x,y=state.right_y,"NTABPAN_DELIVER ordinary controls merged; verify actual subsequent title read");}
+          if self.look.last_take!=before {
+            victory_gpu::ab_pan_study::observed(id,state.right_x,state.right_y);
+          }
+        }
         if self.look.last_take != before {
             self.latched = 0;
             self.latched_triggers = (false, false);

@@ -5,6 +5,14 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+pub(crate) mod sr_provenance;
+#[cfg(feature="diagnostics")]
+pub(crate) mod photo_book;
+#[cfg(feature="diagnostics")]
+type LockedPhoto = Option<photo_book::Observation>;
+#[cfg(not(feature="diagnostics"))]
+type LockedPhoto = Option<()>;
+pub(crate) mod aux_views;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -252,6 +260,11 @@ mod dynamic_bits_tests {
 }
 
 pub(crate) struct HostHeap {
+    sr: sr_provenance::Book,
+    #[cfg(feature="diagnostics")]
+    photo:photo_book::Book,
+    #[cfg(feature="diagnostics")]
+    object_generations:std::sync::OnceLock<Option<std::sync::Arc<crate::draw::object_motion::binding::generation::Bank>>>,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     /// With `pass_frame`: the frames whose heap pass ran (`crate::passframe`).
@@ -511,9 +524,10 @@ fn view_format(view: &View) -> u32 {
 
 /// A 1x1 gray texture (`crate::neutral::texel`), in the place of one that is
 /// not there yet.
+static NEUTRAL_TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+
 fn neutral() -> Option<&'static ID3D12Resource> {
-    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
+    NEUTRAL_TEXTURE
         .get_or_init(|| {
             let host = host()?;
             let device = &host.device;
@@ -1855,7 +1869,7 @@ pub(crate) fn shown_bytes(at: u32, n: u32) -> Option<(u32, Vec<u8>, u32)> {
             return None;
         }
         let mut bytes = vec![0u8; n as usize * 32];
-        crate::host::read_into(host.cpu(at).ptr as *const u8, &mut bytes).then_some((at, bytes, end))
+        crate::host::read_into(host.cpu_for_read(at).ptr as *const u8, &mut bytes).then_some((at, bytes, end))
     })?
 }
 
@@ -2201,6 +2215,10 @@ impl HostHeap {
             retries: Mutex::default(),
             away: Mutex::default(),
             away_nonempty: std::sync::atomic::AtomicBool::new(false),
+            sr: sr_provenance::Book::default(),
+            #[cfg(feature="diagnostics")]
+            photo:Default::default(),
+            #[cfg(feature="diagnostics")] object_generations:Default::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -2274,6 +2292,8 @@ impl HostHeap {
                 }
                 while done < end {
                     let n = BLOCK.min(end - done);
+                    #[cfg(feature="diagnostics")]
+                    if (crate::draw::native_trace::photo::on() || crate::draw::object_motion::on()) && self.photo.inner_ready(){for i in done..done+n{self.photo.forget(i);}}
                     host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                     done += n;
                 }
@@ -2837,9 +2857,11 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            let (kept, photo) = self.make_locked_primary(slot, &view, false);
+            if let Some(kept) = kept {
                 self.put(slot);
                 self.keep(slot, kept);
+                self.publish_locked_primary(slot, key, photo);
                 remade += 1;
             }
         }
@@ -3136,12 +3158,14 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
+            let (kept, photo) = self.make_locked_primary(index, &view, false);
+            if let Some(kept) = kept {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
                 self.keep(index, kept);
+                self.publish_locked_primary(index, key, photo);
                 (true, stale)
             } else {
                 (false, stale)
@@ -3197,7 +3221,8 @@ impl HostHeap {
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            let (kept, photo) = self.make_locked_primary(f.index, &view, false);
+            if let Some(kept) = kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -3206,6 +3231,7 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                self.publish_locked_primary(f.index, f.key, photo);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3540,6 +3566,16 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (mut given, mut any) = (0u32, false);
         for (first, n) in spans {
+            #[cfg(feature="diagnostics")]
+            if crate::draw::native_trace::camera::active(){crate::draw::native_trace::camera::touch(windows::core::Interface::as_raw(&self.heap) as usize,first,n);}
+            self.sr_forget(first, n);
+            if crate::draw::native_camera_frame::active(){crate::draw::native_camera_frame::touch(windows::core::Interface::as_raw(&self.heap) as usize,first,n);}
+            #[cfg(feature="diagnostics")]
+            self.object_revoke(first,n);
+            #[cfg(feature="diagnostics")]
+            if crate::draw::native_trace::motion::active(){crate::draw::native_trace::motion::touch(windows::core::Interface::as_raw(&self.heap) as usize,first,n);}
+            #[cfg(feature="diagnostics")]
+            if crate::draw::native_trace::history::monitor(){crate::draw::native_trace::history::invalidate(windows::core::Interface::as_raw(&self.heap) as usize,first,n);}
             let Some(at) = first.checked_sub(self.count) else {
                 continue;
             };
@@ -3557,8 +3593,47 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+    pub(crate) fn make_at(&self,index:u32,view:&View){let _=self.make_at_aux(index,view,None);}
+    #[cfg(feature="diagnostics")]
+    pub(crate) fn object_stamp(&self,index:u32)->Option<crate::draw::object_motion::binding::generation::Stamp>{
+        self.object_generations.get_or_init(||crate::draw::object_motion::binding::generation::Bank::new(self.count,self.dynamic)).as_ref()?.next(index)
+    }
+    #[cfg(feature="diagnostics")]
+    fn object_revoke(&self,index:u32,n:u32){if let Some(Some(bank))=self.object_generations.get(){bank.touch(index,n);}}
+    #[cfg(feature="diagnostics")]
+    pub(crate) fn lux_make_at(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::shadow::Shadow>,u64,u64)>{
+        self.lux_make_at_aux(index,view,None).1
+    }
+    #[cfg(feature="diagnostics")]
+    pub(crate) fn lux_make_at_aux(&self,index:u32,view:&View,binding:Option<&victory_shader::UsedResource>)->(Option<aux_views::Live>,Option<(std::sync::Arc<crate::shadow::Shadow>,u64,u64)>){
+        // Observe the existing make, then return its normal auxiliary result along with the exact raw range.
+        // Do not make a second descriptor, look at its raw twin, or reconstruct the range from the owner.
+        let at=staged(self.sampler,0).unwrap_or(D3D12_CPU_DESCRIPTOR_HANDLE{ptr:self.cpu+index as usize*self.step as usize});
+        crate::draw::native_trace::history::lux::during(at.ptr,||self.make_at_aux(index,view,binding))
+    }
+    #[cfg(feature="diagnostics")]
+    pub(crate) fn object_make_at(&self,index:u32,view:&View)->Option<crate::draw::object_motion::binding::Raw>{
+        let at=staged(self.sampler,0).unwrap_or(D3D12_CPU_DESCRIPTOR_HANDLE{ptr:self.cpu+index as usize*self.step as usize});
+        crate::draw::object_motion::binding::during(at,||self.make_at(index,view)).1
+    }
+    pub(crate) fn make_at_aux(&self,index:u32,view:&View,binding:Option<&victory_shader::UsedResource>)->Option<aux_views::Live>{
+        let kind=binding.map(|u|u.kind);
+        // Preserve the positive, title-authored empty UAV as a correctly typed NULL,
+        // using the exact guest 2D view. Generic missing/untracked entries are NOT empty UAVs.
+        if kind==Some(victory_shader::ResourceType::Uav) && let View::Unordered(0,0,Some(words))=view {
+            let d=uav_desc(words);
+            if d.ViewDimension==D3D12_UAV_DIMENSION_TEXTURE2D && binding.is_some_and(|u|aux_views::null_uav_format(d.Format.0,(u.slot,u.table_offset_dwords,u.lower_bound))) &&
+                unsafe{d.Anonymous.Texture2D.MipSlice==0 && d.Anonymous.Texture2D.PlaneSlice==0}{
+                let host=host()?;
+                unsafe{host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>,None::<&ID3D12Resource>,Some(&d),self.at(index))};
+                self.put(index);self.twin_made(index,false);self.write_stride(index,0);self.keep(index,None);
+                return Some(aux_views::Live::null())
+            }
+        }
+        let mut aux=None;
+        let watched = self.sr_ticket(index).is_some();
+        let mut source = None;
+        let kept = make_observed_aux(view,self.at(index),self.twin(index),watched.then_some(&mut source),kind.map(|_|&mut aux));
         let mut stand_in = None;
         if kept.is_none() {
             if neutral_unmake() {
@@ -3570,7 +3645,14 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.keep(index, kept.flatten().or(stand_in));
+        let fallback=kept.is_none() && stand_in.is_none();
+        let actual=kept.flatten().or(stand_in);
+        let live=kind.and_then(|k|aux_views::published(k,view,actual.clone(),fallback,aux));
+        self.keep(index,actual);
+        if let (Some(source), Some(ticket)) = (source, self.sr_ticket(index)) {
+            self.sr_publish(ticket, source);
+        }
+        live
     }
 
     /// Makes slot `index` (a dynamic one) a null view of `view`'s kind and
@@ -3595,12 +3677,16 @@ impl HostHeap {
 
     /// [`HostHeap::make_listed`], its descriptor copies made by `copies`
     /// (at once, or gathered for one driver call: [`ListCopies`]).
-    pub(crate) fn make_listed_in(
+    pub(crate) fn make_listed_in(&self,recording:u64,words:[u32;3],index:u32,copies:&mut ListCopies<'_>)->Option<Listed>{
+        self.make_listed_lux(recording,words,index,copies,false)
+    }
+    pub(crate) fn make_listed_lux(
         &self,
         recording: u64,
         words: [u32; 3],
         index: u32,
         copies: &mut ListCopies<'_>,
+        _lux:bool,
     ) -> Option<Listed> {
         if self.sampler {
             return None;
@@ -3627,7 +3713,16 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let mut source = None;
+                let mut create=||make_observed(&view, views.slot(at), Some(views.slot(at + 1)),sr_provenance::on().then_some(&mut source));
+                #[cfg(feature="diagnostics")]
+                let ((kept,object_raw),lux_raw)=if _lux {
+                    crate::draw::native_trace::history::lux::during(views.slot(at).ptr,||crate::draw::object_motion::binding::during(views.slot(at),&mut create))
+                }else{(crate::draw::object_motion::binding::during(views.slot(at),create),None)};
+                #[cfg(not(feature="diagnostics"))]
+                let kept=create();
+                let kept=kept?;
+                let srv_source = source.map(Box::new);
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -3635,10 +3730,25 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, srv_source,
+                    #[cfg(feature="diagnostics")] object_raw, #[cfg(feature="diagnostics")] lux_raw });
             }
             let made = &views.made[&words];
+            // A cache hit made before the narrow witness was armed may lack an
+            // observed primary range. Re-materialize only this exact descriptor
+            // via the ordinary path, rather than guess bytes from its owner.
+            #[cfg(feature="diagnostics")]
+            if _lux && made.lux_raw.is_none(){return None;}
             copies.copy(index, views.slot(made.at));
+            if let Some(src) = made.srv_source.as_deref()
+                && let Some(ticket) = self.sr_ticket(index)
+            {
+                if copies.batched {
+                    copies.sr_pending.push((ticket, src.clone()));
+                } else if host().is_some() {
+                    self.sr_publish(ticket, src.clone());
+                }
+            }
             if made.twin && twins {
                 copies.copy(self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3657,6 +3767,7 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.sr_invalidate(to);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -3683,6 +3794,7 @@ impl HostHeap {
 
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        if self.raw!=0 && let Some(i)=self.raw.checked_add(index){self.sr_invalidate(i)}
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
     }
 
@@ -3722,7 +3834,7 @@ impl HostHeap {
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 1, ..Default::default() })
                 .unwrap();
             let at = cpu.GetCPUDescriptorHandleForHeapStart();
-            host.device.CopyDescriptorsSimple(1, at, self.cpu(index), kind);
+            host.device.CopyDescriptorsSimple(1, at, self.cpu_for_read(index), kind);
             std::slice::from_raw_parts(at.ptr as *const u8, self.step as usize).to_vec()
         }
     }
@@ -3760,17 +3872,84 @@ impl HostHeap {
         }
     }
 
+    /// Exact owner of a fresh dynamic slot. Never resolve through title memory.
+    #[cfg(feature="diagnostics")]
+    pub(crate) fn history_owner(&self,index:u32,seed:bool)->Option<ID3D12Resource>{
+        if self.sampler || index<self.count{return None}
+        let slot=self.kept.get(index as usize)?.lock().unwrap_or_else(|p|p.into_inner());
+        let r=slot.as_ref()?; (seed || crate::draw::native_trace::history::is_target(r)).then(||r.clone())
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Only a normal retained object from the requested arena. No neutral
+    /// fallback, no raw descriptor read, no GPU readback, no heap growth.
+    pub(crate) fn finish_retained(&self,index:u32,dynamic:bool)->Option<ID3D12Resource>{
+        use windows::core::Interface as _;
+        if self.sampler || (if dynamic {index<self.count || index-self.count>=self.dynamic} else {index>=self.count}) { return None; }
+        let r=self.kept_in(index)?;
+        if NEUTRAL_TEXTURE.get().and_then(Option::as_ref).is_some_and(|n|n.as_raw()==r.as_raw()){return None;}
+        Some(r)
+    }
+    /// Writes only the TWO already leased slots. Both sources are known typed
+    /// single-mip textures. This draw needs no sampler or upscaling kernel.
+    pub(crate) fn make_finish_inputs(&self,host:&crate::host::Host,base:u32,packed:&ID3D12Resource,noise:&ID3D12Resource){
+        let pair=[
+            (packed,D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format:windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM,
+                ViewDimension:D3D12_SRV_DIMENSION_TEXTURE2D,Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0 {Texture2D:D3D12_TEX2D_SRV{MipLevels:1,..Default::default()}} }),
+            (noise,D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format:windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM,
+                ViewDimension:D3D12_SRV_DIMENSION_TEXTURE2DARRAY,Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0 {Texture2DArray:D3D12_TEX2D_ARRAY_SRV{MipLevels:1,ArraySize:32,..Default::default()}} })];
+        for (k,(r,d)) in pair.into_iter().enumerate(){
+            let i=base+k as u32; unsafe {host.device.CreateShaderResourceView(r,Some(&d),self.at(i))};
+            self.put(i);self.clear_twin(i);self.write_stride(i,0);self.keep(i,Some(r.clone()));
+        }
+    }
+
+    /// The allocator supplied a fresh list-owned index; never overwrite a native
+    /// view, never copy a shader-visible descriptor as a D3D12 copy source.
+    pub(crate) fn publish_selected_motion(&self,host:&crate::host::Host,i:u32,image:&ID3D12Resource)->bool{
+        if self.sampler || i<self.count || i-self.count>=self.dynamic{return false}
+        let d=D3D12_UNORDERED_ACCESS_VIEW_DESC{
+            Format:windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT,
+            ViewDimension:D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous:D3D12_UNORDERED_ACCESS_VIEW_DESC_0{Texture2D:D3D12_TEX2D_UAV::default()}
+        };
+        unsafe{host.device.CreateUnorderedAccessView(image,None,Some(&d),self.at(i))};
+        self.put(i);self.clear_twin(i);self.write_stride(i,0);self.keep(i,Some(image.clone()));
+        self.finish_retained(i,true).as_ref()==Some(image)
+    }
+
+    /// Only for a new list-owned dynamic slot, before it is listed, cached, or exposed.
+    /// A typed 4K single-plane SRV with the normal identity component mapping.
+    pub(crate) fn sr_texture_at_private(&self, host: &crate::host::Host, index: u32, r: &ID3D12Resource) {
+        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        unsafe { host.device.CreateShaderResourceView(r, Some(&d), self.at(index)) };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, Some(r.clone()));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64)->Option<(u64,u32)> {
+        let host=host()?;
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -3795,6 +3974,7 @@ impl HostHeap {
         self.clear_twin(index);
         self.write_stride(index, 1);
         self.keep(index, Some(buffer.clone()));
+        let b=unsafe{desc.Anonymous.Buffer};Some((b.FirstElement,b.NumElements))
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3889,9 +4069,12 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        let _ = self.install_constant_at(index, buffer, gpu, size);
+    }
+    pub(crate) fn install_constant_at(&self, index:u32, buffer:&ID3D12Resource, gpu:u64, size:u32)->bool {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { return false };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -3939,12 +4122,18 @@ impl HostHeap {
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep(index, holds.then(|| buffer.clone()));
+        true
     }
+    #[cfg(feature="diagnostics")]
+    pub(crate) fn camera_cpu_handle(&self,index:u32)->usize { self.cpu + index as usize * self.step as usize }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
     /// a slot of this thread's in a heap the card does not see
     /// ([`staged`]), or the slot itself.
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        #[cfg(feature="diagnostics")]
+        if index<self.count && (crate::draw::native_trace::photo::on() || crate::draw::object_motion::on()){self.photo.forget(index);}
+        self.sr_invalidate(index);
         staged(self.sampler, 0).unwrap_or_else(|| self.cpu(index))
     }
 
@@ -3962,6 +4151,7 @@ impl HostHeap {
     }
 
     fn copy_to(&self, to: u32, which: u32) {
+        self.sr_invalidate(to);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -3981,6 +4171,23 @@ impl HostHeap {
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        #[cfg(feature="diagnostics")]
+        if index<self.count && (crate::draw::native_trace::photo::on() || crate::draw::object_motion::on()){self.photo.forget(index);}
+        self.cpu_for_read(index)
+    }
+    // These read-only callers must not invalidate a photo lease. Other
+    // existing trackers retain their conservative behavior on handle access.
+    fn cpu_for_read(&self,index:u32)->D3D12_CPU_DESCRIPTOR_HANDLE{
+        #[cfg(feature="diagnostics")] self.object_revoke(index,1);
+        #[cfg(feature="diagnostics")]
+        if crate::draw::native_trace::motion::active(){crate::draw::native_trace::motion::touch(windows::core::Interface::as_raw(&self.heap) as usize,index,1);}
+        if crate::draw::native_camera_frame::active(){crate::draw::native_camera_frame::touch(windows::core::Interface::as_raw(&self.heap) as usize,index,1);}
+        // Conservatively invalidate on all accesses to the shader-visible CPU handle (including reads).
+        #[cfg(feature="diagnostics")]
+        if crate::draw::native_trace::on() || crate::draw::native_trace::history::lux::runtime_on(){
+            if crate::draw::native_trace::camera::active(){crate::draw::native_trace::camera::touch(windows::core::Interface::as_raw(&self.heap) as usize,index,1);}
+            if crate::draw::native_trace::history::monitor(){crate::draw::native_trace::history::invalidate(windows::core::Interface::as_raw(&self.heap) as usize,index,1);}
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
@@ -4206,10 +4413,8 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
-                None
-            } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+            let (kept, photo) = if later { (None, None) } else {
+                self.make_locked_primary(index, &view, true)
             };
             let mut stand_in = None;
             if kept.is_none() && !self.sampler {
@@ -4225,10 +4430,27 @@ impl HostHeap {
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later { 0 } else { key });
+            self.publish_locked_primary(index, key, photo);
             drop(held);
             self.unmake_stale(index, stale);
         }
         Some(view)
+    }
+
+    // Caller owns Made(index) for authoring, the ordinary final copy, owner
+    // installation, and publication. Never issue a descriptor write for a probe.
+    fn make_locked_primary(&self,index:u32,view:&View,with_twin:bool)->(Option<Kept>,LockedPhoto){
+        let at=self.at(index);
+        let create=||if with_twin {make_twinned(view,at,self.twin(index))}else{make(view,at)};
+        #[cfg(feature="diagnostics")]
+        if !self.sampler && (crate::draw::native_trace::photo::on() || crate::draw::object_motion::on()){
+            return photo_book::during(at,create);
+        }
+        (create(),None)
+    }
+    fn publish_locked_primary(&self,_idx:u32,_key:u64,_photo:LockedPhoto){
+        #[cfg(feature="diagnostics")]
+        if _photo.is_some(){self.photo.publish(_idx,self.count,_key,_photo);}
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -4282,6 +4504,40 @@ impl HostHeap {
                 w.checked.2 != 0
             ),
         }
+    }
+
+    /// Issue-time retained backing only. keep/swap_kept tracks both ordinary and
+    /// synthesized slots; the separate made table stores only mirror metadata.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn native_slot_backing(&self, index: u32) -> String {
+        use windows::core::Interface as _;
+        let arena = if self.sampler { return "unsupported_sampler".into() }
+            else if index < self.count { "mirror" }
+            else if index - self.count < self.dynamic { "dynamic" }
+            else { return "outside_tracked_range".into() };
+        // This clone under the existing per-slot lock is the only transient hold.
+        // No raw twin, descriptor bytes, COM creation, queue or GPU readback.
+        let Some(res) = self.kept_in(index) else {
+            return format!("{arena}:no_retained_resource:null_or_untracked");
+        };
+        let ptr = res.as_raw() as usize;
+        // Do NOT call neutral(): first use would create a resource and wait on a fence.
+        let neutral = NEUTRAL_TEXTURE.get().and_then(Option::as_ref)
+            .is_some_and(|n| n.as_raw() == res.as_raw());
+        let class = if neutral { "known_neutral_standin" } else { "retained_other" };
+        // SAFETY: res is a strong clone of an owned ID3D12Resource.
+        let d = unsafe { res.GetDesc() };
+        format!("{arena}:{class}:native={ptr:x}:dim={}:alloc={}x{}x{}:fmt={}:mips={}:samples={}:bound_view=unknown",
+            d.Dimension.0,d.Width,d.Height,d.DepthOrArraySize,d.Format.0,d.MipLevels,d.SampleDesc.Count)
+    }
+
+    /// Diagnostic metadata of the last published host slot. Not a claim that
+    /// a dynamic access ran or that a later rewrite cannot change it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn native_trace_view(&self,index:u32)->Option<View>{
+        let key=self.made.get(index)?;
+        if key==0 {return None;}
+        view_at(key as u32,(key>>32) as u32)
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -4824,6 +5080,12 @@ fn buffer_srv(
         host.device
             .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
     };
+    #[cfg(feature="diagnostics")]
+    if (crate::draw::native_trace::photo::on() || crate::draw::object_motion::on()){photo_book::authored(at,&shadow,&desc);}
+    #[cfg(feature="diagnostics")]
+    if crate::draw::native_trace::history::lux::on(){crate::draw::native_trace::history::lux::authored_srv(at.ptr,&shadow,&desc);}
+    #[cfg(feature="diagnostics")]
+    if crate::draw::object_motion::binding::enabled(){crate::draw::object_motion::binding::authored(at,&shadow,&desc);}
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -4948,6 +5210,9 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    #[cfg(feature="diagnostics")]
+    photo_book::r_uav(at,&shadow,&desc);
+    #[cfg(feature="diagnostics")] crate::draw::native_trace::history::lux::authored(at.ptr,&shadow,&desc);
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -5130,6 +5395,22 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    make_observed(view, at, twin, None)
+}
+
+/// Capture exactly the typed SRV D3D12 receives, after format/tiling/base fixup.
+/// Resources bind only on paths which reach the actual CreateShaderResourceView.
+fn make_observed(
+    view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    observer: Option<&mut Option<sr_provenance::Source>>,
+) -> Option<Kept> {
+    make_observed_aux(view,at,twin,observer,None)
+}
+fn make_observed_aux(
+    view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    observer: Option<&mut Option<sr_provenance::Source>>,
+    aux:Option<&mut Option<aux_views::Facts>>,
+) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -5232,6 +5513,9 @@ fn make_twinned(
                         at,
                     )
                 };
+                if let (Some(w), Some(d)) = (observer, desc.as_ref()) {
+                    *w = sr_provenance::Source::new(&copy, d);
+                }
                 Some(Some(texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -5294,6 +5578,7 @@ fn make_twinned(
                     at,
                 )
             };
+            if let Some(w)=aux{*w=aux_views::typed_uav(resource,texture,desc.as_ref());}
             Some(Some(texture.clone()))
         }
         View::Sampler(words) => {
@@ -5315,7 +5600,7 @@ fn make_twinned(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make_observed(&view, at, None, observer);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -7439,12 +7724,15 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
+    #[cfg(feature="diagnostics")]lux_raw:Option<(std::sync::Arc<crate::shadow::Shadow>,u64,u64)>,
+    #[cfg(feature="diagnostics")]object_raw:Option<crate::draw::object_motion::binding::Raw>,
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
     stride_word: u32,
     kept: Kept,
+    srv_source: Option<Box<sr_provenance::Source>>,
     listed: Listed,
 }
 
@@ -7474,6 +7762,7 @@ const LIST_COPIES: usize = 64;
 /// viewed before is retired after its copy is made, as [`HostHeap::keep`]
 /// does. The list reads none of them before it is closed.
 pub(crate) struct ListCopies<'a> {
+    sr_pending: Vec<(sr_provenance::Ticket, sr_provenance::Source)>,
     heap: &'a HostHeap,
     batched: bool,
     to: [D3D12_CPU_DESCRIPTOR_HANDLE; LIST_COPIES],
@@ -7486,11 +7775,12 @@ impl<'a> ListCopies<'a> {
     /// Copies into `heap`'s slots, gathered if `batched`.
     pub(crate) fn new(heap: &'a HostHeap, batched: bool) -> Self {
         let none = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
-        Self { heap, batched, to: [none; LIST_COPIES], from: [none; LIST_COPIES], len: 0, old: Vec::new() }
+        Self { heap, batched, sr_pending: Vec::new(), to: [none; LIST_COPIES], from: [none; LIST_COPIES], len: 0, old: Vec::new() }
     }
 
     /// Slot `to` of the heap becomes this thread's descriptor `from`.
     fn copy(&mut self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.heap.sr_invalidate(to);
         if !self.batched {
             return self.heap.copy_from(to, from);
         }
@@ -7525,6 +7815,39 @@ impl<'a> ListCopies<'a> {
             && let Some(host) = host()
         {
             let ticks = crate::perf::ticks();
+            // Destinations can have been queued before publication: also invalidate at flush.
+            #[cfg(feature="diagnostics")]
+            if crate::draw::native_trace::camera::active(){
+                for dest in &self.to[..n]{crate::draw::native_trace::camera::touched_cpu(windows::core::Interface::as_raw(&self.heap.heap) as usize,dest.ptr);}
+            }
+            #[cfg(feature="diagnostics")]
+            if crate::draw::native_trace::history::monitor() && self.heap.step!=0{
+                for to in &self.to[..n]{
+                    if let Some(off)=to.ptr.checked_sub(self.heap.cpu)
+                        && off%(self.heap.step as usize)==0 && let Ok(i)=u32::try_from(off/(self.heap.step as usize)){
+                        crate::draw::native_trace::history::invalidate(windows::core::Interface::as_raw(&self.heap.heap) as usize,i,1);
+                    }
+                }
+            }
+            #[cfg(feature="diagnostics")]
+            if self.heap.object_generations.get().is_some() && self.heap.step!=0{for to in &self.to[..n]{
+                if let Some(d)=to.ptr.checked_sub(self.heap.cpu) && d%self.heap.step as usize==0 && let Ok(i)=u32::try_from(d/(self.heap.step as usize)){self.heap.object_revoke(i,1);}
+            }}
+            #[cfg(feature="diagnostics")]
+            if crate::draw::native_trace::motion::active() && self.heap.step!=0{for to in &self.to[..n]{
+                if let Some(d)=to.ptr.checked_sub(self.heap.cpu) && d%self.heap.step as usize==0 && let Ok(i)=u32::try_from(d/self.heap.step as usize){
+                    crate::draw::native_trace::motion::touch(windows::core::Interface::as_raw(&self.heap.heap) as usize,i,1);
+                }
+            }}
+            #[cfg(feature="diagnostics")]
+            if (crate::draw::native_trace::photo::on() || crate::draw::object_motion::on()) && self.heap.step!=0{for to in &self.to[..n]{
+                if let Some(d)=to.ptr.checked_sub(self.heap.cpu) && d%self.heap.step as usize==0 && let Ok(i)=u32::try_from(d/self.heap.step as usize) && i<self.heap.count{self.heap.photo.forget(i);}
+            }}
+            if crate::draw::native_camera_frame::active() && self.heap.step!=0{for to in &self.to[..n]{
+                if let Some(d)=to.ptr.checked_sub(self.heap.cpu) && d%self.heap.step as usize==0 && let Ok(i)=u32::try_from(d/self.heap.step as usize){
+                    crate::draw::native_camera_frame::touch(windows::core::Interface::as_raw(&self.heap.heap) as usize,i,1);
+                }
+            }}
             // SAFETY: `n` distinct slots of our heap and `n` of this
             // thread's, one descriptor each (no sizes: ranges of one).
             unsafe {
@@ -7542,7 +7865,10 @@ impl<'a> ListCopies<'a> {
                     );
                 }
             }
+            for (t,s) in self.sr_pending.drain(..) { self.heap.sr_publish(t,s); }
             crate::perf::copied(crate::perf::COPY_LISTED, n as u64, ticks);
+        } else {
+            self.sr_pending.clear();
         }
         for old in self.old.drain(..) {
             crate::host::retire_resource(old);
@@ -7600,6 +7926,16 @@ thread_local! {
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
+#[cfg(all(test,feature="diagnostics"))]
+pub(crate) fn object_fixture_record(view:View)->[u32;3]{let [i,g]=super::words_for(view);[super::VIEW_TAG,i,g]}
+#[cfg(feature="diagnostics")]
+pub(crate) fn lux_listed(recording:u64,words:[u32;3])->Option<(std::sync::Arc<crate::shadow::Shadow>,u64,u64)>{
+    LIST_VIEWS.with(|v|v.borrow().as_ref().filter(|v|v.recording==recording)?.made.get(&words)?.lux_raw.clone())
+}
+#[cfg(feature="diagnostics")]
+pub(crate) fn object_listed(recording:u64,words:[u32;3])->Option<crate::draw::object_motion::binding::Raw>{
+    LIST_VIEWS.with(|v|v.borrow().as_ref().filter(|v|v.recording==recording)?.made.get(&words)?.object_raw.clone())
+}
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();

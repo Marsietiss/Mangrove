@@ -35,6 +35,12 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+// A renderer override requested but ignored because an upscaler is active did
+// not edit the loaded image. Conversely a failed modification attempt has no
+// pristine attestation here, even if the loader chose its ordinary cache.
+#[cfg(any(windows,test))]
+fn attempts_temporal_override(requested:bool,upscaler_enabled:bool)->bool{requested && !upscaler_enabled}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -63,7 +69,23 @@ pub fn run(
     // only if it offers one of them does the title render through its
     // FidelityFX path, which DLSS takes over (Series S takes it by itself).
     let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    if execute {victory_hle::streamline::strict_router::preflight(matches!(&console,Console::SeriesX),&asked).map_err(anyhow::Error::msg)?;}
+    // Reserve the single observed Series X graphics placeholder before
+    // Streamline can fragment title-addressable space. Hold across GPU init;
+    // paths that do not opt into strict Series X DLSS retain their allocation order.
+    let mut startup_va = if execute
+        && matches!(&console, Console::SeriesX)
+        && asked.dlss
+        && victory_hle::streamline::strict_router::requested()
+    {
+        victory_hle::modules::xmem::SeriesXStartupVa::reserve()
+    } else {
+        None
+    };
     let available = victory_hle::streamline::init(&asked);
+    if !available.dlss {
+        drop(startup_va.take());
+    }
     let upscaler = (available.dlss || available.framegen).then_some(asked.mode);
     if asked.any() {
         println!(
@@ -97,7 +119,8 @@ pub fn run(
     // Not with DLSS or frame generation, which take that path over. The
     // patched image has a cache directory of its own; unset: as before.
     let temporal = std::env::var("VICTORY_RENDERER_TEMPORAL").as_deref() == Ok("1");
-    let images = if temporal && upscaler.is_none() {
+    let attempted_override=attempts_temporal_override(temporal,upscaler.is_some());
+    let images = if attempted_override {
         match crate::renderer_temporal::prepare_temporal(&mut prepared) {
             Ok(()) => {
                 println!("display        the title's own temporal pass (renderer 6), not its FidelityFX path (VICTORY_RENDERER_TEMPORAL=1)");
@@ -116,6 +139,8 @@ pub fn run(
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
+    // Actual input of prepare(), not the file name, renderer mode or a launch override.
+    victory_hle::streamline::bind_native_temporal_build(hash.as_str(), !attempted_override);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -677,6 +702,12 @@ mod absent_tests {
 
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]fn r14aa_requested_but_ignored_override_is_an_ordinary_image(){
+        assert!(!super::attempts_temporal_override(true,true));
+        assert!(super::attempts_temporal_override(true,false));
+        assert!(!super::attempts_temporal_override(false,false));
+        assert!(!super::attempts_temporal_override(false,true));
+    }
     use std::sync::{Arc, Mutex};
 
     #[test]

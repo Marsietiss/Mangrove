@@ -195,6 +195,7 @@ struct Copy {
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
+    #[cfg(feature="diagnostics")] probe: Option<Box<crate::instance_writer::transfer::Probe>>,
     memory: Memory,
     copies: Vec<Copy>,
 }
@@ -435,7 +436,7 @@ pub(super) fn prepare<'a>(
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     let (moves, move_chunks) = if chunked { chunk_moves(&moves, MOVE_CHUNK_BYTES) } else { (moves, Vec::new()) };
-    Some(Prepared { own: Own { memory, copies }, work, moves, move_chunks, began })
+    Some(Prepared { own: Own { memory, copies, #[cfg(feature="diagnostics")] probe:crate::instance_writer::transfer::prepare(dirty) }, work, moves, move_chunks, began })
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
@@ -470,6 +471,8 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
+        #[cfg(feature="diagnostics")]
+        if let Some(p)=&self.probe{p.list.store(list.as_raw() as usize,Ordering::Release)}
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -515,6 +518,8 @@ impl Own {
                         let constants = [at as u32 + done * 8, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(n.div_ceil(64), 1, 1);
+                        #[cfg(feature="diagnostics")]
+                        if let Some(p)=&self.probe{p.scatter.store(true,Ordering::Release)}
                         done += n;
                     }
                 }
@@ -525,6 +530,23 @@ impl Own {
         }
     }
 
+    /// Called only after the real prelude was closed and enqueued and all owned-upload jobs joined.
+    #[cfg(feature="diagnostics")]
+    pub(super) fn transfer_batch(&self,prelude:usize,dirty:&[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)])->Option<std::sync::Arc<crate::instance_writer::transfer::Batch>>{
+        use crate::instance_writer::transfer::{Row,Batch,words};
+        let p=self.probe.as_ref()?;if prelude==0||p.list.load(Ordering::Acquire)!=prelude||self.copies.len()!=dirty.len(){return None}
+        let mut rows=Vec::new();for seed in &p.seeds{
+          let(id,native,off)=seed.key();let mut matched=dirty.iter().zip(&self.copies).filter(|((s,_),_)|s.id()==id&&s.buffer.as_raw()as usize==native);
+          let Some(((_,ranges),c))=matched.next()else{continue};let words=if matched.next().is_some(){Err("multiple_dirty_entries_for_view")}else{
+           words::gather(off,&c.runs,ranges,c.pairs,p.scatter.load(Ordering::Acquire),|i|{
+             if i.checked_add(4)?>self.memory.size||self.memory.data==0{return None}
+             let ptr=self.memory.data.checked_add(usize::try_from(i).ok()?)? as *const u32;
+             // Owned immutable upload, finished on all workers. Only the 24 intersecting words and their pair destinations.
+             Some(u32::from_le(unsafe{ptr.read_unaligned()}))
+           })};
+          rows.push(Row{seed:seed.clone(),words,prelude,upload:self.memory.buffer.as_raw()as usize});
+        }Some(std::sync::Arc::new(Batch{rows,_lease:p.lease.clone()}))
+    }
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory

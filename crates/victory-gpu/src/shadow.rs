@@ -191,8 +191,14 @@ impl CopiedState {
 /// `Shadow::ucls`'s low byte for a copy over memory of more than one class.
 const MIXED: u64 = 0xff;
 
+#[cfg(feature = "diagnostics")]
+#[path="native_photo_bulk.rs"]
+pub(crate) mod photo_bulk;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    #[cfg(feature = "diagnostics")]
+    photo_bulk: photo_bulk::Window,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then ([`LandBits`]).
@@ -4857,6 +4863,12 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    #[cfg(feature="diagnostics")]
+    pub(crate) fn instance_addresses(&self,off:u64)->Option<(usize,usize,&'static str)>{
+       let base=self.offset(self.start);let rel=off.checked_sub(base)?;if rel.checked_add(124)?>self.len||self.data.is_null(){return None}
+       Some((usize::try_from(self.start.checked_add(rel)?).ok()?,(self.data as usize).checked_add(usize::try_from(rel).ok()?)?,
+           if self.in_place(){"direct_title_in_place"}else if self.carded(){"ordinary_card_mirror_cpu_staging"}else{"ordinary_mapped_shadow"}))
+    }
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
@@ -4944,6 +4956,8 @@ impl Shadow {
         crate::lazy::copy_made(id, start as usize, len as usize);
         crate::wcnoback::copy_made(id, start as usize, len as usize);
         Shadow {
+            #[cfg(feature = "diagnostics")]
+            photo_bulk: Default::default(),
             landings: LandBits::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -6741,6 +6755,16 @@ impl Shadow {
         self.copy_now(from, to)
     }
 
+    /// Original guarded bulk refresh or, for the exact armed range, a one-shot
+    /// private transfer that forwards those same bytes without a second title read.
+    unsafe fn bulk_at(&self, offset:usize, src:*const u8, dst:*mut u8, n:usize) {
+        #[cfg(feature="diagnostics")]
+        if unsafe { photo_bulk::copy(self,offset,src,dst,n) } { return }
+        #[cfg(feature="diagnostics")]
+        if unsafe { crate::instance_writer::transfer::bulk(self,offset,src,dst,n) } { return }
+        let _=offset;
+        crate::host::copy_mapped(dst,src,n,false);
+    }
     /// [`Shadow::copy`] of what is not ahead.
     fn copy_now(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6751,11 +6775,11 @@ impl Shadow {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
-                crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
+                unsafe { self.bulk_at(a,(start+a) as *const u8,self.data.add(a),b-a) };
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
-            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            unsafe { self.bulk_at(from-start,from as *const u8,at,to-from) };
         }
         // `unified_back`: shader writes left in a copy in the PC's memory
         // are under what title memory just put over them.

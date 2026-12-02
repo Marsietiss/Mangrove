@@ -8,6 +8,9 @@ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+#[cfg(windows)]
+pub(crate) fn next_owned_sr_graphics(frame:u64,t:&(windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,u64),f:&(windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,u64),h:&(windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,u64))->Result<(),&'static str>{behind::next_owned_sr_graphics(frame,t,f,h)}
+#[cfg(windows)]
 mod behind;
 
 const QUEUE_IIDS: [Iid; 4] = [
@@ -1522,8 +1525,8 @@ mod tests {
     fn newer_queues_have_their_methods_two_slots_later() {
         let (old, new) = (queue_table(false), queue_table(true));
         assert_eq!(old[10], new[10]); // submission stays at 0x50
-        assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
-        assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
+        assert_eq!(old[14], new[16]); // signal 0x70 â†’ 0x80
+        assert_eq!(old[30], new[32]); // present 0xf0 â†’ 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
     }
 

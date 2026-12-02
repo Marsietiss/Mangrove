@@ -260,6 +260,8 @@ fn cached(
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
+            #[cfg(all(windows, feature = "diagnostics"))]
+            note_sr_cache_entry(container, &path, &shader);
             tracing::debug!(path = %path.display(), "shader {what}");
             return Ok(shader);
         }
@@ -268,6 +270,23 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// Identifies existing host cache entries without writing either shader form.
+/// Not evidence that a pipeline was issued: join with the queue trace for that.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_sr_cache_entry(input: &[u8], path: &std::path::Path, host: &HostShader) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_SR_CACHE_KEYS").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    let hash = blake3::hash(input).to_hex();
+    let stage_id = &hash[..16];
+    if matches!(stage_id, "df11dcd012cd7382" | "6318f669e4f17d65" | "4f4ec7b16673362f" | "7affbd5bbaa830f3") {
+        tracing::info!(target: "victory_gpu::pipeline", stage_id,
+            entry = %path.display(), host_blake3 = %blake3::hash(&host.dxil),
+            dxil_bytes = host.dxil.len(), "native SR host cache identity");
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";

@@ -76,6 +76,12 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
+    /// Observation only: never instantiate a heap, allocate descriptors, or flush pending writes.
+    #[cfg(windows)]
+    pub(crate) fn native_trace_host_if_made(&self) -> Option<&host::HostHeap> {
+        self.host.get()?.as_ref()
+    }
+
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
