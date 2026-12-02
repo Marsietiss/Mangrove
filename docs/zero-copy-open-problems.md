@@ -69,6 +69,25 @@ is unmeasured here.
 The settle census sees only room/present/drain hooks; fences and frame origin are not seen,
 so title-blocked ms is UNKNOWN. Closing this needs the missing hooks.
 
+## OP-10 (I_Lim): no road save and no coordinates, so the road artifact cannot be tested
+Reported from a parallel session: there is NO saved game at the road scene and NO recorded
+coordinates for it. The road-texture artifact therefore cannot be reproduced on demand.
+
+Consequence: every claim about the road picture is UNJUDGEABLE until a save and coordinates
+exist. That includes whether an overwrite caused it, whether the confirmed put-back lost-write
+mechanism or the premature-completion mechanism is responsible (the two are distinct and
+neither is attributed), and the road ladder in the direct-read judgement plan, which requires
+a road run. The shop-front bar cannot substitute: it is a different scene, and the artifact is
+not observable there.
+
+Class: I_Lim, a missing test artifact. It is not a limit on any fix, and it must not be read as
+evidence that the artifact is gone or that a mechanism is cleared.
+
+Needed to close it: a save at the road scene, the world coordinates and heading, the time of
+day, the list count and the settings used, and a recorder capture showing the artifact. Until
+then the road artifact stays OPEN and UNATTRIBUTED, and no release note or finding may cite it
+as fixed, as reproduced, or as caused by a particular mechanism.
+
 ## OP-9 (I_Lim): re-implement the direct-read ring route behind a switch
 The large prize is the ring block in PC memory read by the card DIRECTLY, not a card-side copy
 of dirty runs. Reported 35 -> ~25 ms on a reference line, and it removes the asking cost
