@@ -74,8 +74,8 @@ fn an_unrelated_lookup_runs_while_a_fresh_shadow_is_pending() {
     let title = Title::new();
     let addr = title.0;
     let other = addr + K64 as u64;
-    register(1, addr, K64 as u64);
-    register(2, other, K64 as u64);
+    register(1, addr, K64 as u64, false);
+    register(2, other, K64 as u64, false);
     let existing = lookup_with(other, 1, false, allocate).unwrap();
     let made = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -122,7 +122,7 @@ fn a_pending_allocation_reselects_the_live_registration_and_refreshes_its_bytes(
         title.fill(0x11);
         let addr = title.0;
         let ask = addr + K64 as u64 + 13;
-        register(1, addr, (2 * K64) as u64);
+        register(1, addr, (2 * K64) as u64, false);
         let made = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let (ready, waiting) = channel();
@@ -147,10 +147,10 @@ fn a_pending_allocation_reselects_the_live_registration_and_refreshes_its_bytes(
                 panic!("registration must be able to change during allocation");
             }
             if overlap {
-                register(2, addr + K64 as u64, K64 as u64);
+                register(2, addr + K64 as u64, K64 as u64, false);
             } else {
                 unregister(1, addr);
-                register(1, addr, (2 * K64) as u64);
+                register(1, addr, (2 * K64) as u64, false);
             }
             title.fill(0x65);
             go.send(()).unwrap();
@@ -216,7 +216,7 @@ fn an_allocation_failure_leaves_the_registration_open_to_retry() {
     }
     let title = Title::new();
     let addr = title.0;
-    register(1, addr, K64 as u64);
+    register(1, addr, K64 as u64, false);
     assert!(lookup_with(addr, 1, false, |_| None).is_none());
     assert!(lookup_with(addr, 1, false, allocate).is_some());
 }

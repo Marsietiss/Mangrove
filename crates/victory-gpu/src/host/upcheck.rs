@@ -511,6 +511,9 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
 
 /// The words that differ.
 fn look(host: &Host) -> Option<u64> {
+    // A check of copies against title memory (R0's reader kind, R1's
+    // exemption; diagnostic only).
+    let _kind = crate::readcensus::with_kind(crate::readcensus::Kind::Compare);
     let pass = pass(host)?;
     let copies = crate::shadow::carded_copies();
     // (copy, offset, bytes)
@@ -697,7 +700,7 @@ mod tests {
             }
         };
         assert!(!base.is_null());
-        crate::shadow::register(resource, base as u64, len as u64);
+        crate::shadow::register(resource, base as u64, len as u64, false);
         let shadow = crate::shadow::find(base as u64, 64).expect("a copy");
         assert!(super::super::relay_exact() && super::super::relay_copy(), "set VICTORY_RELAY=2 VICTORY_RELAY_COPY=1");
         // SAFETY: `len` bytes just committed.

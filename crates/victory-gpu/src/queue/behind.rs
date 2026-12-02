@@ -97,6 +97,13 @@ pub(super) trait Work: Send {
     fn hold(_: &Self::Ask, _until: Instant) -> bool {
         false
     }
+    /// Whether a present drains the flights (`VICTORY_PRESENT_DRAIN`): then
+    /// the line ends at its first present until that present has been done
+    /// ([`Lane::step`]), so nothing the title gave after it is prepared, or
+    /// taken along, before it.
+    fn drains() -> bool {
+        false
+    }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
 }
@@ -107,6 +114,8 @@ struct Entry<W> {
     what: W,
     /// When the title put it in the line (`crate::descriptor::heap_ticket`).
     stamp: u64,
+    /// The title's frame then: one plus its presents (`crate::passframe`).
+    frame: u64,
 }
 
 struct State<W> {
@@ -128,6 +137,18 @@ struct State<W> {
     /// Presents and submissions in the line or being done.
     presents: usize,
     runs: usize,
+    /// With [`Work::drains`]: the present the line ends at while entries
+    /// behind it wait.
+    hold: Option<Hold>,
+}
+
+/// [`State::hold`]: the present's number, since when nothing before it could
+/// go, and whether what is behind it was let through.
+#[derive(Clone, Copy)]
+struct Hold {
+    present: u64,
+    stuck: Option<Instant>,
+    released: bool,
 }
 
 /// See the module's text.
@@ -151,6 +172,7 @@ impl<W: Work> Lane<W> {
                 served: 0,
                 presents: 0,
                 runs: 0,
+                hold: None,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -167,7 +189,8 @@ impl<W: Work> Lane<W> {
         let number = state.next;
         state.next += 1;
         let stamp = crate::descriptor::sync_clock();
-        state.items.push_back(Entry { number, queue, what, stamp });
+        let frame = crate::passframe::issued_frame();
+        state.items.push_back(Entry { number, queue, what, stamp, frame });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -282,18 +305,88 @@ impl<W: Work> Lane<W> {
 
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, runs, stamp) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.stamp);
+        let (number, queue, runs, stamp, frame) =
+            (entry.number, entry.queue, usize::from(entry.what.runs()), entry.stamp, entry.frame);
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what, stamp });
+            state.items.insert(at + i, Entry { number, queue, what, stamp, frame });
         }
+    }
+
+    /// With [`Work::drains`]: the line, for this step, ends at its first
+    /// present (before `limit`), if anything stands behind it; once that
+    /// present was let through ([`Lane::drain_stuck`]), not any more.
+    fn drain_limit(&self, limit: u64) -> u64 {
+        if !W::drains() {
+            return limit;
+        }
+        let mut state = self.lock();
+        let found = {
+            let mut ahead = state.items.iter().take_while(|e| e.number < limit);
+            ahead.find(|e| e.what.shows()).map(|e| (e.number, ahead.next().is_some()))
+        };
+        let Some((present, behind)) = found else {
+            state.hold = None;
+            return limit;
+        };
+        if !behind {
+            return limit;
+        }
+        let now_held = state.hold;
+        match now_held {
+            Some(Hold { present: p, released: true, .. }) if p == present => limit,
+            Some(Hold { present: p, .. }) if p == present => present + 1,
+            _ => {
+                DRAIN_HOLDS[0].fetch_add(1, Relaxed);
+                state.hold = Some(Hold { present, stuck: None, released: false });
+                present + 1
+            }
+        }
+    }
+
+    /// Something before the held present went: it is not stuck.
+    fn drain_moved(&self) {
+        if let Some(hold) = self.lock().hold.as_mut() {
+            hold.stuck = None;
+        }
+    }
+
+    /// Nothing before the held present could go, at `now`: whether it has
+    /// stood `crate::host::drain::HOLD_MS` so, and what is behind it is let
+    /// through now (counted).
+    fn drain_stuck(&self, now: Instant) -> bool {
+        let mut state = self.lock();
+        let Some(hold) = state.hold.as_mut().filter(|h| !h.released) else {
+            return false;
+        };
+        let since = *hold.stuck.get_or_insert(now);
+        if now.duration_since(since) < Duration::from_millis(crate::host::drain::HOLD_MS) {
+            return false;
+        }
+        hold.released = true;
+        DRAIN_HOLDS[1].fetch_add(1, Relaxed);
+        true
     }
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
+        let full = limit;
+        let limit = self.drain_limit(full);
+        if limit == full {
+            return self.step_within(full);
+        }
+        if self.step_within(limit) {
+            self.drain_moved();
+            return true;
+        }
+        self.drain_stuck(Instant::now()) && self.step_within(full)
+    }
+
+    /// [`Lane::step`] within `limit`.
+    fn step_within(&self, limit: u64) -> bool {
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -384,14 +477,14 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what, stamp: next_stamp } = next;
+            let Entry { number, queue, what, stamp: next_stamp, frame } = next;
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
                     stamp = stamp.max(next_stamp);
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, stamp: next_stamp });
+                    self.lock().items.insert(at, Entry { number, queue, what, stamp: next_stamp, frame });
                     break;
                 }
             }
@@ -400,7 +493,9 @@ impl<W: Work> Lane<W> {
             STATS[SENT].fetch_add(1, Relaxed);
         }
         crate::descriptor::preparing_put_at(stamp);
-        entry.what.go(forced);
+        // Flights it makes are of the frame the title gave it in (the
+        // oldest entry's: `crate::throttle` waits for them with that frame).
+        crate::passframe::with_entry_frame(entry.frame, || entry.what.go(forced));
         crate::descriptor::preparing_put_at(0);
         {
             let mut state = self.lock();
@@ -496,7 +591,7 @@ impl<W: Work> Lane<W> {
                     break;
                 };
                 let ours = next.queue == entry.queue;
-                let Entry { number, queue, what, stamp: next_stamp } = next;
+                let Entry { number, queue, what, stamp: next_stamp, frame } = next;
                 let asks = what.ask().is_some();
                 let kind = if what.shows() {
                     MERGE_PRESENT
@@ -525,7 +620,7 @@ impl<W: Work> Lane<W> {
                         // (The next entry is at `at` now.)
                     }
                     Err(what) => {
-                        self.lock().items.insert(at, Entry { number, queue, what, stamp: next_stamp });
+                        self.lock().items.insert(at, Entry { number, queue, what, stamp: next_stamp, frame });
                         if asks {
                             soft.push(queue);
                         } else {
@@ -640,6 +735,10 @@ impl Work for Job {
 
     fn merges() -> bool {
         merge_on()
+    }
+
+    fn drains() -> bool {
+        crate::host::drain::on()
     }
 
     fn window() -> Duration {
@@ -791,6 +890,10 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
+                // Its mark, if the host's present made none (no host copy):
+                // everything in the line now.
+                crate::throttle::sent(shown.frame, crate::host::line_mark());
+                crate::passframe::present_prepared();
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -832,6 +935,16 @@ const SENT: usize = 11;
 /// entries taken from other queues than the first's, waits among them;
 /// waits for parts not translated: microseconds, met, timed out.
 static MERGE_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// With [`Work::drains`], since the last frame line: presents the line
+/// ended at with entries behind them, and of those the ones let through
+/// after standing ([`Lane::drain_limit`]).
+static DRAIN_HOLDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`DRAIN_HOLDS`], taken.
+pub(super) fn drain_holds() -> (u64, u64) {
+    (DRAIN_HOLDS[0].swap(0, Relaxed), DRAIN_HOLDS[1].swap(0, Relaxed))
+}
 const MERGE_EMPTY: usize = 0;
 const MERGE_PRESENT: usize = 1;
 const MERGE_FOLDED: usize = 2;
@@ -849,7 +962,7 @@ const MERGE_HELD_OUT: usize = 9;
 /// needs `VICTORY_JOIN_PARTS` of 2 or more, which bounds a gathering as it
 /// does without it).
 ///
-/// The idea is LooperSalty/AnyXboxX's, pull request 337 by Skyfrye (one host
+/// The idea is LooperSalty's, pull request 337 by Skyfrye (one host
 /// submission for consecutive title submissions: there, 28 a frame became
 /// about 10.5 and preparing went from 48-52 to 40-46 ms a frame). Here the
 /// line does the holding already ([`Lane`]) and a part takes along what
@@ -949,9 +1062,10 @@ fn started() -> bool {
             return false;
         }
         let worker = || {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-            // SAFETY: this thread's own priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            // SAFETY: this thread's own priority (above normal; the list
+            // translators' cap follows it, `cores::keep_list_worker`).
+            unsafe { SetThreadPriority(GetCurrentThread(), crate::cores::SUBMIT_PRIORITY) };
             crate::cores::keep_on_fast_cores("victory-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
@@ -1173,24 +1287,43 @@ mod tests {
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
+        /// Stands for `parts` not known yet (lists not translated): free once
+        /// the fence has the value.
+        Folded(usize, u64, Vec<T>),
+        /// The drain model ([`Model`]): a flight of frame N sent ahead, and
+        /// a present of frame N that waits until every flight has landed.
+        Flight(u64, Arc<Model>),
+        Drain(u64, Arc<Model>),
     }
 
     impl Work for T {
         type Ask = (usize, u64);
         fn ask(&self) -> Option<(usize, u64)> {
             match self {
-                &T::Wait(fence, value) => Some((fence, value)),
+                &T::Wait(fence, value) | &T::Folded(fence, value, _) => Some((fence, value)),
                 _ => None,
             }
+        }
+        fn folded(&self) -> bool {
+            matches!(self, T::Folded(..))
+        }
+        fn unfold(self) -> Vec<T> {
+            match self {
+                T::Folded(_, _, parts) => parts,
+                other => vec![other],
+            }
+        }
+        fn drains() -> bool {
+            DRAINS_HERE.get()
         }
         fn met(ask: &(usize, u64)) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
         }
         fn shows(&self) -> bool {
-            matches!(self, T::Present(..))
+            matches!(self, T::Present(..) | T::Drain(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Folded(..) | T::Flight(..))
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1237,6 +1370,9 @@ mod tests {
                         crate::fence::set(fence as This, value);
                     }
                 }
+                T::Folded(..) => unreachable!("unfolded before it goes"),
+                T::Flight(frame, model) => model.send(frame),
+                T::Drain(frame, model) => model.drain(frame),
             }
         }
     }
@@ -1245,6 +1381,8 @@ mod tests {
         static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// This test's line gathers across queues (`Work::merges`).
         static MERGES_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// This test's line drains at presents (`Work::drains`).
+        static DRAINS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Gathering across queues: a wait of another queue met by a signal
@@ -1421,4 +1559,232 @@ mod tests {
             std::thread::yield_now();
         }
     }
+
+    /// The present drain: with it, nothing of frame 2 is prepared before
+    /// frame 1's present, even where frame 1 has a wait not met on another
+    /// queue (without it, frame 2's first submission of a third queue goes
+    /// first: the cross-frame overlap of trustno1-coder/VIctory-NVIDIA#2185).
+    #[test]
+    fn with_the_drain_nothing_of_the_next_frame_goes_before_the_present() {
+        let order = |drains: bool| {
+            DRAINS_HERE.set(drains);
+            let lane = Lane::new();
+            let log: Log = Default::default();
+            let f = fence();
+            let run = |name| T::Run(name, log.clone());
+            lane.push(2, [T::Wait(f, 9), run("frame 1 compute")]);
+            lane.push(1, [run("frame 1 draw"), T::Present("present 1", log.clone())]);
+            lane.push(3, [run("frame 2 first")]);
+            look(&lane);
+            DRAINS_HERE.set(false);
+            let state = lane.lock();
+            assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+            drop(state);
+            let log = log.lock().unwrap().clone();
+            log
+        };
+        assert_eq!(order(false), ["frame 1 draw", "frame 2 first", "frame 1 compute", "present 1"]);
+        assert_eq!(order(true), ["frame 1 draw", "frame 1 compute", "present 1", "frame 2 first"]);
+    }
+
+    /// With the drain a submission takes nothing along from behind another
+    /// queue's present: neither its own queue's next (`take_along`) nor, with
+    /// the gathering across queues, anything (`Lane::gather`).
+    #[test]
+    fn with_the_drain_nothing_behind_a_present_is_taken_along() {
+        let order = |drains: bool, merges: bool| {
+            DRAINS_HERE.set(drains);
+            MERGES_HERE.set(merges);
+            let lane = Lane::new();
+            let log: Log = Default::default();
+            let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+            lane.push(1, [part("a")]);
+            lane.push(3, [T::Present("present", log.clone())]);
+            lane.push(1, [part("b")]);
+            lane.push(2, [part("c")]);
+            look(&lane);
+            DRAINS_HERE.set(false);
+            MERGES_HERE.set(false);
+            let log = log.lock().unwrap().clone();
+            log
+        };
+        assert_eq!(order(false, false), ["a+b", "present", "c"]);
+        assert_eq!(order(false, true), ["a+b", "present", "c"]);
+        assert_eq!(order(true, false), ["a", "present", "b", "c"]);
+        assert_eq!(order(true, true), ["a", "present", "b+c"]);
+    }
+
+    /// A present that cannot go because what is before it stands at lists
+    /// not translated: what is behind it waits `HOLD_MS` and is then let
+    /// through, once; the line never stands for good.
+    #[test]
+    fn a_held_present_lets_the_next_frame_through_after_a_while() {
+        DRAINS_HERE.set(true);
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        lane.push(2, [T::Folded(f, 1, vec![T::Run("frame 1 late", log.clone())])]);
+        lane.push(1, [T::Present("present 1", log.clone())]);
+        lane.push(3, [T::Run("frame 2", log.clone())]);
+        look(&lane);
+        assert!(log.lock().unwrap().is_empty(), "held");
+        assert!(lane.lock().hold.is_some_and(|h| h.present == 1 && h.stuck.is_some() && !h.released));
+        std::thread::sleep(Duration::from_millis(crate::host::drain::HOLD_MS + 50));
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["frame 2"], "let through");
+        assert!(lane.lock().hold.is_some_and(|h| h.released));
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["frame 2", "frame 1 late", "present 1"]);
+        assert!(lane.lock().hold.is_none());
+        DRAINS_HERE.set(false);
+    }
+
+    /// The drain model: flights sent ahead are landed by a thread of their
+    /// own (the relay), which takes the guards' lock to merge into title
+    /// memory (as `map_decouple=3` keeps it: never waited under) and the
+    /// capture arena's lock to give a landed flight's room back (flight
+    /// capture's `card_done`), and sets the fence a later wait stands at
+    /// (`late_signal`). A present waits until nothing is in the air.
+    struct Model {
+        state: Mutex<ModelState>,
+        moved: Condvar,
+        guards: Mutex<()>,
+        arena: Mutex<u64>,
+        fence: usize,
+    }
+
+    #[derive(Default)]
+    struct ModelState {
+        /// The frames of the flights in the air; flights sent.
+        air: Vec<u64>,
+        sent: u64,
+        /// The last frame presented (drained).
+        presented: u64,
+        /// A flight of frame N sent while one of an earlier frame was in the
+        /// air, or before frame N-1's present.
+        crossed: Vec<(u64, u64)>,
+        /// The most in the air at once.
+        most: usize,
+        presents: u64,
+        done: bool,
+    }
+
+    impl Model {
+        fn send(&self, frame: u64) {
+            let mut s = self.state.lock().unwrap();
+            if let Some(&older) = s.air.iter().find(|&&f| f < frame) {
+                s.crossed.push((frame, older));
+            }
+            if s.presented + 1 < frame {
+                let presented = s.presented;
+                s.crossed.push((frame, presented));
+            }
+            s.air.push(frame);
+            s.sent += 1;
+            s.most = s.most.max(s.air.len());
+            drop(s);
+            self.moved.notify_all();
+        }
+
+        fn drain(&self, frame: u64) {
+            let mut s = self.state.lock().unwrap();
+            while !s.air.is_empty() {
+                s = self.moved.wait(s).unwrap();
+            }
+            s.presented = frame;
+            s.presents += 1;
+        }
+
+        /// The relay: lands the oldest flight a moment after it was sent.
+        fn land(&self) {
+            loop {
+                let mut s = self.state.lock().unwrap();
+                while s.air.is_empty() && !s.done {
+                    s = self.moved.wait(s).unwrap();
+                }
+                if s.done {
+                    return;
+                }
+                drop(s);
+                std::thread::sleep(Duration::from_micros(200));
+                let merged = self.guards.lock().unwrap();
+                *self.arena.lock().unwrap() += 1;
+                drop(merged);
+                let mut s = self.state.lock().unwrap();
+                let frame = s.air.remove(0);
+                if !s.air.contains(&frame) {
+                    // That frame's flights in the air have all landed: its signal.
+                    crate::fence::set(self.fence as This, frame);
+                }
+                drop(s);
+                self.moved.notify_all();
+            }
+        }
+    }
+
+    /// With the drain, the relay, the guards' lock and flight capture's
+    /// arena (as modelled in [`Model`]): 40 frames of flights on two queues,
+    /// the second waiting for the first's signal, all go; no flight of a
+    /// frame is sent before the frame before it has been presented and
+    /// landed; and nobody stands for good (a watchdog of 30 s).
+    #[test]
+    fn with_the_drain_the_line_and_the_landings_never_stand_for_each_other() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| {
+            DRAINS_HERE.set(true);
+            lane.serve()
+        });
+        let model = Arc::new(Model {
+            state: Mutex::default(),
+            moved: Condvar::new(),
+            guards: Mutex::new(()),
+            arena: Mutex::new(0),
+            fence: fence(),
+        });
+        let relay = {
+            let model = model.clone();
+            std::thread::spawn(move || model.land())
+        };
+        const FRAMES: u64 = 40;
+        let (done, finished) = std::sync::mpsc::channel();
+        let title = {
+            let model = model.clone();
+            std::thread::spawn(move || {
+                for frame in 1..=FRAMES {
+                    for i in 0..6 {
+                        // A write fault of the title's: the guards' lock,
+                        // not waited under (a push never waits).
+                        let fault = model.guards.lock().unwrap();
+                        lane.push(1, [T::Flight(frame, model.clone())]);
+                        drop(fault);
+                        if i == 2 {
+                            // Compute behind graphics' signal of this frame
+                            // (set once its flights in the air have landed).
+                            lane.push(2, [T::Wait(model.fence, frame), T::Flight(frame, model.clone())]);
+                        }
+                    }
+                    lane.push(1, [T::Drain(frame, model.clone())]);
+                    lane.wait_presents(1);
+                }
+                lane.wait_presents(0);
+                lane.drain();
+                done.send(()).unwrap();
+            })
+        };
+        finished.recv_timeout(Duration::from_secs(30)).expect("the line, the drain and the landings stood for each other");
+        title.join().unwrap();
+        let mut s = model.state.lock().unwrap();
+        assert_eq!(s.sent, FRAMES * 7);
+        assert_eq!((s.presented, s.presents), (FRAMES, FRAMES));
+        assert!(s.crossed.is_empty(), "flights of a frame sent across the present before: {:?}", s.crossed);
+        assert!(s.air.is_empty());
+        assert!(s.most >= 2, "flights overlap inside a frame ({})", s.most);
+        assert_eq!(*model.arena.lock().unwrap(), FRAMES * 7);
+        s.done = true;
+        drop(s);
+        model.moved.notify_all();
+        relay.join().unwrap();
+    }
+
 }

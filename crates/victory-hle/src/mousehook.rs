@@ -68,7 +68,7 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
 const AUTO_CENTER_TARGET: usize = 0x00b6_9900;
 
-/// Verified engine `joaat` HUD component hashes (`0x14012ac20`, `0x1427899c7`, `0x1427899e9`).
+/// Verified RAGE `joaat` HUD component hashes (`0x14012ac20`, `0x1427899c7`, `0x1427899e9`).
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): Weapon / Equipment / Radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
@@ -89,7 +89,7 @@ thread_local! {
     static AUTO_CENTER_CALLS: RefCell<Vec<(u64, u64, f32, f32)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Player's current vehicle seat resolved from the engine's entity/ECS state.
+/// Player's current vehicle seat resolved from RAGE entity/ECS state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VehicleSeat {
     #[default]
@@ -134,8 +134,8 @@ pub fn engine_time_ms() -> Option<u32> {
     if base == 0 {
         return None;
     }
-    // SAFETY: `BASE` is non-zero only after matching the expected build's
-    // prologue (1.0.2.1); `ENGINE_TIME_MS` lies within its mapped `.data` section.
+    // SAFETY: `BASE` is non-zero only after matching `title image`
+    // 1.0.2.1's prologue; `ENGINE_TIME_MS` lies within its mapped `.data` section.
     Some(unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() })
 }
 
@@ -170,7 +170,22 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
 
     let (dx, dy) = native::take_for_block(block as usize);
-    if dx == 0 && dy == 0 {
+    // `set_camera` (control port): a delta toward the wanted heading/pitch.
+    let fix = if victory_core::camera::is_locked() {
+        let base = BASE.load(Ordering::Relaxed);
+        // SAFETY: `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+        let now_ms = unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() };
+        victory_core::camera::correction(now_ms)
+    } else {
+        None
+    };
+    if dx == 0 && dy == 0 && fix.is_none() {
+        // SAFETY: `block` is the live `LookInputBlock` (`+0x00`, `+0x04`).
+        unsafe {
+            let h = (block as *const u8).cast::<f32>().read_unaligned();
+            let p = (block as *const u8).add(0x04).cast::<f32>().read_unaligned();
+            victory_core::camera::note_look(h, p);
+        }
         return;
     }
 
@@ -195,7 +210,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
                 1.0
             };
 
-            // Engine Z-up right-handed axes (+X right, +Y forward, +Z up):
+            // RAGE Z-up right-handed axes (+X right, +Y forward, +Z up):
             // moving mouse right (+dx) rotates camera clockwise (-Heading),
             // moving mouse up (-dy) increases elevation (+Pitch).
             let dh = -(dx as f32) * sens * sx;
@@ -205,8 +220,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
             let cur_p = pitch_ptr.read_unaligned();
-            let new_h = if cur_h.is_finite() { cur_h + dh } else { dh };
-            let new_p = if cur_p.is_finite() { cur_p + dp } else { dp };
+            let (fh, fp) = fix.unwrap_or((0.0, 0.0));
+            let new_h = if cur_h.is_finite() { cur_h + dh + fh } else { dh + fh };
+            let new_p = if cur_p.is_finite() { cur_p + dp + fp } else { dp + fp };
+            victory_core::camera::note_look(new_h, new_p);
             heading_ptr.write_unaligned(new_h);
             pitch_ptr.write_unaligned(new_p);
 
@@ -253,9 +270,28 @@ unsafe fn apply_auto_center_hold(ac: u64, cur_h: f32, cur_p: f32) {
     }
 }
 
+/// Publishes the follow camera's absolute heading and pitch (`+0xd8` and
+/// `+0xe0` point at the floats) for `get_camera` / `set_camera`.
+fn observe_camera(ac: u64) {
+    if !ptr_ok(ac) {
+        return;
+    }
+    // SAFETY: `ac` is a live `camFollowAutoCenter` (as in `auto_center_before`).
+    let (h_ptr, p_ptr) = unsafe {
+        (((ac + 0xd8) as *const u64).read_unaligned(), ((ac + 0xe0) as *const u64).read_unaligned())
+    };
+    if !ptr_ok(h_ptr) || !ptr_ok(p_ptr) {
+        return;
+    }
+    // SAFETY: both pointers were checked just above.
+    let (h, p) = unsafe { ((h_ptr as *const f32).read_unaligned(), (p_ptr as *const f32).read_unaligned()) };
+    victory_core::camera::observe(h, p);
+}
+
 unsafe extern "C" fn auto_center_before(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
+    observe_camera(regs.rcx);
     if !vehicle_auto_center_disabled()
         || (regs.rdx & 0xff) != 0
         || vehicle_seat() == VehicleSeat::None
@@ -355,8 +391,8 @@ pub fn is_radial_wheel_active() -> bool {
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is non-zero only after matching the expected build's
-    // prologue (1.0.2.1); all RVAs lie within its mapped `.data` section.
+    // SAFETY: `BASE` is non-zero only after matching `title image`
+    // 1.0.2.1's prologue; all RVAs lie within its mapped `.data` section.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -390,8 +426,8 @@ pub fn is_menu_or_paused() -> bool {
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is non-zero only after matching the expected build's
-    // prologue (1.0.2.1); all RVAs lie within its mapped `.data` section.
+    // SAFETY: `BASE` is non-zero only after matching `title image`
+    // 1.0.2.1's prologue; all RVAs lie within its mapped `.data` section.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -663,8 +699,8 @@ pub fn vehicle_seat() -> VehicleSeat {
         if base == 0 {
             VehicleSeat::None
         } else {
-            // SAFETY: `BASE` is non-zero only after matching the expected build's
-            // prologue (1.0.2.1); `LOCAL_PLAYER` lies inside `.data`.
+            // SAFETY: `BASE` is non-zero only after matching `title image`
+            // 1.0.2.1's prologue; `LOCAL_PLAYER` lies inside `.data`.
             unsafe {
                 let local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
                 vehicle_seat_for_player(base, local_player)
@@ -681,6 +717,20 @@ pub fn vehicle_seat() -> VehicleSeat {
         tracing::info!(?seat, "vehicle seat state changed");
     }
     seat
+}
+
+/// The start state's read (`victory_core::start`): a menu or pause up, and
+/// the seat (which says nothing while one is).
+fn start_read() -> victory_core::start::PlayerRead {
+    use victory_core::start::{PlayerRead, Seat};
+    let paused = is_menu_or_paused();
+    let seat = match vehicle_seat() {
+        VehicleSeat::None => Seat::None,
+        VehicleSeat::Driver => Seat::Driver,
+        VehicleSeat::Passenger => Seat::Passenger,
+        VehicleSeat::AircraftPilot => Seat::Pilot,
+    };
+    PlayerRead { paused, seat }
 }
 
 /// Installs the native mouse camera hook if `VICTORY_NATIVE_MOUSE != "0"`.
@@ -703,12 +753,18 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: caller's promise; `hook_entry` validates the exact 8-byte prologue.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            sens = native::sensitivity(),
-            invert_y = native::invert_y(),
-            "native mouse camera hook installed (cursor frees on Map/Menu; Weapon Wheel uses the mouse stick; F9 lock toggle; [ ] sensitivity; F7 vehicle auto-center)"
-        ),
+        Ok(()) => {
+            // The start state (`VICTORY_START_*`) reads the seat and pause here.
+            if victory_core::start::config().is_some() {
+                victory_core::start::set_player_reader(start_read);
+            }
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                sens = native::sensitivity(),
+                invert_y = native::invert_y(),
+                "native mouse camera hook installed (cursor frees on Map/Menu; Weapon Wheel uses the mouse stick; F9 lock toggle; [ ] sensitivity; F7 vehicle auto-center)"
+            )
+        }
         Err(e) => {
             BASE.store(0, Ordering::Release);
             tracing::warn!(

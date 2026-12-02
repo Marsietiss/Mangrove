@@ -50,7 +50,7 @@
 //! A save holds the library alone while it asks the size of and writes out
 //! all of it (1.3 to 1.5 GB), and a pipeline made meanwhile waited to be
 //! stored before it was handed out: 270 to 660 s of a run had frames over
-//! 200 ms, nearly all while pipelines were being made (`docs/findings.md`).
+//! 200 ms, nearly all while pipelines were being made.
 //! `VICTORY_LIBRARY_STORE_LATER=1` hands such a pipeline out at once and
 //! stores it with the save ([`store_later`]); `VICTORY_LIBRARY=0` keeps no
 //! library at all ([`library`]); `VICTORY_LIBRARY_SAVE_S` sets how often a
@@ -624,7 +624,35 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize().to_hex()[..32].to_owned()
+    let name = h.finalize().to_hex()[..32].to_owned();
+    // A root signature with a static sampler that may have another number
+    // in the next launch (`super::samplers::late_root`): kept out.
+    if super::samplers::is_late_root(root) {
+        KEPT_OUT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(name.clone());
+    }
+    name
+}
+
+/// Names of pipelines not to store ([`name`]): made in every launch until
+/// one makes their static samplers first.
+static KEPT_OUT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Pipelines made and not stored for that.
+pub(crate) static LATE: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_LIBRARY_LOAD_DELAY_MS` ([`pipeline`]); said once.
+fn load_delay_ms() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_LIBRARY_LOAD_DELAY_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0);
+        if let Some(ms) = ms {
+            tracing::info!(ms, "pipelines loaded from the host pipeline library are handed out late (VICTORY_LIBRARY_LOAD_DELAY_MS)");
+        }
+        ms
+    })
+}
+
+fn kept_out(name: &str) -> bool {
+    KEPT_OUT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(name))
 }
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
@@ -635,9 +663,13 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    use super::make::{Stage, note_stage};
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        let began = std::time::Instant::now();
+        let made = create();
+        note_stage(Stage::Driver, began.elapsed());
+        return made;
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -646,11 +678,21 @@ pub(crate) fn pipeline(
         let _call = call("load", name);
         load(&library.library, PCWSTR(wide.as_ptr()))
     };
+    note_stage(Stage::LibraryLoad, began.elapsed());
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
     TRIMMED.store(false, Ordering::Relaxed);
     let refused = match loaded {
         Ok(pso) => {
+            // `VICTORY_LIBRARY_LOAD_DELAY_MS=N` (an experiment, off by
+            // default): a loaded pipeline is handed out N ms late, outside
+            // the library's locks, so that a warm launch gets its pipelines
+            // about as late as one that makes them (about 400 ms each on 20
+            // workers took 90 s on 30 Nov), with the library's own blobs.
+            // Tells the timing of a warm launch from the blobs it loads.
+            if let Some(ms) = load_delay_ms() {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             LOADED.fetch_add(1, Ordering::Relaxed);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
@@ -671,7 +713,10 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        let began = std::time::Instant::now();
+        let made = create();
+        note_stage(Stage::Driver, began.elapsed());
+        made?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
@@ -681,15 +726,22 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
+    if kept_out(name) {
+        LATE.fetch_add(1, Ordering::Relaxed);
+        return Ok(pso);
+    }
+    let stored_at = std::time::Instant::now();
     let _all = one_call();
     if stores_later() {
         let made = Later(wide, pso.clone());
         let stored = |Later(wide, pso)| store(library, &wide, &pso);
         store_or_defer(&library.saving, &LATER, made, stored);
+        note_stage(Stage::LibraryStore, stored_at.elapsed());
         return Ok(pso);
     }
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     store(library, &wide, &pso);
+    note_stage(Stage::LibraryStore, stored_at.elapsed());
     Ok(pso)
 }
 
@@ -720,6 +772,8 @@ fn store(library: &Library, wide: &HSTRING, pso: &ID3D12PipelineState) {
         }
     }
 }
+
+victory_core::launch_var!("VICTORY_LIBRARY_STORE_LATER", "0", "A pipeline made while a save holds the library is handed out at once and stored by the save (1)");
 
 /// Whether a pipeline made while a save holds the library is handed out at
 /// once and stored by the save ([`store_later`]) instead of waiting for it.
@@ -779,6 +833,8 @@ fn store_later(library: &Library) {
     let stored = |Later(wide, pso)| store(library, &wide, &pso);
     drain(&LATER, locks, stored);
 }
+
+victory_core::launch_var!("VICTORY_LIBRARY_SAVE_S", "20", "Seconds between saves of the pipeline library, at least 5");
 
 /// How often a save may come: `VICTORY_LIBRARY_SAVE_S` seconds, 20 by
 /// default and at least 5 (each writes the whole library).
@@ -994,6 +1050,7 @@ pub(crate) fn save(now: bool) {
             loaded = LOADED.load(Ordering::Relaxed),
             not_stored = NOT_STORED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            late_samplers = LATE.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -1063,13 +1120,13 @@ fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMa
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
         let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
-        *slow = Some(
-            listed
-                .lines()
-                .filter_map(|l| l.split_once(' '))
-                .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
-                .collect(),
-        );
+        let mut map: std::collections::HashMap<String, u64> = listed
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
+            .collect();
+        seed_slow(&mut map, super::known::seed());
+        *slow = Some(map);
     }
     slow
 }
@@ -1105,11 +1162,36 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .get()
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        let mut set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        seed_used(&mut set, super::known::seed());
         *used = Some(set);
     }
     used
+}
+
+/// PIPE-SPEED-1 (`VICTORY_EARLY_SEED`): the seed's keys join the early list
+/// (up to [`EARLY_MAX`]); they are written with it at its next save. Nothing
+/// without a seed.
+fn seed_used(set: &mut HashSet<String>, seed: &[super::known::SeedEntry]) {
+    if seed.is_empty() {
+        return;
+    }
+    let listed = set.len();
+    for e in seed {
+        if set.len() >= EARLY_MAX {
+            break;
+        }
+        set.insert(e.key_hex());
+    }
+    tracing::info!(listed, seeded = set.len() - listed, pipelines = set.len(), "title pipelines to start early, with the seed (VICTORY_EARLY_SEED)");
+}
+
+/// PIPE-SPEED-1: the seed's slow times for keys the slow list does not have.
+fn seed_slow(slow: &mut std::collections::HashMap<String, u64>, seed: &[super::known::SeedEntry]) {
+    for e in seed.iter().filter(|e| e.slow_ms > 0) {
+        slow.entry(e.key_hex()).or_insert(u64::from(e.slow_ms));
+    }
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
@@ -1123,6 +1205,11 @@ pub(crate) fn wanted_early(key: &str) -> bool {
         return true;
     }
     used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// PIPE-SPEED-2: the keys of the early list (with the seed) now.
+pub(crate) fn early_keys() -> HashSet<String> {
+    used().clone().unwrap_or_default()
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
@@ -1424,7 +1511,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("a folder");
         let one = "00000015 00000003 00000004 00000001 bf000000 00000004 00000004 00000001 00000000 41400000\n";
         let two = "00000014 00000003 00000004 00000001 bf000000 00000004 00000004 00000001 00000000 41400000\n";
-        std::fs::write(dir.join("static-samplers.txt"), format!("{one}{two}")).expect("a list");
+        std::fs::write(dir.join(super::super::samplers::list_file()), format!("{one}{two}")).expect("a list");
         // No mark: let go, then nothing more to let go.
         std::fs::write(dir.join(LIBRARY_FILE), b"old").expect("a library");
         assert!(let_go_if_unfit(&dir));
@@ -1434,14 +1521,37 @@ mod tests {
         std::fs::write(dir.join(LIBRARY_FILE), b"new").expect("a library");
         write_mark(&dir).expect("a mark");
         assert!(!let_go_if_unfit(&dir));
-        std::fs::write(dir.join("static-samplers.txt"), format!("{one}{two}{}", one.replace("41400000", "7f7fffff"))).expect("a longer list");
+        std::fs::write(dir.join(super::super::samplers::list_file()), format!("{one}{two}{}", one.replace("41400000", "7f7fffff"))).expect("a longer list");
         assert!(!let_go_if_unfit(&dir));
         assert!(dir.join(LIBRARY_FILE).exists());
         // Another order: let go once.
-        std::fs::write(dir.join("static-samplers.txt"), format!("{two}{one}")).expect("another order");
+        std::fs::write(dir.join(super::super::samplers::list_file()), format!("{two}{one}")).expect("another order");
         assert!(let_go_if_unfit(&dir));
         assert!(!dir.join(LIBRARY_FILE).exists() && !dir.join(MARK_FILE).exists());
         assert!(!let_go_if_unfit(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PIPE-SPEED-1: a seed's keys join the early list and its slow times
+    /// the slow list where it has none; no seed changes nothing.
+    #[test]
+    fn a_seed_joins_the_early_and_slow_lists() {
+        use super::super::known::SeedEntry;
+        let seed = [
+            SeedEntry { key: [0xaa; 16], slow_ms: 0, graphics: true, shaders: Vec::new() },
+            SeedEntry { key: [0xbb; 16], slow_ms: 4000, graphics: false, shaders: Vec::new() },
+        ];
+        let (a, b) = ("aa".repeat(16), "bb".repeat(16));
+        let mut set: HashSet<String> = HashSet::from([b.clone(), "listed".into()]);
+        seed_used(&mut set, &[]);
+        assert_eq!(set.len(), 2);
+        seed_used(&mut set, &seed);
+        assert_eq!(set, HashSet::from([a.clone(), b.clone(), "listed".into()]));
+        let mut slow = std::collections::HashMap::from([(a.clone(), 1500u64)]);
+        seed_slow(&mut slow, &seed);
+        assert_eq!(slow, std::collections::HashMap::from([(a, 1500), (b.clone(), 4000)]));
+        let mut kept = std::collections::HashMap::from([(b.clone(), 9000u64)]);
+        seed_slow(&mut kept, &seed);
+        assert_eq!(kept[&b], 9000, "the list's own time is kept");
     }
 }

@@ -140,6 +140,32 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     }
 }
 
+/// `victory early-seed`: the early list of the cache in `dir` (else the
+/// configured one) as a seed file (`VICTORY_EARLY_SEED`, PIPE-SPEED-1):
+/// hashes only, with the slow list's times.
+pub fn seed(out: &Path, dir: Option<PathBuf>) -> Result<()> {
+    let dir = match dir {
+        Some(dir) => dir,
+        None => folder()?,
+    };
+    let early_file = dir.join("early-pipelines.txt");
+    let early = std::fs::read_to_string(&early_file).with_context(|| format!("reading {}", early_file.display()))?;
+    let slow = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+    let (entries, missing) = known::seed_from(&dir, &early, &slow);
+    let bytes = known::encode_seed(&entries);
+    std::fs::write(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+    println!(
+        "{} pipelines in the seed ({} slow, {} compute, {} not in the book: key only), {} bytes: {}",
+        entries.len(),
+        entries.iter().filter(|e| e.slow_ms > 0).count(),
+        entries.iter().filter(|e| !e.graphics).count(),
+        missing,
+        bytes.len(),
+        out.display()
+    );
+    Ok(())
+}
+
 /// Collects keys recorded with the current translator settings and driver.
 /// Workers retry failures from an older fingerprint or an unversioned log.
 fn recorded_keys<'a>(records: &'a str, fingerprint: &str) -> HashSet<&'a str> {

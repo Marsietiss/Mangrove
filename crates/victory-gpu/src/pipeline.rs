@@ -13,7 +13,9 @@
 //! pipelines get host pipelines; mesh, tessellation and geometry stages,
 //! and the plain graphics description, keep their containers only. The 32-byte
 //! packet after the header stays zero: titles only copy it inline, which
-//! our null command-list limits keep from running.
+//! our null command-list limits keep from running. `VICTORY_PIPELINE_PACKET=1`
+//! fills it as the console does where known, and answers 0x58/0x60 by the
+//! the console's slot order ([`contract`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
@@ -83,6 +85,16 @@ pub(crate) struct Shader {
     pub(crate) is_activate_rays: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A pixel shader translated for draws under the console's sample mask
+    /// ([`Shader::masked`]).
+    #[cfg(windows)]
+    masked: bool,
+    #[cfg(windows)]
+    masked_twin: OnceLock<Arc<Shader>>,
+    /// What its console programs say about the pipeline object
+    /// ([`contract::facts`]); asked when first seen with
+    /// `VICTORY_PIPELINE_PACKET` on (the container may be let go later).
+    console: OnceLock<Option<contract::Facts>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -157,8 +169,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::deser::note_created(bytes);
             #[cfg(windows)]
             let compute = stage == "compute";
+            let level = contract::level();
+            let console = if level >= 2 || level == 1 && stage == "compute" {
+                OnceLock::from(contract::facts(bytes))
+            } else {
+                OnceLock::new()
+            };
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -175,6 +195,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 is_activate_rays: compute && names(bytes, b"CS_ScreenProbes_ActivateRays"),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
+                console,
             })
         })
         .clone()
@@ -187,6 +212,12 @@ impl Shader {
         *self.builder.get_or_init(|| {
             self.stage == "compute" && spills(&self.container.lock().unwrap_or_else(|e| e.into_inner()))
         })
+    }
+
+    /// What its console programs say about the pipeline object; `None` when
+    /// the container holds none, or was let go before this was asked.
+    pub(crate) fn console_facts(&self) -> Option<contract::Facts> {
+        *self.console.get_or_init(|| contract::facts(&self.container.lock().unwrap_or_else(|e| e.into_inner())))
     }
 
     /// A copy of the container's bytes (empty once let go).
@@ -228,12 +259,21 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                let began = std::time::Instant::now();
                 let done = {
                     let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                    let done = translate(&container);
+                    let done = translate(&container, self.masked);
+                    #[cfg(feature = "diagnostics")]
+                    if done.is_ok() {
+                        crate::deser::note_translated(&container);
+                    }
+                    make::note_stage(make::Stage::Translate, began.elapsed());
                     // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                    // translated (`.dxil`), by the hash crash reports name it with
-                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                    // translated (`.dxil`), by the hash crash reports name it with.
+                    // `VICTORY_SHADER_SAVE_ONLY=<hash>,...`: only those it names ([`save_named`]).
+                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
+                        && save_named(std::env::var_os("VICTORY_SHADER_SAVE_ONLY").as_deref(), &self.hash)
+                    {
                         let dir = std::path::PathBuf::from(dir);
                         let _ = std::fs::create_dir_all(&dir);
                         let stem = format!("{}.{}", self.hash, self.stage);
@@ -274,6 +314,32 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// This pixel shader as translated for draws under the console's sample
+    /// mask (`victory_shader::emit::with_pixel_mask`): another shader to
+    /// pipelines and the pipeline library (its hash ends in "-mask").
+    pub(crate) fn masked(&self) -> Arc<Shader> {
+        self.masked_twin
+            .get_or_init(|| {
+                Arc::new(Shader {
+                    stage: self.stage,
+                    hash: format!("{}-mask", self.hash),
+                    full_hash: self.full_hash,
+                    container_len: self.container_len,
+                    container: Mutex::new(self.container_bytes()),
+                    ambient: None,
+                    builder: OnceLock::from(false),
+                    is_rt_resolve: false,
+                    is_activate_rays: false,
+                    translated: OnceLock::new(),
+                    masked: true,
+                    masked_twin: OnceLock::new(),
+                    // (Only what was already asked: nothing is read here.)
+                    console: self.console.get().copied().map_or_else(OnceLock::new, OnceLock::from),
+                })
+            })
+            .clone()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -285,7 +351,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -294,7 +360,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if masked {
+        crate::shader_cache::host_shader_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -387,6 +457,8 @@ pub(crate) fn parse_no_hit(no_hit: Option<&std::ffi::OsStr>, builder: Option<&st
 /// acts at the next draw or dispatch, with no translation again.
 #[cfg(windows)]
 static NO_HIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+victory_core::launch_var!("VICTORY_BVH_BUILDER", "0", "The ray-tracing structure builder runs (1); also makes bvh_no_hit start on");
 
 /// Whether node tests answer no hit until the builder has run whole: the
 /// launch's [`parse_no_hit`] until [`set_no_hit`] changes it.
@@ -527,6 +599,12 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether the title's pipeline `this` is a compute pipeline.
+#[cfg(windows)]
+pub(crate) fn is_compute(this: This) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| s.stage == "compute")
+}
+
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]
@@ -641,9 +719,16 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The host pipeline with its pixel shader translated for the console's
+    /// sample mask, made on the first draw under one ([`host_pipeline_masked`]);
+    /// `None` without a pixel shader.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// What `SetOptionX` set (`VICTORY_PIPELINE_PACKET`).
+    options: contract::Options,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -682,10 +767,142 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Why [`host_pipeline`] gave `this` none (`crate::dropwhy`): no pipeline
+/// set, left out on purpose, refused, or still being made. A look that
+/// starts and waits for nothing.
+#[cfg(windows)]
+pub(crate) fn why_none(this: This) -> crate::dropwhy::Why {
+    if this.is_null() {
+        return crate::dropwhy::Why::NoPipeline;
+    }
+    make::why_none(&pipeline(this).host)
+}
+
+/// `VICTORY_COVERAGE_FIX` (default on; `0`: `OMSetSampleMaskX` is ignored as
+/// before): draws under a mask that leaves pixels out take the pipeline whose
+/// pixel shader discards them. Read once at launch; the masked translations
+/// are cached apart from the plain ones, so both variants share one cache.
+#[cfg(windows)]
+pub(crate) fn coverage_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_COVERAGE_FIX").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "VICTORY_COVERAGE_FIX (sample-mask discard for LOD crossfade)");
+        on
+    })
+}
+
+/// Pipelines that got a sample-mask twin, and draws that used a made one.
+#[cfg(windows)]
+static MASKED_PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static MASKED_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a draw made with a masked pipeline; logs at each power of two.
+#[cfg(windows)]
+pub(crate) fn note_masked_draw() {
+    let n = MASKED_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            masked_draws = n,
+            masked_pipelines = MASKED_PIPELINES.load(std::sync::atomic::Ordering::Relaxed),
+            "sample-mask draws so far"
+        );
+    }
+}
+
+/// The host pipeline of a title pipeline for a draw under the console's
+/// sample mask: its pixel shader discards the pixels the mask leaves out
+/// (`victory_shader::emit::with_pixel_mask`). `None` while it is being made
+/// (its first use starts that) or when there is none; the draw then takes
+/// [`host_pipeline`].
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = p
+        .masked
+        .get_or_init(|| {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
+            let mut shaders = p.shaders.clone();
+            shaders[ps] = shaders[ps].masked();
+            let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+            let n = MASKED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            tracing::info!(masked_pipelines = n, pixel = %shaders[ps].hash, "sample-mask pipeline queued (VICTORY_COVERAGE_FIX)");
+            let twin = make::shared(make::Pending::new(shaders, graphics));
+            #[cfg(feature = "diagnostics")]
+            TWINS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&twin));
+            Some(twin)
+        })
+        .as_ref()?;
+    make::made_or_start(masked)
+}
+
+/// The masked twins made so far (diagnostics: the flicker counters).
+#[cfg(all(windows, feature = "diagnostics"))]
+static TWINS: std::sync::Mutex<Vec<std::sync::Weak<make::Pending>>> = std::sync::Mutex::new(Vec::new());
+
+/// The masked twins: queued, made, refused, still being made, left out of
+/// the host. A look that starts and waits for nothing.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn twin_totals() -> [u32; 5] {
+    use crate::flicker::Twin;
+    let twins = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = [twins.len() as u32, 0, 0, 0, 0];
+    for twin in twins.iter().filter_map(std::sync::Weak::upgrade) {
+        match make::peek(&twin) {
+            Twin::Made => t[1] += 1,
+            Twin::Refused => t[2] += 1,
+            Twin::Pending => t[3] += 1,
+            Twin::LeftOut => t[4] += 1,
+            Twin::NoPixelShader => {}
+        }
+    }
+    t
+}
+
+/// How far the masked twin of a pipeline is, for a draw under a mask that
+/// took the plain pipeline ([`host_pipeline_masked`] has run for it): looks
+/// only, starts nothing (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn twin_peek(this: This) -> crate::flicker::Twin {
+    use crate::flicker::Twin;
+    if this.is_null() {
+        return Twin::NoPixelShader;
+    }
+    match pipeline(this).masked.get() {
+        Some(Some(twin)) => make::peek(twin),
+        _ => Twin::NoPixelShader,
+    }
+}
+
+/// The pipeline's hash for the flicker counters: its pixel shader's (else its
+/// first shader's) first 8 bytes of BLAKE3, as the logs print them in hex.
+/// A loop over a few shaders, no allocation; asked only when something is
+/// counted against a pipeline.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn flicker_hash(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let p = pipeline(this);
+    let shader = p.shaders.iter().find(|s| s.stage == "pixel").or_else(|| p.shaders.first());
+    shader.map_or(0, |s| u64::from_be_bytes([s.full_hash[0], s.full_hash[1], s.full_hash[2], s.full_hash[3], s.full_hash[4], s.full_hash[5], s.full_hash[6], s.full_hash[7]]))
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Gate `gate_always`: its line of the waits by class (with the frame
+/// line); closes a scene's window that has passed.
+#[cfg(windows)]
+pub(crate) fn gate_line() {
+    make::gate_tick();
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -813,7 +1030,7 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = make::shared(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
@@ -827,11 +1044,25 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    let level = contract::level();
+    let packet = if level == 0 {
+        [0; 8]
+    } else {
+        // (Graphics programs are only read for level 2's flags.)
+        let facts: Vec<_> = shaders
+            .iter()
+            .map(|s| (s.stage, (level >= 2 || s.stage == "compute").then(|| s.console_facts()).flatten()))
+            .collect();
+        contract::packet(level, &facts)
+    };
     let pipeline = Box::new(Pipeline {
-        object: Object::new(&FUNCTIONS),
-        packet: [0; 8],
+        object: if level == 0 { Object::new(&FUNCTIONS) } else { Object::new(&CONTRACT_FUNCTIONS) },
+        packet,
+        options: contract::Options::default(),
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,
@@ -897,6 +1128,40 @@ pub(crate) extern "system" fn create_compute_x(
     create_compute(this, desc, iid, out)
 }
 
+/// Device method 0x218, `DeserializeComputePipelineStateX`, with
+/// `VICTORY_DESERIALIZE_COMPUTE=1`: the title's own cache of a compute
+/// pipeline (root signature, packet, metadata, then the code and its
+/// metadata, each a pointer and a size) is wrapped as the container the
+/// translator takes from `CreateComputePipelineStateX` ([`victory_shader::native::fspx_compute_container`]).
+/// `None` when the switch is off or the description cannot be read; the
+/// caller then answers as it did.
+#[cfg(windows)]
+pub(crate) fn deserialize_compute(desc: *const u8, iid: *const Iid, out: *mut This) -> Option<HRESULT> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_DESERIALIZE_COMPUTE").is_ok_and(|v| v.trim() == "1")) {
+        return None;
+    }
+    let mut raw = [0u8; 8 * 9];
+    if desc.is_null() || !crate::host::read_into(desc, &mut raw) {
+        return None;
+    }
+    let word = |i: usize| u64::from_le_bytes(raw[8 * i..8 * i + 8].try_into().unwrap_or_default()) as usize;
+    let blob = |ptr: usize, size: usize| -> Option<Vec<u8>> {
+        if ptr == 0 || size == 0 || size > 1 << 24 {
+            return None;
+        }
+        let mut b = vec![0u8; size];
+        crate::host::read_into(ptr as *const u8, &mut b).then_some(b)
+    };
+    let packet = blob(word(1), word(2))?;
+    let meta = blob(word(3), word(4))?;
+    let code = blob(word(5), word(6))?;
+    let shader_meta = blob(word(7), word(8))?;
+    let container = victory_shader::native::fspx_compute_container(&packet, &meta, &code, &shader_meta);
+    // The translator rejects what does not parse, once, when the pipeline is made.
+    Some(hand_out(vec![shader("compute", &container)], None, iid, out))
+}
+
 /// A pipeline described as a stream: its size and the subobjects, each a
 /// type then its data, padded to 8 bytes.
 #[repr(C)]
@@ -951,6 +1216,8 @@ pub(crate) extern "system" fn create_stream(
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
+    #[cfg(windows)]
+    let mut has_depth_stencil = false;
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -963,18 +1230,32 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        if size > desc.size - at {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                total = desc.size,
+                "truncated pipeline subobject; the rest is ignored"
+            );
+            break;
+        }
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: `at + size <= desc.size` and shader subobjects have
+            // `size == 24` with their `Bytecode` at +8.
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
-        unsafe {
-            graphics.read(kind, desc.stream.add(at))
-        };
+        {
+            // SAFETY: a whole subobject of this kind lies at `at`.
+            unsafe { graphics.read(kind, desc.stream.add(at)) };
+            has_depth_stencil |= matches!(kind, 11 | 21);
+        }
         at += size;
     }
+    #[cfg(windows)]
+    graphics.apply_stream_defaults(has_depth_stencil);
     hand_out(
         shaders,
         #[cfg(windows)]
@@ -992,15 +1273,122 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
+/// Slot 0x58 `SetOptionX(type, extra flags, size, data)`: tuning of the
+/// console shader's registers (private scratch, VGPR count, LDS size,
+/// exception enables) that does nothing for the host's own pipeline. Accepted;
+/// the first type is noted.
+extern "system" fn set_option(_this: This, kind: u32, _flags: u64, size: u32, _data: *const u8) -> HRESULT {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!(kind, size, "a pipeline state's console option is accepted and left out"));
+    crate::object::S_OK
+}
+
+/// Slot 0x58 by the console's order, `GetInformationX(info, extra options, out
+/// blob)` (`VICTORY_PIPELINE_PACKET`): the scratch size answered as a blob,
+/// the symbol table refused ([`contract::information`]). The title's one
+/// caller seen, the AMD upscaler (`amd_fidelityfx_upscaler_xbox.dll` call at
+/// +0x586d), passes info 0 and a zeroed out pointer, and skips a null blob.
+extern "system" fn get_information(this: This, info: u32, _extra: u64, out: *mut This) -> HRESULT {
+    if out.is_null() {
+        return crate::object::E_POINTER;
+    }
+    let facts = pipeline(this).shaders.iter().find_map(|s| s.console_facts().filter(|f| f.compute));
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!(info, "GetInformationX on a pipeline state"));
+    match contract::information(info, facts.as_ref()) {
+        Ok(bytes) => contract::hand_out_blob(bytes, out),
+        Err(hr) => {
+            // SAFETY: checked non-null; the title passes room for a pointer.
+            unsafe { out.write(std::ptr::null()) };
+            hr
+        }
+    }
+}
+
+/// Slot 0x60 by the console's order, `SetOptionX(type, extra flags, size, data)`
+/// (`VICTORY_PIPELINE_PACKET`): recorded ([`contract::set_option`]); the LDS
+/// size is checked against the program at each dispatch.
+extern "system" fn set_option_x(this: This, kind: u32, _flags: u64, size: u32, data: *const u8) -> HRESULT {
+    let p = pipeline(this);
+    let compute = p.shaders.iter().any(|s| s.stage == "compute");
+    contract::set_option(&p.options, compute, kind, size, data)
+}
+
 /// IUnknown 3, object 4, device child 1, pipeline 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    f[11] = set_option as *const (); // 0x58
     Table(f)
 };
 
+/// With `VICTORY_PIPELINE_PACKET`: the console's order (its pipeline
+/// state's function table): GetCachedBlob 0x40, GetGraphicsDesc
+/// 0x48, GetComputeDesc 0x50, GetInformationX 0x58, SetOptionX 0x60,
+/// PatchShadersX 0x68 (the getters and the patcher stay unwritten and log).
+static CONTRACT_FUNCTIONS: Table<24> = {
+    let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
+    f[0] = query as *const ();
+    f[2] = release as *const ();
+    f[7] = object::parent_device as *const (); // 0x38
+    f[11] = get_information as *const (); // 0x58
+    f[12] = set_option_x as *const (); // 0x60
+    Table(f)
+};
+
+/// At each dispatch with `VICTORY_PIPELINE_PACKET` on: what of the list's
+/// launch parameters and the pipeline's `SetOptionX` LDS size the host does
+/// not follow, and (for `DispatchX`, `flags` given) whether its W32 flag
+/// agrees with the program's wave size. Logged once per reason and counted;
+/// the dispatch runs as translated either way.
+pub(crate) fn check_dispatch(this: This, launch: Option<&contract::Launch>, flags: Option<u32>) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    let Some(facts) = p.shaders.iter().find_map(|s| s.console_facts().filter(|f| f.compute)) else {
+        return;
+    };
+    let option_lds = p.options.lds_dwords().map(|d| d.saturating_mul(4));
+    let unfollowed = contract::unfollowed(launch, option_lds, &facts);
+    if !unfollowed.is_empty() {
+        contract::UNFOLLOWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        for why in unfollowed {
+            if !seen.contains(&why) {
+                seen.push(why);
+                let hash = p.shaders.first().map(|s| s.hash.clone()).unwrap_or_default();
+                tracing::warn!(
+                    why,
+                    %hash,
+                    ?launch,
+                    ?option_lds,
+                    compiled_lds = facts.lds_bytes(),
+                    threads = ?facts.threads,
+                    "a dispatch's console launch setting is not followed by the host (first time)"
+                );
+            }
+        }
+    }
+    if let Some(flags) = flags
+        && !contract::w32_agrees(flags, facts.wave32)
+    {
+        contract::W32_DISAGREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                flags = format_args!("{flags:#x}"),
+                wave32 = facts.wave32,
+                "a DispatchX W32 flag disagrees with its program's wave size (the host runs it as translated)"
+            )
+        });
+    }
+}
+
+pub(crate) mod contract;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
@@ -1023,10 +1411,52 @@ pub(crate) unsafe fn create_root_signature(
     // SAFETY: as the caller promises.
     unsafe { samplers::create_root(device, bytes, what) }
 }
+
+/// A heap sampler of the layer's (the title's, a null one): it takes its
+/// place in the list of samplers kept across launches first
+/// (`samplers::create_sampler`, `VICTORY_SAMPLER_FIRST`).
+///
+/// # Safety
+/// `at` must be a slot of a live sampler heap.
+#[cfg(windows)]
+pub(crate) unsafe fn create_sampler(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC,
+    at: windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    // SAFETY: as the caller promises.
+    unsafe { samplers::create_sampler(device, desc, at) }
+}
+
+/// The host's device was made: the listed samplers are made before
+/// anything else (`samplers::device_made`).
+#[cfg(windows)]
+pub(crate) fn device_made(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    samplers::device_made(device);
+}
+
+/// Streamline is about to get the host's device: a static sampler new from
+/// now on is not stored in the library (`samplers::plugin_handed_device`).
+#[cfg(windows)]
+pub(crate) fn plugin_handed_device() {
+    samplers::plugin_handed_device();
+}
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;
+
+/// Pipelines queued and not made yet (for the A/B in-world gate, `crate::ab`).
+#[cfg(feature = "diagnostics")]
+pub(crate) use make::waiting;
+
+/// Whether draws are held for pipelines now (`VICTORY_GATE_ALWAYS=3`'s load
+/// hold), the world was not entered yet, or a loading screen shows: a wait of
+/// the title's held on the card then counts apart (`crate::throttle`).
+#[cfg(windows)]
+pub(crate) fn held_or_loading() -> bool {
+    make::held_or_loading()
+}
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`), and saves the library when a
@@ -1035,6 +1465,25 @@ mod make;
 pub(crate) fn trim_library() {
     library::trim();
     library::save_if_due();
+}
+
+/// (pipelines being made right now, pipelines queued), lock-free.
+#[cfg(windows)]
+pub(crate) fn counts() -> (u64, u64) {
+    make::counts()
+}
+
+/// Draws dropped for a pipeline still pending, and request / demand -> claim
+/// waits (`get_stats`, BLACKOUT-1).
+#[cfg(windows)]
+pub(crate) fn pso_stats() -> [(&'static str, f64); 11] {
+    make::stats()
+}
+
+/// Pipeline job throughput and stage times (`get_stats`, PSO-THROUGHPUT-1).
+#[cfg(windows)]
+pub(crate) fn pso_throughput_stats() -> Vec<(&'static str, f64)> {
+    make::throughput_stats()
 }
 
 /// Saves of the whole pipeline library since the start: their number,
@@ -1071,8 +1520,23 @@ pub(crate) fn wake_workers() {
     make::wake_workers();
 }
 
+/// Whether `VICTORY_SHADER_SAVE` saves the shader logged as `hash`: every shader when `only`
+/// (`VICTORY_SHADER_SAVE_ONLY`) is unset, else those whose whole logged hash it lists.
+fn save_named(only: Option<&std::ffi::OsStr>, hash: &str) -> bool {
+    only.is_none_or(|list| list.to_string_lossy().split(',').any(|h| h.trim().eq_ignore_ascii_case(hash)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shader_save_is_limited_to_the_hashes_listed() {
+        let named = |list: Option<&str>, hash| super::save_named(list.map(std::ffi::OsStr::new), hash);
+        assert!(named(None, "0123456789abcdef"));
+        assert!(named(Some("0011223344556677, 0123456789ABCDEF"), "0123456789abcdef"));
+        assert!(!named(Some("0123456789abcde"), "0123456789abcdef"));
+        assert!(!named(Some(""), "0123456789abcdef"));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
@@ -1158,7 +1622,59 @@ mod tests {
             &pipeline(p).shaders[1],
             &pipeline(q).shaders[1]
         ));
+        let option: extern "system" fn(This, u32, u64, u32, *const u8) -> HRESULT = slot(p, 0x58);
+        assert_eq!(option(p, 1, 0, 4, std::ptr::null()), S_OK);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+    }
+
+    /// `VICTORY_PIPELINE_PACKET`: the packet's wave-32 bit
+    /// where the title's inline `IsWave32` reads it (object +0x10, dword 4),
+    /// `GetInformationX` at 0x58 and `SetOptionX` at 0x60 in the console's order
+    /// them; off, the packet is zero and 0x58 is the old option stub.
+    #[test]
+    fn the_packet_switch_fills_is_wave32_and_takes_the_kit_slots() {
+        use crate::object::E_NOTIMPL;
+        let null = std::ptr::null();
+        let dword4 = |p: This| {
+            // SAFETY: a pipeline object: the packet is 8 dwords at +0x10.
+            unsafe { p.cast::<u8>().add(0x10 + 16).cast::<u32>().read() }
+        };
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for wave32 in [true, false] {
+            let container = contract::test_fspx(wave32, 4 << 15);
+            let desc = ComputeHead { root: null, stage: Bytecode { code: container.as_ptr(), size: container.len() } };
+            contract::with_test_level(1, || {
+                let mut p = null;
+                assert_eq!(create_compute(null, &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+                assert_eq!(dword4(p) & contract::WAVE32 != 0, wave32);
+                assert_eq!(pipeline(p).packet[7], contract::NOP);
+                let info: extern "system" fn(This, u32, u64, *mut This) -> HRESULT = slot(p, 0x58);
+                let mut blob = null;
+                assert_eq!(info(p, 0, 0, &mut blob), S_OK);
+                let pointer = slot::<extern "system" fn(This) -> *const u8>(blob, 0x18)(blob);
+                // SAFETY: the blob holds one dword.
+                assert_eq!(unsafe { pointer.cast::<u32>().read_unaligned() }, 0);
+                assert_eq!(release(blob), 0);
+                let mut table = p;
+                assert_eq!(info(p, 1, 0, &mut table), E_NOTIMPL);
+                assert!(table.is_null());
+                let option: extern "system" fn(This, u32, u64, u32, *const u8) -> HRESULT = slot(p, 0x60);
+                let lds = 8192u32.to_le_bytes();
+                assert_eq!(option(p, 2, 0, 4, lds.as_ptr()), S_OK);
+                assert_eq!(pipeline(p).options.lds_dwords(), Some(8192));
+                // 8192 dwords are 32 KiB, above the 2 KiB compiled: logged, not followed.
+                check_dispatch(p, None, Some(if wave32 { contract::DISPATCH_W32 } else { 0 }));
+                assert_eq!(release(p), 0);
+            });
+            contract::with_test_level(0, || {
+                let mut p = null;
+                assert_eq!(create_compute(null, &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+                assert_eq!(pipeline(p).packet, [0; 8]);
+                let option: extern "system" fn(This, u32, u64, u32, *const u8) -> HRESULT = slot(p, 0x58);
+                assert_eq!(option(p, 1, 0, 4, null.cast()), S_OK);
+                assert_eq!(release(p), 0);
+            });
+        }
     }
 
     /// The stream layout the title builds (title+0x86f090): root
@@ -1213,5 +1729,42 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[test]
+    fn truncated_pipeline_stream_is_not_read_past_size() {
+        let vs = [1u8, 2, 3, 4];
+        let mut buf = [0u8; 40];
+        let put = |buf: &mut [u8], at: usize, v: u64| buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Vertex shader subobject (kind 1, size 24), truncated to 8 bytes.
+        put(&mut buf, 0, 1);
+        put(&mut buf, 8, vs.as_ptr() as u64);
+        put(&mut buf, 16, vs.len() as u64);
+        let desc = StreamDesc {
+            size: 8,
+            stream: buf.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert!(shaders(p).is_empty());
+        release(p);
+
+        // Render-target formats subobject (kind 15, size 40), truncated to 8 bytes.
+        buf.fill(0);
+        put(&mut buf, 0, 15 | (28u64 << 32));
+        put(&mut buf, 32, 1u64 << 32);
+        let desc = StreamDesc {
+            size: 8,
+            stream: buf.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        #[cfg(windows)]
+        {
+            let g = pipeline(p).host.graphics.as_deref().unwrap();
+            assert_eq!(g.targets.NumRenderTargets, 0);
+        }
+        release(p);
     }
 }

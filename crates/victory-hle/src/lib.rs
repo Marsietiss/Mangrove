@@ -1,4 +1,4 @@
-//! Our implementation of the console system API surface.
+//! Our implementation of the Xbox system API surface.
 //!
 //! A title imports from three kinds of DLLs, and each gets its own policy:
 //!
@@ -11,6 +11,10 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+#[cfg(windows)]
+mod freeze_counters;
+#[cfg(windows)]
+mod freeze_holder;
 mod host;
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -20,6 +24,9 @@ pub use victory_gpu::frames_begun;
 pub mod modules;
 #[cfg(windows)]
 pub mod mousehook;
+/// The upload ring's book hooks (`VICTORY_RING_BOOK`; off by default).
+#[cfg(windows)]
+pub mod ringhook;
 mod registry;
 pub mod runtime;
 

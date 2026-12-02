@@ -5,7 +5,8 @@
 //! presenting or submitting threads hold for long: the numbers are atomics
 //! the frame line stores, the switches atomics, the keys a list the input
 //! poll reads, and a screenshot is the screen's copy of the window (GDI),
-//! not the title's frames.
+//! not the title's frames: it shows whatever is on the screen over the
+//! game, including other windows. `capture_frames` is the private way.
 //!
 //! A request is one object a line: `{"id": any, "cmd": "<name>", ...}`, and
 //! the reply `{"id": .., "ok": true, "result": ..}` or `{"id": .., "ok":
@@ -14,13 +15,36 @@
 //! - `list_switches`; `set_switch` {`name`, `value`}: only the live ones
 //!   (v3: also `bvh_no_hit`, `ambient`, `dump_next_frame`, and
 //!   `time_of_day` / `time_scale` where `super::clock` shows them; a hidden
-//!   one is not listed and refused);
+//!   one is not listed and refused), in the switch index's order
+//!   (`crate::switches`);
+//! - `list_registry`: every live switch with its default, all its choices,
+//!   what it does and when it is live, and the launch variables declared in
+//!   this crate with their values now;
 //! - `get_log_tail` {`n` (50, at most 2000), `filter` (a substring)}: from
 //!   the run's log (`VICTORY_CONTROL_LOG`, else `VICTORY_RUN_DIR\victory.log`);
 //! - `press_keys` {`keys`: ["Enter", "A"] or "Enter,A", `hold_ms` (200),
 //!   `gap_ms` (100)}: through the scripted keys' path (`VICTORY_KEYS`);
-//! - `screenshot`: the window as the screen shows it, to a PNG in the run
-//!   folder (`VICTORY_RUN_DIR`, else beside the exe); its path;
+//! - `screenshot`: WARNING, it copies the SCREEN (GDI BitBlt of the window's
+//!   area, with CAPTUREBLT): any window over the game, a private one too, is
+//!   in the picture. A PNG in the run folder (`VICTORY_RUN_DIR`, else beside
+//!   the exe); its path. Use `capture_frames` to see only our own output;
+//! - `capture_frames` {`count` (1, 1-16), `every` (1, 1-8 presents), `crop`
+//!   as `x`,`y`,`w`,`h` (all four, else the whole frame)}: our composed
+//!   image read back from the GPU in the present, before the swap chain
+//!   (`crate::grab`); never the screen, a window or the desktop. Without
+//!   that readback (no diagnostics build, a non-8-bit format) it is an
+//!   error, with no screen fallback. Lossless PNGs and `frames.json`
+//!   (frame number, size, format, crop) go in a new `capture-<secs>-<n>`
+//!   folder of the run folder. Our menu panel is not in them; the title's
+//!   own interface plane is when `composed` is true. The title's own
+//!   temporal anti-aliasing and upscaling (FidelityFX), and ours (DLSS
+//!   Super Resolution, which runs in place of the title's FidelityFX
+//!   dispatch inside the title's own command list: `streamline::upscale`),
+//!   come BEFORE this point and are IN the frames. Only frame generation's
+//!   extra frames (made inside the swap chain's Present) and the desktop's
+//!   own composition come after and are not. Each frame's entry also has
+//!   `flicker_counters` (draw counts, `crate::flicker`) with a `basis` that
+//!   says which lists they cover. At most 400 MiB of RGB is held per request;
 //! - `read_memory` {`addr`, `len` (64, at most 64 KiB)}: title memory as
 //!   hex (`??` where a page cannot be read);
 //! - `scan_memory` {`value`, `type` (u8/u32/i32/f32), `start`/`end` (else
@@ -30,6 +54,23 @@
 //!   shown;
 //! - `write_memory` {`addr`, `hex` | `value` + `type`}: only with
 //!   `VICTORY_CONTROL_WRITE=1` and inside the allow-list (`memory`);
+//! - `get_position`: the player's x, y, z; `teleport` {`x`, `y`, `z`?,
+//!   `heading`? (radians, default 0: the ped's facing), `hold_frames`?};
+//! - `get_camera`: the follow camera's absolute `yaw` (heading) and `pitch`
+//!   in radians (and degrees) as the native mouse hook last saw them
+//!   (`valid` false until the hook has; needs `VICTORY_NATIVE_MOUSE` on),
+//!   `accum_yaw`/`accum_pitch` (all look deltas summed since the first look
+//!   call: a relative value that also moves with the pad), `looks` (look
+//!   calls seen), `locked` (a `set_camera` still being applied);
+//! - `set_camera` {`yaw` | `heading`, `pitch`, `degrees` (false), `hold_ms`
+//!   (0), `clear`}: turns the camera to those absolute angles by injecting
+//!   the missing delta through the mouse hook's look block (once per new
+//!   observation, learning the block's sign from the first correction), and
+//!   with `hold_ms` keeps correcting for about that long (16 ms a look call)
+//!   against drift (the title's follow camera falling in behind a walking
+//!   player). `pitch` alone or `yaw` alone leaves the other as it is.
+//!   `clear` true drops a pending one. Pair it with `teleport`: move, then
+//!   `set_camera` with the angles `get_camera` gave before;
 //! - `hello`: the run folder, the log's path, the port's version, the
 //!   image's base and whether writes are on.
 
@@ -76,6 +117,13 @@ fn client(stream: TcpStream) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
+    // A client speaks JSON lines, so its first byte is `{`. Anything else (an
+    // HTTP request from a web page: `POST`, `GET`, `Host:`) is closed
+    // without an answer and without reading on, so no command in a body runs.
+    match reader.fill_buf()?.first() {
+        Some(b'{') => {}
+        _ => return Ok(()),
+    }
     loop {
         let mut line = Vec::new();
         let read = reader.by_ref().take(LONGEST_LINE).read_until(b'\n', &mut line)?;
@@ -142,8 +190,11 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
         "write_memory" => super::memory::write_command(request),
         "get_position" => Ok(get_position()),
         "teleport" => teleport_command(request),
+        "get_camera" => Ok(get_camera()),
+        "set_camera" => set_camera_command(request),
         "get_stats" => Ok(super::stats().json()),
         "list_switches" => Ok(switches()),
+        "list_registry" => Ok(registry()),
         "set_switch" => {
             let name = text("name").ok_or("set_switch needs \"name\"")?;
             let value = match request.get("value") {
@@ -152,8 +203,7 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
                 Some(Value::Bool(b)) => u8::from(*b).to_string(),
                 _ => return Err("set_switch needs \"value\"".into()),
             };
-            let change = super::parse_change(name, &value)?;
-            super::apply(change)?;
+            super::set_switch(name, &value)?;
             Ok(obj(vec![("name", s(name)), ("value", s(super::switch_value(name).unwrap_or_default()))]))
         }
         "get_log_tail" => {
@@ -175,8 +225,9 @@ fn command(cmd: &str, request: &Value) -> Result<Value, String> {
             Ok(obj(vec![("keys", n(keys.len() as f64)), ("takes_ms", n(took.as_millis() as f64))]))
         }
         "screenshot" => screenshot().map(|path| obj(vec![("path", s(path.display().to_string()))])),
+        "capture_frames" => capture_frames(request),
         other => Err(format!(
-            "unknown cmd {other:?} (hello, get_stats, list_switches, set_switch, get_log_tail, press_keys, screenshot, read_memory, scan_memory, write_memory, get_position, teleport)"
+            "unknown cmd {other:?} (hello, get_stats, list_switches, list_registry, set_switch, get_log_tail, press_keys, screenshot, capture_frames, read_memory, scan_memory, write_memory, get_position, teleport, get_camera, set_camera)"
         )),
     }
 }
@@ -199,6 +250,75 @@ fn get_position() -> Value {
             ("z", Value::Null),
         ]),
     }
+}
+
+fn get_camera() -> Value {
+    let o = victory_core::camera::observed();
+    let (yaw, pitch) = o.angles.map_or((Value::Null, Value::Null), |(h, p)| (n(f64::from(h)), n(f64::from(p))));
+    let (yaw_deg, pitch_deg) = o
+        .angles
+        .map_or((Value::Null, Value::Null), |(h, p)| (n(f64::from(h.to_degrees())), n(f64::from(p.to_degrees()))));
+    obj(vec![
+        ("valid", Value::Bool(o.angles.is_some())),
+        ("yaw", yaw),
+        ("pitch", pitch),
+        ("yaw_deg", yaw_deg),
+        ("pitch_deg", pitch_deg),
+        ("accum_yaw", n(f64::from(o.accum.0))),
+        ("accum_pitch", n(f64::from(o.accum.1))),
+        ("observations", n(o.seq as f64)),
+        ("looks", n(o.looks as f64)),
+        ("locked", Value::Bool(victory_core::camera::is_locked())),
+    ])
+}
+
+/// `set_camera`'s target `(yaw, pitch)` in radians from the request; a
+/// missing one is `None` (kept as it is).
+pub(crate) fn camera_target(request: &Value) -> Result<(Option<f32>, Option<f32>), String> {
+    let degrees = matches!(request.get("degrees"), Some(Value::Bool(true)));
+    let angle = |keys: &[&str]| -> Result<Option<f32>, String> {
+        for k in keys {
+            match request.get(k) {
+                None | Some(Value::Null) => {}
+                Some(Value::Num(v)) if v.is_finite() => {
+                    let r = if degrees { v.to_radians() } else { *v };
+                    return Ok(Some(r as f32));
+                }
+                Some(_) => return Err(format!("{k} must be a finite number")),
+            }
+        }
+        Ok(None)
+    };
+    let yaw = angle(&["yaw", "heading"])?;
+    let pitch = angle(&["pitch"])?;
+    if let Some(p) = pitch
+        && p.abs() > 1.6
+    {
+        return Err("pitch must be within -1.6..=1.6 radians".into());
+    }
+    Ok((yaw, pitch))
+}
+
+fn set_camera_command(request: &Value) -> Result<Value, String> {
+    if matches!(request.get("clear"), Some(Value::Bool(true))) {
+        victory_core::camera::clear();
+        return Ok(get_camera());
+    }
+    let (yaw, pitch) = camera_target(request)?;
+    if yaw.is_none() && pitch.is_none() {
+        return Err("set_camera needs \"yaw\" and/or \"pitch\" (or \"clear\": true)".into());
+    }
+    let hold_ms = match request.get("hold_ms") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Num(v)) if v.is_finite() && *v >= 0.0 => (*v as u32).min(60_000),
+        Some(_) => return Err("hold_ms must be a non-negative number (0..=60000)".into()),
+    };
+    let o = victory_core::camera::observed();
+    let Some((cur_yaw, cur_pitch)) = o.angles else {
+        return Err("camera angles not seen yet (native mouse hook off, or no camera update since launch)".into());
+    };
+    victory_core::camera::set(yaw.unwrap_or(cur_yaw), pitch.unwrap_or(cur_pitch), hold_ms, None);
+    Ok(get_camera())
 }
 
 fn teleport_command(request: &Value) -> Result<Value, String> {
@@ -261,32 +381,72 @@ pub(crate) fn parse_keys(names: &[String]) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// `list_switches`: the switches shown now, in the index's order, each
+/// with its value now, the choices on offer and whether it can change now.
 fn switches() -> Value {
-    let live_cap = super::cap_live();
     Value::Arr(
         super::SWITCHES
             .iter()
-            .filter(|sw| super::shown(sw.name))
+            .filter(|sw| sw.entry.shown())
             .map(|sw| {
-                let live = sw.name != "frame_cap" || live_cap;
                 obj(vec![
                     ("name", s(sw.name)),
                     ("var", s(sw.var)),
-                    ("value", s(super::switch_value(sw.name).unwrap_or_default())),
-                    ("choices", {
-                        let choices = if sw.name == "late_wait_lists" { super::lists_choices() } else { sw.choices };
-                        Value::Arr(choices.iter().map(|c| s(*c)).collect())
-                    }),
-                    ("live", Value::Bool(live)),
+                    ("value", s(sw.entry.value())),
+                    ("choices", Value::Arr(sw.entry.offered().iter().map(|c| s(*c)).collect())),
+                    ("live", Value::Bool(sw.entry.live())),
                 ])
             })
             .collect(),
     )
 }
 
+/// `list_registry`: every live switch with what `list_switches` gives and
+/// its default, every choice, what it does, when it is live and whether it
+/// is shown now; and this crate's launch variables, each with its value now
+/// (`null`: not set). The other crates' launch variables are in the docs
+/// the registry writes (`crate::switches`).
+fn registry() -> Value {
+    let switches = super::SWITCHES
+        .iter()
+        .map(|sw| {
+            let e = sw.entry;
+            obj(vec![
+                ("name", s(sw.name)),
+                ("var", s(sw.var)),
+                ("value", s(e.value())),
+                ("default", s(e.default())),
+                ("choices", Value::Arr(e.offered().iter().map(|c| s(*c)).collect())),
+                ("all_choices", Value::Arr(sw.choices.iter().map(|c| s(*c)).collect())),
+                ("live", Value::Bool(e.live())),
+                ("when", s(e.when())),
+                ("shown", Value::Bool(e.shown())),
+                ("what", s(e.what())),
+            ])
+        })
+        .collect();
+    let launch = crate::switches::LAUNCH
+        .iter()
+        .map(|l| {
+            obj(vec![
+                ("var", s(l.var)),
+                ("value", std::env::var(l.var).map_or(Value::Null, s)),
+                ("default", s(l.default)),
+                ("what", s(l.what)),
+                ("file", s(l.file)),
+            ])
+        })
+        .collect();
+    obj(vec![("switches", Value::Arr(switches)), ("launch", Value::Arr(launch))])
+}
+
+victory_core::launch_var!("VICTORY_RUN_DIR", "", "The run folder: the log, screenshots, captures (unset: beside the exe)");
+
 fn run_dir() -> Option<PathBuf> {
     std::env::var_os("VICTORY_RUN_DIR").map(PathBuf::from)
 }
+
+victory_core::launch_var!("VICTORY_CONTROL_LOG", "", "The log get_log_tail reads (unset: victory.log in VICTORY_RUN_DIR)");
 
 fn log_path() -> Option<PathBuf> {
     std::env::var_os("VICTORY_CONTROL_LOG").map(PathBuf::from).or_else(|| run_dir().map(|d| d.join("victory.log")))
@@ -319,7 +479,92 @@ pub(crate) fn tail(path: &Path, lines: usize, filter: Option<&str>) -> std::io::
     Ok(picked.into_iter().rev().collect())
 }
 
-/// The title's window as the screen shows it, saved; its path.
+/// `capture_frames`: our own composed frames, read back in the present.
+fn capture_frames(request: &Value) -> Result<Value, String> {
+    let number = |key: &str| request.get(key).and_then(Value::as_f64);
+    let crop = match request.get("crop") {
+        Some(c @ Value::Obj(_)) => ["x", "y", "w", "h"].map(|k| c.get(k).and_then(Value::as_f64)),
+        Some(Value::Null) | None => ["x", "y", "w", "h"].map(number),
+        Some(_) => return Err("crop is an object {x, y, w, h}".into()),
+    };
+    let req = crate::grab::parse_request(number("count"), number("every"), crop)?;
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = req;
+        Err("capture_frames needs a diagnostics build (it reads our own frame back); the screenshot command copies the screen instead and is not used as a fallback".into())
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let dir = run_dir()
+            .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+            .unwrap_or_default();
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let folder = dir.join(format!("capture-{secs}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let rx = crate::grab::start(req)?;
+        // Flicker counters for the frames taken; ends when this returns.
+        let flicker = crate::flicker::Capture::begin(crate::queue::presented());
+        // Frames can only come when the title presents; wait a bounded time.
+        let wait = Duration::from_secs(30 + u64::from(req.count) * u64::from(req.every) * 2);
+        let taken = match rx.recv_timeout(wait) {
+            Ok(Ok(frames)) => frames,
+            Ok(Err(why)) => return Err(why),
+            Err(_) => {
+                crate::grab::cancel();
+                return Err(format!("no frames after {} s: is the title presenting?", wait.as_secs()));
+            }
+        };
+        let numbers: Vec<u64> = taken.iter().map(|t| t.frame).collect();
+        let counters = flicker.reports(&numbers);
+        let thin = crate::list::thin::on();
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let mut files = Vec::new();
+        let mut meta = Vec::new();
+        for (i, t) in taken.iter().enumerate() {
+            let name = format!("cap-{i:02}-f{}.png", t.frame);
+            let png = crate::capture::png(t.crop.w, t.crop.h, &t.rgb);
+            std::fs::write(folder.join(&name), png).map_err(|e| format!("{name}: {e}"))?;
+            files.push(s(folder.join(&name).display().to_string()));
+            meta.push(obj(vec![
+                ("file", s(name)),
+                ("index", n(i as u32)),
+                ("frame", n(t.frame as f64)),
+                ("width", n(t.crop.w)),
+                ("height", n(t.crop.h)),
+                ("source_width", n(t.source_width)),
+                ("source_height", n(t.source_height)),
+                ("format", s(t.format)),
+                ("crop", obj(vec![("x", n(t.crop.x)), ("y", n(t.crop.y)), ("w", n(t.crop.w)), ("h", n(t.crop.h))])),
+                ("title_interface_plane_included", Value::Bool(t.composed)),
+                ("flicker_counters", counters.get(i).and_then(|c| json::parse(&c.to_json(thin)).ok()).unwrap_or(Value::Null)),
+            ]));
+        }
+        let index = obj(vec![
+            (
+                "source",
+                s("our composed image, read back from the GPU in the present before the swap chain; not the screen"),
+            ),
+            ("our_menu_panel_included", Value::Bool(false)),
+            (
+                "captured_after",
+                s("the title's temporal AA and upscaling, and DLSS Super Resolution if on; frame generation's extra frames are not in these images"),
+            ),
+            ("every", n(req.every)),
+            ("frames", Value::Arr(meta)),
+        ]);
+        std::fs::write(folder.join("frames.json"), index.to_json()).map_err(|e| format!("frames.json: {e}"))?;
+        Ok(obj(vec![
+            ("folder", s(folder.display().to_string())),
+            ("index", s(folder.join("frames.json").display().to_string())),
+            ("count", n(files.len() as u32)),
+            ("files", Value::Arr(files)),
+            ("our_menu_panel_included", Value::Bool(false)),
+        ]))
+    }
+}
+
+/// The title's window as the screen shows it, saved; its path. This
+/// copies the SCREEN: windows over the game are in it.
 fn screenshot() -> Result<PathBuf, String> {
     let hwnd = super::game_window();
     if hwnd == 0 {
@@ -424,6 +669,61 @@ fn grab(hwnd: usize) -> Result<(u32, u32, Vec<u8>), String> {
 mod tests {
     use super::*;
 
+    /// What a client that sends `bytes` gets back (all of it, until the port
+    /// closes the connection), through a real loopback connection.
+    fn exchange(bytes: &[u8]) -> Vec<u8> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = client(stream);
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(bytes).unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        let _ = c.read_to_end(&mut got);
+        server.join().unwrap();
+        got
+    }
+
+    /// A web page can reach 127.0.0.1 with a form POST or a request line; a
+    /// valid command in the body or after a header line must not run: the
+    /// port closes without a byte of answer. (Must fail if the guard is gone:
+    /// the same command as a bare JSON line is answered, below.)
+    #[test]
+    fn an_http_request_cannot_deliver_a_command() {
+        let command = r#"{"id":1,"cmd":"set_switch","name":"no_such_switch","value":"1"}"#;
+        let post = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:47800\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{command}\n",
+            command.len()
+        );
+        let get = format!("GET / HTTP/1.1\r\nHost: x\r\n\r\n{command}\n");
+        let host = format!("Host: x\r\n{command}\n");
+        let blank = format!("\n{command}\n");
+        let space = format!(" {command}\n");
+        for request in [post, get, host, blank, space] {
+            assert!(exchange(request.as_bytes()).is_empty(), "answered: {request:?}");
+        }
+        assert!(exchange(b"").is_empty());
+        // The same command as a bare JSON line is answered (it is refused as
+        // a command, not dropped): the guard is what the others hit.
+        assert!(!exchange(format!("{command}\n").as_bytes()).is_empty());
+    }
+
+    /// Control: a JSON client (the MCP tool sends `json.dumps(request) + "\n"`)
+    /// is answered, one line a request.
+    #[test]
+    fn a_json_line_client_is_answered() {
+        let got = exchange(b"{\"id\": 7, \"cmd\": \"hello\"}\n{\"id\": 8, \"cmd\": \"nope\"}\n");
+        let text = String::from_utf8(got).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text:?}");
+        assert!(lines[0].contains("\"ok\":true") && lines[0].contains("\"id\":7"), "{}", lines[0]);
+        assert!(lines[1].contains("\"ok\":false"), "{}", lines[1]);
+    }
+
     fn reply(line: &str) -> Value {
         let text = handle(line);
         assert!(text.ends_with('\n') && !text[..text.len() - 1].contains('\n'), "one line: {text:?}");
@@ -456,6 +756,26 @@ mod tests {
         assert_eq!(listed("late_wait_lists"), "32");
         crate::host::set_late_most(launched);
         assert_eq!(crate::host::late_most_asked(), launched);
+    }
+
+    /// A frame's `flicker_counters` entry parses as JSON with the key names
+    /// the meter reads (`tools/flicker_meter.py`).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn flicker_counters_entry_is_json() {
+        let mut counts = crate::flicker::Counts::default();
+        counts.bind(1);
+        counts.add(crate::flicker::C::Draws);
+        counts.skip(crate::flicker::C::SkipIndexShadow, 0xfeed);
+        let report = crate::flicker::Report { frame: 77, counts, twins: Some([4, 3, 1, 0, 0]), partial_start: true, kept: true };
+        let v = json::parse(&report.to_json(false)).unwrap();
+        assert_eq!(v.get("draws"), Some(&n(1)));
+        assert_eq!(v.get("skip_index_shadow"), Some(&n(1)));
+        assert_eq!(v.get("partial_start"), Some(&Value::Bool(true)));
+        assert!(v.get("basis").and_then(Value::as_str).unwrap().contains("ExecuteCommandLists"));
+        assert_eq!(v.get("twins").and_then(|t| t.get("made")), Some(&n(3)));
+        let Some(Value::Arr(list)) = v.get("skipped_or_unshadowed_pipelines") else { panic!("{v:?}") };
+        assert_eq!(list[0].get("pipeline").and_then(Value::as_str), Some("000000000000feed"));
     }
 
     #[test]
@@ -510,6 +830,20 @@ mod tests {
         assert_eq!(r.get("result").and_then(|v| v.get("valid")), Some(&Value::Bool(false)));
         let r = reply(r#"{"cmd":"teleport","x":0,"y":0}"#);
         assert_eq!(r.get("ok"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn camera_commands() {
+        let (y, p) = camera_target(&json::parse(r#"{"yaw":90,"pitch":-10,"degrees":true}"#).unwrap()).unwrap();
+        assert!((y.unwrap() - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!((p.unwrap() + 10f32.to_radians()).abs() < 1e-5);
+        assert_eq!(camera_target(&json::parse(r#"{"heading":1.5}"#).unwrap()), Ok((Some(1.5), None)));
+        assert!(camera_target(&json::parse(r#"{"pitch":3}"#).unwrap()).is_err());
+        assert!(camera_target(&json::parse(r#"{"yaw":"x"}"#).unwrap()).is_err());
+        let r = reply(r#"{"cmd":"set_camera"}"#);
+        assert_eq!(r.get("ok"), Some(&Value::Bool(false)));
+        let r = reply(r#"{"cmd":"get_camera"}"#);
+        assert_eq!(r.get("ok"), Some(&Value::Bool(true)));
     }
 
     #[test]

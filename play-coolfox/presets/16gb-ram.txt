@@ -1,0 +1,21 @@
+# 16 GB RAM
+# status: untested
+# launcher: Play-mangrove-16gb.cmd
+#
+# Play-mangrove-16gb.cmd is Play-mangrove.cmd plus low-RAM shedding, smaller host-memory
+# pools, 32 lists in the air, at most 8 pipeline workers and the 8 GB card sweep. Not run on
+# a 16 GB PC with this build.
+#
+# Every ~5 s, after the "memory limits:" log line, print our live memory shared with the card
+# by owner against the system's figure, plus the unexplained rest. A few calls per new
+# buffer, nothing else. It does not stop a crash from running out of RAM by itself; the next
+# log then says what the large "other" part of the shared memory is.
+VICTORY_OTHER_COUNT=1
+#
+# Only when Resizable BAR (Smart Access Memory) is on in the firmware and the log's
+# "host capabilities" line says upload_heaps=true: up to 3 GB of title memory windows move
+# from RAM into the card's memory. With it off this line does nothing. Never run by us on
+# such a PC; a test set that included it showed T-poses and black textures elsewhere (not
+# narrowed down). To use it, remove the "# " at the start of the next line; if T-poses or
+# black textures show up, put it back.
+# VICTORY_WINDOWS_BAR_MB=3072

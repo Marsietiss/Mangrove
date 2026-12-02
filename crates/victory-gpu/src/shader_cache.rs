@@ -138,11 +138,64 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = translate_one;
+    host_shader_as(container, false)
+}
+
+/// The translation of a pixel shader container for draws under the
+/// console's sample mask (`victory_shader::emit::with_pixel_mask`), cached
+/// apart from its plain one (the plain entries keep their key).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, true)
+}
+
+fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        if masked { victory_shader::emit::with_pixel_mask(|| translate_one(c)) } else { translate_one(c) }
+    };
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => {
+            let build = if masked {
+                let mut key = blake3::Hasher::new();
+                key.update(&build());
+                key.update(b"pixel-mask");
+                *key.finalize().as_bytes()
+            } else {
+                build()
+            };
+            let build = lds_switch_key(build, container);
+            cached(cache, &build, container, translate)
+        }
         None => translate(container),
     }
+}
+
+/// SKY-LDS (`VICTORY_LDS_BOUNDS=1`, `VICTORY_LDS_LOOP_ATOMICS=1`): the key of a program those
+/// switches may change takes their values too; every other program, and every program while
+/// both are off, keeps its key, so turning them on translates only those again (upstream keys
+/// the whole cache on them).
+fn lds_switch_key(build: [u8; 32], container: &[u8]) -> [u8; 32] {
+    let Some(switches) = victory_shader::emit::lds_switch_key() else {
+        return build;
+    };
+    // `VICTORY_LDS_ONLY`: which programs the switches apply to, once
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        // (under the pipeline target, which the launchers' log filter shows)
+        tracing::info!(
+            target: "victory_gpu::pipeline",
+            only = %victory_shader::emit::lds_only().key(),
+            "SKY-LDS switches apply to these programs only (VICTORY_LDS_ONLY; '*' = every program in their scope)"
+        );
+    });
+    let hash = blake3::hash(container).to_hex();
+    if !victory_shader::emit::lds_switch_scope_of(container, &hash[..16]) {
+        return build;
+    }
+    let mut key = blake3::Hasher::new();
+    key.update(&build);
+    key.update(&switches);
+    *key.finalize().as_bytes()
 }
 
 /// One container translated; `VICTORY_WAVE_WIDE_ONLY` turns the wave-wide
@@ -154,8 +207,11 @@ fn translate_one(c: &[u8]) -> Result<HostShader, String> {
     // `VICTORY_WAVE_PAIRS_ONLY`: the paired wave64 form first (by default the water's two
     // tiled transmission volumetrics).
     let pairs = victory_shader::emit::wave_pairs_only(&hash[..16]);
-    victory_shader::emit::with_wave_pairs_of(pairs, || {
-        victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c))
+    // (the program's name for the switches that name programs: `VICTORY_LDS_BOUNDS_EXEMPT`)
+    victory_shader::emit::with_program(&hash[..16], || {
+        victory_shader::emit::with_wave_pairs_of(pairs, || {
+            victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c))
+        })
     })
     .map_err(|e| e.to_string())
 }

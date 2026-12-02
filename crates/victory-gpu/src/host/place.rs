@@ -235,6 +235,8 @@ impl Placed {
     /// source or destination), title memory at the destination does. Gives
     /// the bytes if it took them.
     pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
+        // A copy we run ourselves (R0's reader kind, R1's exemption).
+        let _kind = crate::readcensus::with_kind(crate::readcensus::Kind::CopyRun);
         if !free && self.from.is_none() {
             return None;
         }
@@ -347,6 +349,8 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
     crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
 }
+
+victory_core::launch_var!("VICTORY_BVH_SIZE_COPY", "0", "A source shaders store in by address undeclared is copied out of its card copy at its place (1)");
 
 /// `VICTORY_BVH_SIZE_COPY=1` (off unless asked for): a source that shaders
 /// store in by address without declaring it (the ray-tracing structure

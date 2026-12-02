@@ -54,6 +54,21 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
+        // Hash-identical misses in this process share one conversion
+        // (after upstream PR #2072 by ArturoWolff, and the per-key flight of
+        // #1607/#1489 it builds on): the second caller waits for the first
+        // and then finds its entry. Keyed by the canonical root, so cache
+        // instances over one directory meet. Best effort: if the root cannot
+        // be canonicalized the miss converts ungated, as before.
+        let gate_path = std::fs::canonicalize(&self.root)
+            .ok()
+            .and_then(|root| path.strip_prefix(&self.root).ok().map(|rel| root.join(rel)));
+        let flight = gate_path.map(Flight::acquire);
+        let _turn = flight.as_ref().map(Flight::lock);
+        if flight.is_some() && path.is_file() {
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit after waiting");
+            return Ok(path);
+        }
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
@@ -69,6 +84,45 @@ impl Cache {
         }
         published?;
         Ok(path)
+    }
+}
+
+type Gates = std::collections::HashMap<PathBuf, (std::sync::Arc<std::sync::Mutex<()>>, usize)>;
+
+/// The per-key gates of misses in flight, with how many callers hold each.
+fn gates() -> &'static std::sync::Mutex<Gates> {
+    static GATES: std::sync::OnceLock<std::sync::Mutex<Gates>> = std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+/// One caller's hold on a key's gate; the entry goes with its last holder.
+struct Flight {
+    path: PathBuf,
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+impl Flight {
+    fn acquire(path: PathBuf) -> Self {
+        let mut gates = gates().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = gates.entry(path.clone()).or_insert_with(|| (Default::default(), 0));
+        entry.1 += 1;
+        Flight { gate: entry.0.clone(), path }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut gates = gates().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = gates.get_mut(&self.path) {
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                gates.remove(&self.path);
+            }
+        }
     }
 }
 
@@ -120,6 +174,59 @@ mod tests {
             self.runs.fetch_add(1, Ordering::Relaxed);
             Ok(input.to_ascii_uppercase())
         }
+    }
+
+    /// Two threads missing the same key at once convert it once; a distinct
+    /// key is not held up by the first; the gates are gone afterwards.
+    #[test]
+    fn concurrent_misses_of_one_key_convert_once() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        struct Slow {
+            runs: AtomicUsize,
+            entered: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+            release: std::sync::Mutex<mpsc::Receiver<()>>,
+        }
+        impl Converter for Slow {
+            fn id(&self) -> &'static str {
+                "test.slow"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                self.runs.fetch_add(1, Ordering::Relaxed);
+                if input == b"a" {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        tx.send(()).unwrap();
+                    }
+                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
+                }
+                Ok(input.to_ascii_uppercase())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let conv = Slow {
+            runs: AtomicUsize::new(0),
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: std::sync::Mutex::new(release_rx),
+        };
+        std::thread::scope(|s| {
+            let first = s.spawn(|| cache.get_or_convert(&conv, b"a").unwrap());
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let second = s.spawn(|| cache.get_or_convert(&conv, b"a").unwrap());
+            // A distinct key finishes while the first conversion is held.
+            let other = cache.get_or_convert(&conv, b"b").unwrap();
+            assert_eq!(std::fs::read(other).unwrap(), b"B");
+            std::thread::sleep(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), second.join().unwrap());
+        });
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 2, "a once, b once");
+        assert!(gates().lock().unwrap().is_empty());
     }
 
     #[test]

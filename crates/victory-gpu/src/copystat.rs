@@ -518,15 +518,12 @@ pub(crate) fn process_memory() -> (u64, u64) {
 
 /// The PC's memory in bytes: physical memory free, and what is left to
 /// commit.
+/// (`VICTORY_SIMULATE_RAM_MB`: as a PC with that much RAM would have.)
 fn system_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    unsafe { GlobalMemoryStatusEx(&mut m) };
-    (m.ullAvailPhys, m.ullAvailPageFile)
+    crate::residency::memory_status().map_or((0, 0), |m| (m.ullAvailPhys, m.ullAvailPageFile))
 }
+
+victory_core::launch_var!("VICTORY_MEMORY_MAP", "1", "The address space walked for the memory map line (0: not; diagnostics builds)");
 
 /// Whether the address space is walked for the memory map line
 /// ([`log_memory_map`]). On by default (this module is in diagnostics
@@ -818,6 +815,7 @@ fn brief_memory() {
     let mapped = [0, 1].map(|i| crate::host::MAPPED[i].load(Relaxed));
     let shared = crate::host::MAPPED_SHARED.load(Relaxed);
     let saves = crate::pipeline::library_saves();
+    let sharedline = shared_breakdown(memory);
     let now = [faults, kinds[2], kinds[3], kinds[4], kinds[5], mapped[0], mapped[1], shared, kinds[6]];
     let (seconds, d) = {
         let mut last = BRIEF.lock().unwrap_or_else(|e| e.into_inner());
@@ -837,7 +835,7 @@ fn brief_memory() {
          the card {} of {} MB ({:.1} %): host copies of textures the title fills {} MB ({} alive) + tiles {} MB, other host textures (targets, written) {} MB, \
          free in our texture blocks {} MB, card copies of title memory {} MB; kept for copies {} MB and targets {} MB; the queue {}; \
          since the line before ({:.1} s): {} host copies let go {} MB, {} made again {} MB, {} made; {} waits for new card memory {:.1} ms ({} shared); \
-         library saves since the start: {} in {} ms (the longest {} ms, {} MB written)",
+         library saves since the start: {} in {} ms (the longest {} ms, {} MB written); {}{}",
         mb(working),
         mb(peak),
         mb(private),
@@ -870,8 +868,57 @@ fn brief_memory() {
         saves[1],
         saves[2],
         mb(saves[3]),
+        sharedline,
+        crate::oomrec::brief_tail(),
     );
     brief_blocks();
+}
+
+/// The PC's memory shared with the card, the part of the memory line that says
+/// who holds it: the budget (capped by `VICTORY_SHARED_BUDGET_MB`), the use as
+/// the system counts it, and what we can name of it (title windows, the
+/// prewarm stock, list scratch with the spare part, texture staging, the upload
+/// pools); the rest is "other" (staging blocks, compare and fault buffers,
+/// card-side staging). Then the bytes made by each since the start.
+fn shared_breakdown(memory: Option<[u64; 4]>) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mb = |v: u64| v >> 20;
+    let [_, _, budget, used] = memory.unwrap_or_default();
+    let shadow = crate::shadow::memory();
+    let (windows, window_bytes) = (shadow[2], shadow[3]);
+    let stock = crate::host::host().map_or(0, |h| h.title_stock_bytes());
+    let scratch = crate::host::ALIVE[2].load(Relaxed);
+    let spare = crate::host::ALIVE[4].load(Relaxed);
+    let staging = crate::texture::live_staging_bytes();
+    let pools = crate::host::upload_pool_bytes();
+    let card_cpu = crate::shadow::card_cpu_side_bytes();
+    let named = window_bytes + card_cpu + stock + scratch + staging + pools;
+    let made = crate::shared::made_by();
+    format!(
+        "the PC's shared memory {} of {} MB ({} MB left, reserve {}{}): windows {} MB ({} alive), CPU sides of card copies {} MB, title stock {} MB, list scratch {} MB ({} spare), staging {} MB, upload pools {} MB, other {} MB; made since the start (MB): windows {}, stock {}, scratch {}, staging blocks {}, upload pools {}, other {}; ran out {} times; {}",
+        mb(used),
+        mb(budget),
+        mb(budget.saturating_sub(used)),
+        mb(crate::shared::reserve()),
+        if crate::shared::is_low() { ", LOW" } else { "" },
+        mb(window_bytes),
+        windows,
+        mb(card_cpu),
+        mb(stock),
+        mb(scratch),
+        mb(spare),
+        mb(staging),
+        mb(pools),
+        mb(used.saturating_sub(named)),
+        mb(made[0]),
+        mb(made[1]),
+        mb(made[2]),
+        mb(made[3]),
+        mb(made[4]),
+        mb(made[5]),
+        crate::shared::FULL.load(Relaxed),
+        crate::shared::churn_line(crate::frame::current()),
+    )
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
@@ -1374,9 +1421,15 @@ pub(crate) fn log(frames: f64) {
     );
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
+    // (With both switches off the words are as they were.)
+    let same = if crate::watch::beside_cold() {
+        format!("told though they changed nothing: {stayed} stores, {copied_same} parts of copies; left out: {records} copies of descriptors")
+    } else {
+        format!("left out for changing nothing: {stayed} stores, {copied_same} parts of copies, {records} copies of descriptors")
+    };
     tracing::info!(
         "the title's writes beside the guards, since the start: {copies} copies (VICTORY_COPY_BESIDE=1), {blocks} blocks, {opened} opened; \
-         {stores} stores (VICTORY_STORE_BESIDE=1), {unknown} not understood, {full} blocks opened for too many; left out for changing nothing: {stayed} stores, {copied_same} parts of copies, {records} copies of descriptors; \
+         {stores} stores (VICTORY_STORE_BESIDE=1), {unknown} not understood, {full} blocks opened for too many; {same}; \
          the busiest stores (left out/changed): {}",
         crate::titlewrite::busiest()
     );

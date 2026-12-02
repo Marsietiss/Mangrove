@@ -2,10 +2,10 @@
 //! rate the title asks for is a setting of its own, and two
 //! places in its code are changed at load to read another.
 //!
-//! What the title does (its image, build 1.0.2.1, image offsets):
+//! What the title does (title image 1.0.2.1, image offsets):
 //!
 //! - Its graphics settings hold a frame rate (+0x210 of the settings object,
-//!   30 on `x`). Two functions that apply the settings, +0x1e0fb30 and
+//!   30 on Series X). Two functions that apply the settings, +0x1e0fb30 and
 //!   +0x22434a0, turn it into a frame time: `frame_us = 1e6 /
 //!   clamp(rate)`, 0 and 1000 or more being 1000 (the code's "no limit"),
 //!   stored at +0x98f84ac.
@@ -128,7 +128,7 @@ pub enum Kind {
     SimRate,
 }
 
-/// The three reads (the title's image, build 1.0.2.1, image offsets).
+/// The three reads (title image 1.0.2.1, image offsets).
 pub const SITES: [Site; 3] = [
     // +0x1e0fb30: mov eax, [rdi+210h] ... mov [+0x98f84ac], eax
     Site {

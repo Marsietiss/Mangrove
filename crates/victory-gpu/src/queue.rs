@@ -460,6 +460,13 @@ pub(crate) fn no_drain_here() {
     behind::no_drain_here();
 }
 
+/// With the present drain: presents the line ended at with entries behind
+/// them, and those let through after standing, since the last call.
+#[cfg(windows)]
+pub(crate) fn drain_holds() -> (u64, u64) {
+    behind::drain_holds()
+}
+
 /// Submissions the title made that the host has not begun ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn queued() -> u64 {
@@ -668,6 +675,66 @@ struct RetailPlane {
 #[cfg(windows)]
 const _: () = assert!(size_of::<RetailPlane>() == 72);
 
+/// Says, for the first present and whenever they change, what the title
+/// asks of its base plane beyond the resource: a source rectangle, a
+/// destination placement, a colour space, a scale filter and flags
+/// (PRESENT_PLANE_PARAMETERS at the 0x48-byte stride),
+/// and the present's own flags. We show the whole resource, in our colour
+/// space, so a line with a rectangle smaller than the resource, or a colour
+/// space other than 0 (sRGB), names a difference in the picture. Changes
+/// nothing.
+#[cfg(windows)]
+fn note_plane(planes: u32, parameters: *const Plane, present: *const u8) {
+    static LAST: std::sync::Mutex<Option<[u32; 10]>> = std::sync::Mutex::new(None);
+    if planes == 0 || parameters.is_null() {
+        return;
+    }
+    let mut bytes = [0u8; size_of::<RetailPlane>()];
+    if !crate::host::read_into(parameters.cast(), &mut bytes) {
+        return;
+    }
+    // SAFETY: the C layout above; the bytes were copied.
+    let plane = unsafe { bytes.as_ptr().cast::<RetailPlane>().read_unaligned() };
+    let mut rect = [0u8; 16];
+    let has_rect = !plane.source_rects.is_null() && crate::host::read_into(plane.source_rects.cast(), &mut rect);
+    let word = |i: usize| i32::from_le_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap_or_default());
+    // ImmediateThresholdPercent f32, ViewCount, ExtendedDescCount, pad,
+    // pointer, Flags at 0x18.
+    let mut head = [0u8; 0x1c];
+    let present_flags = if !present.is_null() && crate::host::read_into(present, &mut head) {
+        u32::from_le_bytes(head[0x18..0x1c].try_into().unwrap_or_default())
+    } else {
+        0
+    };
+    let key = [
+        has_rect as u32,
+        word(0) as u32,
+        word(1) as u32,
+        word(2) as u32,
+        word(3) as u32,
+        !plane.destination.is_null() as u32,
+        plane.color_space,
+        plane.options[0],
+        plane.options[5],
+        present_flags,
+    ];
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == Some(key) {
+        return;
+    }
+    *last = Some(key);
+    tracing::info!(
+        planes,
+        source_rect = if has_rect { format!("{},{} to {},{}", word(0), word(1), word(2), word(3)) } else { "none (whole resource)".into() },
+        destination_placement = !plane.destination.is_null(),
+        color_space = plane.color_space,
+        scale_filter = plane.options[0],
+        plane_flags = format_args!("{:#x}", plane.options[5]),
+        present_flags = format_args!("{present_flags:#x}"),
+        "what the title asks of its presented plane (we show the whole resource)"
+    );
+}
+
 #[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
@@ -804,6 +871,55 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
 }
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 
+/// Our GPU clock: ticks of [`TIMESTAMP_FREQUENCY`] since its first reading
+/// (what bottom-of-pipe GPU timestamps store, before load scaling).
+fn gpu_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
+}
+
+/// `GetClockCalibration(gpu, cpu)`: a GPU timestamp and a CPU one
+/// (performance counter) read together, as on the PC
+/// (public D3D12 docs, ID3D12CommandQueue::GetClockCalibration). Was a
+/// logged stub (newer slot 0x98); no call seen so far.
+extern "system" fn clock_calibration(_: This, gpu: *mut u64, cpu: *mut u64) -> HRESULT {
+    if gpu.is_null() || cpu.is_null() {
+        return E_INVALIDARG;
+    }
+    let g = gpu_clock();
+    let c = system_timestamp();
+    // SAFETY: checked non-null; the title passes two values.
+    unsafe {
+        gpu.write(g);
+        cpu.write(c);
+    }
+    S_OK
+}
+
+/// `SuspendX(flags)` / `ResumeX()`: the console stops and restarts the
+/// queue's GPU work around a title suspension. Our submissions run on the
+/// host's queue, which the system manages, so both succeed and do nothing.
+/// The title called slot 0xb8 (newer layout: SuspendX) from title+0x24900a5
+/// in dev.12-dev.17 runs and got E_NOTIMPL.
+extern "system" fn suspend_x(_: This, _flags: u32) -> HRESULT {
+    tracing::info!("the title suspends its queue (nothing to do here)");
+    S_OK
+}
+extern "system" fn resume_x(_: This) -> HRESULT {
+    tracing::info!("the title resumes its queue");
+    S_OK
+}
+
+/// `SignalX(fence, value, flush flags)`: Signal with cache flushes, which
+/// our signal (after the work landed) covers.
+extern "system" fn signal_x(this: This, fence: This, value: u64, _flush: u32) -> HRESULT {
+    signal(this, fence, value)
+}
+
+/// TLB invalidation and kickoff: hardware steps with nothing to do here.
+extern "system" fn no_gpu_work(_: This) {}
+
 /// What a list's bottom-of-pipe write stores when the list has run.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
@@ -838,9 +954,7 @@ impl Written {
             }
             Written::Value(v) => v,
             Written::GpuTimestamp => {
-                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
+                let now = gpu_clock();
                 #[cfg(all(windows, feature = "diagnostics"))]
                 crate::host::spans::stamped(at as usize, now);
                 as_loaded(now, at as usize, gpu_load())
@@ -902,6 +1016,11 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// The title's presents so far (`crate::passframe`).
+pub(crate) fn issued() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
@@ -922,6 +1041,8 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
+    #[cfg(windows)]
+    note_plane(planes, plane_parameters, _parameters);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     // Submissions sent to the card and not waited for are settled first,
@@ -945,6 +1066,15 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // The frame's plane token (the origin's, `crate::frame`), for the
+    // throttle's origin gate (`crate::throttle`, `VICTORY_FRAME_THROTTLE`).
+    #[cfg(windows)]
+    {
+        // SAFETY: the title passes `planes` plane descriptions.
+        let token = if planes > 0 { unsafe { plane_parameters.as_ref() }.map_or(0, |p| p.token) } else { 0 };
+        crate::throttle::called(frame, token);
+    }
+    crate::list::uav_clears_frame();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -976,6 +1106,9 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
+        // Flicker counters: the masked twins' totals at this present
+        // (`crate::flicker`; a relaxed load unless something collects).
+        crate::flicker::present(frame, crate::pipeline::twin_totals);
         if crate::capture::listed(frame) {
             before_sync();
             crate::capture::dump_targets(frame);
@@ -1018,6 +1151,7 @@ extern "system" fn present(
             overlay.map(|(_, copy, state)| (copy, state)),
             Shown { frame, resource },
         );
+        crate::host::drain::gate(frame);
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
@@ -1059,6 +1193,14 @@ extern "system" fn present(
             crate::resource::host_transition(over_res, over_state);
         }
         let _ = host;
+        crate::host::drain::gate(frame);
+    }
+    // Prepared here, on the title's thread (without the line): the frame's
+    // mark if the host's present made none, and the frame ends.
+    #[cfg(windows)]
+    {
+        crate::throttle::sent(frame, crate::host::line_mark());
+        crate::passframe::present_prepared();
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
@@ -1237,7 +1379,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 21] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1248,6 +1390,12 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (17, clock_calibration as *const ()),    // 0x88
+    (21, suspend_x as *const ()),            // 0xa8
+    (22, resume_x as *const ()),             // 0xb0
+    (23, signal_x as *const ()),             // 0xb8
+    (24, no_gpu_work as *const ()),          // 0xc0 graphics TLB invalidation
+    (25, no_gpu_work as *const ()),          // 0xc8 kickoff
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
@@ -1266,8 +1414,13 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// Slots of a queue's table: the newer layout has 38 (the last two are
+/// EnableLiveDebuggingX 36 and WaitX 37, ours only as logged stubs), rounded
+/// up so a call past them lands in a stub, not outside the table.
+const QUEUE_SLOTS: usize = 40;
+
+const fn queue_table(newer: bool) -> [*const (); QUEUE_SLOTS] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, QUEUE_SLOTS>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1277,8 +1430,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1326,6 +1479,28 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 
+    /// The console-only queue slots after the timestamp frequency, in both
+    /// layouts' tables: calibration, suspend/resume, SignalX, TLB, kickoff.
+    #[test]
+    fn console_queue_slots_answer_in_both_layouts() {
+        for (table, shift) in [(&FUNCTIONS.0, 0), (&NEWER_FUNCTIONS.0, 2)] {
+            let at = |old: usize| table[old + shift];
+            assert_eq!(at(17), clock_calibration as *const ());
+            assert_eq!(at(21), suspend_x as *const ());
+            assert_eq!(at(22), resume_x as *const ());
+            assert_eq!(at(23), signal_x as *const ());
+            assert_eq!(at(26), desc as *const ());
+        }
+        let (mut gpu, mut cpu) = (0, 0);
+        let null = std::ptr::null();
+        assert_eq!(clock_calibration(null, &mut gpu, &mut cpu), S_OK);
+        let later = gpu_clock();
+        assert!(later >= gpu && cpu > 0);
+        assert_eq!(clock_calibration(null, std::ptr::null_mut(), &mut cpu), E_INVALIDARG);
+        assert_eq!(suspend_x(null, 0), S_OK);
+        assert_eq!(resume_x(null), S_OK);
+    }
+
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
     #[test]
     fn console_queues_are_created_as_on_pc() {
@@ -1350,6 +1525,19 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    /// The table covers the newer layout's last slots (36 and 37) with the
+    /// logged stubs, which are not null and not our methods.
+    #[test]
+    fn the_queue_table_reaches_the_newest_slots() {
+        let new = queue_table(true);
+        assert!(new.len() >= 38);
+        for i in [36, 37, 38, 39] {
+            assert!(!new[i].is_null() && new[i] != execute_x as *const ());
+        }
+        assert_eq!(new[16], signal as *const ());
+        assert_eq!(FUNCTIONS.0.len(), NEWER_FUNCTIONS.0.len());
     }
 
     #[test]

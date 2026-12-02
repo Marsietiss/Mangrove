@@ -472,6 +472,7 @@ pub(crate) fn sync_heaps() {
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut spent = [0u64; 3];
+    let mut polled = 0u64;
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
     let mut wait: Vec<u32> = Vec::new();
@@ -540,7 +541,11 @@ pub(crate) fn sync_heaps() {
         // (With [`heap_ticket`] the round stands for submissions put in the
         // line before it began: what an older asking of another submission
         // says will not do.)
-        let taken = if ticket { written.take_now(start as usize, end as usize) } else { written.take(start as usize, end as usize) };
+        // (VICTORY_DESC_MIRROR_CAP: only the slots that have host counterparts; the pages
+        // past that stay unseen for a later take, as `Tracked::take` leaves what it is not asked.)
+        let polled_end = poll_end(desc_mirror_cap(), start, end, step, mirrored_count);
+        polled += polled_end - start;
+        let taken = if ticket { written.take_now(start as usize, polled_end as usize) } else { written.take(start as usize, polled_end as usize) };
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
@@ -674,7 +679,7 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     let [taking, reading, making] = spent;
-    for (count, n) in SYNC_SPLIT.iter().zip([views, bytes, taking, reading, making]) {
+    for (count, n) in SYNC_SPLIT.iter().zip([views, bytes, taking, reading, making, polled]) {
         count.fetch_add(n, Relaxed);
     }
     for (count, n) in SYNCED_KINDS.iter().zip(kinds) {
@@ -726,19 +731,20 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync
 /// bytes read; nanoseconds asking what was written, reading it and comparing
 /// it with what was last seen, making views.
 #[cfg(windows)]
-static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// With the frame line: what [`sync_heaps`] did per frame over `frames`.
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
-    let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    if twins > 0 {
+    let [twins, moved, lost, skipped] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if twins > 0 || skipped > 0 {
         tracing::info!(
-            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
+            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null); list views whose twin was skipped (VICTORY_SKIP_UNREAD_TWINS): {:.0}",
             twins as f64 / frames,
             moved as f64 / frames,
-            lost as f64 / frames
+            lost as f64 / frames,
+            skipped as f64 / frames
         );
     }
     let tickets = [0, 1].map(|i| TICKETS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
@@ -750,7 +756,7 @@ pub(crate) fn sync_line(frames: f64) {
         );
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
+    let split = [0, 1, 2, 3, 4, 5].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     crate::perf::set_prep(crate::perf::prep::HEAP_SYNC_MS, &[micros as f64 / 1000.0 / frames]);
     if pages == 0 {
@@ -761,7 +767,7 @@ pub(crate) fn sync_line(frames: f64) {
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
          draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
-         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making",
+         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making;          heap range asked about {:.1} MiB (VICTORY_DESC_MIRROR_CAP)",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
@@ -778,8 +784,27 @@ pub(crate) fn sync_line(frames: f64) {
         split[1] / (1 << 20) as f64 / frames,
         split[2] / 1e6 / frames,
         split[3] / 1e6 / frames,
-        split[4] / 1e6 / frames
+        split[4] / 1e6 / frames,
+        split[5] / (1 << 20) as f64 / frames
     );
+}
+
+/// Whether [`sync_heaps`] asks for the changed pages of the slots that have host
+/// counterparts only (`VICTORY_DESC_MIRROR_CAP=1`, launch only; off by default: the
+/// whole heap, as before). The pages past them stay unseen in the heap's
+/// [`crate::watch::Tracked`], so a later, longer ask finds what was written there.
+#[cfg(windows)]
+fn desc_mirror_cap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_MIRROR_CAP").is_some_and(|v| v == "1"))
+}
+
+/// Where [`sync_heaps`]'s ask about a heap of `[start, end)` ends: with the cap at the
+/// end of the `mirrored_count` slots of `step` bytes that have host counterparts
+/// (never past `end`), else `end`.
+#[cfg(windows)]
+pub(crate) fn poll_end(cap: bool, start: u64, end: u64, step: u64, mirrored_count: u32) -> u64 {
+    if cap { end.min(start + step * u64::from(mirrored_count)) } else { end }
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -1195,6 +1220,15 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        // `VICTORY_SHAPE_DUMP=1`: each new shape, to see which words vary.
+        #[cfg(feature = "diagnostics")]
+        {
+            static DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DUMP.get_or_init(|| std::env::var_os("VICTORY_SHAPE_DUMP").is_some_and(|v| v == "1")) {
+                let (unordered, resource, rest) = shape;
+                tracing::info!("new placed view shape {at}: unordered={unordered} resource={resource:08x?} view={rest:08x?}");
+            }
+        }
         Some(at)
     }
 
@@ -1388,7 +1422,22 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    // A small texture written through unordered access alone may be taken
+    // from the heap by index only, by the programs that write it and those
+    // that read it: no list would ever name it, and the slot would wait for
+    // ever (`crate::resource::made_with_its_view`).
+    static UNORDERED_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = !many && crate::resource::made_with_its_view(resource as This);
+    if now {
+        let n = UNORDERED_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "host copies made for small unordered-access textures when their views were written into the view heap, since the start (VICTORY_UNORDERED_NOW_KB)"
+            );
+        }
+    }
+    if many || now {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
@@ -1565,6 +1614,8 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+victory_core::launch_var!("VICTORY_PLACED_PADDING", "1", "Placed views keyed without their padding words (0: every word keys the shape)");
+
 /// Placed views are keyed without the padding words of their resource and
 /// view descriptions ([`placed_resource_words`], [`placed_view_words`];
 /// Vice-Tay #27, trustno1-coder/VIctory-NVIDIA PR #58: resource words 1 and
@@ -1606,13 +1657,17 @@ fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
 /// dimension and the union's eight words. Each dimension uses only the head
 /// of the union, and the title leaves the rest unwritten: run vt-shapes saw
 /// 131,392 values in word 3 and 36,413 in word 9 of a million shapes, each
-/// a new shape for the same view. Words 10 and on (the address and the
-/// console's own fields) are kept; an unknown dimension keeps all.
+/// a new shape for the same view. Words 10 and 11 (the address) are kept;
+/// the console's own four words (12 to 15) are set to zero, as nothing here
+/// reads them and the title leaves stack values there (flamingo c1a23288f:
+/// shapes 288k -> 35.9k after 6.5 min). An unknown dimension keeps all of
+/// its first ten words.
 fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
     let mut d = words(desc)?;
     if !placed_padding_left_out() {
         return Some(d);
     }
+    console_words(&mut d, crate::perf::view_words_kept());
     // Words of the union each dimension uses (D3D12_BUFFER_SRV and the like).
     let (start, used) = if unordered {
         // D3D12_UAV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
@@ -1632,6 +1687,15 @@ fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16
         d[start + used..10].fill(0);
     }
     Some(d)
+}
+
+/// A placed view's console words (12 to 15): set to zero, or with `kept`
+/// (live switch `view_words_kept`, FLICKER-REGRESS-3) left as the title
+/// wrote them, as in dev.21 (28810ce13), where they told views apart.
+fn console_words(d: &mut [u32; 16], kept: bool) {
+    if !kept {
+        d[12..].fill(0);
+    }
 }
 
 /// Device methods 0x230 and 0x238: shader resource and unordered access
@@ -1657,6 +1721,22 @@ pub(crate) extern "system" fn create_placed_uav(
     if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, true)) {
         record(handle, View::Placed(true, resource, desc));
     }
+}
+
+/// Tests elsewhere (`draw.rs`): a shader-visible view heap of `count` slots
+/// placed at `address` (title memory of the test's), as a title makes one;
+/// let go with its release slot (`0x10`).
+#[cfg(all(test, windows))]
+pub(crate) fn placed_view_heap_for_tests(address: u64, count: u32) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(
+        HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 1 },
+        Placement { address, size: u64::from(count) * 32 },
+    );
+    let mut out: This = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut out), crate::object::S_OK);
+    out
 }
 
 /// Device method.
@@ -2183,6 +2263,49 @@ mod tests {
         assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
     }
 
+    /// The console's four words after a placed view's address (12 to 15)
+    /// do not tell views apart; the address (10 and 11) does.
+    #[test]
+    fn placed_views_ignore_console_words() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let resource = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
+        let desc = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, 0x2000, 0x6, 0, 0, 0, 0];
+        for (unordered, create) in [
+            (false, create_placed_srv as extern "system" fn(_, _, _, _)),
+            (true, create_placed_uav),
+        ] {
+            create(null, &resource, &desc, handle);
+            let first = slot;
+            let mut noisy = desc;
+            noisy[12..].copy_from_slice(&[0xdead_beef, 1, 0x7fff_0000, u32::MAX]);
+            create(null, &resource, &noisy, handle);
+            assert_eq!(slot, first, "console words left out");
+            let Some(View::Placed(_, _, kept)) = view(handle) else { panic!("a placed view") };
+            assert_eq!(kept[10..], [0x2000, 0x6, 0, 0, 0, 0]);
+            let mut moved = desc;
+            moved[10] += 0x1000;
+            create(null, &resource, &moved, handle);
+            assert_ne!(slot, first, "the address counts");
+        }
+    }
+
+    /// `view_words_kept` (FLICKER-REGRESS-3): off, the console words are
+    /// zero (dev.23); on, the title's words stay (dev.21). Off by default.
+    #[test]
+    fn console_words_kept_only_with_the_switch() {
+        let desc: [u32; 16] = std::array::from_fn(|k| 0x100 + k as u32);
+        let mut off = desc;
+        console_words(&mut off, false);
+        assert_eq!(off[..12], desc[..12]);
+        assert_eq!(off[12..], [0; 4]);
+        let mut on = desc;
+        console_words(&mut on, true);
+        assert_eq!(on, desc);
+        assert!(!crate::perf::view_words_kept());
+    }
+
     #[test]
     fn placed_views_share_resources_across_description_padding() {
         let mut slot = [0u32; 8];
@@ -2280,8 +2403,11 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
-        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // (Its padding words, which placed views leave out, are 0 already:
+        // resource words 1 and 13, the view's console words 12 to 15.)
+        let resource: [u32; 14] =
+            std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee0_0000 + k as u32 });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| if k >= 12 { 0 } else { 0x7a70_0000 + k as u32 });
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,

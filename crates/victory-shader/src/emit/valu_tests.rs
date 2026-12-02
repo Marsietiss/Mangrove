@@ -296,6 +296,33 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     });
 }
 
+/// `s_min` and `s_max` set SCC to the comparison of their operands: also when the result is
+/// zero, and not when the operands are equal.
+#[test]
+fn scalar_min_max_pass_the_comparison_to_conditional_select() {
+    // The flags of s_min_i32, s_min_u32, s_max_i32, s_max_u32.
+    let cases = [
+        ([0, 5, 0, 0], [1, 1, 0, 0]),
+        ([5, 0, 0, 0], [0, 0, 1, 1]),
+        ([7, 7, 0, 0], [0, 0, 0, 0]),
+        ([u32::MAX, 1, 0, 0], [1, 0, 0, 1]),
+        ([1, 0x8000_0000, 0, 0], [0, 1, 1, 0]),
+        ([0x8000_0000, 0, 0, 0], [1, 0, 0, 1]),
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    for (column, opcode) in (0x06..=0x09).enumerate() {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 2, 0, 1),   // s_min/max s2, s0, s1
+            sop2(0x0A, 3, 129, 128), // s_cselect_b32 s3, 1, 0
+            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
+        ]);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            assert_eq!(got, cases[i].1[column], "{backend}, opcode {opcode:#x}, case {i}");
+        });
+    }
+}
+
+
 fn is_f16_nan(bits: u16) -> bool {
     (bits & 0x7FFF) > 0x7C00
 }
@@ -2393,4 +2420,34 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
             assert_eq!(out[0], want, "{backend} {label}: buffer_load_format_x mismatch");
         }
     }
+}
+
+/// `ds_add_rtn_u32` of `v_sub_nc_u32 0, x` (`CS_BeginUpdate` 7f61193d2c0e5f22): on a
+/// 32-lane host it is a compare-exchange loop, since NVIDIA's compiler refuses a pipeline
+/// adding a negated value to group-shared memory (E_OUTOFMEMORY). The same dword results:
+/// 32 threads each take `x` off LDS[0], each gets a different old value, and thread 0's
+/// read after the barrier sees `init - 32x`.
+#[test]
+fn an_lds_add_of_a_negated_value_subtracts_on_32_lane_hosts() {
+    const DS_ADD_RTN_U32: u8 = 0x20;
+    let mut body = vec![vop1(0x001, 5, 0x80)]; // v5 = 0
+    body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1
+    body.push(S_BARRIER);
+    body.push(vop2(0x26, 6, 0x80, 2)); // v_sub_nc_u32 v6, 0, v2
+    body.extend(ds(DS_ADD_RTN_U32, 7, 5, 6)); // v7 = old
+    body.push(S_BARRIER);
+    body.extend(ds(DS_READ_B32, 0, 5, 0));
+    let with = |lanes: Option<u32>| {
+        let was = lower::TEST_HOST_WAVE.replace(lanes);
+        let shader = build_cs(&body, 32, 512);
+        lower::TEST_HOST_WAVE.set(was);
+        shader
+    };
+    let (host32, other) = (with(Some(32)), with(Some(64)));
+    assert_ne!(host32.dxil, other.dxil, "the loop is for 32-lane hosts only");
+    let cases = [[1000u32, 3, 0, 0], [5, 7, 0, 0], [0, 0x8000_0000, 0, 0]];
+    run_cases_on(&host32, &cases, &[("hardware", false)], |backend, _, inp, got| {
+        let want = inp[0].wrapping_sub(inp[1].wrapping_mul(32));
+        assert_eq!(got, want, "{backend}: {} - 32 * {}", inp[0], inp[1]);
+    });
 }

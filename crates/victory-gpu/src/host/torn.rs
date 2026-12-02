@@ -27,6 +27,8 @@ use std::sync::atomic::AtomicU8;
 
 use super::*;
 
+victory_core::launch_var!("VICTORY_FETCH_CHECK", "0", "Pieces fetched while a later flight wrote them are caught by hash (1, with VICTORY_RELAY_COPY)");
+
 /// `VICTORY_FETCH_CHECK=1`; off by default until a run has shown how often a
 /// piece is caught (the frame-rate line says so) and what the hashes cost
 /// (3-4 ms for 96 MB beside the merge, spread over the threads that land).
@@ -142,13 +144,34 @@ impl Check {
         self.found[i].store(if self::hash(bytes) == hash { 1 } else { 2 }, Ordering::Relaxed);
     }
 
+    /// The piece that piece `i` of [`Check::copies`] is.
+    pub(super) fn piece(&self, i: usize) -> Piece {
+        self.of[i].0
+    }
+
+    /// Piece `i` of [`Check::copies`] comes from what its flight ended with
+    /// (`VICTORY_FLIGHT_CAPTURE`): whole by construction, not hashed.
+    pub(super) fn exact(&self, i: usize) {
+        self.found[i].store(1, Ordering::Relaxed);
+    }
+
     /// All is landed: what was found is kept for later flights.
     pub(super) fn done(&self, suspects: &mut Suspects) {
-        for ((piece, _), found) in self.of.iter().zip(&self.found) {
+        let capture = super::flight::on().then(crate::host::coarse_ms);
+        for (((piece, _), found), (shadow, ..)) in self.of.iter().zip(&self.found).zip(&self.copies) {
             match found.load(Ordering::Relaxed) {
                 // Not compared on the card: fetched by every flight.
                 0 => {}
-                found => suspects.fetched(*piece, found == 1),
+                found => {
+                    suspects.fetched(*piece, found == 1);
+                    // Caught while another flight was at it: the copy goes
+                    // into the class whose pieces are captured.
+                    if found == 2
+                        && let Some(now) = capture
+                    {
+                        shadow.capture_mark(now);
+                    }
+                }
             }
         }
     }

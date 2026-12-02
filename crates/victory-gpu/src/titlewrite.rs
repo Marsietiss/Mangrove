@@ -23,6 +23,12 @@
 //!   does a block's fifth store since it was taken, and one at a place in the
 //!   code most of whose blocks come to that ([`SITES`]): code that fills a
 //!   block would fault at every store.
+//!
+//! What a write changes nothing of (a counter set to the 0 it holds) is put
+//! in all the same and told like any other: the card's side of a copy may be
+//! ahead of title memory (a shader counted up there), and the console's write
+//! of the same value is a write (CP-A25, LD-A1). Only the stores a block may
+//! take are counted ([`MOST`]): beyond them the block is opened, as before.
 
 mod decode;
 
@@ -33,8 +39,114 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 /// the guards, blocks they did so in, blocks they opened instead; stores done
 /// beside the guards, faulting stores not understood, and blocks opened
 /// because too many came; stores and parts of copies that left the memory as
-/// it was, and were not made; descriptors copied onto themselves.
+/// it was, and were put in and told all the same; descriptors copied onto
+/// themselves (not made).
 pub(crate) static DONE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Since the start, of the writes done beside the guards that set a block's
+/// bit anew: how many; how many of those told the texture pass
+/// (`VICTORY_GUARD_TELLS_TEXTURES=1`); the slots that made due; the
+/// nanoseconds spent in the tell (with the tell off: in the look at it).
+pub(crate) static TELL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Why a write was not done beside the guard (and so opened its block, as
+/// before), since the start.
+#[derive(Clone, Copy)]
+pub(crate) enum R {
+    /// Not guarded (or the guards are not on views): nothing to do beside.
+    NotGuarded,
+    /// The block has had its share ([`MOST`]).
+    Full,
+    /// The thread runs below normal priority.
+    Low,
+    /// A mapping change is under way (a stripe's permit is busy).
+    Busy,
+    /// No section view of its page, or in over eight views.
+    NoPage,
+    /// A place in the code whose blocks come to [`Full`](R::Full) ([`sparse`]).
+    Dense,
+}
+
+static REFUSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn refused(why: R) {
+    REFUSED[why as usize].fetch_add(1, Relaxed);
+    #[cfg(test)]
+    REFUSED_HERE.with(|here| here[why as usize].set(here[why as usize].get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`REFUSED`] as this thread counted it: the tests run in parallel and
+    /// the counts since the start are the process's.
+    static REFUSED_HERE: [std::cell::Cell<u64>; 6] = const { [const { std::cell::Cell::new(0) }; 6] };
+}
+
+/// Refusals this thread met (the tests read exact deltas of these).
+#[cfg(test)]
+pub(crate) fn refused_count(why: R) -> u64 {
+    REFUSED_HERE.with(|here| here[why as usize].get())
+}
+
+/// Whether either switch was on at launch (or can be turned on by the A/B
+/// harness): then, and only then, the askings look at the puts in flight
+/// ([`crate::watch`]). Read once, by `crate::watch::install`; with both off
+/// nothing of the beside-the-guards code is reached, not even a load of its
+/// counters.
+pub(crate) fn on_at_launch() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_COPY_BESIDE").is_some() || crate::ab::bit("VICTORY_STORE_BESIDE").is_some() {
+        return true;
+    }
+    ["VICTORY_COPY_BESIDE", "VICTORY_STORE_BESIDE"].iter().any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
+}
+
+/// The longest waits of the tell on the store path, in nanoseconds: for the
+/// views' lock (`crate::inplace::pages_of`), for the told ranges' lock
+/// (`crate::descriptor::host::guard_told`), and the whole tell.
+static TELL_WAIT_MAX: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Notes a wait of the tell: `which` 0 views, 1 told ranges, 2 all of it.
+pub(crate) fn longest_tell_wait(which: usize, waited: std::time::Duration) {
+    TELL_WAIT_MAX[which].fetch_max(waited.as_nanos() as u64, Relaxed);
+}
+
+/// [`longest_tell_wait`], read (nanoseconds).
+#[cfg(test)]
+pub(crate) fn tell_wait_max(which: usize) -> u64 {
+    TELL_WAIT_MAX[which].load(Relaxed)
+}
+
+/// The longest a put held the mapping permits, in nanoseconds.
+static HOLD_MAX: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn longest_hold(held: std::time::Duration) {
+    HOLD_MAX.fetch_max(held.as_nanos() as u64, Relaxed);
+}
+
+/// A line for the log, lean builds too: what the writes beside the guards
+/// did, `None` while the switches are off and nothing was done.
+pub(crate) fn line() -> Option<String> {
+    let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, _] = DONE.each_ref().map(|d| d.load(Relaxed));
+    let [fresh, told, due, ns] = TELL.each_ref().map(|d| d.load(Relaxed));
+    let [not_guarded, full_blocks, low, busy, no_page, dense] = REFUSED.each_ref().map(|d| d.load(Relaxed));
+    if !(stores_on() || copies_on() || fresh + copies + stores + busy + dense > 0) {
+        return None;
+    }
+    Some(format!(
+        "the title's writes beside the guards, since the start: {copies} copies ({blocks} blocks, {opened} opened), \
+         {stores} stores ({unknown} not understood, {full} blocks opened for too many), told though they changed nothing: \
+         {stayed} stores, {copied_same} parts of copies; {fresh} blocks newly written beside a guard, {told} told to the \
+         texture pass ({due} slots made due), {:.2} ms in the tell; opened as before: {not_guarded} not guarded, \
+         {full_blocks} with their share used, {low} for a thread below normal priority, {busy} for a mapping change under way, \
+         {no_page} with no page of ours, {dense} for dense places in the code; the longest a put held the mapping {:.3} ms;          the longest waits in a tell: {:.3} ms for the views' lock, {:.3} ms for the told ranges' lock, {:.3} ms in all",
+        ns as f64 / 1e6,
+        HOLD_MAX.load(Relaxed) as f64 / 1e6,
+        TELL_WAIT_MAX[0].load(Relaxed) as f64 / 1e6,
+        TELL_WAIT_MAX[1].load(Relaxed) as f64 / 1e6,
+        TELL_WAIT_MAX[2].load(Relaxed) as f64 / 1e6
+    ))
+}
 
 fn add(what: usize) {
     DONE[what].fetch_add(1, Relaxed);
@@ -121,6 +233,10 @@ pub(crate) fn copy_for_test(real: usize) -> usize {
 pub(crate) const MOST: u32 = 32;
 const A_STORE: u32 = 8;
 
+/// The most a copy puts beside the guards under one hold of the mapping
+/// permits.
+pub(crate) const PIECE: usize = 4096;
+
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the title's copy, as it asked for it, by the function it asked.
     unsafe { copied(to, from, n, REAL[0].load(Relaxed)) }
@@ -205,8 +321,8 @@ fn overlap(to: usize, from: usize, n: usize) -> bool {
 /// Does `[to, to + n)` block by block: `put(at, offset, len)` with the
 /// address to write at, the title's or ours.
 ///
-/// What is there already (`same`, of a part in one guarded block) is not
-/// written.
+/// What is there already (`same`, of a part in one guarded block) is
+/// counted, and written and told as the rest.
 fn in_pieces(to: usize, n: usize, same: impl Fn(usize, usize, usize) -> bool, put: impl Fn(usize, usize, usize)) {
     const BLOCK: usize = crate::watch::PAGE;
     add(0);
@@ -215,15 +331,16 @@ fn in_pieces(to: usize, n: usize, same: impl Fn(usize, usize, usize) -> bool, pu
         let at = to + offset;
         let len = (BLOCK - at % BLOCK).min(n - offset);
         if crate::watch::guards_any(at, len) {
-            if same(at, offset, len) {
-                add(7);
-                offset += len;
-                continue;
-            }
-            match crate::watch::put_beside(at / BLOCK, 1, |delta| put(at.wrapping_add(delta), offset, len)) {
+            // At most [`PIECE`] at a time under the mapping permits: a
+            // thread descheduled inside holds up the runtime's remaps.
+            let piece = len.min(PIECE);
+            // (What is there already is put in too, and told: the card's
+            // side of a copy may be ahead of title memory, CP-A25, LD-A1.)
+            let unchanged = same(at, offset, piece);
+            match crate::watch::put_beside(at / BLOCK, 1, |delta| put(at.wrapping_add(delta), offset, piece)) {
                 Beside::Done => {
-                    add(1);
-                    offset += len;
+                    add(if unchanged { 7 } else { 1 });
+                    offset += piece;
                     continue;
                 }
                 // Opened with no fault: the next copies here are plain ones.
@@ -248,7 +365,9 @@ fn site(rip: usize) -> &'static AtomicU64 {
 /// Whether a site's stores come one to a block, as far as is known.
 fn sparse(counts: u64) -> bool {
     let (done, full) = (counts & 0xffff_ffff, counts >> 32);
-    full < 4 || full * 12 < done
+    // (From the first block a store of the place filled: a cold fill faults
+    // once, not four times, before its stores are left to open the block.)
+    full < 1 || full * 12 < done
 }
 
 /// Faulting stores by their place in the title's code: the place, and how
@@ -355,27 +474,45 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         add(4);
         return false;
     }
+    // The put of a same-value store that was refused (or not done): it is not
+    // tried again, nor counted again, as any other store would be.
+    let mut tried: Option<(Beside, bool)> = None;
     // SAFETY: a guarded block's, which can be read.
-    if let Some((same, flags)) = unsafe { store.same(context) } {
+    if let Some((same, _)) = unsafe { store.same(context) } {
         learn(rip, same, store.can_look(&code));
-        if same && crate::watch::nothing_put(store.at / BLOCK) {
-            context.EFlags = flags;
-            context.Rip += store.len as u64;
-            add(6);
-            return true;
+        if same {
+            // Changes nothing, and is told all the same (weight 1 of the
+            // block's share): the card's side of a copy left ahead of title
+            // memory needs the block at the next asking (CP-A25, LD-A1).
+            let mut done = false;
+            let put = crate::watch::put_beside(store.at / BLOCK, 1, |delta| {
+                // SAFETY: the bytes the title is storing to, at our view of them.
+                done = unsafe { store.run(context, store.at.wrapping_add(delta)) };
+            });
+            if put == Beside::Done && done {
+                context.Rip += store.len as u64;
+                add(6);
+                return true;
+            }
+            // Refused (or not done: told for nothing): as any store, once.
+            tried = Some((put, done));
         }
     }
-    if !sparse(counts) {
+    if tried.is_none() && !sparse(counts) {
+        refused(R::Dense);
         // Looked at anew some time.
         if site.fetch_add(1 << 32, Relaxed) >> 32 > 4096 {
             site.store(0, Relaxed);
         }
         return false;
     }
-    let mut done = false;
-    let put = crate::watch::put_beside(store.at / BLOCK, A_STORE, |delta| {
-        // SAFETY: the bytes the title is storing to, at our view of them.
-        done = unsafe { store.run(context, store.at.wrapping_add(delta)) };
+    let (put, done) = tried.unwrap_or_else(|| {
+        let mut done = false;
+        let put = crate::watch::put_beside(store.at / BLOCK, A_STORE, |delta| {
+            // SAFETY: the bytes the title is storing to, at our view of them.
+            done = unsafe { store.run(context, store.at.wrapping_add(delta)) };
+        });
+        (put, done)
     });
     if put != Beside::Done {
         if put == Beside::Full {
@@ -403,8 +540,21 @@ mod tests {
 
     #[test]
     fn sites_that_fill_blocks_are_told_from_others() {
-        assert!(sparse(0) && sparse(1000) && sparse(3 << 32));
+        assert!(sparse(0) && sparse(1000));
         assert!(!sparse(4 << 32 | 16) && sparse(4 << 32 | 60));
+    }
+
+    /// A place in the code whose store opened one block (a fifth store
+    /// came) is learned at once: a cold fill faults at one block, not at
+    /// four, before its stores are left to open the block. One that did well
+    /// before (many stores to a block each) stays sparse.
+    #[test]
+    fn a_cold_site_is_learned_after_its_first_full_block() {
+        assert!(!sparse(1 << 32), "one full block, nothing done");
+        assert!(!sparse(1 << 32 | 4), "one full block after four stores");
+        assert!(!sparse(2 << 32 | 16));
+        // Controls: a site that never filled one, and one that rarely does.
+        assert!(sparse(0) && sparse(1000) && sparse(4 << 32 | 60) && sparse(1 << 32 | 60));
     }
 
     #[test]

@@ -33,11 +33,30 @@ class Protocol(unittest.TestCase):
         self.assertIsNone(rpc("notifications/initialized", id=None))
         names = [t["name"] for t in rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["session_status", "launch_session", "stop_session", "get_stats", "list_switches",
-                                 "set_switch", "set_time", "set_time_scale", "get_log_tail", "press_keys", "screenshot", "read_memory",
-                                 "scan_memory", "write_memory"])
+                                 "list_registry", "set_switch", "set_time", "set_time_scale", "get_log_tail", "press_keys", "capture_frames", "screenshot", "read_memory",
+                                 "scan_memory", "write_memory", "get_position", "get_camera", "set_camera", "teleport"])
         for t in rpc("tools/list")["result"]["tools"]:
             self.assertEqual(t["inputSchema"]["type"], "object")
         self.assertEqual(rpc("ping")["result"], {})
+
+    def test_capture_frames_checks_before_asking(self):
+        for bad in ({"count": 0}, {"count": 17}, {"every": 9}, {"count": True}, {"crop": {"x": 0}},
+                    {"crop": {"x": 0, "y": 0, "w": 0, "h": 5}}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                server.t_capture_frames(bad)
+
+    def test_set_switch_names_the_values_beyond_the_choices(self):
+        # These switches take values their listed choices do not show.
+        tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
+        text = tools["set_switch"]["description"]
+        for form in ("constant:<level>", "grey:<level>", "hh:mm", "0.1 to 2.0", "shader hashes"):
+            self.assertIn(form, text)
+        self.assertNotIn("to one of its choices", text)
+
+    def test_screenshot_warns_it_copies_the_screen(self):
+        tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
+        self.assertIn("SCREEN", tools["screenshot"]["description"])
+        self.assertIn("capture_frames", tools)
 
     def test_errors(self):
         self.assertEqual(json.loads(server.handle_line("{nope"))["error"]["code"], -32700)

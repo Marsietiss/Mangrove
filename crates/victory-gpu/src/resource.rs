@@ -129,6 +129,10 @@ const _: () = assert!(size_of::<ResourceDesc>() == 56);
 
 const BUFFER: u32 = 1;
 const TEXTURE_3D: u32 = 4;
+/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`: shaders may write the
+/// resource. Such a buffer is never placed in CPU-mapped card memory and
+/// never sent from the title's memory directly (`crate::shadow`).
+const ALLOW_UNORDERED_ACCESS: u32 = 4;
 
 /// Bytes per element and the element's width in texels (4 for block
 /// compression), by DXGI format number. `None` for 1-bit and video
@@ -784,7 +788,39 @@ pub(crate) extern "system" fn copyable_footprints(
     row_sizes: *mut u64,
     total: *mut u64,
 ) {
-    const PLACEMENT: u64 = 512;
+    copyable_footprints_placed(desc, first, count, base, layouts, rows, row_sizes, total, footprint_placement());
+}
+
+/// Where each subresource of [`copyable_footprints`] starts: a multiple of
+/// 512 bytes, the PC's texture data placement alignment (public D3D12 docs,
+/// "D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT"). The console's headers set
+/// that constant to 256; `VICTORY_FOOTPRINT_PLACEMENT=256` answers with the
+/// console's (our copies read the title's buffer at whatever offset it
+/// gives, so either works for them; a title that sizes its staging by its
+/// own constant and places by our answer needs the console's). Default 512,
+/// as before.
+fn footprint_placement() -> u64 {
+    static PLACEMENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PLACEMENT.get_or_init(|| {
+        match std::env::var("VICTORY_FOOTPRINT_PLACEMENT").ok().as_deref().map(str::trim) {
+            Some("256") => 256,
+            _ => 512,
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copyable_footprints_placed(
+    desc: *const ResourceDesc,
+    first: u32,
+    count: u32,
+    base: u64,
+    layouts: *mut PlacedFootprint,
+    rows: *mut u32,
+    row_sizes: *mut u64,
+    total: *mut u64,
+    placement: u64,
+) {
     // SAFETY: the title passes a description (null is tolerated).
     let desc = unsafe { desc.as_ref() };
     let mut end = base;
@@ -793,7 +829,7 @@ pub(crate) extern "system" fn copyable_footprints(
         let one = desc.and_then(|d| subresource(d, first + i));
         let (layout, row_count, row_size) = match one {
             Some((mut footprint, row_count, row_size)) => {
-                footprint.offset = end.next_multiple_of(PLACEMENT);
+                footprint.offset = end.next_multiple_of(placement);
                 let pitch = u64::from(footprint.row_pitch);
                 let lines = u64::from(row_count) * u64::from(footprint.depth);
                 end = footprint.offset + pitch * lines.saturating_sub(1) + row_size;
@@ -1201,6 +1237,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// The frame it was made in (`crate::frame::current`): `show_new_only`
+    /// (`crate::descriptor::host::neutral_wanted`).
+    pub(crate) made_frame: u64,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1534,6 +1573,63 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: one the
+/// host writes through unordered access alone (no target or depth flag)
+/// whose texels take `most` bytes or fewer.
+///
+/// A host copy is made when a list names its texture. A target or a depth
+/// texture is always named, by the list that binds it. A texture written
+/// through unordered access may never be: the title's programs can take
+/// both the view they write and the view they read from the view heap by an
+/// index they read from a buffer, and then no list names it. The terrain's
+/// virtual texture does: its page table (256x256 R16_UINT, six levels) is
+/// written by `terrain_indirection_texture:CS_UpdateIndirection` and read
+/// by the tessellated terrain's `PS_TexturedDeferred` that way. Its slot
+/// waited for a whole run and read as nothing, so every lookup gave page 0:
+/// one tile of the atlas repeated over the ground next to water, and
+/// changed as the title drew that page again.
+///
+/// The size keeps this to tables. Of the 39 such textures nothing else had
+/// made after 4,200 frames at a beach, 33 were under 1 MiB (1.9 MiB
+/// together, the page table among them); the other six took 91 MiB.
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        * u64::from(desc.height).div_ceil(block)
+        * bytes
+        * u64::from(desc.depth_or_array_size.max(1))
+        * u64::from(desc.sample_count.max(1));
+    // (All levels are a third more than the first.)
+    let all = if desc.mip_levels == 1 { first } else { first + first / 3 };
+    all <= most
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`]). `VICTORY_UNORDERED_NOW_KB` is the
+/// most its texels take, 1024 by default; 0: none does, as before.
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 10
+    });
+    // Live switch `unordered_now_off` (FLICKER-REGRESS-3): none, as in dev.21.
+    !this.is_null() && most > 0 && !crate::perf::unordered_now_off() && made_with_view(&resource(this).desc, most)
+}
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
 /// (`crate::descriptor::make_waiting`).
@@ -1717,6 +1813,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    // Short of RAM (`VICTORY_LOW_RAM`): past its cap counted, never refused
+    // (a texture left waiting is drawn as nothing).
+    crate::residency::texture_copy_room(filled);
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -1736,6 +1835,27 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         None => filled < WITHOUT_BUDGET,
     }
 }
+
+/// [`room`]'s terms on the card, for the log: the card's memory in use
+/// (less the pool's texture room, as [`room`] counts it), the room kept for
+/// card copies of title buffers and for render targets, the limit their sum
+/// must stay under, and the bytes of the copies the title fills (under the
+/// floor there is always room). `None` without the card's numbers.
+/// (After flamingo a2e0de8f2.)
+#[cfg(windows)]
+pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 5]> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [budget, used, ..] = memory?;
+    Some([
+        used.saturating_sub(crate::pool::texture_room()),
+        crate::shadow::card_room_kept(),
+        targets_room_kept(),
+        budget / 100 * room_percent(),
+        KINDS[1].load(Relaxed) + crate::tiles::given_total(),
+    ])
+}
+
+victory_core::launch_var!("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "3072", "MB of the card the texture queue leaves for render targets not made yet (0: none)");
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
@@ -1798,11 +1918,13 @@ fn settled_room(kept: u64, now: u64, grew_at: u64) -> u64 {
     if grew_at == 0 || now < grew_at + QUIET_MS { kept } else { kept.min(LEFT) }
 }
 
+victory_core::launch_var!("VICTORY_TARGETS_ROOM_SETTLED", "0", "The room kept for render targets shrinks to 256 MiB once they stop growing for a minute (1)");
+
 /// `VICTORY_TARGETS_ROOM_SETTLED=1`: the room kept for render targets not
 /// made yet ([`targets_room_kept`], 3,072 MB less what targets hold) shrinks
 /// to 256 MiB once their bytes have not grown for a minute. The 3,072 MB are
-/// `x` figures (2,800-3,100 MB of targets two minutes into runs 193-198);
-/// on `s` the targets held 1,299 MB (MEMORY-CUT, run 213438), so about
+/// Series X figures (2,800-3,100 MB of targets two minutes into runs 193-198);
+/// on Series S the targets held 1,299 MB (MEMORY-CUT, run 213438), so about
 /// 1.7 GB of the card's 13.9 GB budget stayed counted as used for the whole
 /// run, both by the texture queue's room test and by the sweep, which then
 /// lets idle copies go as if the card were that much fuller. Off by default.
@@ -2130,6 +2252,8 @@ pub(crate) fn remapped(at: u64, len: u64) {
     ranges.retain(|&(r, r_end)| !overlap_any(r, r_end - r, &[(start, end)]));
 }
 
+victory_core::launch_var!("VICTORY_SWEEP_UNMAPPED", "0", "The sweep lets go placed host copies whose title memory is unmapped (1)");
+
 /// `VICTORY_SWEEP_UNMAPPED=1` (launch-only, default off = old behaviour):
 /// the sweep lets go placed host copies whose title memory is unmapped on the
 /// census's window instead of the pressure line (trustno1 #1348).
@@ -2307,10 +2431,21 @@ pub(crate) fn let_go_idle() {
                 SWEEP_BRIEF[6].fetch_add(u64::from(set), Relaxed);
             }
             if idle {
+                crate::residency::note_let_go(r.host.used.load(Relaxed));
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                // Not used since: the looks pass it by (`used == 0`) until
+                // a use makes its copy again. Kept, it stayed idle and every
+                // look over the line sorted and locked it, finding nothing
+                // to let go: a look cost 3 ms after a minute and 14 ms after
+                // 30 (issue #12). The next use stamps it under this lock.
+                // Live switch `let_go_stamp_kept` (FLICKER-REGRESS-3): the
+                // stamp stays, as in dev.21.
+                if !crate::perf::let_go_stamp_kept() {
+                    r.host.used.store(0, Relaxed);
+                }
                 made.take()
             } else {
                 None
@@ -2338,6 +2473,7 @@ pub(crate) fn let_go_idle() {
         SWEEP_BRIEF[2].fetch_add(bytes, Relaxed);
         SWEEP_BRIEF[3].fetch_add(u64::from(bytes < most), Relaxed);
     }
+    crate::residency::note_textures_shed(went, bytes);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2606,6 +2742,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            made_frame: crate::frame::current(),
         }
     }
 
@@ -2632,6 +2769,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            made_frame: crate::frame::current(),
         }
     }
 }
@@ -2863,6 +3001,8 @@ fn host_texture_as(
     texture
 }
 
+victory_core::launch_var!("VICTORY_TARGET_PRIORITY", "0", "Host textures the card writes are made with high residency priority (1)");
+
 /// `VICTORY_TARGET_PRIORITY=1`: host textures the card renders to or writes
 /// (render targets, depth, unordered access) are made with the high
 /// residency priority, so that when our use crosses the budget the system
@@ -3069,7 +3209,7 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        crate::shadow::register(at, resource.data() as u64, desc.width, desc.flags & ALLOW_UNORDERED_ACCESS != 0);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -3077,6 +3217,12 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        // `VICTORY_COPY_DEST_KEEP` (after Xeltax/VIcky 3f398f6e): out of its
+        // tables before the host copy is taken, under their locks (off:
+        // nothing).
+        if self.desc.dimension != BUFFER {
+            crate::copykeep::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
@@ -3251,6 +3397,35 @@ pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HR
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
 /// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
 /// description; its sampler feedback region is not needed.
+/// Tests elsewhere (`draw.rs`): a title texture (64 by 64, 4 bytes a
+/// texel, one level) placed at `address` (64 KiB aligned, 16 KiB of the
+/// test's), as a title places one; let go with [`release_for_tests`].
+#[cfg(all(test, windows))]
+pub(crate) fn texture_for_tests(address: u64) -> This {
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0,
+    };
+    let mut out = std::ptr::null();
+    assert_eq!(create_at_address(std::ptr::null(), address, &desc, 0, std::ptr::null(), &PAGEABLE_IIDS[0], &mut out), S_OK);
+    out
+}
+
+/// See [`texture_for_tests`].
+#[cfg(all(test, windows))]
+pub(crate) fn release_for_tests(resource: This) {
+    resource_release(resource);
+}
+
 pub(crate) extern "system" fn create_at_address(
     _: This,
     address: u64,
@@ -3864,6 +4039,34 @@ mod tests {
         }
     }
 
+    /// The terrain's page table (unordered access alone, 175 KiB with its
+    /// levels) is made with its view; a target, a depth texture, a texture
+    /// the title fills, a buffer and a big unordered-access texture wait
+    /// for their first use, and a limit of 0 leaves all to wait.
+    #[test]
+    fn small_unordered_textures_are_made_with_their_views() {
+        const MIB: u64 = 1 << 20;
+        let with = |d: ResourceDesc, flags: u32| ResourceDesc { flags, ..d };
+        let page_table = with(texture(256, 256, 57, 6), 0x4);
+        assert!(made_with_view(&page_table, MIB));
+        assert!(!made_with_view(&page_table, 0));
+        // 256 x 256 x 2 bytes and a third: over 170 KiB, under 175.
+        assert!(!made_with_view(&page_table, 170 << 10));
+        assert!(made_with_view(&page_table, 175 << 10));
+        // Named by the lists that bind them: target, depth, target with unordered access.
+        for flags in [0x1, 0x2, 0x5] {
+            assert!(!made_with_view(&with(texture(256, 256, 57, 6), flags), MIB), "flags {flags:#x}");
+        }
+        // Filled by the title: the texture pass makes it.
+        assert!(!made_with_view(&texture(256, 256, 57, 6), MIB));
+        assert!(!made_with_view(&with(buffer(4096), 0x4), MIB));
+        // A full-screen half-float texture (28.8 MiB at 2560x1440) waits.
+        assert!(!made_with_view(&with(texture(2560, 1440, 10, 1), 0x4), MIB));
+        // Block-compressed: by blocks (1024x1024 BC1 is 512 KiB).
+        assert!(made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), 512 << 10));
+        assert!(!made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), (512 << 10) - 1));
+    }
+
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
         ResourceDesc {
             dimension: 3,
@@ -4112,6 +4315,18 @@ mod tests {
         assert_eq!(l[1].offset, (512 * 59 + 400u64).next_multiple_of(512));
         assert_eq!((l[1].width, l[1].height, r[1]), (50, 30, 30));
         assert_eq!(t, l[1].offset + 256 * 29 + 200);
+        // The console's placement (256): 50x61 RGBA8 (200-byte rows, pitch
+        // 256) ends mip 0 at 15,560 bytes: mip 1 at 15,616, not 15,872.
+        for (placement, at) in [(256, 15_616), (512, 15_872)] {
+            let (mut l2, mut r2, mut s2, mut t2) = ([NO_FOOTPRINT; 2], [0; 2], [0; 2], 0);
+            copyable_footprints_placed(
+                &texture(50, 61, 28, 2), 0, 2, 0,
+                l2.as_mut_ptr(), r2.as_mut_ptr(), s2.as_mut_ptr(), &mut t2, placement,
+            );
+            assert_eq!((l2[0].row_pitch, r2[0], s2[0]), (256, 61, 200));
+            assert_eq!((l2[1].offset, r2[1], s2[1]), (at, 30, 100));
+            assert_eq!(t2, at + 256 * 29 + 100);
+        }
         // BC1: rows of 4x4 blocks, 8 bytes each.
         let (_, r, s, _) = footprints(&texture(64, 64, 71, 1), 0, 1);
         assert_eq!((r[0], s[0]), (16, 128));

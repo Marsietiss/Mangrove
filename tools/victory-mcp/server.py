@@ -9,7 +9,8 @@ JSON-RPC goes to stdout; diagnostics go to stderr.
 Tools that talk to the running emulator use its control port
 (VICTORY_CONTROL=1, 127.0.0.1:VICTORY_CONTROL_PORT, default 47800; see
 crates/victory-gpu/src/host/modmenu/control.rs): get_stats, list_switches,
-set_switch, get_log_tail, press_keys, screenshot, read_memory, scan_memory,
+set_switch, get_log_tail, press_keys, screenshot (copies the screen), capture_frames
+(our own frames), read_memory, scan_memory,
 write_memory (VICTORY_CONTROL_WRITE=1 and an allow-list). Session tools work on the
 rig: session_status, launch_session (a Play-*.cmd in play-coolfox, refused
 while a game runs), stop_session (play-coolfox\\STOP-RUN, the rig's stop).
@@ -236,6 +237,10 @@ def t_list_switches(args):
     return control("list_switches")
 
 
+def t_list_registry(args):
+    return control("list_registry")
+
+
 def t_set_switch(args):
     name, value = args.get("name"), args.get("value")
     if not isinstance(name, str) or value is None:
@@ -307,6 +312,24 @@ def t_press_keys(args):
                 raise ValueError(f"{k}: milliseconds")
             request[k] = args[k]
     return control("press_keys", **request)
+
+
+def t_capture_frames(args):
+    request = {}
+    for key, low, high in (("count", 1, 16), ("every", 1, 8)):
+        v = args.get(key)
+        if v is not None:
+            if isinstance(v, bool) or not isinstance(v, int) or not low <= v <= high:
+                raise ValueError(f"{key}: a whole number {low} to {high}")
+            request[key] = v
+    crop = args.get("crop")
+    if crop is not None:
+        if not isinstance(crop, dict) or set(crop) != {"x", "y", "w", "h"} or any(
+                isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in crop.values()) or crop["w"] < 1 or crop["h"] < 1:
+            raise ValueError("crop: {x, y, w, h} whole numbers, w and h at least 1")
+        request["crop"] = crop
+    wait = 40.0 + 2.0 * request.get("count", 1) * request.get("every", 1)
+    return control("capture_frames", timeout=wait + 30.0, **request)
 
 
 def t_screenshot(args):
@@ -429,6 +452,22 @@ def t_get_position(args):
     return control("get_position")
 
 
+def t_get_camera(args):
+    return control("get_camera")
+
+
+def t_set_camera(args):
+    request = {}
+    for k in ("yaw", "heading", "pitch", "hold_ms"):
+        if k in args and args[k] is not None:
+            request[k] = check_number(args[k], k)
+    if args.get("degrees"):
+        request["degrees"] = True
+    if args.get("clear"):
+        request["clear"] = True
+    return control("set_camera", **request)
+
+
 def t_teleport(args):
     x = check_number(args.get("x"), "x")
     y = check_number(args.get("y"), "y")
@@ -452,7 +491,7 @@ TOOLS = [
     ("session_status", "Whether a VIctory game process runs, its run folder, the control port's hello, "
                        "BUILD-HOLD and STOP-RUN.", S, t_session_status),
     ("launch_session", "Start a play-coolfox Play-*.cmd launcher (refused while a game runs). "
-                       "args default [\"x\"] (the high profile). Use Play-mod1.cmd for the control port, Play-mod2.cmd for memory writes too, Play-mod3.cmd for bvh_no_hit, ambient and the clock/time scale switches.",
+                       "args default [\"x\"] (Series X). Use Play-mod1.cmd for the control port, Play-mod2.cmd for memory writes too, Play-mod3.cmd for bvh_no_hit, ambient and the clock/time scale switches.",
      {"type": "object", "properties": {
          "launcher": {"type": "string", "description": "e.g. Play-mod1.cmd"},
          "args": {"type": "array", "items": {"type": "string"}, "description": "e.g. [\"x\"] or [\"x\", \"-\", \"30\"]"}},
@@ -464,17 +503,16 @@ TOOLS = [
                   "process RAM, frames begun.", S, t_get_stats),
     ("list_switches", "The emulator switches that can change while the game runs, with values and choices.", S,
      t_list_switches),
-    ("set_switch", "Change a live switch: late_wait_lists (16/32/64/512; 32 = stretch fix), guard_tells_textures "
-                   "(0/1), frame_cap (launch/30, only after an uncapped launch), pause_log_stats (0/1), "
-                   "bvh_no_hit (0/1: ray node tests answer no hit; acts at the next bind), ambient (estimate, "
-                   "constant:<level> e.g. constant:10/100/1000, off, launch, or a share like 0.8), dump_next_frame "
-                   "(1; needs VICTORY_CAPTURE), time_of_day (hour 0-23 or hh:mm) and time_scale (0.1-2.0) where "
-                   "list_switches shows them (VICTORY_CONTROL_WRITE=1 + local address file), "
-                   "refresh_waits_writers (0/1: a refresh under another copy's writes in the air waits for "
-                   "them). mod4: reflection_miss "
-                   "(launch/black/title/grey:<level>: what CS_RayMiss leaves; title = the sky/probe light the "
-                   "title wrote), indirect_batch (launch/0/1/2) and indirect_window (launch/0/1): the indirect "
-                   "argument clamps; a change ends any open batch or window.",
+    ("list_registry", "Every live switch with its default, all its choices, what it does and when it is live, "
+                      "and the launch variables of the GPU crate with their values now (the switch registry).", S,
+     t_list_registry),
+    ("set_switch", "Change a live switch by name: list_switches gives every switch shown now with its value and "
+                   "choices, list_registry what each does and its default. The value is one of its choices, or "
+                   "for these a form beyond them: ambient (a share like 0.8, constant:<level> e.g. constant:100), "
+                   "reflection_miss (grey:<level>), time_of_day (an hour 0-23 or hh:mm), time_scale (any 0.1 to "
+                   "2.0), mesh_yz_old_only (16-digit shader hashes, comma-separated). A value is checked before "
+                   "anything changes; a switch that is not live now (frame_cap before an uncapped launch, the "
+                   "clock without its addresses) refuses and says why.",
      {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "string"}},
       "required": ["name", "value"], "additionalProperties": False}, t_set_switch),
     ("set_time", "Set the game's clock (hour 0-23, optional minute): the time_of_day switch. Needs a launch with "
@@ -495,8 +533,26 @@ TOOLS = [
      {"type": "object", "properties": {"keys": {"type": "array", "items": {"type": "string"}},
                                        "hold_ms": {"type": "integer"}, "gap_ms": {"type": "integer"}},
       "required": ["keys"], "additionalProperties": False}, t_press_keys),
-    ("screenshot", "Capture the game window as the screen shows it to a PNG in the run folder; returns its path "
-                   "(inline=true also returns the image).",
+    ("capture_frames", "Capture our OWN presented frames (not the screen): the composed image read back from the "
+                       "GPU before it reaches the swap chain or desktop, so no other window can appear. count 1-16, "
+                       "every 1-8 presents, optional crop {x,y,w,h}. Lossless PNGs plus frames.json (frame number, "
+                       "size, format, crop) in a new capture-* folder of the run folder; feed it to tools/flicker_meter.py. "
+                       "Our menu panel is left out; the title's own interface plane is in (see title_interface_plane_included). "
+                       "Taken after the title's own TAA/upscaling and DLSS Super Resolution (both are in the image); "
+                       "frame generation's extra frames are not. Each frame also has flicker_counters (draw counts with a basis). "
+                       "Needs a diagnostics build; otherwise an error (no screen fallback). Holds at most 400 MiB.",
+     {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 16},
+                                       "every": {"type": "integer", "minimum": 1, "maximum": 8},
+                                       "crop": {"type": "object",
+                                                "properties": {"x": {"type": "integer", "minimum": 0},
+                                                               "y": {"type": "integer", "minimum": 0},
+                                                               "w": {"type": "integer", "minimum": 1},
+                                                               "h": {"type": "integer", "minimum": 1}},
+                                                "required": ["x", "y", "w", "h"], "additionalProperties": False}},
+      "additionalProperties": False}, t_capture_frames),
+    ("screenshot", "WARNING: copies the SCREEN (the game window's area as the desktop shows it), so any window over "
+                   "the game, including private ones, is in the picture. PNG in the run folder; returns its path "
+                   "(inline=true also returns the image). Prefer capture_frames.",
      {"type": "object", "properties": {"inline": {"type": "boolean"}}, "additionalProperties": False}, t_screenshot),
     ("read_memory", "Read title memory (at most 64 KiB) as hex; '??' where a page cannot be read (never faults). "
                     "addr \"0x...\" or \"image+0x...\"; type (u8/u32/i32/f32) also decodes the values.",
@@ -521,6 +577,13 @@ TOOLS = [
       "required": ["addr"], "additionalProperties": False}, t_write_memory),
     ("get_position", "Read the live local player world coordinates (x, y, z) and whether the teleport hook is active.",
      S, t_get_position),
+    ("get_camera", "Follow camera absolute yaw/pitch (radians and degrees) as the native mouse hook last saw them, plus accumulated look deltas.",
+     S, t_get_camera),
+    ("set_camera", "Turn the camera to absolute yaw/pitch (radians, or degrees with degrees=true) through the mouse hook look block; "
+                   "hold_ms keeps correcting against drift. clear=true cancels. Use after teleport to restore a saved view.",
+     {"type": "object", "properties": {"yaw": {"type": "number"}, "pitch": {"type": "number"}, "degrees": {"type": "boolean"},
+                                       "hold_ms": {"type": "integer", "minimum": 0, "maximum": 60000}, "clear": {"type": "boolean"}},
+      "additionalProperties": False}, t_set_camera),
     ("teleport", "Teleport the local player ped to (x, y, optional z) on the main game thread. "
                  "If z is omitted, samples the world fallback heightmap (+3 m). "
                  "Optional heading (radians) and hold_frames (0..600) to pin while collision streams in.",
@@ -575,7 +638,7 @@ def handle(message):
                       "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": SERVER,
                       "instructions": "Drive a VIctory (console emulator) session: launch_session Play-mod1.cmd, "
-                                      "get_stats, set_switch, press_keys, screenshot, stop_session; Play-mod2.cmd adds "
+                                      "get_stats, set_switch, press_keys, capture_frames, stop_session; Play-mod2.cmd adds "
                                       "read_memory/scan_memory/write_memory. One game at a time."}
         elif method == "ping":
             result = {}

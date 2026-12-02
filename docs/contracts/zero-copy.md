@@ -1,0 +1,107 @@
+# Zero-copy contract (ZC / PB-1..24)
+
+Normative statements for title-memory zero-copy DMA. Each rule names the console guarantee
+it keeps (the console SDK contract set, own words; doc cited, no kit text reproduced), or says
+SILENT (a host behaviour the kit does not guarantee: counted/measured, and changing
+title-visible behaviour there needs sign-off). Labels: KIT = console guarantee,
+MEASURED = our run/canary, THEIRS = external native prior (unverified here), CODE = tree.
+Every rule has a must-fail test (named in the canary/test suite).
+
+## A. Backing identity
+- PB-1 backing identity = (section, section_generation, 64KiB page offset); a guest VA is a
+  view only. Keeps AL-1/AL-3 (one page shown at many addresses). Must-fail: two VAs over one
+  page resolve to two homes.
+- PB-2 every alias of a tuple names one physical page and one canonical home. Keeps AL-1/3,
+  MEM-A16. Must-fail: an alias resolves bytes differing from the owner.
+- PB-3 one live page in at most one imported home; contained request reuses; partial overlap
+  falls back to copy. Keeps MEM-A14/A16. Must-fail: partial overlap imports a second home.
+- PB-4 generation changes on destroy/recreate, unmap/remap, page replacement; stale lookups
+  invalidated; handle reuse never turns an old home into a new backing. Keeps AL-3, MEM-A14.
+  Must-fail: freed handle reused, old home resolves as new backing.
+
+## B. Outer span, inner resource
+- PB-5 imported outer span expands to every containing 64KiB page; exact inner range kept by
+  bias; no padding beyond containing-page expansion. MEASURED (host whole-page open rule);
+  THEIRS boundary fixture (start 128B before boundary, len 3*64KiB+256 -> five pages, bias
+  64KiB-128, no extra padding). Must-fail: boundary-straddling resource opens fewer pages or
+  wrong bias.
+- PB-6 (host, SILENT in kit) a heap span must lie in ONE allocation; the host refuses a span
+  crossing two private allocations (parameter error). MEASURED (software + card). Hence a
+  multi-allocation buffer opens per-run, not whole. Must-fail: a two-allocation span opens.
+
+## C. Lifetime and fence authority
+- PB-7 home alive until last referencing resource/segment/fence/landing retires; GPU fence
+  and CPU landing are separate edges. Keeps CP-A25, LD-A16, SY-3. Must-fail: reuse after GPU
+  fence but before CPU landing (or vice versa).
+- PB-8 fence authority = queue order + ordered retirement (mapping_done), not a numeric
+  per-backing fence; a pre-remap borrower keeps its backing, a new lookup sees the new one.
+  Keeps SY-1/2, CP-A25; THEIRS native object-lifetime contract. Must-fail: pre-remap borrower
+  reads new backing, or new lookup reads retired backing.
+- PB-9 mapping changes serialized; lock order acyclic (no VIEWS->GUARDS while GUARDS->VIEWS).
+  MEASURED lock order. Must-fail: opposite-order deadlock control.
+- PB-10 (Preparing lease) a run going back to views holds a going-back note from before the
+  RUNS drop until after free/restore; prepare must not remove its read-only guard.
+  Keeps MEM-7, PB-11. Must-fail: prepare restores RW on a mid-back run.
+
+## D. Fail-closed and writes
+- PB-11 holes/scattered/multi-section/ambiguous/unresolved fail closed to the copy path.
+  Keeps MEM-A14, CP-A25. Must-fail: any of those imports a home instead of copying.
+- PB-12 a write to a held page (storage-by-page, CPU store, GPU landing) loses no bytes; a
+  storage pre-write lands before the notice. Keeps MEM-7, MEM-A14, LD-A16. Must-fail: a
+  pre-write overwritten by the landing.
+- PB-13 GPU DMA writes bypass the CPU dirty bit (GetWriteWatch names 0): landings must be
+  DECLARED and the refresh compares landed pages vs title bytes, sending only what differs.
+  MEASURED (card: GPU write names 0); KIT SILENT on host watch. Keeps MEM-7, LD-A16.
+  Must-fail: an undeclared landing, or a title store lost in a landed page.
+
+## E. L0 eligibility and the epoch
+- PB-14 L0 only on the 32-bit graphics reservation, start < 4GiB, span >= 16MiB. MEASURED.
+  Must-fail: L0 opens at >=4GiB or <16MiB.
+- PB-15 a run goes direct only if !send_changed && !changes_only && (!allow_uav ||
+  GPU-RO(run)) AND inside the opened span. GPU-RO necessary not sufficient. Keeps LD-A1,
+  CP-A25; KIT GPU-read-only = GPU cannot write (graphics-memory-overview). Must-fail: a
+  UAV-writable run direct, a run outside the span direct, or a GPU-RO run inside refused.
+- PB-16 restore read-write before opening so a stale guard does not split the region; do not
+  break write tracking. MEASURED. Must-fail: a guard-RO page makes the whole-region query
+  refuse.
+- PB-17 placeholder coalesce inside the reservation is a no-op that KEEPS the standing run's
+  GPU-RO record. MEASURED. Must-fail: coalesce splits below 16MiB, frees the home, or clears
+  the record.
+- PB-18 (FLIGHT-SNAPSHOT / source-epoch) every direct L0 copy consumes bytes of its
+  submission epoch; a title write after that epoch belongs to a later flight and must not
+  alter the earlier destination. A live-memory read at GPU execution violates this when the
+  source ring is reused between record and execution. MEASURED (card canary FAIL for live
+  L0; upload-snapshot control PASS); THEIRS native assumed serialized flights; IMPOSSIBILITY:
+  no mechanism lets the title overwrite a live ring while a delayed GPU copy reads previous
+  contents. => mutable sources use a flight-private epoch-frozen snapshot (exact offsets,
+  retain to consuming fence, recheck before submit / refuse+rebuild, never refresh while
+  active); L0 live only provably-immutable. Must-fail: record, pause, reuse ring, resume;
+  earlier destination holds later bytes.
+- PB-19 (overlap identity) descriptor/table and buffer views sharing backing use one backing
+  identity + generation, exact inner offsets. Keeps AL-1/3, MEM-A16, PB-1/2/5. Must-fail:
+  overlapping views resolve different bytes or wrongly invalidate each other.
+
+## F. Write-combined and asking
+- PB-20 WC registration reads the raw asked WC bit before masking, for committed allocations
+  too. MEASURED. Must-fail: a committed WC allocation does not register.
+- PB-21 WC_BAR=3 needs GPU-upload-heap support + agility runtime; smart gate admits no-UAV WC
+  buffers. MEASURED supported=true. Must-fail: placed without support, or a no-UAV WC buffer
+  refused under mode 3.
+- PB-22 asking coalesces per reservation, one walk per flush, journal-cached, re-asked each
+  flush (a between-flush write found); an asking reaching outside a noted reservation asks
+  the outside part and refuses on None. Keeps MEM-7. MEASURED. Must-fail: >1 walk per
+  reservation per flush, a between-flush write lost, or an outside part skipped.
+
+## G. Settled findings (contract-relevant, measured)
+- The shipped unified_back=1/ro LEAVES GPU-RO pieces on the card (memclass::leaves(ReadOnly,
+  GPU_RO)=true), i.e. no copy-back/fetch/land for them; UNIFIED_BACK=0 declares them. Hence a
+  "trim GPU-write machinery for the GPU-RO ring" is SUBSUMED by the default; the ~2ms measured
+  under UNIFIED_BACK=0 is an artifact, not additive. PARK the trim. MEASURED + CODE.
+- Aliased 64-bit pages stay MEM_MAPPED coherent views (beside copy/store), never one-home
+  private; the private pool is only un-aliased 32-bit reservation. Keeps AL-1/3; THEIRS.
+  Must-fail: an aliased page made private loses cross-alias coherence.
+- WT-A1 is a GUARANTEE; a fault+read-back deviation needs sign-off, not tagged kept. Must-fail:
+  ships tagged KEPT without sign-off.
+- Wrong-material semantics: contracts catch wrong BYTES; a valid-looking descriptor index
+  selecting the wrong material is only caught with expected bytes supplied (canary must
+  assert expected material bytes).

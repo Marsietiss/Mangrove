@@ -100,7 +100,7 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where the reconstructs read the gathered in-scatter (R16G16B16A16_FLOAT,
-/// 180x102 on the `s` profile; `Full` reads both, `NoAlpha` the first).
+/// 180x102 on Series S; `Full` reads both, `NoAlpha` the first).
 pub(crate) const MARCH: [(u8, u32); 2] = [(1, 96), (1, 112)];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -214,6 +214,8 @@ pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
 }
 
+victory_core::launch_var!("VICTORY_AMBIENT_AIR", "0", "The most the air scatters, as a multiple of the light around (unset or 0: the title's)");
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -243,6 +245,8 @@ pub(crate) fn march() -> f32 {
 fn violet() -> bool {
     crate::toggled!("VICTORY_AMBIENT_VIOLET")
 }
+
+victory_core::launch_var!("VICTORY_AMBIENT_HUE", "", "The title's resolve light keeps only its brightness, in the estimate's colour: 1 the whole picture, right its right half");
 
 /// `VICTORY_AMBIENT_HUE`: the light the title's resolve leaves (without rays, blocks of other
 /// memory: magenta and green on distant foliage, fading with the probes' history) keeps only

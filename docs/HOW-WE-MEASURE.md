@@ -1,6 +1,6 @@
 # How we measure (VIctory RTX 5080 line)
 
-Machine: Ryzen 9 9950X3D, RTX 5080 16 GB, `s` profile (`s` launch argument), 1080p window. The game is CPU-bound, so the verdict is **ms per frame and CPU prep ms at matched draws**, never fps from a single screenshot.
+Machine: Ryzen 9 9950X3D, RTX 5080 16 GB, Series S mode (`s` launch argument), 1080p window. The game is CPU-bound, so the verdict is **ms per frame and CPU prep ms at matched draws**, never fps from a single screenshot.
 
 ## The fixed spot
 - Teleport to **(-2111.68, -5490.27, 5.36), heading 0**, `hold_frames` 120 (control port `teleport`, or MCP `teleport`).

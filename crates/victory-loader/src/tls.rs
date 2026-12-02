@@ -8,6 +8,7 @@
 //! code does read, and adds to the array pointer) is set to 0.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use victory_pe::ImageInfo;
@@ -17,6 +18,18 @@ use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+/// The TLS index the image was given (`usize::MAX`: no TLS directory, or
+/// [`redirect`] not run). Title code reaches its block as
+/// `gs:[0x58]` then `[array + index * 8]`; the redirect thunks yield
+/// `&array[index]`, and our hooks read the same entry.
+static TITLE_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// The image's TLS index, for hooks that read the title's thread blocks
+/// through `gs:[0x58]` (see [`TITLE_INDEX`]).
+pub fn title_index() -> usize {
+    TITLE_INDEX.load(Ordering::Relaxed)
+}
 
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
@@ -38,6 +51,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    TITLE_INDEX.store(index as usize, Ordering::Relaxed);
     if index == 0 {
         return Ok(0);
     }

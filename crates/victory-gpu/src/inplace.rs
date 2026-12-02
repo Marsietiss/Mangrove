@@ -181,6 +181,11 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
 pub fn title_memory_freeing(at: usize, len: usize) {
+    // An onion reservation opened in place (`crate::placeonion`) leaves the
+    // book before the runtime's own free reaches the pages; a garlic
+    // reservation in the card's memory (`crate::placegarlic`) too.
+    crate::placeonion::freeing(at, len);
+    crate::placegarlic::freeing(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -229,8 +234,103 @@ pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<I
         match from {
             From::Region(at) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(at as *const c_void),
             From::Part(at, bytes) => device.cast::<ID3D12Device13>()?.OpenExistingHeapFromAddress1(at as *const c_void, bytes),
-            From::Section(handle) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromFileMapping(HANDLE(handle as *mut c_void)),
+            From::Section(handle) => open_section(device, handle, section_by_view()),
         }
+    }
+}
+
+/// Whether a heap on a section is opened on a view of the whole section
+/// (`OpenExistingHeapFromAddress`) instead of on the section itself
+/// (`OpenExistingHeapFromFileMapping`); `VICTORY_SECTION_BY_VIEW=0` goes
+/// back to the section itself. Launch only.
+///
+/// After trustno1-coder/VIctory-NVIDIA pull request #3650 (part 1, the
+/// section heap): measured there on an RTX 3080 (driver 617.42), a heap
+/// opened on the section itself kept the section's whole commit charge
+/// after the process ended, whether the heap and section were closed or
+/// not; a heap opened on a view of the same section kept none. The heap
+/// and the title's views show the same pages either way. Here (RTX 5080,
+/// driver 616.56, `section_heap_commit_after_the_process_ends`): a 256 MiB
+/// section's heap on the section itself left 239 MB of system commit after
+/// its process ended, one on a view none (-19 MB, noise).
+///
+/// Here only the in-place probe (`VICTORY_INPLACE_PROBE`) opens a heap on
+/// a section: the page pool is made reserved on Windows (`xmem`), which no
+/// heap takes.
+pub(crate) fn section_by_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_BY_VIEW").is_none_or(|v| v != "0"))
+}
+
+/// The views [`open_section`] made for heaps: section, view base.
+static SECTION_VIEWS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Heaps opened on sections since the start, and their bytes: on a view,
+/// on the section itself ([`section_by_view`]). The probe says them.
+static SECTION_HEAPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A heap on the whole of `section`: on a view of it of ours, kept mapped
+/// until the section goes ([`section_view_gone`]), if `by_view`; else on
+/// the section itself.
+///
+/// # Safety
+/// `section` is a live section handle.
+pub(crate) unsafe fn open_section(device: &ID3D12Device, section: usize, by_view: bool) -> windows::core::Result<ID3D12Heap> {
+    let device3 = device.cast::<ID3D12Device3>()?;
+    // SAFETY: the caller's handle; the view is ours and lives until
+    // `section_view_gone`, after the heap.
+    unsafe {
+        if !by_view {
+            let heap: ID3D12Heap = device3.OpenExistingHeapFromFileMapping(HANDLE(section as *mut c_void))?;
+            SECTION_HEAPS[2].fetch_add(1, Ordering::Relaxed);
+            SECTION_HEAPS[3].fetch_add(heap.GetDesc().SizeInBytes, Ordering::Relaxed);
+            return Ok(heap);
+        }
+        let view = mem::MapViewOfFile(section as _, mem::FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if view.Value.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        match device3.OpenExistingHeapFromAddress::<ID3D12Heap>(view.Value.cast_const()) {
+            Ok(heap) => {
+                SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).push((section, view.Value as usize));
+                SECTION_HEAPS[0].fetch_add(1, Ordering::Relaxed);
+                SECTION_HEAPS[1].fetch_add(heap.GetDesc().SizeInBytes, Ordering::Relaxed);
+                Ok(heap)
+            }
+            Err(e) => {
+                // Not on the section instead: that heap would keep its
+                // commit past the process. (A view above 4 GiB is refused,
+                // E_INVALIDARG, as are reserved pages.)
+                mem::UnmapViewOfFile(view);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// A view of a section made for a heap, unmapped when dropped.
+struct SectionView(usize);
+
+impl Drop for SectionView {
+    fn drop(&mut self) {
+        // SAFETY: a view `open_section` mapped; nothing else unmaps it.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 as *mut c_void }) };
+    }
+}
+
+/// `section` goes, and with it the heaps opened on it: the views made for
+/// them are unmapped once the submissions sent until now have run
+/// (`crate::host::retire`; at once when none runs). Call after the heaps
+/// are dropped.
+pub(crate) fn section_view_gone(section: usize) {
+    let gone: Vec<usize> = {
+        let mut views = SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = views.iter().filter(|(s, _)| *s == section).map(|&(_, v)| v).collect();
+        views.retain(|(s, _)| *s != section);
+        gone
+    };
+    for view in gone {
+        crate::host::retire(SectionView(view));
     }
 }
 
@@ -298,6 +398,13 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The views' lock held for writing, until dropped: for the tests that time
+/// a wait for it (on the thread that took it).
+#[cfg(test)]
+pub(crate) fn views_held_for_test() -> impl Sized {
+    views_mut()
+}
+
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
@@ -348,6 +455,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -373,6 +483,14 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             }
         }
     }
+}
+
+/// Whether a view the runtime told of holds any byte of `[start, end)`.
+pub(crate) fn any_view(start: usize, end: usize) -> bool {
+    let v = views();
+    start < end
+        && (v.views.range(..=start).next_back().is_some_and(|(base, view)| *base + view.0 > start)
+            || v.views.range(start..end).next().is_some())
 }
 
 /// Whether any page of `[start, end)` has another title view, including
@@ -628,6 +746,58 @@ pub(crate) fn private_whole(at: usize, len: usize) -> bool {
         && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
 }
 
+/// What the write watch says about a span just opened in place
+/// ([`write_watch_probe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchAnswer {
+    /// This many 4 KiB pages are named written (0: the watch answered and
+    /// named nothing since it was last asked).
+    Pages(u32),
+    /// More written pages than the probe's small buffer holds
+    /// (`ERROR_INSUFFICIENT_BUFFER`): pages are there.
+    Many,
+    /// The kernel refused the span (not write-watched memory, or more than
+    /// one allocation).
+    Refused,
+}
+
+/// `VICTORY_LOW_L0_DMA`'s creation-time watch check: ask the write watch
+/// about the whole 4 KiB pages of `[start, start + len)` ONCE, with flags 0
+/// (no reset: the title's own written bits are never dropped), into room for
+/// 64 pages.
+///
+/// Opening a write-watched allocation in place names all its pages without a
+/// store (MEASURED on the card, 1,277 MiB in 20 parts: all 326,912 pages; a
+/// 2 MiB part opened alone: its 512 pages). So `Pages(0)` or `Refused` over
+/// a span the runtime made write-watched means the watch is not answering on
+/// heap-opened memory: the refresh would send nothing for it and the card
+/// would keep stale bytes with no counter pointing at it. The caller fails
+/// closed (the copy path) on either.
+pub(crate) fn write_watch_probe(start: u64, len: u64) -> WatchAnswer {
+    /// Pages the probe holds: enough to tell "some" from "none", never the
+    /// whole span (the open names every page of it).
+    const WATCH_PROBE_PAGES: usize = 64;
+    /// `ERROR_INSUFFICIENT_BUFFER`: more written pages than the buffer holds.
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let len = len & !4095;
+    if len == 0 || start % 4096 != 0 {
+        return WatchAnswer::Refused;
+    }
+    let mut found = [std::ptr::null_mut::<c_void>(); WATCH_PROBE_PAGES];
+    let mut count = WATCH_PROBE_PAGES;
+    let mut granularity = 0;
+    // SAFETY: an out array of `count` entries; the span is committed
+    // write-watched memory of one allocation (the caller opened it).
+    let rc = unsafe { mem::GetWriteWatch(0, start as *const c_void, len as usize, found.as_mut_ptr(), &mut count, &mut granularity) };
+    if rc == 0 {
+        WatchAnswer::Pages(count as u32)
+    } else if rc == ERROR_INSUFFICIENT_BUFFER {
+        WatchAnswer::Many
+    } else {
+        WatchAnswer::Refused
+    }
+}
+
 fn hr<T>(result: &windows::core::Result<T>) -> String {
     match result {
         Ok(_) => "ok".to_owned(),
@@ -637,7 +807,7 @@ fn hr<T>(result: &windows::core::Result<T>) -> String {
 
 /// A queue, a list and a fence of the probe's own on `device`: nothing of
 /// the host's submissions is touched.
-struct Rig {
+pub(crate) struct Rig {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
@@ -657,7 +827,7 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
+    pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Rig> {
         // SAFETY: plain creation of objects of our own.
         unsafe {
             let queue: ID3D12CommandQueue =
@@ -690,7 +860,7 @@ impl Rig {
         }
     }
 
-    fn committed(&self, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
+    pub(crate) fn committed(&self, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation.
@@ -702,7 +872,7 @@ impl Rig {
     }
 
     /// What the GPU reads of `size` bytes of `resource` from `offset`.
-    fn fetch(&mut self, resource: &ID3D12Resource, offset: u64, size: usize) -> windows::core::Result<Vec<u8>> {
+    pub(crate) fn fetch(&mut self, resource: &ID3D12Resource, offset: u64, size: usize) -> windows::core::Result<Vec<u8>> {
         let back = self.committed(D3D12_HEAP_TYPE_READBACK, size as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
         // SAFETY: two live buffers, the range inside both.
         self.run(|list| unsafe { list.CopyBufferRegion(&back, 0, resource, offset, size as u64) })?;
@@ -850,7 +1020,7 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     // address used lies inside it.
     unsafe {
         private(&mut p, &mut rig);
-        section(&mut p, &mut rig);
+        section(&mut p, &mut rig, section_by_view());
         if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
         }
@@ -860,7 +1030,20 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
          a reserved section is refused {} (the pool must be made committed to be opened)",
         p.part_reads, p.part_writes, p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused
     ));
+    let heaps = SECTION_HEAPS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    p.lines.push(format!(
+        "heaps on sections since the start: {} on a view of the section ({} MB), {} on the section itself ({} MB; their commit outlives the process, VICTORY_SECTION_BY_VIEW=0)",
+        heaps[0],
+        heaps[1] >> 20,
+        heaps[2],
+        heaps[3] >> 20
+    ));
     p
+}
+
+/// How a heap on a section is opened ([`open_section`]).
+fn how(by_view: bool) -> &'static str {
+    if by_view { "OpenExistingHeapFromAddress on a view of the whole section" } else { "OpenExistingHeapFromFileMapping" }
 }
 
 fn describe(heap: &ID3D12Heap) -> String {
@@ -945,8 +1128,9 @@ unsafe fn private(p: &mut Probe, rig: &mut Rig) {
 }
 
 /// A section and a view of it in a placeholder, as `xmem` maps physical
-/// pages: reserved (as it is made today) and committed.
-unsafe fn section(p: &mut Probe, rig: &mut Rig) {
+/// pages: reserved (as it is made today) and committed; the heap on the
+/// section opened on a view of it if `by_view` ([`open_section`]).
+unsafe fn section(p: &mut Probe, rig: &mut Rig, by_view: bool) {
     const SIZE: usize = 32 * K64;
     // SAFETY (the whole function): the sections, placeholder and views
     // made below.
@@ -955,10 +1139,11 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
         let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         let reserved = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, SIZE as u32, std::ptr::null());
         if !reserved.is_null() {
-            let opened = open(&rig.device, From::Section(reserved as usize));
+            let opened = open_section(&rig.device, reserved as usize, by_view);
             p.reserved_section_refused = opened.is_err();
-            p.lines.push(format!("a section made reserved, as the page pool is today (OpenExistingHeapFromFileMapping): {}", hr(&opened)));
+            p.lines.push(format!("a section made reserved, as the page pool is today ({}): {}", how(by_view), hr(&opened)));
             drop(opened);
+            section_view_gone(reserved as usize);
             windows_sys::Win32::Foundation::CloseHandle(reserved);
         }
         let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, SIZE as u32, std::ptr::null());
@@ -970,8 +1155,8 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
         // Pages 4..12 of the section at the placeholder's start.
         mem::VirtualFree(hole.cast(), 8 * K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
         let view = mem::MapViewOfFile3(handle, process, hole.cast(), (4 * K64) as u64, 8 * K64, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
-        let opened = open(&rig.device, From::Section(handle as usize));
-        p.lines.push(format!("a section made committed (OpenExistingHeapFromFileMapping): {}", hr(&opened)));
+        let opened = open_section(&rig.device, handle as usize, by_view);
+        p.lines.push(format!("a section made committed ({}): {}", how(by_view), hr(&opened)));
         let mut unmapped = false;
         if let (Ok(heap), false) = (&opened, view.Value.is_null()) {
             p.lines.push(format!("  {}", describe(heap)));
@@ -1006,6 +1191,7 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
             }
         }
         drop(opened);
+        section_view_gone(handle as usize);
         if !unmapped && !view.Value.is_null() {
             mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER);
         }
@@ -1062,6 +1248,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
                 ms(speed)
             ));
             drop((placed, opened));
+            section_view_gone(handle as usize);
             windows_sys::Win32::Foundation::CloseHandle(handle);
         }
         // Today's kind of host copy, for the comparison.
@@ -1181,6 +1368,9 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// heap stands (milliseconds) a `VirtualFree` of the title's on those
 /// pages would fail.
 fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
+    // A copy run's own probe of title memory (R0's reader kind, R1's
+    // exemption).
+    let _kind = crate::readcensus::with_kind(crate::readcensus::Kind::CopyRun);
     let Some(host) = crate::host::host() else {
         return Vec::new();
     };
@@ -1284,7 +1474,7 @@ pub(crate) fn tick() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Views as the runtime tells them: a range inside one view, or over
@@ -1372,6 +1562,119 @@ mod tests {
         }
     }
 
+    /// Diagnostic for a contributor's L0 DMA (foxhound #413): the 174 MiB Card buffer is
+    /// three CONTIGUOUS private runs, each its own mapping call's allocation
+    /// (`xmem::lowprivate::make` replaces a placeholder sub-range per call).
+    /// `private_whole` is ONE `VirtualQuery`: does it span two adjacent private
+    /// write-watched runs of one reservation, or stop at the first run's end?
+    /// This is the runtime fact that decides whether the L0 heap can open on the
+    /// whole buffer with our per-call substrate (printed, `--nocapture`); each
+    /// run alone is whole (the positive control).
+    #[test]
+    fn private_whole_over_two_adjacent_private_runs() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: a placeholder reservation of ours, two adjacent private runs.
+        unsafe {
+            let base = mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                4 * K64,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                mem::PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(base, 0);
+            // Split off the front half; the remainder [2,4) stays a placeholder.
+            assert_ne!(mem::VirtualFree(base as *mut _, 2 * K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            for (a, b) in [(0usize, 2usize), (2, 4)] {
+                let at = mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    (base + a * K64) as *const _,
+                    (b - a) * K64,
+                    mem::MEM_RESERVE | mem::MEM_COMMIT | mem::MEM_REPLACE_PLACEHOLDER | 0x20_0000,
+                    mem::PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                ) as usize;
+                assert_eq!(at, base + a * K64, "private write-watched run in the placeholder");
+            }
+            assert!(private_whole(base, 2 * K64), "the first run alone is whole");
+            assert!(private_whole(base + 2 * K64, 2 * K64), "the second run alone is whole");
+            // Asserts the premise, not a print: one VirtualQuery does not
+            // span two allocations. A host change that made it span them
+            // would flip the L0 per-run fallback's need for no gain, and
+            // this line must then be revisited, not pass silently.
+            assert!(
+                !private_whole(base, 4 * K64),
+                "a span over two adjacent private runs is not one region (private_whole refuses it)"
+            );
+            mem::VirtualFree(base as *mut _, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// Decisive for a contributor's L0 DMA on OUR per-call substrate (foxhound #413):
+    /// the 174 MiB Card buffer is contiguous private runs, each its own
+    /// allocation, and `private_whole` (one `VirtualQuery`) refuses a
+    /// multi-allocation span (the diagnostic above). Does
+    /// `OpenExistingHeapFromAddress1` ITSELF accept it? If yes, `private_whole`
+    /// can be generalized to contiguous private committed read-write runs and
+    /// the heap opens on the whole buffer; if no, the substrate must make the
+    /// buffer one allocation. WARP (software adapter), not a game run.
+    #[test]
+    fn warp_opens_a_heap_over_two_adjacent_private_runs() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        if device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: a placeholder reservation of ours, two adjacent private runs.
+        unsafe {
+            let base = mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                4 * K64,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                mem::PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(base, 0);
+            assert_ne!(mem::VirtualFree(base as *mut _, 2 * K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            for (a, b) in [(0usize, 2usize), (2, 4)] {
+                let at = mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    (base + a * K64) as *const _,
+                    (b - a) * K64,
+                    mem::MEM_RESERVE | mem::MEM_COMMIT | mem::MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+                    mem::PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                ) as usize;
+                assert_eq!(at, base + a * K64);
+            }
+            fill(base as *mut u8, 4 * K64, 9);
+            // Open directly (bypassing `private_whole`) over the whole span:
+            // MUST be refused, so the L0 fallback's premise is asserted, not
+            // printed (a host change would otherwise flip it silently).
+            match open(&device, From::Part(base, 4 * K64)) {
+                Ok(heap) => {
+                    drop(heap);
+                    panic!("OpenExistingHeapFromAddress1 accepted a span over two adjacent private runs; the L0 per-run fallback's premise changed");
+                }
+                Err(e) => {
+                    assert_eq!(
+                        e.code().0 as u32,
+                        0x8007_0057,
+                        "MUST FAIL if the host stops refusing a span over two private runs with the invalid-parameter code: {e}"
+                    );
+                }
+            }
+            mem::VirtualFree(base as *mut _, 0, mem::MEM_RELEASE);
+        }
+    }
+
     pub(crate) fn warp() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::*;
@@ -1410,6 +1713,114 @@ mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+    }
+
+    /// A heap on a committed section, opened on a view of ours
+    /// (`VICTORY_SECTION_BY_VIEW`, #3650 part 1) and on the section itself:
+    /// the same answers to every question the probe asks (the GPU reads
+    /// the title view's bytes, the CPU reads what the GPU wrote, a guard
+    /// does not stop the GPU, the heap outlives the title's view, a
+    /// reserved section is refused), and the view of ours is gone after.
+    #[test]
+    fn warp_a_section_heap_on_a_view_shows_what_one_on_the_section_shows() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let mut rig = Rig::new(&device).unwrap();
+        let mut answers = Vec::new();
+        for by_view in [false, true] {
+            let mut p = Probe::default();
+            // SAFETY: memory of the probe's own.
+            unsafe { section(&mut p, &mut rig, by_view) };
+            for line in &p.lines {
+                eprintln!("by view {by_view}: {line}");
+            }
+            answers.push([p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused]);
+        }
+        assert_eq!(answers[0], [true; 4], "on the section itself, as the probe found before");
+        assert_eq!(answers[1], answers[0], "on a view: the same");
+        assert!(SECTION_VIEWS.lock().unwrap().is_empty(), "the views of ours went with the sections");
+    }
+
+    /// The system's commit charge, in bytes: what the page file and memory
+    /// hold for every process (`GlobalMemoryStatusEx`).
+    fn system_commit() -> u64 {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: a structure of its size.
+        unsafe { GlobalMemoryStatusEx(&mut m) };
+        m.ullTotalPageFile - m.ullAvailPageFile
+    }
+
+    const CHILD: &str = "VICTORY_TEST_SECTION_HEAP_CHILD";
+    const CHILD_MB: usize = 256;
+
+    /// The child of [`section_heap_commit_after_the_process_ends`]: with
+    /// `VICTORY_TEST_SECTION_HEAP_CHILD` = `view` or `section`, opens a heap
+    /// of that kind on a committed section of 256 MiB on the PC's first
+    /// adapter (the card), places a buffer in it, lets everything go, and
+    /// returns. `none`: the same without the heap. Unset: nothing.
+    #[test]
+    #[ignore = "the child of section_heap_commit_after_the_process_ends"]
+    fn section_heap_commit_child() {
+        let Ok(kind) = std::env::var(CHILD) else { return };
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter, and memory of the
+        // test's own.
+        unsafe {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let bytes = CHILD_MB << 20;
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, bytes as u32, std::ptr::null());
+            assert!(!handle.is_null());
+            if kind != "none" {
+                let heap = open_section(&device, handle as usize, kind == "view").unwrap();
+                let placed = place(&device, &heap, 0, bytes as u64).unwrap();
+                drop((placed, heap));
+                section_view_gone(handle as usize);
+            }
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        }
+        println!("child {kind}: done");
+    }
+
+    /// The commit a heap on a section leaves behind once its process has
+    /// ended: run on the card with `--ignored --exact`, one child process
+    /// per kind, the system's commit charge before and after each. On a view
+    /// it must leave nothing (within the noise of other programs, a quarter
+    /// of the section); on the section itself the figure is printed (#3650:
+    /// all of it, on an RTX 3080, until the PC restarts).
+    #[test]
+    #[ignore = "opens the card in child processes; on the section itself it may leave 256 MB of commit until restart"]
+    fn section_heap_commit_after_the_process_ends() {
+        let exe = std::env::current_exe().unwrap();
+        let run = |kind: &str| -> i64 {
+            let before = system_commit();
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", "inplace::tests::section_heap_commit_child", "--ignored", "--nocapture", "--test-threads=1"])
+                .env(CHILD, kind)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("done"), "child {kind}: {text}{}", String::from_utf8_lossy(&out.stderr));
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let after = system_commit();
+            let delta = after as i64 - before as i64;
+            eprintln!("{kind}: system commit {} -> {} MB ({:+} MB) after the child ended", before >> 20, after >> 20, delta >> 20);
+            delta
+        };
+        let quarter = (CHILD_MB << 20) as i64 / 4;
+        let none = run("none");
+        let view = run("view");
+        let on_section = if std::env::var_os("VICTORY_TEST_SECTION_HEAP_OLD").is_some() { Some(run("section")) } else { None };
+        eprintln!(
+            "left behind: no heap {:+} MB, heap on a view {:+} MB, heap on the section {}",
+            none >> 20,
+            view >> 20,
+            on_section.map_or("not run (VICTORY_TEST_SECTION_HEAP_OLD=1 runs it)".to_owned(), |d| format!("{:+} MB", d >> 20))
+        );
+        assert!(view - none < quarter, "a heap on a view left {} MB of commit behind", (view - none) >> 20);
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that
@@ -1472,6 +1883,939 @@ mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// Memory as the runtime shows the title's 32-bit reservation with
+    /// `VICTORY_LOW_PRIVATE_WATCH=1` (xmem `lowprivate`): a placeholder piece
+    /// replaced by committed, write-watched private memory. A part of it
+    /// opens as a heap (`OpenExistingHeapFromAddress1`); the GPU reads the
+    /// CPU's bytes and its write is at the title's address; the write watch
+    /// still names every 4 KiB page the CPU writes (randomized), the heap
+    /// standing; once the heap is gone the memory goes back to a placeholder.
+    /// Lines, and `Err` with what failed.
+    fn low_private_part(device: &ID3D12Device) -> Result<Vec<String>, String> {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const SIZE: usize = 64 * K64;
+        let mut lines = Vec::new();
+        // SAFETY (the whole function): memory of the test's own, `2 * SIZE`
+        // bytes of placeholder, the first half replaced by private memory.
+        unsafe {
+            let base = mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * SIZE,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                mem::PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            if base == 0 {
+                return Err("no placeholder".into());
+            }
+            if mem::VirtualFree(base as *mut c_void, SIZE, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) == 0 {
+                return Err("placeholder not split".into());
+            }
+            let at = mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                base as *const c_void,
+                SIZE,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | mem::MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            if at != base {
+                return Err(format!("write-watched private memory not made in the placeholder: {}", std::io::Error::last_os_error()));
+            }
+            let (start, len) = (base + K64 + 0x40, 16 * K64);
+            let placed = place_part(device, start as u64, len as u64).map_err(|e| format!("not opened in place: {e:?}"))?;
+            let mut rig = Rig::new(device).map_err(|e| format!("rig: {e:?}"))?;
+            fill(start as *mut u8, len, 3);
+            let got = rig.fetch(&placed.buffer, placed.bias, len).map_err(|e| format!("fetch: {e:?}"))?;
+            if !same(start as *const u8, &got) {
+                return Err("the GPU does not read the CPU's bytes".into());
+            }
+            lines.push("the GPU reads the CPU's bytes in place: true".into());
+            // Randomized CPU writes, the heap standing: every page named.
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let (mut missed, mut extra, mut rounds_writes) = (0usize, 0usize, 0usize);
+            for _ in 0..200 {
+                mem::ResetWriteWatch(base as *const c_void, SIZE);
+                let mut want: Vec<usize> = Vec::new();
+                for _ in 0..(1 + next() % 32) {
+                    let byte = base + next() as usize % SIZE;
+                    (byte as *mut u8).write_volatile(next() as u8);
+                    want.push(byte & !4095);
+                }
+                want.sort_unstable();
+                want.dedup();
+                rounds_writes += want.len();
+                let mut found = vec![std::ptr::null_mut::<c_void>(); SIZE / 4096];
+                let (mut count, mut granularity) = (found.len(), 0u32);
+                if mem::GetWriteWatch(0, base as *const c_void, SIZE, found.as_mut_ptr(), &mut count, &mut granularity) != 0 {
+                    return Err("the write watch refused, the heap standing".into());
+                }
+                let got: Vec<usize> = found[..count].iter().map(|&a| a as usize).collect();
+                missed += want.iter().filter(|w| !got.contains(w)).count();
+                extra += got.iter().filter(|g| !want.contains(g)).count();
+            }
+            lines.push(format!("the write watch, the heap standing: {rounds_writes} pages written in 200 rounds, {missed} missed, {extra} named unwritten"));
+            if missed != 0 || extra != 0 {
+                return Err(lines.join("; "));
+            }
+            mem::ResetWriteWatch(base as *const c_void, SIZE);
+            rig.store(&placed.buffer, placed.bias + 4096, &[0x3c; 256]).map_err(|e| format!("store: {e:?}"))?;
+            if !same((start + 4096) as *const u8, &[0x3c; 256]) {
+                return Err("the GPU's write is not at the title's address".into());
+            }
+            let mut found = vec![std::ptr::null_mut::<c_void>(); SIZE / 4096];
+            let (mut count, mut granularity) = (found.len(), 0u32);
+            let watched = mem::GetWriteWatch(0, base as *const c_void, SIZE, found.as_mut_ptr(), &mut count, &mut granularity) == 0;
+            lines.push(format!(
+                "the GPU's write is at the title's address: true; the write watch names {} pages for it (the software adapter writes with the CPU; a card's own writes are the question)",
+                if watched { count.to_string() } else { "no answer".into() }
+            ));
+            drop(placed);
+            drop(rig);
+            // The heap lets go of the pages a moment after its last reference.
+            let back = (0..500).any(|_| {
+                let done = mem::VirtualFree(base as *mut c_void, SIZE, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) != 0;
+                if !done {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                done
+            });
+            lines.push(format!("back to a placeholder once the heap is gone: {back}"));
+            mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+            mem::VirtualFree((base + SIZE) as *mut c_void, 0, mem::MEM_RELEASE);
+            if !back {
+                return Err(lines.join("; "));
+            }
+        }
+        Ok(lines)
+    }
+
+    /// [`low_private_part`] on the software adapter.
+    #[test]
+    fn warp_low_private_memory_opens_in_place_and_stays_watched() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        if device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        for line in low_private_part(&device).unwrap_or_else(|e| panic!("{e}")) {
+            eprintln!("low private, software adapter: {line}");
+        }
+    }
+
+    /// [`low_private_part`] on the PC's first adapter (the card): run with
+    /// `--ignored --exact --nocapture`.
+    #[test]
+    #[ignore = "opens the card"]
+    fn card_low_private_memory_opens_in_place_and_stays_watched() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap() };
+        let device = device.unwrap();
+        for line in low_private_part(&device).unwrap_or_else(|e| panic!("{e}")) {
+            eprintln!("low private, card: {line}");
+        }
+    }
+
+    // ---- card canaries: L0 byte exactness and the flight snapshot ----
+
+    use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12Resource};
+
+    /// The PC's first adapter (the card), with `ID3D12Device13` (a heap on a
+    /// part of an allocation). A canary that finds neither says so in one
+    /// line and fails: a silent return would read as a pass.
+    fn card_device() -> ID3D12Device {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device13};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        if let Err(e) = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) } {
+            eprintln!("CANARY INCONCLUSIVE: the real adapter could not be created: {e}");
+            panic!("CANARY INCONCLUSIVE: no card device");
+        }
+        let device = device.unwrap_or_else(|| panic!("CANARY INCONCLUSIVE: D3D12CreateDevice gave no device"));
+        if let Err(e) = device.cast::<ID3D12Device13>() {
+            eprintln!("CANARY INCONCLUSIVE: the card has no ID3D12Device13 (a part of an allocation): {e}");
+            panic!("CANARY INCONCLUSIVE: no ID3D12Device13");
+        }
+        device
+    }
+
+    /// A private write-watched allocation of `bytes`, below 4 GiB if the host
+    /// places it there (the L0 gate's 32-bit reservation), else anywhere.
+    /// Returns the base and whether it is below 4 GiB.
+    fn card_low_allocation(bytes: usize) -> (usize, bool) {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const LOW: [usize; 8] = [
+            0x3000_0000, 0x3800_0000, 0x4000_0000, 0x4800_0000, 0x5000_0000, 0x5800_0000, 0x6000_0000, 0x6800_0000,
+        ];
+        for hint in LOW {
+            // SAFETY: an allocation of the canary's own at a hint address.
+            let at = unsafe {
+                mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    hint as *const c_void,
+                    bytes,
+                    mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH,
+                    mem::PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } as usize;
+            if at == hint {
+                return (at, true);
+            }
+            if at != 0 {
+                // SAFETY: ours.
+                unsafe { mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE) };
+            }
+        }
+        // SAFETY: anywhere the host likes.
+        let at = unsafe {
+            mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                bytes,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        (at, false)
+    }
+
+    /// Frees an allocation of [`card_low_allocation`] once its heaps are gone.
+    fn card_release(base: usize) {
+        for _ in 0..500 {
+            // SAFETY: the canary's own allocation.
+            if unsafe { mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE) } != 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the allocation did not go after its heaps were dropped");
+    }
+
+    /// Every 8-byte word of `[at, at + bytes)` is a pattern of its offset:
+    /// a wrong offset of even one page reads different bytes.
+    fn fill_offsets(at: usize, bytes: usize) {
+        for w in 0..(bytes / 8) {
+            // SAFETY: the canary's own committed memory.
+            unsafe { (at as *mut u64).add(w).write_volatile((w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) };
+        }
+    }
+
+    /// Every 8-byte word of `[at, at + bytes)` is a pattern of its offset and
+    /// `epoch`: an epoch change alters every word.
+    fn fill_epoch(at: usize, bytes: usize, epoch: u64) {
+        for w in 0..(bytes / 8) {
+            // SAFETY: the canary's own committed memory.
+            unsafe {
+                (at as *mut u64).add(w).write_volatile(
+                    (w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ epoch.wrapping_mul(0x0123_4567_89AB_CDEF),
+                )
+            };
+        }
+    }
+
+    /// The bytes of `[at, at + bytes)` as the CPU sees them.
+    fn cpu_bytes(at: usize, bytes: usize) -> Vec<u8> {
+        // SAFETY: the canary's own committed memory.
+        unsafe { std::slice::from_raw_parts(at as *const u8, bytes).to_vec() }
+    }
+
+    /// Compares `got` with `expect` (the source's bytes captured before the
+    /// copy), printing the first differing bytes; returns how many differ.
+    fn compare_bytes(expect: &[u8], got: &[u8], title_at: usize) -> usize {
+        let mut bad = 0usize;
+        for (i, (&w, &g)) in expect.iter().zip(got.iter()).enumerate() {
+            if w != g {
+                bad += 1;
+                if bad <= 8 {
+                    eprintln!("  MISMATCH at title {:#x} (byte {i}): want {w:#04x}, got {g:#04x}", title_at + i);
+                }
+            }
+        }
+        bad
+    }
+
+    /// Records one `CopyBufferRegion` on the rig's own list, closed, not
+    /// submitted: the caller may change the source before [`execute`].
+    fn record_copy(rig: &mut Rig, dest: &ID3D12Resource, dest_at: u64, src: &ID3D12Resource, src_at: u64, n: u64) {
+        // SAFETY: the rig's own allocator and list, nothing in flight on them.
+        unsafe {
+            rig.allocator.Reset().expect("allocator reset");
+            rig.list.Reset(&rig.allocator, None).expect("list reset");
+            rig.list.CopyBufferRegion(dest, dest_at, src, src_at, n);
+            rig.list.Close().expect("list close");
+        }
+    }
+
+    /// Submits what [`record_copy`] recorded, without waiting.
+    fn execute(rig: &mut Rig) {
+        // SAFETY: the rig's own queue, list and fence.
+        unsafe {
+            rig.queue.ExecuteCommandLists(&[Some(rig.list.cast::<ID3D12CommandList>().expect("list as a command list"))]);
+            rig.done += 1;
+            rig.queue.Signal(&rig.fence, rig.done).expect("fence signal");
+            rig.fence.SetEventOnCompletion(rig.done, rig.event).expect("fence event");
+        }
+    }
+
+    /// Waits for the list [`execute`] submitted (ten seconds at most).
+    fn wait(rig: &mut Rig) {
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: the rig's own event and device.
+        unsafe {
+            let rc = WaitForSingleObject(rig.event, 10_000).0;
+            assert_eq!(rc, 0, "the fence did not signal within ten seconds");
+            rig.device.GetDeviceRemovedReason().expect("the device stayed");
+        }
+    }
+
+    /// An upload buffer holding `bytes`, as the CPU path snapshots a copy at
+    /// its prepare.
+    fn snapshot(rig: &Rig, bytes: &[u8]) -> ID3D12Resource {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ};
+        let up = rig
+            .committed(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ)
+            .expect("an upload buffer");
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the mapping holds the buffer's bytes until unmapped.
+        unsafe {
+            up.Map(0, None, Some(&mut data)).expect("map");
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
+            up.Unmap(0, None);
+        }
+        up
+    }
+
+    /// REAL-CARD canary: the L0 direct copy is byte exact on the 5080.
+    ///
+    /// The patchy, stale road-tile picture after a live session could be the
+    /// L0 direct path reading the wrong bytes. The existing byte-exact test is
+    /// on the software adapter (`warp_direct_copy_from_a_sub_span_heap_is_byte_exact`),
+    /// and a software pass does not clear the card. This test does the same
+    /// compare on the PC's adapter: a heap on the SECOND 16 MiB of a 32 MiB
+    /// private write-watched allocation (off = 16 MiB) and a heap on the whole
+    /// buffer (off = 0), a copy read through the heap on a real queue, a wait
+    /// on its fence, and every byte compared with the title's bytes captured
+    /// before the copy.
+    ///
+    /// Also: the write watch after the open (a CPU store is named, a GPU copy
+    /// into the span names nothing: the DMA blindness), two overlapping heaps
+    /// over one backing (case C), the bytes just outside a copied run (case
+    /// D), and every compare after the fence (case E). MUST FAIL on the old
+    /// formula `bias + off + a` (out of the placed span here; a one-page
+    /// shift in range is shown to change the bytes).
+    #[test]
+    #[ignore = "opens the card"]
+    fn card_l0_sub_span_copy_is_byte_exact_canary() {
+        const MIB: usize = 1 << 20;
+        const BYTES: usize = 32 * MIB;
+        const SPAN: usize = 16 * MIB;
+        const OFF: u64 = SPAN as u64;
+
+        let device = card_device();
+        let (base, low) = card_low_allocation(BYTES);
+        assert_ne!(base, 0, "CANARY INCONCLUSIVE: no private write-watched allocation");
+        eprintln!("card canary: {BYTES} bytes at {base:#x}..{:#x}, below 4 GiB: {low}", base + BYTES);
+        fill_offsets(base, BYTES);
+        let mut rig = Rig::new(&device).expect("a rig of the canary's own");
+        let mut compared = 0usize;
+        let mut runs = 0usize;
+        let mut mismatches = 0usize;
+
+        // The whole-buffer heap (off 0): today's path, the positive control.
+        {
+            let placed = place_part(&device, base as u64, BYTES as u64).unwrap_or_else(|e| {
+                eprintln!("CANARY INCONCLUSIVE: the card refused the heap on the whole 32 MiB: {e:?}");
+                panic!("CANARY INCONCLUSIVE: whole-buffer open refused");
+            });
+            assert_eq!(placed.bias, 0, "a 64 KiB aligned start: bias 0");
+            let before = mismatches;
+            for (a, n) in [(0x1000usize, 0x8000usize), (SPAN + 0x2000, 0x1_0000usize)] {
+                let src = crate::shadow::l0_source_offset(placed.bias, 0, a);
+                let expect = cpu_bytes(base + a, n);
+                let got = rig.fetch(&placed.buffer, src, n).expect("a copy at the whole-buffer offset");
+                compared += n;
+                runs += 1;
+                mismatches += compare_bytes(&expect, &got, base + a);
+            }
+            eprintln!(
+                "CASE whole-buffer (off=0): {}; {} bytes, {} mismatches",
+                if mismatches == before { "PASS" } else { "FAIL" },
+                compared,
+                mismatches - before
+            );
+            drop(placed);
+        }
+
+        // The watch is clean before the open, so a probe that names pages
+        // after it is the open's doing (MEASURED on the card, one part).
+        unsafe { mem::ResetWriteWatch(base as *const c_void, BYTES) };
+        let placed = place_part(&device, (base + SPAN) as u64, SPAN as u64).unwrap_or_else(|e| {
+            eprintln!("CANARY INCONCLUSIVE: the card refused the heap on the second 16 MiB: {e:?}");
+            panic!("CANARY INCONCLUSIVE: per-run open refused");
+        });
+        assert_eq!(placed.bias, 0, "a 64 KiB aligned start: bias 0");
+        let probe = write_watch_probe((base + SPAN) as u64, SPAN as u64);
+        eprintln!("post-open write watch over the opened 16 MiB: {probe:?}");
+        assert!(
+            matches!(probe, WatchAnswer::Pages(n) if n > 0) || probe == WatchAnswer::Many,
+            "MUST FAIL if the watch names nothing after the open: the refresh would send nothing for it"
+        );
+
+        // The per-run runs. a is the buffer offset; the source offset is the
+        // production helper bias + a - off.
+        let mut out_of_range = 0usize;
+        let before = mismatches;
+        for (a, n) in [
+            (SPAN, 0x8000usize),
+            (SPAN + 4 * MIB + 0x2000, 0x1_0000usize),
+            (SPAN + 15 * MIB, 0x1000usize),
+        ] {
+            let src = crate::shadow::l0_source_offset(placed.bias, OFF, a);
+            let wrong = placed.bias + OFF + a as u64;
+            assert_ne!(wrong, src, "the old formula differs when off is not 0");
+            if wrong >= SPAN as u64 {
+                out_of_range += 1;
+            }
+            let expect = cpu_bytes(base + a, n);
+            let guards = (cpu_bytes(base + a - 64, 64), cpu_bytes(base + a + n, 64));
+            let got = rig.fetch(&placed.buffer, src, n).expect("a copy from the second 16 MiB at the production offset");
+            compared += n;
+            runs += 1;
+            mismatches += compare_bytes(&expect, &got, base + a);
+            // CASE D: the bytes just outside the run are untouched.
+            assert_eq!(cpu_bytes(base + a - 64, 64), guards.0, "CASE D FAIL: the 64 bytes before a={a:#x} changed");
+            assert_eq!(cpu_bytes(base + a + n, 64), guards.1, "CASE D FAIL: the 64 bytes after a={a:#x} changed");
+        }
+        eprintln!(
+            "CASE sub-span (off=16 MiB): {}; {} bytes, {} mismatches; old formula out of the placed span for {out_of_range}/3 runs",
+            if mismatches == before { "PASS" } else { "FAIL" },
+            compared,
+            mismatches - before
+        );
+        assert_eq!(out_of_range, 3, "the old formula bias+off+a must read out of the placed span");
+
+        // The byte compare itself can fail in range: a one-page shift of the
+        // source offset must read different bytes.
+        eprintln!("negative control: a one-page shift of the source offset");
+        let src0 = crate::shadow::l0_source_offset(placed.bias, OFF, SPAN);
+        let expect0 = cpu_bytes(base + SPAN, 0x8000);
+        let shifted = rig.fetch(&placed.buffer, src0 + 4096, 0x8000).expect("a one-page shifted read");
+        assert!(compare_bytes(&expect0, &shifted, base + SPAN) > 0, "the byte compare must tell a one-page shift apart");
+        eprintln!("CASE shift: PASS (an in-range wrong offset gives different bytes)");
+
+        // CASE C: a second, overlapping heap over the same backing resolves
+        // the same bytes at the shared pages.
+        {
+            let nested_at = base + SPAN + K64;
+            let nested_len = 8 * MIB;
+            let nested = place_part(&device, nested_at as u64, nested_len as u64).unwrap_or_else(|e| {
+                eprintln!("CASE C FAIL: the card refused a nested heap over the opened span: {e:?}");
+                panic!("CASE C FAIL: nested open refused");
+            });
+            assert_eq!(nested.bias, 0, "a 64 KiB aligned start: bias 0");
+            let shared_at = nested_at + MIB;
+            let n = 0x1_0000usize;
+            let a_parent = shared_at - base;
+            let src_parent = crate::shadow::l0_source_offset(placed.bias, OFF, a_parent);
+            let src_nested = (shared_at - nested_at) as u64;
+            let got_parent = rig.fetch(&placed.buffer, src_parent, n).expect("the parent heap's read");
+            let got_nested = rig.fetch(&nested.buffer, src_nested, n).expect("the nested heap's read");
+            let cpu = cpu_bytes(shared_at, n);
+            assert!(got_parent == cpu, "CASE C FAIL: the parent heap diverges from the CPU at the shared pages");
+            assert!(got_nested == cpu, "CASE C FAIL: the nested heap diverges from the CPU at the shared pages");
+            assert!(got_parent == got_nested, "CASE C FAIL: two heaps over one backing disagree");
+            eprintln!("CASE C (overlapping heaps, one backing): PASS");
+            drop(nested);
+        }
+
+        // A CPU store with the heap standing is named by the write watch.
+        unsafe { mem::ResetWriteWatch(base as *const c_void, BYTES) };
+        unsafe {
+            (base as *mut u8).write_volatile(0x11);
+            ((base + SPAN + 4096) as *mut u8).write_volatile(0x22);
+        }
+        let mut found = vec![std::ptr::null_mut::<c_void>(); BYTES / 4096];
+        let (mut count, mut granularity) = (found.len(), 0u32);
+        let rc = unsafe { mem::GetWriteWatch(0, base as *const c_void, BYTES, found.as_mut_ptr(), &mut count, &mut granularity) };
+        assert_eq!(rc, 0, "the watch answers with the heap standing");
+        let named: Vec<usize> = found[..count].iter().map(|&p| p as usize).collect();
+        eprintln!(
+            "CPU stores with the heap standing: {count} pages named (outside the heap: {}, inside the opened span: {})",
+            named.contains(&base),
+            named.contains(&(base + SPAN + 4096))
+        );
+        assert!(named.contains(&base), "MUST FAIL if the watch goes silent: a CPU page outside the heap");
+        assert!(named.contains(&(base + SPAN + 4096)), "MUST FAIL if the watch goes silent: a CPU page inside the opened span");
+
+        // A GPU copy into the opened span lands at the title's address and
+        // names no page: the DMA blindness (landings are declared for this).
+        unsafe { mem::ResetWriteWatch(base as *const c_void, BYTES) };
+        let a_gpu = SPAN + 4096;
+        let src_gpu = crate::shadow::l0_source_offset(placed.bias, OFF, a_gpu);
+        rig.store(&placed.buffer, src_gpu, &[0x3c; 256]).expect("a GPU copy into the opened span");
+        assert!(same((base + a_gpu) as *const u8, &[0x3c; 256]), "the GPU's write is at the title's address through the heap");
+        let (mut count, mut granularity) = (found.len(), 0u32);
+        let rc = unsafe { mem::GetWriteWatch(0, base as *const c_void, BYTES, found.as_mut_ptr(), &mut count, &mut granularity) };
+        assert_eq!(rc, 0, "the watch answers after a GPU write");
+        eprintln!("GPU DMA write into the opened span: {count} pages named (the DMA blindness: expected 0)");
+        assert_eq!(count, 0, "MUST FAIL if the card's own DMA is named: the watch cannot see it");
+
+        // CASE E: Rig::fetch waits on the fence before it maps the readback;
+        // every compare above is against the bytes captured before the copy.
+        eprintln!("CASE E (every compare after the fence): PASS");
+
+        drop(placed);
+        drop(rig);
+        card_release(base);
+        eprintln!(
+            "CANARY {} (L0 byte exactness on the card): {compared} bytes in {runs} runs, {mismatches} mismatching bytes; old formula out of range 3/3; a one-page shift differs",
+            if mismatches == 0 { "PASS" } else { "FAIL" }
+        );
+        assert_eq!(mismatches, 0, "CANARY FAIL: the L0 direct copy is not byte exact on the card (see the mismatches above)");
+    }
+
+    /// REAL-CARD canary: what an L0 direct copy samples, the bytes at its
+    /// recording or the title's live memory when the flight runs.
+    ///
+    /// The CPU path copies the bytes into an upload buffer when the copy is
+    /// prepared, so the flight holds the bytes of the frame that laid it out.
+    /// An L0 direct copy names the title's own memory, so the card reads it
+    /// when the flight runs. A title ring reused between prepare and execution
+    /// would then be read at the newer value, or half old and half new. This
+    /// canary records the copy, rewrites the source, then submits: the
+    /// snapshot rule wants the bytes of the recording; live memory gives the
+    /// rewrite. The upload-snapshot copy is the control (it must hold the
+    /// recording's bytes).
+    ///
+    /// Case letters follow the peer review: A the single flight, B two flights
+    /// on one ring slot, F the ordered CPU/GPU collision. The A FAIL is the
+    /// finding: an L0 direct copy from a reused ring is not a snapshot.
+    #[test]
+    #[ignore = "opens the card"]
+    fn card_l0_flight_snapshot_canary() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON};
+        const MIB: usize = 1 << 20;
+        const BYTES: usize = 16 * MIB;
+        const SLOT: usize = 0x1000;
+        const N: usize = 4096;
+
+        let device = card_device();
+        let (base, low) = card_low_allocation(BYTES);
+        assert_ne!(base, 0, "CANARY INCONCLUSIVE: no private write-watched allocation");
+        eprintln!("card canary (flight snapshot): {BYTES} bytes at {base:#x}, below 4 GiB: {low}");
+        let placed = place_part(&device, base as u64, BYTES as u64).unwrap_or_else(|e| {
+            eprintln!("CANARY INCONCLUSIVE: the card refused the heap: {e:?}");
+            panic!("CANARY INCONCLUSIVE: open refused");
+        });
+        assert_eq!(placed.bias, 0, "a 64 KiB aligned start: bias 0");
+        let mut rig = Rig::new(&device).expect("a rig of the canary's own");
+
+        // The gate's decision, from the SAME predicate production uses
+        // (`card_l0_dma_allows` -> `l0_epoch_permits`; EPOCH-1-REFUTE-B
+        // P1-3). The class is on here, as `VICTORY_L0_EPOCH_CLASS=1` turns
+        // it: only a source declared immutable is routed direct, and a
+        // mutable one (the default: no reuse metadata) fails closed to the
+        // snapshot path. Every readback below is in this test's own rig, at
+        // its own submission's fence: test/diag only, never the frame path
+        // (EPOCH-1-REFUTE-B P2-1).
+        let class_on = true;
+        let routes_l0 = |stable_source: bool| !class_on || crate::shadow::l0_epoch_permits(stable_source);
+        assert!(!routes_l0(false), "MUST FAIL if the classifier admits a mutable source to live L0 (PB-23)");
+        assert!(routes_l0(true), "MUST FAIL if the classifier excludes an immutable source (positive control)");
+
+        // ---- A: the MUTABLE source (the default). It is NOT routed direct:
+        // the snapshot the CPU path makes at prepare goes to the card, and
+        // the destination at its own fence holds the recording, though the
+        // source was rewritten between record and execute. The destination
+        // against the snapshot decides; no source comparison does.
+        fill_epoch(base + SLOT, N, 1);
+        let recorded = cpu_bytes(base + SLOT, N);
+        let up_a = snapshot(&rig, &recorded);
+        let dest = rig
+            .committed(D3D12_HEAP_TYPE_DEFAULT, N as u64, D3D12_RESOURCE_STATE_COMMON)
+            .expect("a destination buffer");
+        assert!(!routes_l0(false), "the mutable source takes the snapshot path");
+        record_copy(&mut rig, &dest, 0, &up_a, 0, N as u64);
+        fill_epoch(base + SLOT, N, 2);
+        execute(&mut rig);
+        wait(&mut rig);
+        let got = rig.fetch(&dest, 0, N).expect("the flight's readback");
+        let a_recording = got == recorded;
+        eprintln!(
+            "CASE A (mutable source excluded from L0; snapshot at prepare): destination at its own fence holds the recording: {a_recording}"
+        );
+
+        // ---- A2: the IMMUTABLE source (declared). It IS routed direct; an
+        // immutable source is not rewritten, so the destination holds the
+        // recording. The positive control that the L0 path still carries the
+        // epoch when the class says it may.
+        fill_epoch(base + SLOT, N, 1);
+        let recorded2 = cpu_bytes(base + SLOT, N);
+        let dest2 = rig
+            .committed(D3D12_HEAP_TYPE_DEFAULT, N as u64, D3D12_RESOURCE_STATE_COMMON)
+            .expect("a destination buffer");
+        assert!(routes_l0(true), "the immutable source routes direct (positive control)");
+        record_copy(&mut rig, &dest2, 0, &placed.buffer, SLOT as u64, N as u64);
+        execute(&mut rig);
+        wait(&mut rig);
+        let got2 = rig.fetch(&dest2, 0, N).expect("the immutable source's readback");
+        let stable_ok = got2 == recorded2;
+        eprintln!("CASE A2 (immutable source routed to L0; not rewritten): destination holds the recording: {stable_ok}");
+
+        // ---- A3: the PB-23 pin. A source LABELLED stable but rewritten
+        // between record and execute reaches the card at the newer epoch, so
+        // the label is load-bearing and a wrong one corrupts: the gate, not
+        // history, is what makes L0 legal.
+        fill_epoch(base + SLOT, N, 1);
+        let recorded3 = cpu_bytes(base + SLOT, N);
+        let dest3 = rig
+            .committed(D3D12_HEAP_TYPE_DEFAULT, N as u64, D3D12_RESOURCE_STATE_COMMON)
+            .expect("a destination buffer");
+        record_copy(&mut rig, &dest3, 0, &placed.buffer, SLOT as u64, N as u64);
+        fill_epoch(base + SLOT, N, 2);
+        let rewritten = cpu_bytes(base + SLOT, N);
+        execute(&mut rig);
+        wait(&mut rig);
+        let got3 = rig.fetch(&dest3, 0, N).expect("the labelled-stable source's readback");
+        let pin = got3 != recorded3 && got3 == rewritten;
+        eprintln!(
+            "CASE A3 (PB-23 pin: LABELLED stable but rewritten between record and execute): destination holds the rewrite: {pin}; the classifier is what prevents this, not history"
+        );
+
+        // ---- B: two flights on one ring slot, both recorded before either
+        // ran, the MUTABLE class: each takes its own snapshot, so each holds
+        // its own epoch.
+        let mut rig_n = Rig::new(&device).expect("a rig");
+        let mut rig_n1 = Rig::new(&device).expect("a rig");
+        fill_epoch(base + SLOT, N, 1);
+        let s1 = cpu_bytes(base + SLOT, N);
+        fill_epoch(base + SLOT, N, 2);
+        let s2 = cpu_bytes(base + SLOT, N);
+        let up_n = snapshot(&rig, &s1);
+        let up_n1 = snapshot(&rig, &s2);
+        let c_n = rig_n
+            .committed(D3D12_HEAP_TYPE_DEFAULT, N as u64, D3D12_RESOURCE_STATE_COMMON)
+            .expect("a destination buffer");
+        let c_n1 = rig_n1
+            .committed(D3D12_HEAP_TYPE_DEFAULT, N as u64, D3D12_RESOURCE_STATE_COMMON)
+            .expect("a destination buffer");
+        record_copy(&mut rig_n, &c_n, 0, &up_n, 0, N as u64);
+        record_copy(&mut rig_n1, &c_n1, 0, &up_n1, 0, N as u64);
+        execute(&mut rig_n);
+        execute(&mut rig_n1);
+        wait(&mut rig_n);
+        wait(&mut rig_n1);
+        let got_cn = rig_n.fetch(&c_n, 0, N).expect("flight N's readback");
+        let got_cn1 = rig_n1.fetch(&c_n1, 0, N).expect("flight N+1's readback");
+        let b_snap = got_cn == s1 && got_cn1 == s2;
+        eprintln!("CASE B (two mutable flights, one snapshot each): both flights hold their own epoch: {b_snap}");
+
+        // ---- B2: the PB-23 pin for two flights. Two DIRECT copies on one
+        // slot, both recorded before either ran: the later epoch reaches both
+        // (flight N reads the next flight's bytes). The fail-closed
+        // classifier is what keeps this shape off.
+        fill_epoch(base + SLOT, N, 1);
+        let n_bytes = cpu_bytes(base + SLOT, N);
+        let dest_n = rig_n
+            .committed(D3D12_HEAP_TYPE_DEFAULT, N as u64, D3D12_RESOURCE_STATE_COMMON)
+            .expect("a destination buffer");
+        record_copy(&mut rig_n, &dest_n, 0, &placed.buffer, SLOT as u64, N as u64);
+        fill_epoch(base + SLOT, N, 2);
+        let n1_bytes = cpu_bytes(base + SLOT, N);
+        let dest_n1 = rig_n1
+            .committed(D3D12_HEAP_TYPE_DEFAULT, N as u64, D3D12_RESOURCE_STATE_COMMON)
+            .expect("a destination buffer");
+        record_copy(&mut rig_n1, &dest_n1, 0, &placed.buffer, SLOT as u64, N as u64);
+        execute(&mut rig_n);
+        execute(&mut rig_n1);
+        wait(&mut rig_n);
+        wait(&mut rig_n1);
+        let got_n = rig_n.fetch(&dest_n, 0, N).expect("direct flight N's readback");
+        let got_n1 = rig_n1.fetch(&dest_n1, 0, N).expect("direct flight N+1's readback");
+        let b_direct_n = got_n == n_bytes;
+        let b_direct_n1 = got_n1 == n1_bytes;
+        eprintln!(
+            "CASE B2 (PB-23 pin: two direct flights on one slot, both recorded before either ran): flight N holds its own epoch: {b_direct_n}; flight N+1 holds its own epoch: {b_direct_n1}"
+        );
+
+        // ---- F: a CPU store and a GPU write to one byte, in a stated order.
+        // The later one wins: the CPU after the GPU's fence, and the GPU after
+        // the CPU store.
+        rig.store(&placed.buffer, 0x800, &[0xAA; 8]).expect("a GPU store");
+        // SAFETY: the canary's own committed memory.
+        let cpu_after_gpu = unsafe {
+            *((base + 0x800) as *mut u8) = 0xBB;
+            *((base + 0x800) as *const u8)
+        };
+        // SAFETY: the canary's own committed memory.
+        unsafe { *((base + 0x900) as *mut u8) = 0xCC };
+        rig.store(&placed.buffer, 0x900, &[0xDD; 8]).expect("a GPU store");
+        // SAFETY: the canary's own committed memory.
+        let gpu_after_cpu = unsafe { *((base + 0x900) as *const u8) };
+        let control_f = cpu_after_gpu == 0xBB && gpu_after_cpu == 0xDD;
+        eprintln!(
+            "CASE F (same byte, ordered): CPU after the GPU's fence gives {cpu_after_gpu:#04x} (declared 0xbb); GPU after the CPU store gives {gpu_after_cpu:#04x} (declared 0xdd)"
+        );
+
+        drop(rig_n1);
+        drop(rig_n);
+        drop(rig);
+        drop(placed);
+        card_release(base);
+        let pass = a_recording && stable_ok && pin && b_snap && !b_direct_n && b_direct_n1 && control_f;
+        eprintln!(
+            "CANARY {} (flight snapshot on the card, by injectable class): A mutable excluded, snapshot held {a_recording}; A2 immutable routed, held {stable_ok}; A3 wrong label corrupts {pin}; B two snapshots held {b_snap}; B2 direct flight N contaminated {}, N+1 held {b_direct_n1}; F ordered collision {control_f}",
+            if pass { "PASS" } else { "FAIL" },
+            !b_direct_n
+        );
+        assert!(control_f, "CANARY FAIL (control): an ordered CPU/GPU collision broke coherence");
+        assert!(
+            a_recording,
+            "CANARY FAIL (fail-closed): a mutable source left out of L0 did not keep its recording through the snapshot at its own fence"
+        );
+        assert!(
+            stable_ok,
+            "CANARY FAIL (positive control): an immutable source routed to L0 did not hold its recording"
+        );
+        assert!(
+            pin,
+            "CANARY FAIL (pin): a source labelled stable but rewritten between record and execute did not read the newer epoch; the PB-23 violation is no longer modelled"
+        );
+        assert!(b_snap, "CANARY FAIL: the two snapshots did not hold their epochs");
+        assert!(
+            !b_direct_n && b_direct_n1,
+            "CANARY FAIL (pin): two direct flights on one slot did not cross-contaminate as measured before"
+        );
+    }
+
+    #[test]
+    fn views_gone_empty_range_leaves_existing_views_alone() {
+        let base = 0x7_9000_0000usize;
+        let section = 0x77_0001usize;
+        title_memory_view(base, K64, section, 0);
+        views_gone(base, 0);
+        assert_eq!(cover(base, K64), Cover::Run(section, 0));
+        views_gone(base, K64);
+        assert_eq!(cover(base, K64), Cover::None);
+    }
+/// T6 (a pin, REFUTE B P1-4): while a heap opened on a private
+    /// write-watched run stands, the runtime's release (as `back` calls it)
+    /// fails with the invalid-parameter code; the restore keeps the run
+    /// private with its bytes; once the heap is gone the release goes. Pins
+    /// the restore path of the open/let-go race (the title's remap is
+    /// skipped and retried, no bytes lost).
+    #[test]
+    fn a_heap_open_on_a_private_run_refuses_the_free_and_the_restore_keeps_it() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        if device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: a placeholder of ours with one private write-watched part.
+        unsafe {
+            let base = mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * K64,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                mem::PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(base, 0);
+            assert_ne!(mem::VirtualFree(base as *mut c_void, K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            let at = mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                base as *const c_void,
+                K64,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | mem::MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_eq!(at, base);
+            fill(base as *mut u8, K64, 5);
+            let placed = place_part(&device, base as u64, K64 as u64).expect("a heap on the private part");
+            // back()'s release under the standing heap (it lets the heap go
+            // first, `l0_dma_let_go`; here it stands): refused with 87.
+            assert_eq!(
+                mem::VirtualFree(base as *mut c_void, K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER),
+                0,
+                "MUST FAIL: a release under a standing heap is refused"
+            );
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(87), "error 87, as back() sees it");
+            // The heap goes (as let_go takes it), then back()'s restore:
+            // read-write again, the run private with its bytes.
+            drop(placed);
+            let mut old = 0;
+            let restored = (0..500).any(|_| {
+                let done = mem::VirtualProtect(base as *const c_void, K64, mem::PAGE_READWRITE, &mut old) != 0;
+                if !done {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                done
+            });
+            assert!(restored, "the restore goes once the heap is gone");
+            let want: Vec<u8> = (0..K64).map(|i| (i as u8).wrapping_mul(31).wrapping_add(5)).collect();
+            assert!(same(base as *const u8, &want), "the restore keeps the run private with its bytes");
+            let gone = (0..500).any(|_| {
+                let done =
+                    mem::VirtualFree(base as *mut c_void, K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) != 0;
+                if !done {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                done
+            });
+            assert!(gone, "the release goes once the heap is gone");
+            mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// P1-2 (S2-REVIEW-1): the post-open watch probe tells the three states
+    /// apart that the production fallback acts on. A fresh write-watched
+    /// span names nothing (`Pages(0)`); a heap opened in place on it names
+    /// its pages (`Pages(n)`, n > 0: the open writes every page, MEASURED on
+    /// the card and here); a span NOT made write-watched is refused
+    /// (`Refused`, error 87 on the card). The probe does not reset: a second
+    /// ask names the same pages (the title's written bits are never
+    /// dropped). MUST FAIL if the probe reads nothing after an open (the
+    /// production fallback would then never open any heap) or if it resets.
+    #[test]
+    fn warp_the_watch_probe_tells_a_fresh_span_a_refusal_and_an_open_apart() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        if device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        // SAFETY: allocations of ours, freed at the end.
+        unsafe {
+            let base = mem::VirtualAlloc(
+                std::ptr::null(),
+                2 * K64,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH,
+                mem::PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(base, 0);
+            assert_eq!(
+                write_watch_probe(base as u64, K64 as u64),
+                WatchAnswer::Pages(0),
+                "a fresh write-watched span with no store names nothing"
+            );
+            let placed = place_part(&device, base as u64, K64 as u64).expect("a heap on the span");
+            let after = write_watch_probe(base as u64, K64 as u64);
+            assert!(
+                matches!(after, WatchAnswer::Pages(n) if n > 0) || after == WatchAnswer::Many,
+                "MUST FAIL if the watch reads nothing after an open ({after:?}): every page the open touched is named"
+            );
+            assert_eq!(
+                write_watch_probe(base as u64, K64 as u64),
+                after,
+                "flags 0 does not reset: the second ask names the same pages (the title's bits stay)"
+            );
+            drop(placed);
+            let gone = (0..500).any(|_| {
+                let done = mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE) != 0;
+                if !done {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                done
+            });
+            assert!(gone, "the heap lets go");
+            let plain = mem::VirtualAlloc(std::ptr::null(), K64, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
+            assert_ne!(plain, 0);
+            assert_eq!(
+                write_watch_probe(plain as u64, K64 as u64),
+                WatchAnswer::Refused,
+                "MUST FAIL if a span not made write-watched is not told apart (the card refuses it, error 87)"
+            );
+            mem::VirtualFree(plain as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// T10 (REFUTE A P1-3): the write watch still names CPU-written pages
+    /// after a heap opens on a SUB-SPAN of the same allocation (off > 0): a
+    /// page outside the heap and a page inside the opened run are both named.
+    /// MUST FAIL if the watch goes silent after the open (the dangerous
+    /// stale-geometry case). The GPU half is the card's: a GPU
+    /// `CopyBufferRegion` into the run names nothing there (MEASURED, card
+    /// row 3), why landings are declared (PB-19); WARP implements copies on
+    /// the CPU, so its count is reported, not asserted.
+    #[test]
+    fn warp_write_watch_still_names_pages_after_a_heap_open() {
+        use windows_sys::Win32::System::Memory::{GetWriteWatch, ResetWriteWatch};
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        if device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        // SAFETY: a private write-watched allocation of ours, 128 KiB.
+        unsafe {
+            let base = mem::VirtualAlloc(
+                std::ptr::null(),
+                2 * K64,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH,
+                mem::PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(base, 0);
+            // A heap on the SECOND half only (a sub-span, as the per-run open).
+            let placed = place_part(&device, (base + K64) as u64, K64 as u64).expect("a heap on the second half");
+            let mut found = vec![std::ptr::null_mut::<c_void>(); 2 * K64 / 4096];
+            let (mut count, mut granularity) = (found.len(), 0u32);
+            assert_eq!(ResetWriteWatch(base as *const c_void, 2 * K64), 0);
+            (base as *mut u8).write_volatile(0x11); // outside the heap
+            ((base + K64) as *mut u8).write_volatile(0x22); // inside the opened run
+            assert_eq!(
+                GetWriteWatch(0, base as *const c_void, 2 * K64, found.as_mut_ptr(), &mut count, &mut granularity),
+                0,
+                "the watch answers, the heap standing"
+            );
+            let named: Vec<usize> = found[..count].iter().map(|&a| a as usize).collect();
+            assert!(named.contains(&base), "MUST FAIL if the watch goes silent after the open: a CPU page outside the heap");
+            assert!(
+                named.contains(&(base + K64)),
+                "MUST FAIL if the watch goes silent after the open: a CPU page inside the opened run"
+            );
+            // A GPU (WARP: CPU-implemented) copy into the opened run.
+            let mut rig = Rig::new(&device).unwrap();
+            assert_eq!(ResetWriteWatch(base as *const c_void, 2 * K64), 0);
+            rig.store(&placed.buffer, placed.bias + 4096, &[0x3c; 256]).unwrap();
+            let (mut count, mut granularity) = (found.len(), 0u32);
+            let answered =
+                GetWriteWatch(0, base as *const c_void, 2 * K64, found.as_mut_ptr(), &mut count, &mut granularity) == 0;
+            eprintln!(
+                "write watch after a GPU copy on the software adapter: {} pages (a card's own DMA names none)",
+                if answered { count.to_string() } else { "no answer".into() }
+            );
+            drop(placed);
+            drop(rig);
+            let gone = (0..500).any(|_| {
+                let done = mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE) != 0;
+                if !done {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                done
+            });
+            assert!(gone, "the heap lets go");
         }
     }
 }

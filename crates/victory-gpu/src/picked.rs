@@ -279,14 +279,19 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
     let Some(state) = state.as_mut() else {
         return Ranges::default();
     };
-    let frame = crate::frame::current();
+    // The frame: the title's origin count, or with `pass_frame` the frame
+    // of the submission being prepared (`crate::passframe`).
+    let frame = crate::passframe::key(crate::passframe::Kind::Picked);
     let written: Vec<(u64, u64, u64)> =
         state.found.iter().filter_map(|id| state.shown.get(id).map(|s| (*id, s.from, s.to - s.from))).collect();
     let mut looked = Vec::new();
-    if state.frame != frame {
+    let turned = state.frame != frame;
+    if turned {
         state.frame = frame;
         looked = state.turn(slice());
+        crate::passframe::fired(crate::passframe::Kind::Picked, crate::frame::current(), crate::passframe::line_frame());
     }
+    crate::passframe::picked(turned);
     let of = |ranges: Vec<(u64, u64, u64)>, count: usize| -> Vec<Range> {
         COUNTS[count].fetch_add(ranges.iter().map(|r| r.2).sum(), Relaxed);
         ranges

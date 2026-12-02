@@ -75,7 +75,7 @@ pub struct DxilProgram<'a> {
     pub trailer: &'a [u8],
 }
 
-/// Console additions recognised around the bitcode.
+/// Xbox additions recognised around the bitcode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct XboxExtras {
     /// The prefix starts with an `XDAT` table.
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn detects_xbox_layout() {
-        // Console layout: XDAT table before the bitcode, xbop blob after it.
+        // Xbox layout: XDAT table before the bitcode, xbop blob after it.
         let bitcode = fake_bitcode();
         let xdat = b"XDAT\x01\x00\x00\x00";
         let trailer = b"xbop\x02\x00\x00\x00";

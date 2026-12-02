@@ -1,7 +1,7 @@
 //! Console shaders to host shaders.
 //!
 //! A console shader is a standard DXBC container ([`dxbc`]). Its `DXIL`
-//! part ([`dxil`]) may carry console additions around the LLVM bitcode: an
+//! part ([`dxil`]) may carry Xbox additions around the LLVM bitcode: an
 //! `XDAT` table before it indexing blobs after it, among them `xbop`
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.

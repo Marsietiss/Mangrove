@@ -11,7 +11,11 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".victory-root";
 
-/// The source tree this binary was compiled from.
+/// The source tree this binary was compiled from. Tests only: in a built
+/// executable the path would be kept as text, and the marker walk of
+/// [`ensure_outside_repo`] already refuses every path below a tree with the
+/// marker, this one too.
+#[cfg(test)]
 fn compiled_workspace_root() -> PathBuf {
     // crates/victory-core -> workspace root
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
@@ -34,13 +38,15 @@ pub enum PolicyError {
 
 /// Returns `Ok` only if `path` is outside every VIctory source tree.
 ///
-/// `path` does not have to exist yet. Two checks are made:
-/// 1. it is not below the source tree this binary was built from;
-/// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
-///    other clones/copies of the repository).
+/// `path` does not have to exist yet. None of its ancestors may contain the
+/// [`ROOT_MARKER`] file: that refuses the source tree this binary was built
+/// from (it has the marker) and other clones/copies of the repository. The
+/// build's own tree is not named in the executable; tests check it by name
+/// too.
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
+    #[cfg(test)]
     if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
         && root.join(ROOT_MARKER).is_file()
         && resolved.starts_with(&root)

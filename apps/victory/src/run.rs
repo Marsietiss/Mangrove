@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+victory_core::launch_var!("VICTORY_SKIP_CPU_CHECK", "0", "Starts the title on a CPU without AVX2 (1; under CPU emulation such as Intel SDE)");
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -35,6 +37,8 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+victory_core::launch_var!("VICTORY_RENDERER_TEMPORAL", "0", "The renderer's temporal path, with a patched image of its own (1)");
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -61,7 +65,7 @@ pub fn run(
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
-    // FidelityFX path, which DLSS takes over (the `s` profile takes it by itself).
+    // FidelityFX path, which DLSS takes over (Series S takes it by itself).
     let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     let available = victory_hle::streamline::init(&asked);
     let upscaler = (available.dlss || available.framegen).then_some(asked.mode);
@@ -69,19 +73,51 @@ pub fn run(
         println!(
             "upscaling      DLSS {}, frame generation {}{}",
             if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
-            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+            match (available.framegen, asked.framegen_ask) {
+                (true, victory_hle::streamline::plan::FramegenAsk::Default) => "ready, off by default (F8 Graphics > Frame generation, VICTORY_FRAMEGEN=1 or the launcher argument fg)",
+                (true, _) => "on",
+                (false, victory_hle::streamline::plan::FramegenAsk::Default) => "off (not available here: see the log)",
+                (false, victory_hle::streamline::plan::FramegenAsk::ForcedOff) => "off (VICTORY_FRAMEGEN=0)",
+                (false, _) if asked.framegen => "asked, not available",
+                (false, _) => "off",
+            },
             upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
         );
     }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    // To stdout, which the launchers send to the log whatever its filter:
+    // every log names the build and the switches it ran with.
+    println!("emulator       {}", identity());
+    println!("switches       {}", switches(std::env::vars_os()));
 
-    let images = cfg.cache_subdir("images")?;
+    // VICTORY_RENDERER_TEMPORAL=1: the title's own temporal pass (renderer 6)
+    // in place of its FidelityFX path (trustno1-coder/VIctory-NVIDIA #1299).
+    // Not with DLSS or frame generation, which take that path over. The
+    // patched image has a cache directory of its own; unset: as before.
+    let temporal = std::env::var("VICTORY_RENDERER_TEMPORAL").as_deref() == Ok("1");
+    let images = if temporal && upscaler.is_none() {
+        match crate::renderer_temporal::prepare_temporal(&mut prepared) {
+            Ok(()) => {
+                println!("display        the title's own temporal pass (renderer 6), not its FidelityFX path (VICTORY_RENDERER_TEMPORAL=1)");
+                cfg.cache_subdir("images/renderer-temporal")?
+            }
+            Err(e) => {
+                println!("display        the renderer was not patched: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        }
+    } else {
+        if temporal {
+            println!("display        VICTORY_RENDERER_TEMPORAL=1 ignored: DLSS or frame generation takes the FidelityFX path");
+        }
+        cfg.cache_subdir("images")?
+    };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -264,11 +300,16 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    #[cfg(windows)]
+    crate::discord::start();
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };
+    // SAFETY: as above; the ring book installs nothing unless
+    // `VICTORY_RING_BOOK` asks for it.
+    unsafe { victory_hle::ringhook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -282,6 +323,15 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    let size = image.info().size_of_image as usize;
+    // `VICTORY_TILE_FILL_STOP=0` (FLICKER-REGRESS-3, launch only: the fill
+    // runs once, at load): the title's own loop, as in dev.21 (28810ce13).
+    if tile_fill_stop(std::env::var("VICTORY_TILE_FILL_STOP").ok().as_deref()) {
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe { victory_loader::stop_past_the_table(image.base(), size) };
+    } else {
+        println!("tile fill: left as the title has it (VICTORY_TILE_FILL_STOP=0)");
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -416,7 +466,38 @@ fn poke(base: usize, size: usize) {
     });
 }
 
+/// Whether the tile-fill bound is written (upstream #3787): unless the
+/// variable is `0`.
+#[cfg(windows)]
+fn tile_fill_stop(var: Option<&str>) -> bool {
+    var.is_none_or(|v| v.trim() != "0")
+}
+
 /// DLLs the host or our runtime provide are never taken from the title.
+/// The commit, branch and diagnostics feature of this build, so every log
+/// names the build it came from (after flamingo 7b960f6a6).
+#[cfg(windows)]
+fn identity() -> String {
+    let commit = Some(env!("VICTORY_BUILD_COMMIT")).filter(|c| !c.is_empty()).unwrap_or("unknown commit");
+    let branch = Some(env!("VICTORY_BUILD_BRANCH")).filter(|c| !c.is_empty()).unwrap_or("unknown branch");
+    let diagnostics = if cfg!(feature = "diagnostics") { ", diagnostics" } else { "" };
+    format!("{commit} ({branch}){diagnostics}")
+}
+
+/// Every `VICTORY_` variable that is set, sorted, so every log names the
+/// switches it ran with (after flamingo 7b960f6a6).
+#[cfg(windows)]
+fn switches(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> String {
+    let mut set: Vec<String> = vars
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        // Windows names are not case sensitive.
+        .filter(|(k, _)| k.to_ascii_uppercase().starts_with("VICTORY_"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    set.sort();
+    if set.is_empty() { "none".into() } else { set.join(" ") }
+}
+
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
@@ -606,6 +687,23 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn tile_fill_stop_is_on_unless_zero() {
+        assert!(super::tile_fill_stop(None));
+        assert!(super::tile_fill_stop(Some("1")));
+        assert!(!super::tile_fill_stop(Some("0")));
+        assert!(!super::tile_fill_stop(Some(" 0 ")));
+    }
+
+    #[test]
+    fn switches_are_ours_and_sorted() {
+        let vars = [("VICTORY_RELAY", "1"), ("PATH", "x"), ("victory_osd", "0"), ("VICTORY_AMBIENT", "0.6")]
+            .map(|(k, v)| (k.into(), v.into()));
+        assert_eq!(super::switches(vars.into_iter()), "VICTORY_AMBIENT=0.6 VICTORY_RELAY=1 victory_osd=0");
+        assert_eq!(super::switches(std::iter::empty()), "none");
+        assert!(!super::identity().is_empty());
+    }
+
+    #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
         let lock = Arc::new(super::LoaderLock::default());
         assert_eq!(lock.hold(|| lock.hold(|| 7)), 7);
@@ -652,7 +750,7 @@ mod cpu_check_tests {
             let err = check_cpu_features_with(false, skip).unwrap_err();
             let msg = err.to_string();
             assert!(msg.contains("AVX2"), "unexpected error: {msg}");
-            assert!(msg.contains("console titles"), "unexpected error: {msg}");
+            assert!(msg.contains("console"), "unexpected error: {msg}");
             assert!(msg.contains(SKIP_CPU_CHECK_ENV), "unexpected error: {msg}");
         }
     }

@@ -96,6 +96,8 @@ pub(crate) const MOST: u64 = 64;
 /// The pages a piece (within one 64 KiB block) can touch.
 const PIECE_PAGES: usize = crate::land::BLOCK / PAGE;
 
+victory_core::launch_var!("VICTORY_LAZY_LAND", "0", "Landings merged lazily (1; not with VICTORY_READER_PROBE_LEN or VICTORY_INPLACE)");
+
 /// See the file.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -699,6 +701,8 @@ fn demanded(s: &mut State, pages: u64) {
 /// Windows about the pages): its pages ahead are landed. Not on a thread
 /// holding a slot's lock (its own code touches no page ahead).
 pub(crate) fn land_range(at: usize, len: usize, who: Who) {
+    // (The by-class reader probe gives back the pages it armed there.)
+    crate::probe::open_range(at, len);
     if len == 0 || ACTIVE.load(Ordering::Acquire) == 0 || INSIDE.get() != 0 {
         return;
     }

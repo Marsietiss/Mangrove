@@ -7,7 +7,10 @@
 //! window of our own (its own thread, always on top, not drawn into the
 //! title's frames) with the frame line's numbers twice a second and the
 //! switches below, which apply at once, and a button that writes them as
-//! `set "VICTORY_..."` lines for a launcher (`window`).
+//! `set "VICTORY_..."` lines for a launcher (`window`). With
+//! `VICTORY_MENU_INPUT=1` the window never takes the foreground: F6 shows it
+//! passive, F8 interactive, and the title's input stays whole or reads as
+//! without focus (`input`).
 //!
 //! The control port: JSON lines on 127.0.0.1 (`VICTORY_CONTROL_PORT`,
 //! 47800), one client at a time, for the same numbers and switches, the
@@ -49,10 +52,14 @@
 
 pub(crate) mod clock;
 pub(crate) mod control;
+pub(crate) mod frame;
+pub(crate) mod input;
 pub(crate) mod json;
 pub(crate) mod memory;
 pub(crate) mod controls;
+mod start_state;
 mod window;
+pub(crate) mod wired;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -88,11 +95,15 @@ fn epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
 }
 
+victory_core::launch_var!("VICTORY_MOD_MENU", "0", "The mod menu, F8 (1)");
+
 /// Whether the menu is asked for.
 fn menu_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_MOD_MENU"))
 }
+
+victory_core::launch_var!("VICTORY_CONTROL", "0", "The control port for agents, JSON lines on 127.0.0.1 (1)");
 
 /// Whether the control port is asked for.
 fn control_on() -> bool {
@@ -114,7 +125,14 @@ pub(crate) fn publish(frame: Frame, game_window: usize) {
     if menu_on() || control_on() {
         STARTED.call_once(start);
     }
+    // The launch-time start state (`VICTORY_START_*`): its thread, once.
+    static START_STATE: std::sync::Once = std::sync::Once::new();
+    if victory_core::start::config().is_some() || victory_core::start::config_error().is_some() {
+        START_STATE.call_once(start_state::spawn);
+    }
 }
+
+victory_core::launch_var!("VICTORY_CONTROL_PORT", "47800", "The control port's TCP port (1024 and up)");
 
 fn start() {
     let _ = epoch();
@@ -228,13 +246,15 @@ pub(crate) fn key_code(name: &str) -> Option<u8> {
 // --- Switches -----------------------------------------------------------
 
 /// The lists-in-the-air choices the menu steps through (32: the stretch fix
-/// of mem10, the shipped launcher's; 256 is the default unset).
+/// of mem10, the shipped launcher's; 32 is the default unset).
 pub(crate) const LISTS: [usize; 4] = [16, 32, 64, 512];
 
 /// The most lists in the air the menu and the control port offer without
 /// `VICTORY_LATE_WAIT_LISTS_UNLOCK=1`: 64 and 512 cause stale data and a
 /// title crash (a read of 0xffffffffffffffff).
 pub(crate) const LISTS_LOCKED_MAX: usize = 32;
+
+victory_core::launch_var!("VICTORY_LATE_WAIT_LISTS_UNLOCK", "0", "The menu and the port may set late_wait_lists to 64 and 512 (1; stale data, a title crash)");
 
 /// Whether `VICTORY_LATE_WAIT_LISTS_UNLOCK=1` lifts [`LISTS_LOCKED_MAX`].
 pub(crate) fn lists_unlocked() -> bool {
@@ -392,6 +412,8 @@ impl Settings {
     }
 }
 
+victory_core::launch_var!("VICTORY_MOD_SETTINGS", "", "Where the menu's export writes launcher lines (unset: mod-menu-settings.txt beside the exe)");
+
 /// Where the settings file goes: `VICTORY_MOD_SETTINGS`, else
 /// `mod-menu-settings.txt` beside the exe (the launchers' `play-coolfox`).
 pub(crate) fn settings_path() -> std::path::PathBuf {
@@ -411,64 +433,11 @@ pub(crate) fn save_settings() -> std::io::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-/// A live switch, by the name the control port uses.
-pub(crate) struct Switch {
-    pub name: &'static str,
-    /// The launch variable it stands for.
-    pub var: &'static str,
-    pub choices: &'static [&'static str],
-}
-
-pub(crate) const SWITCHES: [Switch; 42] = [
-    Switch { name: "late_wait_lists", var: "VICTORY_LATE_WAIT_LISTS", choices: &["16", "32", "64", "512"] },
-    Switch { name: "guard_tells_textures", var: "VICTORY_GUARD_TELLS_TEXTURES", choices: &["0", "1"] },
-    Switch { name: "frame_cap", var: "VICTORY_FRAME_UNCAP", choices: &["launch", "30"] },
-    Switch { name: "pause_log_stats", var: "(none)", choices: &["0", "1"] },
-    Switch { name: "bvh_no_hit", var: "VICTORY_BVH_NO_HIT", choices: &["0", "1"] },
-    Switch { name: "ambient", var: "VICTORY_AMBIENT", choices: &crate::ambient::CHOICES },
-    Switch { name: "dump_next_frame", var: "VICTORY_CAPTURE", choices: &["1"] },
-    Switch { name: "framegen", var: "VICTORY_FRAMEGEN_X", choices: &crate::streamline::LIVE_CHOICES },
-    Switch { name: "framegen_ui", var: "VICTORY_FRAMEGEN_UI", choices: &crate::streamline::UI_CHOICES },
-    Switch { name: "time_of_day", var: "(title clock)", choices: &["0", "6", "12", "18", "22"] },
-    Switch { name: "time_scale", var: "(title time scale)", choices: &["0.1", "0.25", "0.5", "1", "1.5", "2"] },
-    Switch { name: "reflection_miss", var: "VICTORY_REFLECTION", choices: &crate::reflection::LIVE_CHOICES },
-    Switch { name: "indirect_batch", var: "VICTORY_INDIRECT_BATCH", choices: &["launch", "0", "1", "2"] },
-    Switch { name: "indirect_window", var: "VICTORY_INDIRECT_WINDOW", choices: &["launch", "0", "1"] },
-    Switch { name: "refresh_waits_writers", var: "VICTORY_REFRESH_WAITS_WRITERS", choices: &["0", "1"] },
-    Switch { name: "cascade_alpha", var: "VICTORY_CASCADE_ALPHA_SKIP", choices: &["run", "skip"] },
-    Switch { name: "water_inscatter", var: "VICTORY_WATER_INSCATTER", choices: &["null", "title"] },
-    Switch { name: "water_scatter", var: "VICTORY_WATER_SCATTER", choices: &["null", "title"] },
-    // The CPU-preparing switches of `crate::perf` (their names and choices
-    // are that module's: `perf_switches_match_their_module`).
-    Switch { name: "tabled_frames", var: "VICTORY_TABLED_FRAMES", choices: crate::perf::TABLED_CHOICES },
-    Switch { name: "readback_pending", var: "VICTORY_READBACK_PENDING", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "list_copy_batch", var: "VICTORY_LIST_COPY_BATCH", choices: crate::perf::ON_FIRST_ALT },
-    Switch { name: "copy_run_mirror", var: "VICTORY_COPY_RUN_MIRROR", choices: crate::perf::ON_FIRST_ALT },
-    Switch { name: "upload_reserve_unlocked", var: "VICTORY_UPLOAD_RESERVE_UNLOCKED", choices: crate::perf::ON_FIRST_ALT },
-    Switch { name: "send_one_pass", var: "VICTORY_SEND_ONE_PASS", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "land_on_helper", var: "VICTORY_LAND_ON_HELPER", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "batch_retire", var: "VICTORY_BATCH_RETIRE", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "refresh_lockless", var: "VICTORY_REFRESH_LOCKLESS", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "refresh_batch", var: "VICTORY_REFRESH_BATCH", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "skip_view_ask", var: "VICTORY_SKIP_VIEW_ASK", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "ask_first", var: "VICTORY_ASK_FIRST", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "card_pass_batch", var: "VICTORY_CARD_PASS_BATCH", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "changed_runs", var: "VICTORY_CHANGED_RUNS", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "list_pool_big", var: "VICTORY_LIST_POOL_BIG", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "mapped_cache", var: "VICTORY_MAPPED_CACHE", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "upload_pool", var: "VICTORY_UPLOAD_POOL", choices: crate::perf::ON_OFF_ALT },
-    Switch {
-        name: "refresh_from_writers",
-        var: "VICTORY_REFRESH_FROM_WRITERS",
-        choices: crate::perf::FROM_WRITERS_CHOICES,
-    },
-    Switch { name: "keep_ahead", var: "VICTORY_KEEP_AHEAD", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "host_texture_scope", var: "VICTORY_HOST_TEXTURE_SCOPE", choices: &["0", "1"] },
-    Switch { name: "bake_pass_skip", var: "VICTORY_BAKE_PASS_SKIP", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "wide_each_inline", var: "VICTORY_WIDE_EACH_INLINE", choices: crate::perf::ON_OFF_ALT },
-    Switch { name: "watch_large_xmem", var: "VICTORY_WATCH_LARGE_XMEM", choices: &["0", "1"] },
-    Switch { name: "texture_held_cap", var: "VICTORY_TEXTURE_HELD_CAP", choices: &["1024", "128", "256"] },
-];
+/// Every live switch, by the name the control port uses, in the control
+/// port's order (`name`, `var`: the launch variable it stands for,
+/// `choices`): the switch index (`crate::switches`), made from each
+/// switch's own declaration. Nothing to add here for a new switch.
+pub(crate) static SWITCHES: crate::switches::Table = crate::switches::Table::new();
 
 /// Where `now` (a [`switch_value`]) stands in `choices`: the choice itself,
 /// or one followed by what it stands for (`launch (black)`, `estimate 0.8`).
@@ -486,14 +455,10 @@ pub(crate) fn next_choice(name: &str, choices: &[&'static str]) -> &'static str 
 }
 
 /// Whether a switch is shown: the clock's only with their addresses and
-/// writes on, the capture only with a capture folder.
+/// writes on, the capture only with a capture folder (each switch's own
+/// `shown`, `wired`).
 pub(crate) fn shown(name: &str) -> bool {
-    match name {
-        "time_of_day" => clock::hour_at().is_some(),
-        "time_scale" => clock::scale_at().is_some(),
-        "dump_next_frame" => capture_on(),
-        _ => true,
-    }
+    crate::switches::find(name).is_none_or(|e| e.shown())
 }
 
 /// Whether frames can be captured (`VICTORY_CAPTURE`, diagnostics builds).
@@ -504,36 +469,15 @@ pub(crate) fn capture_on() -> bool {
     false
 }
 
-/// A switch's value now, as text.
+/// A switch's value now, as text (each switch's own `value`).
 pub(crate) fn switch_value(name: &str) -> Option<String> {
-    let s = Settings::now();
-    Some(match name {
-        "late_wait_lists" => s.lists.to_string(),
-        "guard_tells_textures" => u8::from(s.tells).to_string(),
-        "frame_cap" => if s.cap30 { "30" } else { "launch" }.to_string(),
-        "pause_log_stats" => u8::from(s.log_paused).to_string(),
-        "bvh_no_hit" => u8::from(s.no_hit).to_string(),
-        "ambient" => crate::ambient::live_text(),
-        "framegen" => crate::streamline::live_text(),
-        "framegen_ui" => crate::streamline::ui_text().to_string(),
-        "dump_next_frame" => {
-            #[cfg(feature = "diagnostics")]
-            let asked = crate::capture::dump_asked();
-            #[cfg(not(feature = "diagnostics"))]
-            let asked = 0;
-            format!("last asked: frame {asked}")
-        }
-        "time_of_day" => clock::time().map_or("not readable".into(), |(h, m, s)| format!("{h:02}:{m:02}:{s:02}")),
-        "time_scale" => clock::scale().map_or("not readable".into(), |v| format!("{v}")),
-        "reflection_miss" => crate::reflection::live_text(),
-        "indirect_batch" => crate::draw::live_batches_text(),
-        "indirect_window" => crate::draw::live_windows_text(),
-        "refresh_waits_writers" => u8::from(s.waits_writers).to_string(),
-        "cascade_alpha" => if s.cascade_skip { "skip" } else { "run" }.to_string(),
-        "water_inscatter" => if s.water_null { "null" } else { "title" }.to_string(),
-        "water_scatter" => if s.scatter_null { "null" } else { "title" }.to_string(),
-        other => return crate::perf::find(other).map(crate::perf::Live::text),
-    })
+    crate::switches::find(name).map(|e| e.value())
+}
+
+/// Sets a switch by name from text (the control port's `set_switch`): each
+/// switch's own check and setter, said in the log.
+pub(crate) fn set_switch(name: &str, value: &str) -> Result<(), String> {
+    crate::switches::find(name).ok_or_else(|| crate::switches::not_a_switch(name))?.set(value)
 }
 
 /// What `value` asks a switch for, checked; nothing is changed.
@@ -551,6 +495,8 @@ pub(crate) enum Change {
     Framegen(u32),
     /// What a two-plane present tags as the interface (`VICTORY_FRAMEGEN_UI`).
     FramegenUi(crate::streamline::UiMode),
+    /// DLSS from the next upscaling on (`dlss_mode`): auto, off or a mode.
+    DlssMode(crate::streamline::plan::LiveMode),
     Time(u32, Option<u32>),
     Scale(f32),
     Reflection(crate::reflection::Live),
@@ -566,6 +512,8 @@ pub(crate) enum Change {
     ScatterNull(bool),
     /// A switch of `crate::perf` (its name) to one of its choices.
     Perf(&'static str, &'static str),
+    /// A0-RIGHT `mesh_yz_old_only`: the shader hashes (the first `.1`).
+    MeshYzOldOnly([u64; crate::indirect::OLD_ONLY_MOST], u8),
 }
 
 pub(crate) fn parse_change(name: &str, value: &str) -> Result<Change, String> {
@@ -587,6 +535,7 @@ pub(crate) fn parse_change(name: &str, value: &str) -> Result<Change, String> {
         "ambient" => crate::ambient::parse_live(value).map(Change::Ambient),
         "framegen" => crate::streamline::parse_live(value).map(Change::Framegen),
         "framegen_ui" => crate::streamline::parse_ui(value).map(Change::FramegenUi),
+        "dlss_mode" => crate::streamline::plan::parse_dlss_mode(value).map(Change::DlssMode),
         "dump_next_frame" => match value.trim() {
             "1" | "on" | "true" => Ok(Change::DumpNext),
             other => Err(format!("dump_next_frame: {other:?} is not 1")),
@@ -621,6 +570,11 @@ pub(crate) fn parse_change(name: &str, value: &str) -> Result<Change, String> {
             "title" => Ok(Change::ScatterNull(false)),
             other => Err(format!("water_scatter: {other:?} is not null or title")),
         },
+        "mesh_yz_old_only" => crate::indirect::parse_hashes(value).map(|list| {
+            let mut hashes = [0u64; crate::indirect::OLD_ONLY_MOST];
+            hashes[..list.len()].copy_from_slice(&list);
+            Change::MeshYzOldOnly(hashes, list.len() as u8)
+        }),
         other => match crate::perf::find(other) {
             Some(live) => {
                 let v = value.trim();
@@ -634,10 +588,7 @@ pub(crate) fn parse_change(name: &str, value: &str) -> Result<Change, String> {
                     format!("{}: {v:?} is not one of {}", live.name, live.choices.join(", "))
                 })
             }
-            None => Err(format!(
-                "{other:?} is not a live switch (late_wait_lists, guard_tells_textures, frame_cap, pause_log_stats, bvh_no_hit, ambient, framegen, framegen_ui, dump_next_frame, time_of_day, time_scale, reflection_miss, indirect_batch, indirect_window, refresh_waits_writers, cascade_alpha, water_inscatter, water_scatter, {})",
-                crate::perf::ALL.iter().map(|l| l.name).collect::<Vec<_>>().join(", ")
-            )),
+            None => Err(crate::switches::not_a_switch(other)),
         },
     }
 }
@@ -743,12 +694,8 @@ pub(crate) fn apply(change: Change) -> Result<(), String> {
         Change::Paused(on) => PAUSED.store(on, Ordering::Relaxed),
         Change::NoHit(on) => crate::pipeline::set_no_hit(on),
         Change::Ambient(choice) => crate::ambient::set_live(choice),
-        Change::Framegen(times) => {
-            if !crate::streamline::framegen_live() {
-                return Err("framegen: not ready (launch with VICTORY_FRAMEGEN=1 and the NVIDIA files from Get-DLSS.cmd)".into());
-            }
-            crate::streamline::set_framegen(times);
-        }
+        Change::Framegen(times) => crate::streamline::switch_framegen(times)?,
+        Change::DlssMode(mode) => crate::streamline::set_dlss_mode(mode)?,
         Change::DumpNext => {
             #[cfg(feature = "diagnostics")]
             let asked = crate::capture::dump_next();
@@ -769,9 +716,20 @@ pub(crate) fn apply(change: Change) -> Result<(), String> {
         Change::WaterNull(on) => crate::draw::set_water_inscatter_null(on),
         Change::ScatterNull(on) => crate::draw::set_water_scatter_null(on),
         Change::Perf(name, value) => match crate::perf::find(name) {
-            Some(live) => live.set(value)?,
+            Some(live) => {
+                live.set(value)?;
+                // The clamps' mesh rule changes: open batches and windows
+                // are clamped anew.
+                if matches!(name, "a0_count" | "mesh_yz_old") {
+                    crate::draw::indirect_rules_changed();
+                }
+            }
             None => return Err(format!("{name:?} is not a live switch")),
         },
+        Change::MeshYzOldOnly(hashes, n) => {
+            crate::indirect::set_mesh_yz_old_only(&hashes[..usize::from(n)]);
+            crate::draw::indirect_rules_changed();
+        }
     }
     // Said even when the frame lines are paused (another thread, or a line
     // of its own between them).
@@ -781,10 +739,40 @@ pub(crate) fn apply(change: Change) -> Result<(), String> {
 
 // --- Numbers ------------------------------------------------------------
 
+/// Keep each pacing snapshot coherent even if `get_stats` races publication.
+/// Only the enabled presenter writes this, once per completed meter window.
+static LAST_PACE: Mutex<Option<super::pace::Summary>> = Mutex::new(None);
+
+pub(super) fn publish_pace(second: super::pace::Summary) {
+    *LAST_PACE.lock().unwrap_or_else(|e| e.into_inner()) = Some(second);
+}
+
+/// Draws a frame not drawn for want of a host pipeline, as the last frame
+/// line counted them (bits; `u64::MAX`: not yet). Only with the menu drawn in
+/// the frame, whose plate shows it.
+static DROPPED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(super) fn publish_dropped(a_frame: f64) {
+    if frame::asked() {
+        DROPPED.store(a_frame.to_bits(), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn dropped() -> Option<f64> {
+    let bits = DROPPED.load(Ordering::Relaxed);
+    (bits != u64::MAX).then(|| f64::from_bits(bits))
+}
+
+/// The last whole second's frame times (`VICTORY_FRAME_PACE=1`).
+fn last_pace() -> Option<super::pace::Summary> {
+    *LAST_PACE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// What the menu and `get_stats` show.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Stats {
     pub frame: Option<(Frame, Duration)>,
+    pace: Option<super::pace::Summary>,
     /// MB: the card's budget and use, the PC's memory shared with it in use.
     pub vram: Option<[u64; 3]>,
     /// MB: the process's working set and committed (private) memory.
@@ -797,7 +785,8 @@ pub(crate) fn stats() -> Stats {
     let vram = crate::host::host()
         .and_then(|h| h.video_memory_groups())
         .map(|[own, shared]| [own[0] >> 20, own[1] >> 20, shared[1] >> 20]);
-    Stats { frame: last_frame(), vram, ram: process_memory_mb(), frames: crate::frame::current() }
+    let pace = last_pace();
+    Stats { frame: last_frame(), pace, vram, ram: process_memory_mb(), frames: crate::frame::current() }
 }
 
 impl Stats {
@@ -837,6 +826,18 @@ impl Stats {
                 ("age_s", n(round(age.as_secs_f64(), 10.0))),
             ]);
         }
+        if let Some(p) = self.pace {
+            members.extend([
+                ("pace_p50_ms", n(round(p.p50, 10.0))),
+                ("pace_p90_ms", n(round(p.p90, 10.0))),
+                ("pace_p99_ms", n(round(p.p99, 10.0))),
+                ("pace_max_ms", n(round(p.max, 10.0))),
+                ("pace_over33", n(p.over[0] as f64)),
+                ("pace_over50", n(p.over[1] as f64)),
+                ("pace_over100", n(p.over[2] as f64)),
+                ("pace_frames", n(p.frames as f64)),
+            ]);
+        }
         if let Some([budget, used, shared]) = self.vram {
             members.extend([("vram_budget_mb", n(budget as f64)), ("vram_used_mb", n(used as f64)), ("shared_used_mb", n(shared as f64))]);
         }
@@ -852,6 +853,8 @@ impl Stats {
                 ("player_z", n(round(f64::from(z), 100.0))),
             ]);
         }
+        // The start state, the cutscene watch and the seat (`start_state`), when on.
+        start_state::members(&mut members);
         // The live switches of `crate::perf` as they are now (the `alt`
         // half too), for samples binned by them.
         let perf: Vec<String> = crate::perf::ALL.iter().map(|l| format!("{}={}", l.name, l.now_text())).collect();
@@ -875,6 +878,38 @@ impl Stats {
             members.push((["alloc_class_1", "alloc_class_2", "alloc_class_3", "alloc_class_4"][i], json::s(name)));
             members.push((["alloc_class_1_up_mb", "alloc_class_2_up_mb", "alloc_class_3_up_mb", "alloc_class_4_up_mb"][i], n(round(up, 100.0))));
             members.push((["alloc_class_1_fetched_mb", "alloc_class_2_fetched_mb", "alloc_class_3_fetched_mb", "alloc_class_4_fetched_mb"][i], n(round(back, 100.0))));
+        }
+        members.push(("uav_clears", n(crate::list::uav_clears_last() as f64)));
+        // Fetched back a frame by the kind of memory (the last traffic
+        // line), and what `attr_skip` left out.
+        for (name, mb) in
+            ["copy_back_mb_wc", "copy_back_mb_gpu_ro", "copy_back_mb_cached", "copy_back_mb_cpu_heap", "copy_back_mb_unknown"]
+                .into_iter()
+                .zip(crate::allocclass::back_by_kind())
+        {
+            members.push((name, n(round(mb, 100.0))));
+        }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let s = &crate::allocclass::SKIPPED;
+            members.extend([
+                ("attr_skip_pieces", n(s[crate::allocclass::SKIPPED_PIECES].load(Relaxed) as f64)),
+                ("attr_skip_mb", n((s[crate::allocclass::SKIPPED_BYTES].load(Relaxed) >> 20) as f64)),
+                ("attr_skip_verified", n(s[crate::allocclass::VERIFIED].load(Relaxed) as f64)),
+                ("attr_skip_mismatch", n(s[crate::allocclass::MISMATCH].load(Relaxed) as f64)),
+                ("attr_skip_cpu_reads", n(round(crate::probe::reads_per_frame(), 100.0))),
+                ("attr_skip_cpu_reads_total", n(crate::probe::reads_total() as f64)),
+                ("attr_skip_cpu_reads_written_total", n(crate::probe::reads_after_write_total() as f64)),
+            ]);
+        }
+        // Draws dropped for pending pipelines, request / demand -> claim
+        // waits (BLACKOUT-1, `pso_demand_first`).
+        for (name, v) in crate::pipeline::pso_stats() {
+            members.push((name, n(v)));
+        }
+        // Pipeline job throughput and stage times (PSO-THROUGHPUT-1).
+        for (name, v) in crate::pipeline::pso_throughput_stats() {
+            members.push((name, n(v)));
         }
         obj(members)
     }
@@ -922,20 +957,20 @@ mod tests {
         assert!(!shipped.waits_writers, "off unless asked");
         assert!(Settings::from_vars(vars(&[("VICTORY_REFRESH_WAITS_WRITERS", "1")])).waits_writers);
         let unset = Settings::from_vars(vars(&[]));
-        assert_eq!(unset.lists, 256);
+        assert_eq!(unset.lists, 32);
         assert!(!unset.tells);
         assert_eq!(unset.uncap, None);
         // The switches' own parsing, odd values too.
         assert_eq!(crate::host::parse_late_most(Some(" 64 ")), 64);
         assert_eq!(crate::host::parse_late_most(Some("0")), 1);
-        assert_eq!(crate::host::parse_late_most(Some("lots")), 256);
-        assert_eq!(crate::host::parse_late_most(None), 256);
+        assert_eq!(crate::host::parse_late_most(Some("lots")), 32);
+        assert_eq!(crate::host::parse_late_most(None), 32);
         let tells = |v: &str| crate::watch::parse_tells_textures(Some(std::ffi::OsStr::new(v)));
         assert!(tells("1"));
         assert!(!tells("0") && !tells("yes") && !tells(""));
         assert!(!crate::watch::parse_tells_textures(None));
         // And what the code read before (OnceLock): the same answers.
-        let before = |v: Option<&str>| v.and_then(|v| v.trim().parse().ok()).unwrap_or(256usize).max(1);
+        let before = |v: Option<&str>| v.and_then(|v| v.trim().parse().ok()).unwrap_or(32usize).max(1);
         for v in [None, Some("16"), Some("0"), Some(" 512"), Some("x")] {
             assert_eq!(crate::host::parse_late_most(v), before(v));
         }
@@ -1022,6 +1057,12 @@ mod tests {
         assert_eq!(parse_change("framegen", "4"), Ok(Change::Framegen(4)));
         assert_eq!(parse_change("framegen", "3x"), Ok(Change::Framegen(3)));
         assert!(parse_change("framegen", "1").is_err() && parse_change("framegen", "7").is_err());
+        assert_eq!(parse_change("framegen", "on"), Ok(Change::Framegen(2)));
+        use crate::streamline::plan::{LiveMode, Mode};
+        assert_eq!(parse_change("dlss_mode", "performance"), Ok(Change::DlssMode(LiveMode::Mode(Mode::Performance))));
+        assert_eq!(parse_change("dlss_mode", "off"), Ok(Change::DlssMode(LiveMode::Off)));
+        assert_eq!(parse_change("dlss_mode", "auto"), Ok(Change::DlssMode(LiveMode::Auto)));
+        assert!(parse_change("dlss_mode", "fastest").is_err());
         assert_eq!(parse_change("time_of_day", "22"), Ok(Change::Time(22, None)));
         assert_eq!(parse_change("time_of_day", "5:45"), Ok(Change::Time(5, Some(45))));
         assert!(parse_change("time_of_day", "25").is_err());
@@ -1220,6 +1261,15 @@ mod tests {
         // Frame generation is refused without the launch having made it ready.
         if !crate::streamline::framegen_live() {
             assert!(apply(Change::Framegen(2)).is_err());
+            assert!(apply(Change::Framegen(0)).is_err());
+        }
+        // DLSS modes are refused without DLSS running; auto is always taken.
+        if !crate::streamline::dlss_ready() {
+            use crate::streamline::plan::{LiveMode, Mode};
+            assert!(apply(Change::DlssMode(LiveMode::Mode(Mode::Quality))).is_err());
+            assert!(apply(Change::DlssMode(LiveMode::Off)).is_err());
+            assert!(apply(Change::DlssMode(LiveMode::Auto)).is_ok());
+            assert!(switch_value("dlss_mode").unwrap().starts_with("not running"));
         }
         assert!(shown("late_wait_lists") && shown("bvh_no_hit") && shown("ambient"));
         if !memory::write_on() {
@@ -1302,10 +1352,33 @@ mod tests {
         let (got, age) = last_frame().unwrap();
         assert_eq!(got, f);
         assert!(age < Duration::from_secs(5));
-        let text = Stats { frame: Some((f, age)), vram: Some([15000, 9000, 300]), ram: (12000, 20000), frames: 5 }.text();
+        let text = Stats { frame: Some((f, age)), pace: None, vram: Some([15000, 9000, 300]), ram: (12000, 20000), frames: 5 }.text();
         assert!(text.contains("19.8 fps") && text.contains("preparing 31.5 ms") && text.contains("VRAM 9000 / 15000 MB"), "{text}");
-        let j = Stats { frame: Some((f, age)), vram: None, ram: (1, 2), frames: 5 }.json().to_json();
+        let j = Stats { frame: Some((f, age)), pace: None, vram: None, ram: (1, 2), frames: 5 }.json().to_json();
         assert!(j.contains("\"fps\":19.8") && j.contains("\"preparing_ms\":31.5") && j.contains("\"draws_per_frame\":11000"), "{j}");
+    }
+
+    #[test]
+    fn frame_pace_get_stats_reports_only_a_completed_second() {
+        let mut stats = Stats { frame: None, pace: None, vram: None, ram: (0, 0), frames: 0 };
+        assert!(!stats.json().to_json().contains("\"pace_"));
+        stats.pace = Some(super::super::pace::Summary {
+            frames: 4,
+            p50: 16.5,
+            p90: 52.0,
+            p99: 110.0,
+            max: 111.75,
+            over: [3, 2, 1],
+            ..Default::default()
+        });
+        let j = stats.json().to_json();
+        for expected in [
+            "\"pace_frames\":4", "\"pace_p50_ms\":16.5", "\"pace_p90_ms\":52",
+            "\"pace_p99_ms\":110", "\"pace_max_ms\":111.8", "\"pace_over33\":3",
+            "\"pace_over50\":2", "\"pace_over100\":1",
+        ] {
+            assert!(j.contains(expected), "missing {expected}: {j}");
+        }
     }
 
     #[test]

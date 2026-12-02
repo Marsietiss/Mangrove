@@ -99,7 +99,7 @@ pub(crate) fn module() -> HleModule {
                 name: "D3D12SerializeVersionedRootSignature",
                 address: victory_gpu::root::serialize_versioned as *const () as usize,
             },
-            // The AMD upscaler's (`s`).
+            // The AMD upscaler's (Series S).
             HleExport {
                 name: "D3D12CreateRootSignatureDeserializer",
                 address: victory_gpu::root::create_deserializer as *const () as usize,

@@ -35,6 +35,36 @@ pub(crate) struct GraphicsState {
     pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
+impl Clone for GraphicsState {
+    /// A copy whose input elements name its own copies of the names.
+    fn clone(&self) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*e
+            })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -162,6 +192,73 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// PIPE-SPEED-2 (`VICTORY_GATE_HOLES`): whether every render target it
+    /// writes blends, so a draw dropped for want of it only leaves out what
+    /// it adds on top (glass, decals, particles, light): no hole. Depth-only
+    /// and opaque draws (bodies, heads, the ground, the sky) are not.
+    pub(crate) fn only_blends(&self) -> bool {
+        let n = (self.targets.NumRenderTargets as usize).min(8);
+        n > 0
+            && (0..n).all(|i| {
+                let at = if self.blend.IndependentBlendEnable.as_bool() { i } else { 0 };
+                self.blend.RenderTarget[at].BlendEnable.as_bool()
+            })
+    }
+
+    /// The blend description render target `i` takes.
+    fn target_blend(&self, i: usize) -> &D3D12_RENDER_TARGET_BLEND_DESC {
+        &self.blend.RenderTarget[if self.blend.IndependentBlendEnable.as_bool() { i.min(7) } else { 0 }]
+    }
+
+    /// The render targets its draws write a channel of.
+    fn written_targets(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..(self.targets.NumRenderTargets as usize).min(8)).filter(|&i| self.target_blend(i).RenderTargetWriteMask & 0xf != 0)
+    }
+
+    /// Gate: whether its draws write a colour channel of any target.
+    pub(crate) fn writes_colour(&self) -> bool {
+        self.written_targets().next().is_some()
+    }
+
+    /// Gate: whether its draws write depth.
+    pub(crate) fn writes_depth(&self) -> bool {
+        self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+    }
+
+    /// Whether its draws may write stencil.
+    fn writes_stencil(&self) -> bool {
+        self.depth_format != DXGI_FORMAT_UNKNOWN && self.depth.StencilEnable.as_bool() && self.depth.StencilWriteMask != 0
+    }
+
+    /// Gate: whether it has a depth bias, fixed or slope-scaled (shadow
+    /// map casters; the gate's counts only).
+    pub(crate) fn depth_biased(&self) -> bool {
+        self.rasterizer.DepthBias != 0 || self.rasterizer.SlopeScaledDepthBias != 0.0
+    }
+
+    /// Gate (`VICTORY_GATE_ALWAYS`): whether a draw dropped for want of
+    /// it only leaves out what it adds on top of what is there. It writes no
+    /// depth or stencil and at least one colour channel, and every target it
+    /// writes blends and keeps what the target holds: a format the host
+    /// blends into ([`host_blend`] turns blending off on integer ones) and a
+    /// destination factor other than zero (or a min/max). Stricter than
+    /// [`GraphicsState::only_blends`]: a blend that writes depth (hair,
+    /// foliage cards), one that throws the target away, and targets bound
+    /// with every channel masked off (a depth or shadow pass) are holes.
+    pub(crate) fn adds_on_top(&self) -> bool {
+        if self.writes_depth() || self.writes_stencil() || !self.writes_colour() {
+            return false;
+        }
+        self.written_targets().all(|i| {
+            let t = self.target_blend(i);
+            t.BlendEnable.as_bool()
+                && !integer_format(self.targets.RTFormats[i])
+                && (t.DestBlend != D3D12_BLEND_ZERO || matches!(t.BlendOp, D3D12_BLEND_OP_MIN | D3D12_BLEND_OP_MAX))
+        })
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -233,6 +330,11 @@ impl GraphicsState {
                             f.0 as u32,
                         )) as i32;
                     }
+                    // From trustno1-coder/VIctory-NVIDIA #2531 (fuzeofficlal),
+                    // behind VICTORY_RT_CLEAR_UNUSED (default off).
+                    if rt_clear_unused() {
+                        clear_unused_targets(&mut self.targets);
+                    }
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
@@ -241,6 +343,22 @@ impl GraphicsState {
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => {}
             }
+        }
+    }
+
+    /// A stream without a depth-stencil subobject: D3D12 defaults
+    /// `DepthEnable` on only when a depth format is present (from
+    /// trustno1-coder/VIctory-NVIDIA #2535, fuzeofficlal; behind
+    /// VICTORY_STREAM_DEPTH_DEFAULT, default off).
+    pub(super) fn apply_stream_defaults(&mut self, has_depth_stencil: bool) {
+        if stream_depth_default() {
+            self.default_depth(has_depth_stencil);
+        }
+    }
+
+    fn default_depth(&mut self, has_depth_stencil: bool) {
+        if !has_depth_stencil && self.depth_format == DXGI_FORMAT_UNKNOWN {
+            self.depth.DepthEnable = false.into();
         }
     }
 
@@ -449,9 +567,11 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
+        let translating = std::time::Instant::now();
         for (s, _) in &stages {
             s.translated()?;
         }
+        super::make::note_stage(super::make::Stage::TranslateWait, translating.elapsed());
         let host = host()?;
 
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
@@ -1008,6 +1128,27 @@ fn mesh_pipeline(
     }
 }
 
+/// VICTORY_RT_CLEAR_UNUSED=1: render-target formats past the count are
+/// cleared (see [`clear_unused_targets`]). Default off.
+fn rt_clear_unused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_CLEAR_UNUSED").is_ok_and(|v| v == "1"))
+}
+
+/// VICTORY_STREAM_DEPTH_DEFAULT=1: see [`GraphicsState::apply_stream_defaults`].
+fn stream_depth_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STREAM_DEPTH_DEFAULT").is_ok_and(|v| v == "1"))
+}
+
+/// D3D12 rejects a pipeline whose `RTFormats[i]` for `i >= NumRenderTargets`
+/// is not unknown (`E_INVALIDARG`), and the count must be at most 8.
+fn clear_unused_targets(t: &mut D3D12_RT_FORMAT_ARRAY) {
+    let count = (t.NumRenderTargets as usize).min(t.RTFormats.len());
+    t.NumRenderTargets = count as u32;
+    t.RTFormats[count..].fill(DXGI_FORMAT_UNKNOWN);
+}
+
 /// The bytes of shader code (none for an absent stage).
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
@@ -1023,6 +1164,66 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    // `VICTORY_SAMPLER_SLOT_TAG` (on unless 0; `super::samplers::slot_tag_on`): the
+    // samplers take their places first, and the root signature carries their
+    // tag as one more root constant that nothing binds or reads.
+    let (bytes, late) = if super::samplers::slot_tag_on() && !samplers.is_empty() {
+        let (late, tag) = super::samplers::before_tagged(device, samplers, super::library::dir());
+        let tagged = tag.and_then(|t| with_slot_tag(params, t));
+        (serialize_root(tagged.as_deref().unwrap_or(params), samplers, compute)?, late)
+    } else {
+        let bytes = serialize_root(params, samplers, compute)?;
+        // The host first sees different static samplers in the same order
+        // in every launch (`super::samplers`); pipelines with one that may
+        // have another number in the next launch are not kept.
+        let late = super::samplers::before(device, samplers, super::library::dir());
+        (bytes, late)
+    };
+    if late {
+        super::samplers::late_root(&bytes);
+    }
+    // SAFETY: a root signature serialized just now.
+    Ok((unsafe { device.CreateRootSignature(0, &bytes) }?, bytes))
+}
+
+/// `params` with the slot tag `(register, space)` after them
+/// (`super::samplers::slot_tag_on`): one 32-bit root constant no shader
+/// declares. `None` if the root signature has no room for one more dword
+/// (64 in all): it is then made untagged, said once.
+fn with_slot_tag(params: &[D3D12_ROOT_PARAMETER1], (register, space): (u32, u32)) -> Option<Vec<D3D12_ROOT_PARAMETER1>> {
+    let dwords: u32 = params
+        .iter()
+        .map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            // SAFETY: the union's member is the one `ParameterType` names.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            _ => 2,
+        })
+        .sum();
+    if dwords >= 64 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(dwords, "a root signature has no room for the sampler slot tag: made untagged (VICTORY_SAMPLER_SLOT_TAG)");
+        }
+        return None;
+    }
+    let mut tagged = params.to_vec();
+    tagged.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: register, RegisterSpace: space, Num32BitValues: 1 },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    });
+    Some(tagged)
+}
+
+/// The root signature of `params` and `samplers`, serialized.
+fn serialize_root(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1058,12 +1259,7 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        // The host first sees different static samplers in the same order
-        // in every launch (`super::samplers`).
-        super::samplers::before(device, samplers, super::library::dir());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec())
     }
 }
 
@@ -1604,5 +1800,110 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn unused_render_target_slots_are_cleared() {
+        let mut t = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        t.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        t.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        t.RTFormats[7] = DXGI_FORMAT_R32_FLOAT;
+        clear_unused_targets(&mut t);
+        assert_eq!(t.NumRenderTargets, 1);
+        assert_eq!(t.RTFormats[0], DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(t.RTFormats[1..].iter().all(|f| *f == DXGI_FORMAT_UNKNOWN));
+        let mut over = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 99, ..Default::default() };
+        over.RTFormats[7] = DXGI_FORMAT_R32_FLOAT;
+        clear_unused_targets(&mut over);
+        assert_eq!(over.NumRenderTargets, 8);
+        assert_eq!(over.RTFormats[7], DXGI_FORMAT_R32_FLOAT);
+    }
+
+    #[test]
+    fn omitted_stream_depth_follows_the_dsv_format() {
+        let mut none = GraphicsState::default();
+        assert!(none.depth.DepthEnable.as_bool());
+        none.default_depth(false);
+        assert!(!none.depth.DepthEnable.as_bool());
+        let mut with_format = GraphicsState::default();
+        with_format.depth_format = DXGI_FORMAT_D32_FLOAT;
+        with_format.default_depth(false);
+        assert!(with_format.depth.DepthEnable.as_bool());
+        let mut explicit = GraphicsState::default();
+        explicit.default_depth(true);
+        assert!(explicit.depth.DepthEnable.as_bool());
+    }
+
+
+    /// `VICTORY_SAMPLER_SLOT_TAG`: the tag is one more root constant after
+    /// the parameters; the same tag gives the same bytes, another tag or none
+    /// other bytes (so another library name); on a device, with the debug
+    /// layer, a compute pipeline that does not read it is made. A root
+    /// signature with no room left is not tagged.
+    #[test]
+    fn a_slot_tagged_root_signature_makes_pipelines() {
+        let full = vec![
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 64 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            1
+        ];
+        assert!(with_slot_tag(&full, (1, 0x0100_0001)).is_none());
+        let tagged = with_slot_tag(&[], (5, 0x0100_0007)).expect("room for the tag");
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let s = |filter: D3D12_FILTER, comparison: D3D12_COMPARISON_FUNC, register: u32| D3D12_STATIC_SAMPLER_DESC {
+            Filter: filter,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: comparison,
+            MaxLOD: f32::MAX,
+            ShaderRegister: register,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let samplers = [
+            s(D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, D3D12_COMPARISON_FUNC_LESS_EQUAL, 0),
+            s(D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_COMPARISON_FUNC_NEVER, 1),
+        ];
+        let (a, b) = ((0x12_3456, 0x0100_0000 | 0xAB_CDEF), (0x65_4321, 0x0100_0000 | 0x00_0001));
+        let none = serialize_root(&[], &samplers, true).expect("untagged");
+        let blob_a = serialize_root(&with_slot_tag(&[], a).unwrap(), &samplers, true).expect("tagged a");
+        let blob_a2 = serialize_root(&with_slot_tag(&[], a).unwrap(), &samplers, true).expect("tagged a again");
+        let blob_b = serialize_root(&with_slot_tag(&[], b).unwrap(), &samplers, true).expect("tagged b");
+        assert_eq!(blob_a, blob_a2);
+        assert_ne!(blob_a, none);
+        assert_ne!(blob_a, blob_b);
+        let dxil: &[u8] = b"dxil";
+        let name = |root: &[u8]| super::super::library::name("compute", root, &[dxil], "");
+        assert_ne!(name(&none), name(&blob_a));
+        assert_ne!(name(&blob_a), name(&blob_b));
+        // SAFETY: a root signature serialized just now.
+        let root = unsafe { super::super::create_root_signature(&host.device, &blob_a, "slot tag test") }.expect("tagged root signature");
+        if let Some(dxc) = dxc() {
+            let dir = tempfile::tempdir().expect("a folder");
+            let cs = compile(&dxc, dir.path(), "[numthreads(1, 1, 1)] void main() {}", "cs_6_5");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: the root signature outlives the call.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: code(&cs),
+                ..Default::default()
+            };
+            // SAFETY: a live root signature and compiled code.
+            let pso: ID3D12PipelineState =
+                unsafe { host.device.CreateComputePipelineState(&desc) }.expect("a pipeline with the tagged root signature");
+            drop(pso);
+        }
+        host.log_messages();
     }
 }

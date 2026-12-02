@@ -6,9 +6,8 @@
 //! copied into the host texture.
 //!
 //! "Changed" means a page of the memory was written since the last detiling
-//! ([`crate::watch`]), in write-watched memory; in physical-page views,
-//! which cannot be watched, a content hash of the whole memory at every
-//! submission that samples it.
+//! ([`crate::watch`]), in write-watched memory. For physical-page views,
+//! guard notifications and content hashes detect changes.
 //!
 //! shortcut: a change detiles the whole texture, not the pages written.
 //! Only textures read through descriptor tables are brought up to date
@@ -21,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
 
 use crate::host::{HostList, host};
 use crate::object::This;
@@ -65,6 +65,8 @@ pub(crate) struct Staging {
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
+    /// Whether unchanged view guards can defer hashing this texture.
+    guard_view: bool,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
     /// uploaded it, and whether one has uploaded it at all: a list records
@@ -347,6 +349,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     true
 }
 
+victory_core::launch_var!("VICTORY_TEXTURE_NO_WAIT", "0", "A texture refresh that finds title memory being remapped goes on without waiting (1)");
+
 /// Whether a texture refresh that finds the runtime remapping title memory
 /// goes on without waiting for it (`VICTORY_TEXTURE_NO_WAIT=1`; off by
 /// default).
@@ -544,8 +548,8 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let mut table = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = table.as_mut() else {
         return;
     };
     if map.is_empty() {
@@ -556,6 +560,10 @@ pub(crate) fn let_go_idle() {
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
+    // With `sweep_aside`: taken out here, dropped after the table's lock
+    // and apart (`crate::host::sweep_spares`); else dropped in the walk.
+    let aside = crate::perf::sweep_aside();
+    let mut gone: Vec<Arc<Staging>> = Vec::new();
     map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
@@ -564,22 +572,30 @@ pub(crate) fn let_go_idle() {
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
+            if aside {
+                gone.push(s.clone());
+            }
         }
         keep
     });
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
+    drop(table);
+    crate::host::sweep_spares(crate::host::swept::STAGING, went as usize, gone);
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
-/// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// the host, not in title memory, which stays as it was. Read at every
+/// texture a draw reads through a table ([`upload_from`]) from several
+/// recording threads at once, written only on a host copy or a release:
+/// readers share the lock.
+static HOST_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<usize>>> = std::sync::RwLock::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default).insert(resource as usize)
     };
     // Diagnostics (run 177): where its title memory is, for placed views
@@ -644,7 +660,7 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
     HOST_WRITTEN
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
@@ -656,7 +672,7 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
@@ -762,13 +778,17 @@ pub(crate) struct Digest(u128);
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
+        // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep`): counted.
+        if crate::copykeep::on() {
+            crate::copykeep::refused();
+        }
         return;
     }
     // Once a list for each first level; not again for one that the list's
@@ -783,6 +803,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     let texture = &copy.texture;
+    // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep` (b), after Xeltax/VIcky
+    // 3f398f6e): a texture over the memory of one the card copied into, in
+    // its shape, while title memory is what it was at the copy: the card's
+    // bytes, by a copy on the card, and no upload.
+    if crate::copykeep::on() && crate::copykeep::from_card(list, resource, texture).is_some() {
+        return;
+    }
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
         return;
@@ -855,6 +882,18 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_texture(staging);
         return;
     }
+    // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep` (a)): not into a texture
+    // the card copied into since this was asked; else the upload is counted
+    // as on its way until this list is submitted or reset, so that a copy
+    // the title records meanwhile keeps its levels.
+    let on_its_way = if crate::copykeep::on() {
+        let Some(pending) = crate::copykeep::upload_recorded(resource) else {
+            return;
+        };
+        Some(pending)
+    } else {
+        None
+    };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
     if no_wait() && !first_wait() && fill_unlocked() {
@@ -865,6 +904,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.expected.store(there, Relaxed);
     }
     record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
+    if let Some(pending) = on_its_way {
+        list.defer_host(move || pending.submitted());
+    }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -1179,11 +1221,28 @@ pub(crate) fn group_range(len: usize, group: usize, i: usize) -> std::ops::Range
 /// Refreshes `textures` in turn under one take of the mapping lock
 /// (`VICTORY_REFRESH_BATCH`, trustno1-coder/VIctory-NVIDIA#59): each as
 /// [`Staging::refresh`] does.
+///
+/// With `map_first` (`crate::watch::map_first`): the group's take is let go
+/// before the next texture while a change of mapping waits for it, so that
+/// the title's mapping call waits for one texture at most, not the group.
 pub(crate) fn refresh_group(textures: &[Arc<Staging>]) {
     let mut mapping = None;
+    let first = crate::watch::map_first();
     for texture in textures {
+        if first && mapping.is_some() && crate::watch::remap_waiting() {
+            mapping = None;
+            crate::stream_trace::fix::add(crate::stream_trace::fix::GROUP_LET_GO, 1);
+        }
         texture.refresh_in(&mut mapping);
     }
+}
+
+/// With `map_first`: whether a refresh that holds the mapping lock lets go
+/// of it once it has the texture's bytes, before it detiles them: a change
+/// of mapping waits, and the texture's levels are not on demand (whose
+/// choice of levels at the detiling asks what is mapped, under the lock).
+fn let_go_for_a_change(on_demand: bool, mapping: &Option<crate::watch::Reading>) -> bool {
+    !on_demand && mapping.is_some() && crate::watch::map_first() && crate::watch::remap_waiting()
 }
 
 impl Staging {
@@ -1281,7 +1340,16 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
+        // A texture over memory whose shader writes stay on the card would
+        // read title memory without them (`crate::wcnoback`).
+        if crate::wcnoback::any() {
+            crate::wcnoback::texture_reads(self.memory as usize, self.read);
+        }
         let read = self.refresh_now(mapping);
+        // `VICTORY_STREAM_TRACE=1`: streamed bytes there reach the host copy.
+        if read > 0 && crate::stream_trace::on() {
+            crate::stream_trace::covered(self.memory as usize, self.read);
+        }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
@@ -1310,6 +1378,9 @@ impl Staging {
     }
 
     fn refresh_timed(&self, mapping: &mut Option<crate::watch::Reading>) -> usize {
+        // The texture refresh produces the copy (R0's reader kind, R1's
+        // exemption).
+        let _kind = crate::readcensus::with_kind(crate::readcensus::Kind::Refresh);
         let size = self.read;
         let start = self.memory as usize;
         // Never extend a held set of stripes. Reuse the batch guard only for a subset.
@@ -1361,7 +1432,7 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
-        if !alone
+        if !alone && self.guard_view
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
@@ -1473,6 +1544,11 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                // (`map_first`: the bytes are ours now.)
+                if let_go_for_a_change(self.on_demand, mapping) {
+                    *mapping = None;
+                    crate::stream_trace::fix::add(crate::stream_trace::fix::COPY_LET_GO, 1);
+                }
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -1509,6 +1585,9 @@ impl Staging {
                 size
             });
         }
+        // The live read census (`VICTORY_READ_CENSUS`, diag): the texture is
+        // read in place, ours is the read of title memory.
+        crate::readcensus::record(self.memory as usize, size);
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `mapping` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
@@ -1520,7 +1599,19 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
+        if let_go_for_a_change(self.on_demand, mapping) {
+            // `map_first`: a change of mapping waits for this refresh. The
+            // bytes are copied out (a copy is several times quicker than the
+            // detiling), the lock let go, and the copy detiled.
+            with_read(size, |copy| {
+                copy.copy_from_slice(tiled);
+                *mapping = None;
+                crate::stream_trace::fix::add(crate::stream_trace::fix::COPY_LET_GO, 1);
+                self.detile(copy);
+            });
+        } else {
+            self.detile(tiled);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1977,6 +2068,15 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let mips = level0 + u32::from(d.MipLevels);
     let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
     let read = layout.bytes_from(first) as usize;
+    // Software-decoded movie planes are linear R8 textures. The decoder can
+    // write through another view of the same pages, bypassing the guards on
+    // the sampled view. Check their content on every submission so cycling
+    // through the movie's textures does not replay old frames.
+    let guard_view = !(d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Format == DXGI_FORMAT_R8_UNORM
+        && d.MipLevels == 1
+        && d.DepthOrArraySize == 1
+        && layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR);
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first
     } else {
@@ -2040,6 +2140,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: total,
         memory,
+        guard_view,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),

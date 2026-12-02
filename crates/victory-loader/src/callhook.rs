@@ -178,6 +178,117 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// The most bytes a scanned prologue may replace.
+const PROLOGUE_MAX: usize = 32;
+
+/// How long the instruction at the start of `c` is, `None` for one whose
+/// bytes this does not parse or that depends on where it lies (a
+/// rip-relative address, a branch, a call).
+fn instruction_len(c: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    // A REX prefix belongs to the instruction after it.
+    let rex = matches!(c.first(), Some(&b) if b & 0xf0 == 0x40);
+    if rex {
+        i = 1;
+    }
+    // endbr64.
+    if !rex && c.get(i) == Some(&0xF3) && c.get(i + 1..i + 4) == Some(&[0x0F, 0x1E, 0xFA]) {
+        return Some(i + 4);
+    }
+    let op = *c.get(i)?;
+    i += 1;
+    match op {
+        0x90 => Some(i),
+        0x50..=0x5F => Some(i),
+        // The multi-byte nop.
+        0x0F => {
+            let op2 = *c.get(i)?;
+            i += 1;
+            if op2 != 0x1F {
+                return None;
+            }
+            let m = *c.get(i)?;
+            modrm_end(c, i, m)
+        }
+        // Moves (register to and from memory, lea), tests, and, or, xor,
+        // add, sub, cmp: straight-line, and only refused when rip-relative.
+        0x89 | 0x8B | 0x8D | 0x31 | 0x33 | 0x85 | 0x03 | 0x2B | 0x0B | 0x23 | 0x39 | 0x3B => {
+            let m = *c.get(i)?;
+            modrm_end(c, i, m)
+        }
+        // Group 1 with an immediate.
+        0x83 | 0x81 | 0xC7 => {
+            let m = *c.get(i)?;
+            let end = modrm_end(c, i, m)?;
+            Some(end + if op == 0x83 { 1 } else { 4 })
+        }
+        _ => None,
+    }
+}
+
+/// Where the instruction whose ModRM byte is at `at` ends; `None` when its
+/// address is rip-relative.
+fn modrm_end(c: &[u8], at: usize, modrm: u8) -> Option<usize> {
+    let (mode, rm) = (modrm >> 6, modrm & 7);
+    if mode == 3 {
+        return Some(at + 1);
+    }
+    let mut end = at + 1;
+    if rm == 4 {
+        let sib = *c.get(end)?;
+        end += 1;
+        if mode == 0 && sib & 7 == 5 {
+            return None;
+        }
+    } else if mode == 0 && rm == 5 {
+        return None;
+    }
+    end += match mode {
+        1 => 1,
+        2 => 4,
+        _ => 0,
+    };
+    Some(end)
+}
+
+/// How many whole instructions a scanned prologue may copy: five bytes or
+/// more, at most [`PROLOGUE_MAX`]; `None` when the bytes are not such a
+/// straight, position-independent prologue.
+fn prologue_len(code: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while at < PROLOGUE_MAX {
+        let n = instruction_len(code.get(at..)?)?;
+        at += n;
+        if at > PROLOGUE_MAX {
+            return None;
+        }
+        if at >= 5 {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// [`hook_entry`] with the prologue read from the title's bytes at `entry`
+/// instead of named: whole instructions until at least five bytes, none of
+/// them depending on where it lies, and none of them a branch or a call.
+/// Returns the number of bytes replaced. Refuses (changing nothing) when
+/// the instructions there are not such a prologue.
+///
+/// # Safety
+/// As [`hook_entry`]: `entry` is mapped title code no thread runs yet, and
+/// no code jumps into the middle of the prologue.
+pub unsafe fn hook_entry_scan(entry: usize, before: Before) -> Result<usize> {
+    let mut bytes = [0u8; PROLOGUE_MAX];
+    // SAFETY: the caller's promise; a function entry lies here.
+    unsafe { std::ptr::copy_nonoverlapping(entry as *const u8, bytes.as_mut_ptr(), PROLOGUE_MAX) };
+    let len = prologue_len(&bytes)
+        .ok_or_else(|| anyhow::anyhow!("the prologue at {entry:#x} is not one this hook can copy"))?;
+    // SAFETY: the caller's promise.
+    unsafe { hook_entry(entry, &bytes[..len], before)? };
+    Ok(len)
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -274,6 +385,66 @@ mod tests {
         code[0] = 0xE9;
         assert!(!is_call_to(&code, site, target));
         assert!(!is_call_to(&code[..4], site, target));
+    }
+
+    #[test]
+    fn a_prologue_is_taken_whole_and_straight() {
+        // The reader, the taker and the writer's first pushes.
+        assert_eq!(prologue_len(&[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54]), Some(6));
+        assert_eq!(prologue_len(&[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53]), Some(5));
+        // sub rsp, 0x28; endbr64; mov [rsp+8], rbx; lea rsp, [rsp-32]
+        assert_eq!(prologue_len(&[0x48, 0x83, 0xEC, 0x28, 0x90]), Some(5));
+        assert_eq!(prologue_len(&[0xF3, 0x0F, 0x1E, 0xFA, 0x55]), Some(5));
+        assert_eq!(prologue_len(&[0x48, 0x89, 0x5C, 0x24, 0x08]), Some(5));
+        assert_eq!(prologue_len(&[0x48, 0x8D, 0x64, 0x24, 0xE0]), Some(5));
+        // A rip-relative address, a branch, a call: none of them copied.
+        assert_eq!(prologue_len(&[0x48, 0x8B, 0x05, 0, 0, 0, 0]), None);
+        assert_eq!(prologue_len(&[0x48, 0x8D, 0x0D, 0, 0, 0, 0]), None);
+        assert_eq!(prologue_len(&[0xE8, 0, 0, 0, 0]), None);
+        assert_eq!(prologue_len(&[0xEB, 0x00]), None);
+        assert_eq!(prologue_len(&[0x75, 0x00]), None);
+        // Fewer than five bytes in all.
+        assert_eq!(prologue_len(&[0x55]), None);
+    }
+
+    static SCAN_RETURNED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static SCAN_STUB: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        static SCAN_RETS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn scan_take(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { &mut *regs };
+        SCAN_RETS.with(|s| s.borrow_mut().push(r.ret));
+        r.ret = SCAN_STUB.load(Ordering::Relaxed) as u64;
+    }
+
+    unsafe extern "C" fn scan_returned(rax: u64, slot: *mut u64) {
+        let ret = SCAN_RETS.with(|s| s.borrow_mut().pop()).expect("a taken return");
+        SCAN_RETURNED.lock().unwrap().push(rax);
+        // SAFETY: the stub's slot.
+        unsafe { *slot = ret };
+    }
+
+    #[test]
+    fn a_scanned_prologue_hooks_the_function() {
+        // push rsi; push rdi; push rbx; sub rsp,0x20 | lea rax,[rcx+rdx] |
+        // add rsp,0x20; pop rbx; pop rdi; pop rsi; ret
+        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        let mut code = prologue.to_vec();
+        code.extend([0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3]);
+        let entry = code_page(scan_returned as *const () as usize, &code);
+        SCAN_STUB.store(after_stub(scan_returned).unwrap(), Ordering::Relaxed);
+        // SAFETY: our page, not running.
+        let len = unsafe { hook_entry_scan(entry, scan_take) }.unwrap();
+        assert_eq!(len, prologue.len());
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        SCAN_RETURNED.lock().unwrap().clear();
+        assert_eq!(f(40, 2), 42);
+        assert_eq!(f(7, 8), 15);
+        assert_eq!(SCAN_RETURNED.lock().unwrap().clone(), [42, 15]);
     }
 
     #[test]

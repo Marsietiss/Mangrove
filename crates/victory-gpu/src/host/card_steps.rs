@@ -10,6 +10,8 @@ use crate::shadow::Shadow;
 #[cfg(feature = "diagnostics")]
 mod redirect_stats;
 
+victory_core::launch_var!("VICTORY_CARD_STEPS", "0", "Steps done on the card: 1 descriptor tables' constant buffers, 2 the title's buffer copies too (relay stage 2)");
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
@@ -85,6 +87,8 @@ pub(super) fn stage() -> u32 {
         _ => 0,
     })
 }
+
+victory_core::launch_var!("VICTORY_PLACED_ORDER", "0", "A copy at its place in a list is in the way only of what stands behind it (1)");
 
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
 /// what is done on the card in front of the lists if that stands behind it in
@@ -318,6 +322,9 @@ static CHECKS: Mutex<Option<Checks>> = Mutex::new(None);
 /// The places of `probes` in the read-back of our buffer at `data` against
 /// title memory now.
 fn check(data: *const u8, probes: &[Probe]) {
+    // A copy run's own check against title memory (R0's reader kind, R1's
+    // exemption).
+    let _kind = crate::readcensus::with_kind(crate::readcensus::Kind::CopyRun);
     let mut checks = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
     let checks = checks.get_or_insert_with(Checks::default);
     let mut now = Vec::new();
@@ -362,6 +369,18 @@ pub(super) struct Writer {
     from: usize,
     to: usize,
     copy: bool,
+}
+
+impl Writer {
+    /// The title memory it writes (from, to).
+    pub(super) fn span(&self) -> (usize, usize) {
+        (self.from, self.to)
+    }
+
+    /// The number of the host copy it writes through (0: texels, none).
+    pub(super) fn copy_id(&self) -> u64 {
+        self.shadow.as_ref().map_or(0, |s| s.id())
+    }
 }
 
 /// What `items` of the line write.
@@ -1065,6 +1084,8 @@ pub(super) fn cut_or_plan(runs: &[&HostList]) -> CutOrPlan {
 /// `known`: pages that could be, of the same submission: its fills' places
 /// lie eight to a page, and each was read whole to find out.
 fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
+    // A copy run's own check (R0's reader kind, R1's exemption).
+    let _kind = crate::readcensus::with_kind(crate::readcensus::Kind::CopyRun);
     const PAGE: usize = 4096;
     (from / PAGE..to.div_ceil(PAGE)).all(|page| {
         known.contains_key(&page) || {
@@ -1440,6 +1461,11 @@ impl Taken {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
     }
 
+    /// Whether it copies anything into title memory on the card.
+    pub(super) fn copies_any(&self) -> bool {
+        !self.copied.is_empty()
+    }
+
     fn copied(&self) -> impl Iterator<Item = Writer> {
         self.copied.iter().map(|(shadow, from, to)| Writer {
             shadow: Some(shadow.clone()),
@@ -1525,6 +1551,8 @@ impl Host {
         redirect_fills: bool,
         #[cfg(feature = "diagnostics")] trace: &mut redirect_stats::Attempt,
     ) -> Result<Option<Taken>, &'static str> {
+        // Copies run on the card (R0's reader kind, R1's exemption).
+        let _kind = crate::readcensus::with_kind(crate::readcensus::Kind::CopyRun);
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let mut part = Part(std::time::Instant::now());
         let stage = stage();
@@ -1783,6 +1811,18 @@ impl Host {
                 }
             }
         });
+        // `stretch_route` L: what the card reads out of a host copy for
+        // them (served if that copy is the one that lands there).
+        if crate::stretchroute::on() {
+            for op in &ops {
+                let reader = match &op.to {
+                    To::Copy(to, _) => to.id(),
+                    _ => 0,
+                };
+                let (from, at) = (&op.from.0, op.from.1);
+                crate::stretchroute::gave(crate::stretchroute::FILL, reader, at, at + op.len, from.id(), crate::stretchroute::Src::Card);
+            }
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -2746,8 +2786,8 @@ mod tests {
             (unsafe { std::slice::from_raw_parts_mut(base, LEN) }, base as usize)
         };
         const HALF: usize = LEN / 2;
-        crate::shadow::register(0x1111, start as u64, HALF as u64);
-        crate::shadow::register(0x2222, (start + HALF) as u64, HALF as u64);
+        crate::shadow::register(0x1111, start as u64, HALF as u64, false);
+        crate::shadow::register(0x2222, (start + HALF) as u64, HALF as u64, false);
         let first = crate::shadow::find(start as u64, 64).unwrap();
         let (slow_from, slow_to) = (host.uav_buffer(64 << 20).unwrap(), host.uav_buffer(64 << 20).unwrap());
         let before = DONE[1].load(Ordering::Relaxed);

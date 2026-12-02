@@ -1,6 +1,6 @@
 //! The title's clock and time scale for the mod menu and the control port
 //! (`time_of_day`, `time_scale`): two globals of the title found by a
-//! memory diff (`MOD-CHEATS.md`). Their offsets are not in the code: they
+//! memory diff. Their offsets are not in the code: they
 //! are read once from a local file (`VICTORY_MOD_ADDRESSES`, else
 //! `mod-addresses.local.txt` beside the exe or in the folder above it),
 //! lines like
