@@ -351,13 +351,14 @@ fn cmd_without_the_variable_changes_nothing() {
 fn cmd_receives_the_dlss_toggle_and_the_safe_series_x_profile() {
     use mangrove::upscale::Route;
     let dir = hostile_dir("dlss-toggle");
-    for (name, route, dlss, strict) in [
-        ("dlss-x-off", Route::Native, "0", "0"),
-        ("dlss-s-on", Route::SeriesS, "1", "0"),
-        ("dlss-x-on", Route::SeriesX, "1", "1"),
+    for (name, console, route, dlss, strict) in [
+        ("dlss-x-off", Console::X, Route::Native, "0", "0"),
+        ("dlss-s-on", Console::S, Route::SeriesS, "1", "0"),
+        ("dlss-x-on", Console::X, Route::SeriesX, "1", "1"),
     ] {
-        let mut merged = presets::Merged::default();
-        route.apply(&mut merged);
+        let settings = presets::parse("test", "test", "VICTORY_FRAMEGEN=1");
+        let mut merged = presets::merge(&[Source { label: "Test preset".into(), settings: settings.settings }], console);
+        route.apply(console, &mut merged);
         let file = dir.join(format!("{name}.txt"));
         std::fs::write(&file, merged.file_text(&[], &[])).unwrap();
         let out = run_block(name, Some(&file));
@@ -365,12 +366,10 @@ fn cmd_receives_the_dlss_toggle_and_the_safe_series_x_profile() {
         assert_eq!(out.skipped, Some(0), "{name}: {}", out.said);
         assert_eq!(got("VICTORY_DLSS"), Some(dlss), "{name}");
         assert_eq!(got("VICTORY_NATIVE_SR_STRICT"), Some(strict), "{name}");
+        assert_eq!(got("VICTORY_FRAMEGEN"), Some(if console == Console::X { "0" } else { "1" }), "{name}");
         if route == Route::SeriesX {
-            assert_eq!(got("VICTORY_FRAMEGEN"), Some("0"));
             assert_eq!(got("VICTORY_LATE_WAIT_LISTS"), Some("32"));
             assert_eq!(got("VICTORY_UNIFIED_BACK"), Some("0"));
-        } else {
-            assert_eq!(got("VICTORY_FRAMEGEN"), None, "DLSS must not control FG here");
         }
     }
 }

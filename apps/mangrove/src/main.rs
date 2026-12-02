@@ -698,7 +698,7 @@ impl App {
         let memory = presets::launcher(used);
         let mut merged = presets::merge(&sources, console);
         let blur_warning = merged.motion_blur(checked(self.hwnd, ID_MOTION_BLUR));
-        self.sr_route(console, memory).apply(&mut merged);
+        self.sr_route(console, memory).apply(console, &mut merged);
         Effective { ids, memory, merged, skipped, missing, blur_warning }
     }
 
@@ -807,23 +807,24 @@ impl App {
             Route::SeriesX => "Quality mode. Frame generation and fast copy are off.",
         }));
 
-        // Frame generation is separate. The protected Series X SR path
-        // disables it for this run only; the user's saved choice is kept.
+        // Frame generation is separate. Neither Series X route supports
+        // it; the user's saved preference remains available in Series S.
+        let fg_supported = c.console == Console::S;
         let sl = text.as_deref().and_then(|t| self.streamline_dir(t));
         let has = |f: &str| sl.as_ref().is_some_and(|d| d.join(f).is_file());
         let fg_ok = FG_FILES.iter().all(|&f| has(f));
         set_text(
             h,
             ID_FG,
-            if strict {
-                "Frame generation\nOff with Series X DLSS SR"
+            if !fg_supported {
+                "Frame generation\nNot available in Series X"
             } else if fg_ok {
                 "Frame generation (2x)"
             } else {
                 "Frame generation (2x)\nneeds the DLSS files"
             },
         );
-        set_check(h, ID_FG, !strict && fg_ok && self.fg_user.get());
+        set_check(h, ID_FG, fg_supported && fg_ok && self.fg_user.get());
         // Ray tracing turns fast copy off in the .cmd: untick and lock it, and say so.
         if c.rt || strict {
             set_check(h, ID_FASTCOPY, false);
@@ -837,7 +838,7 @@ impl App {
         for id in ID_ROW0..=ID_ROW0 + self.rows.len() as i32 {
             enable(h, id, !running);
         }
-        enable(h, ID_FG, fg_ok && !strict && !running);
+        enable(h, ID_FG, fg_supported && fg_ok && !running);
         enable(h, ID_MOTION_BLUR, !running);
         enable(h, ID_FASTCOPY, !c.rt && !strict && !running);
 

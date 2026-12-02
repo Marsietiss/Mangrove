@@ -42,7 +42,7 @@ fn series_x_choice_overrides_conflicting_preset_values_but_not_other_settings() 
         }],
         Console::X,
     );
-    Route::SeriesX.apply(&mut merged);
+    Route::SeriesX.apply(Console::X, &mut merged);
     let output = merged.file_text(&[], &[]);
     for required in [
         "VICTORY_DLSS=1",
@@ -110,15 +110,10 @@ fn unavailable_series_x_routes_never_emit_a_strict_request() {
     ] {
         let route = pref.route(Console::X, memory, rt, available);
         let mut merged = presets::Merged::default();
-        route.apply(&mut merged);
+        route.apply(Console::X, &mut merged);
         assert!(merged.lines().contains(&("VICTORY_NATIVE_SR_STRICT", "0")));
         assert!(merged.lines().contains(&("VICTORY_DLSS", "0")));
-        assert!(
-            !merged
-                .lines()
-                .iter()
-                .any(|(name, _)| *name == "VICTORY_FRAMEGEN")
-        );
+        assert!(merged.lines().contains(&("VICTORY_FRAMEGEN", "0")));
     }
 }
 
@@ -129,7 +124,7 @@ fn series_s_has_no_new_strict_profile_and_can_turn_sr_off() {
         pref.set(Console::S, enabled);
         let mut merged = presets::Merged::default();
         pref.route(Console::S, Memory::Normal, false, READY)
-            .apply(&mut merged);
+            .apply(Console::S, &mut merged);
         assert_eq!(
             merged.lines(),
             [
@@ -141,7 +136,25 @@ fn series_s_has_no_new_strict_profile_and_can_turn_sr_off() {
 }
 
 #[test]
-fn series_x_sr_disables_fg_and_fast_copy_for_its_own_launch_only() {
+fn launcher_does_not_request_diagnostic_captures_for_series_x_sr() {
+    let mut merged = presets::Merged::default();
+    Route::SeriesX.apply(Console::X, &mut merged);
+    for director_probe in [
+        "VICTORY_SR_ADMISSION_TIMING",
+        "VICTORY_NATIVE_TAA_TRACE",
+        "VICTORY_NATIVE_MOTION_OBSERVER",
+        "VICTORY_NATIVE_MOTION_SAMPLE_RECT",
+        "VICTORY_NATIVE_SELECTED_READBACK",
+        "VICTORY_NATIVE_SELECTED_TAP",
+        "VICTORY_NATIVE_TAA_PHOTOMETRY",
+        "VICTORY_SR_CACHE_KEYS",
+    ] {
+        assert!(!merged.lines().iter().any(|(name, _)| *name == director_probe), "{director_probe}");
+    }
+}
+
+#[test]
+fn fg_stays_off_in_series_x_but_fast_copy_is_only_disabled_for_sr() {
     let saved = Choices {
         console: Console::X,
         fg: true,
@@ -154,6 +167,8 @@ fn series_x_sr_disables_fg_and_fast_copy_for_its_own_launch_only() {
     );
     assert_eq!(
         Route::Native.launch_choices(saved).words(),
-        ["x", "-", "-", "-", "fg", "fastcopy"]
+        ["x", "-", "-", "-", "fastcopy"]
     );
+    let series_s = Choices { console: Console::S, ..saved };
+    assert_eq!(Route::SeriesS.launch_choices(series_s).words(), ["s", "-", "-", "-", "fg", "fastcopy"]);
 }

@@ -96,8 +96,10 @@ pub enum Route {
 impl Route {
     /// Disable incompatible launch words without changing the saved choices.
     pub fn launch_choices(self, mut choices: Choices) -> Choices {
-        if self == Self::SeriesX {
+        if choices.console == Console::X {
             choices.fg = false;
+        }
+        if self == Self::SeriesX {
             choices.fastcopy = false;
         }
         choices
@@ -105,8 +107,8 @@ impl Route {
 
     /// Apply a UI choice last: a preset cannot silently undo it. Only the
     /// explicitly selected X route gets the shared, safe Series X settings.
-    pub fn apply(self, merged: &mut Merged) {
-        let lines: Vec<(String, String)> = match self {
+    pub fn apply(self, console: Console, merged: &mut Merged) {
+        let mut lines: Vec<(String, String)> = match self {
             Self::Native | Self::SeriesS => vec![
                 (
                     "VICTORY_DLSS".into(),
@@ -122,17 +124,14 @@ impl Route {
                 let profile =
                     presets::parse("Series X profile", "series-x-dlss", SERIES_X_SETTINGS);
                 debug_assert!(profile.skipped.is_empty());
-                profile
-                    .settings
-                    .into_iter()
-                    .map(|s| (s.name, s.value))
-                    .chain([
-                        ("VICTORY_THIN".into(), "1".into()),
-                        ("VICTORY_SERIES_X_DLSS_ROUTE".into(), String::new()),
-                    ])
-                    .collect()
+                profile.settings.into_iter().map(|s| (s.name, s.value)).collect()
             }
         };
+        // Series X FG alone would make the title invoke its own FidelityFX
+        // at unsupported 4K dimensions. Neither X route offers FG yet.
+        if console == Console::X && self == Self::Native {
+            lines.push(("VICTORY_FRAMEGEN".into(), "0".into()));
+        }
         for group in &mut merged.groups {
             let before = group.lines.len();
             group
