@@ -16,6 +16,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "py",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -236,6 +237,15 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn checks_python_tools_like_other_source() {
+        let path = "tools/victory-mcp/server.py";
+        assert!(check(path, b"def main():\n    return 0\n").is_empty());
+        assert!(!check(path, b"DXBC\0\0").is_empty());
+        let payload = format!("DATA = \"{}\"", "A1".repeat(400));
+        assert!(!check(path, payload.as_bytes()).is_empty());
     }
 
     #[test]
