@@ -842,7 +842,7 @@ impl Rig {
     }
 
     /// Records with `record`, runs it and waits (ten seconds at most).
-    fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
+    pub(crate) fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
         // SAFETY: our own list and queue, one run at a time.
         unsafe {
             self.allocator.Reset()?;
@@ -887,7 +887,7 @@ impl Rig {
     }
 
     /// The GPU writes `bytes` at `offset` of `resource` (a copy).
-    fn store(&mut self, resource: &ID3D12Resource, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
+    pub(crate) fn store(&mut self, resource: &ID3D12Resource, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
         let up = self.committed(D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let mut data = std::ptr::null_mut();
         // SAFETY: the mapping holds the buffer's bytes until unmapped.
@@ -2057,7 +2057,7 @@ pub(crate) mod tests {
     /// A private write-watched allocation of `bytes`, below 4 GiB if the host
     /// places it there (the L0 gate's 32-bit reservation), else anywhere.
     /// Returns the base and whether it is below 4 GiB.
-    fn card_low_allocation(bytes: usize) -> (usize, bool) {
+    pub(crate) fn card_low_allocation(bytes: usize) -> (usize, bool) {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const LOW: [usize; 8] = [
             0x3000_0000, 0x3800_0000, 0x4000_0000, 0x4800_0000, 0x5000_0000, 0x5800_0000, 0x6000_0000, 0x6800_0000,
@@ -2099,7 +2099,7 @@ pub(crate) mod tests {
     }
 
     /// Frees an allocation of [`card_low_allocation`] once its heaps are gone.
-    fn card_release(base: usize) {
+    pub(crate) fn card_release(base: usize) {
         for _ in 0..500 {
             // SAFETY: the canary's own allocation.
             if unsafe { mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE) } != 0 {

@@ -1119,12 +1119,10 @@ theorem ladderUncreated_not_correct : ¬ SnapshotCreatedCorrect ladderUncreated 
 
 /-! ### 4L.5 F7: concrete coverage + a dischargeable prevention mechanism.
 
-    The candidate prevention mechanism in the implementation is the strict
-    `VICTORY_L0_EPOCH_CLASS` check. MEASURED/CODE input: that check is OPTIONAL,
-    i.e. NOT ENFORCED by default, so book coverage alone does NOT prevent reuse.
-    The mechanism hypothesis below models the check being ENFORCED; it is
-    dischargeable (I_Lim: an implementation could satisfy it at a cost), never
-    an axiom of impossibility. -/
+    Live L0 admission requires an explicit immutability declaration. Book
+    coverage remains observational. The mechanism below expresses the
+    additional guarantee that every covered write in the protected window is
+    prevented, with admission refusal as one possible implementation. -/
 
 /-- Concrete coverage over the ladder: every write to the source in the ladder
     has a book line (its position is booked). NOT an uninterpreted Prop (F7). -/
@@ -1134,8 +1132,7 @@ def BookCoverage (l : Ladder) (book : List Nat) : Prop :=
 
 /-- The prevention MECHANISM (I_Lim, dischargeable): a booked write in the
     protected window (submit <= i < consume) is PREVENTED from reaching the
-    source (guard / fault / admission refusal). This is the enforced strict
-    check, not the optional one. -/
+    source (guard / fault / admission refusal). -/
 def PreventionMechanism (l : Ladder) (book : List Nat) : Prop :=
   ∀ i, i ∈ book → l.tSubmit ≤ i → i < l.tConsume →
     ¬ IsWriteTo l.src (nth l.events i |>.getD (.titleRead l.src))

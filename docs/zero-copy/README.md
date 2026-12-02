@@ -39,12 +39,11 @@ visibility, consumption and title-visible completion.
   >= 16MiB, first-max (lowest address on tie); prepare read-write; place; L0Dma carries
   off = cand_start - start and span_len; source offset = bias + a - off (a >= off by
   containment). Whole-buffer success keeps off=0 (byte-identical).
-- Let-go: mark gone; wait the in-layout counter to 0; sample target = STARTED + queued; wait
-  FINISHED >= target (NOT a lag-subtracted ticket); take slots. Timeout retires and the
-  title's mapping call fails and retries (counted). The in-layout guard is taken before the
-  first gate look and released at record end or on drop (no leak).
-- If the slot is gone at record, the laid-out runs are counted and marked dirty for the
-  next refresh. The current submission can still see stale bytes.
+- Direct sends retain the placed buffer and heap from layout through GPU completion.
+  If the slot is closed or absent at layout, the same submission uses its upload buffer.
+- Let-go closes admission before waiting for recording, prompt and flight completion.
+  It releases only slots with no outstanding reader. On a timeout the runtime leaves the
+  private run intact and lets the mapping call retry against the closed slot.
 - Preparing lease (PB-10): back() takes the going-back note before dropping RUNS, clears it
   after the free or the restore; prepare_rw skips run_covering OR going_back_covering; the
   asking and candidate pick do NOT consult the going-back note.

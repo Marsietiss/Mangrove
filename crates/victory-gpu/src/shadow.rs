@@ -1124,7 +1124,7 @@ pub(crate) struct L0Dma {
     /// mutex so the fallback can drop them after the flights that read them
     /// (`VICTORY_LOW_PRIVATE_WATCH`'s run going back to views; a heap open on
     /// the pages makes the runtime's protect/release fail, error 87).
-    slot: Mutex<Option<L0Slot>>,
+    slot: Mutex<Option<Arc<L0Slot>>>,
     /// Set when the title memory goes back to views ([`l0_dma_let_go`]): no
     /// new run goes straight from the heap. The heap stays until the flights
     /// that named it finish, so a submission already laid out still records
@@ -1155,9 +1155,26 @@ pub(crate) struct L0Dma {
 /// The heap opened on the title memory and the buffer placed in it
 /// ([`L0Dma`]); the heap is held for the buffer.
 struct L0Slot {
+    buffer: ID3D12Resource,
     #[allow(dead_code, reason = "held for the buffer placed in it")]
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    buffer: ID3D12Resource,
+}
+
+/// The placed buffer and its heap, retained by a submission through its GPU read.
+pub(crate) struct L0Source {
+    slot: Arc<L0Slot>,
+    bias: u64,
+    off: u64,
+}
+
+impl L0Source {
+    pub(crate) fn buffer(&self) -> &ID3D12Resource {
+        &self.slot.buffer
+    }
+
+    pub(crate) fn offset(&self, at: usize) -> u64 {
+        l0_source_offset(self.bias, self.off, at)
+    }
 }
 
 /// Bytes and runs sent straight since the last frame line, and buffers
@@ -1180,19 +1197,15 @@ pub(crate) const L0_WRONG_RUN: usize = 2;
 pub(crate) const L0_HOST_REFUSED: usize = 3;
 /// A per-run heap opened.
 pub(crate) const L0_RUN_OPENED: usize = 4;
-/// A run was laid out to go straight but the heap was gone when the
-/// submission was recorded: it went the CPU way on the next refresh (never a
-/// silent skip).
-pub(crate) const L0_NO_SLOT: usize = 5;
 /// A heap opened on a span the runtime made write-watched, but the write
 /// watch answered with no pages, or refused the span ([`crate::inplace::write_watch_probe`]):
 /// the refresh would send nothing for it and the card would keep stale
 /// bytes, so the heap was dropped and the copy path used (fail-closed).
-pub(crate) const L0_WATCH_SILENT: usize = 6;
+pub(crate) const L0_WATCH_SILENT: usize = 5;
 /// [`L0_TRIED`] and the rest, since the start: the fallback's answer to "why
 /// is L0_DMA zero" (switch off, no run, no GPU-RO piece, a wrong run, the
 /// host, a silent watch).
-pub(crate) static L0_FALLBACK: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(crate) static L0_FALLBACK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Let-gos of a heap, and the ones that timed out waiting for the card, since
 /// the start.
 pub(crate) static L0_LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1401,7 +1414,7 @@ fn try_open_low_l0_dma_on(device: &ID3D12Device, start: u64, len: u64, allow_uav
                 "L0 DMA (VICTORY_LOW_L0_DMA=1): a heap on the title memory of a card copy; its dirty runs go straight to the card"
             );
             Some(L0Dma {
-                slot: Mutex::new(Some(L0Slot { heap: placed.heap, buffer: placed.buffer })),
+                slot: Mutex::new(Some(Arc::new(L0Slot { buffer: placed.buffer, heap: placed.heap }))),
                 gone: AtomicBool::new(false),
                 bias: placed.bias,
                 off: 0,
@@ -1451,7 +1464,7 @@ fn try_open_low_l0_dma_on(device: &ID3D12Device, start: u64, len: u64, allow_uav
                         "L0 DMA (VICTORY_LOW_L0_DMA=1): a heap on one GPU-read-only private run of a card copy (the buffer is not one allocation); its dirty runs inside that span go straight to the card"
                     );
                     Some(L0Dma {
-                        slot: Mutex::new(Some(L0Slot { heap: placed.heap, buffer: placed.buffer })),
+                        slot: Mutex::new(Some(Arc::new(L0Slot { buffer: placed.buffer, heap: placed.heap }))),
                         gone: AtomicBool::new(false),
                         bias: placed.bias,
                         off: cand_start - start,
@@ -1675,8 +1688,8 @@ fn buffer_has_gpu_ro(start: u64, len: u64) -> bool {
 /// opened on it ([`L0Dma`]) must go before the runtime protects or releases
 /// the pages: while it stands, `VirtualProtect`/`VirtualFree` fail (error 87).
 /// Take those heaps out (no new run goes straight from them), wait until every
-/// submission that could name them is finished, then drop them. Returns how
-/// many were let go.
+/// submission that could name them is finished, then drop them. Returns
+/// false when the mapping must retry with the private run still intact.
 ///
 /// The wait is two steps:
 /// (a) mark the heap gone (no new direct run);
@@ -1690,17 +1703,16 @@ fn buffer_has_gpu_ro(start: u64, len: u64) -> bool {
 /// FINISHED up to the old target; the wait then ran its whole 5 s while
 /// holding the runtime's physical lock, and the release failed 87.
 ///
-/// Called with only the runtime's mapping lock held (`xmem::lowprivate::back`,
-/// before its change-of-mapping lock): no lock a landing takes is held while
-/// we wait, so the card finishes. If it does not within five seconds the heaps
-/// are retired ([`crate::host::retire`], dropped after the flights) rather than
-/// dropped here, and the runtime's release fails and keeps the run private
-/// (counted) -- never a free under a flight that still reads it. A timed-out
-/// let-go makes the title's mapping call fail (it frees the run and keeps it
-/// private; the title retries the mapping later); it is counted.
-pub(crate) fn l0_dma_let_go(at: u64, len: u64) -> u64 {
+/// Called with the runtime's physical mapping lock held, before taking its
+/// change-of-mapping lock. On timeout, keep the closed slots so a retry
+/// still waits for outstanding readers before replacing the backing.
+pub(crate) fn l0_dma_let_go(at: u64, len: u64) -> bool {
+    l0_dma_let_go_until(at, len, std::time::Instant::now() + std::time::Duration::from_secs(5))
+}
+
+fn l0_dma_let_go_until(at: u64, len: u64, until: std::time::Instant) -> bool {
     if !low_l0_dma() || len == 0 {
-        return 0;
+        return true;
     }
     let end = at.saturating_add(len);
     // Mark gone first: no new run goes straight from these heaps. The heaps
@@ -1717,18 +1729,21 @@ pub(crate) fn l0_dma_let_go(at: u64, len: u64) -> u64 {
             let Some(l0) = shadow.card.as_ref().and_then(|c| c.l0_dma.as_ref()) else { continue };
             // The heap covers the copy's whole length; any overlap with the
             // changing range touches pages that go back to views.
-            if shadow.start < end && at < shadow.start.saturating_add(shadow.len) && !l0.gone.load(Ordering::Relaxed) {
-                l0.gone.store(true, Ordering::Relaxed);
-                marked.push(shadow.clone());
+            if shadow.start < end && at < shadow.start.saturating_add(shadow.len) {
+                // Acquisition takes this same lock before checking gone.
+                let slot = l0.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_some() {
+                    l0.gone.store(true, Ordering::Relaxed);
+                    marked.push(shadow.clone());
+                }
             }
         }
     }
     if marked.is_empty() {
-        return 0;
+        return true;
     }
     L0_LET_GO[0].fetch_add(1, Ordering::Relaxed);
-    let n = marked.len() as u64;
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let n = marked.len();
     let mut timed_out = false;
     // (b) Every layout against the heap has been recorded: its flights are
     // counted below.
@@ -1761,26 +1776,23 @@ pub(crate) fn l0_dma_let_go(at: u64, len: u64) -> u64 {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
-    // The flights that named them are done (or we time out): take the heaps.
-    let mut taken: Vec<L0Slot> = Vec::new();
-    for shadow in &marked {
-        if let Some(l0) = shadow.card.as_ref().and_then(|c| c.l0_dma.as_ref())
-            && let Some(slot) = l0.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
-            taken.push(slot);
-        }
-    }
-    if timed_out {
+    let slots = marked.iter().filter_map(|shadow| shadow.card.as_ref()?.l0_dma.as_ref());
+    // The closed slots cannot acquire new readers. Check the actual leases as
+    // well as the queue counters before letting the guest replace the backing.
+    if timed_out || slots.clone().any(|l0| {
+        let slot = l0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().is_some_and(|slot| Arc::strong_count(slot) > 1)
+    }) {
         L0_LET_GO[1].fetch_add(1, Ordering::Relaxed);
-        tracing::error!(at = format_args!("{at:#x}"), len, n, "L0 DMA: the card did not finish before a private run went back to views; the heaps wait with the retired objects (the release keeps the run private, so the title's mapping call fails and is retried)");
-        for slot in taken {
-            crate::host::retire(slot);
-        }
-    } else {
-        drop(taken);
-        tracing::info!(at = format_args!("{at:#x}"), len, n, "L0 DMA: heaps let go before the title memory went back to views (VICTORY_LOW_PRIVATE_WATCH)");
+        tracing::error!(at = format_args!("{at:#x}"), len, n, "L0 DMA: private run still has readers; retry the mapping with the heap intact");
+        return false;
     }
-    n
+    for l0 in slots {
+        let slot = l0.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(slot);
+    }
+    tracing::info!(at = format_args!("{at:#x}"), len, n, "L0 DMA: heaps let go before the title memory went back to views (VICTORY_LOW_PRIVATE_WATCH)");
+    true
 }
 
 /// The newest flight [`l0_dma_let_go`] must wait for: every submission begun
@@ -8339,16 +8351,63 @@ impl Shadow {
         self.changed(from, to);
     }
 
-    /// `VICTORY_LOW_L0_DMA`: the heap buffer over this copy's title memory,
-    /// where a dirty run is copied from, the offset of the heap span's first
-    /// byte in it ([`L0Dma::bias`]), and the offset of that span in the copy
-    /// ([`L0Dma::off`]). `None`: the run goes through the submission's memory
-    /// as before.
-    #[inline]
-    pub(crate) fn card_l0_dma(&self) -> Option<(ID3D12Resource, u64, u64)> {
+    /// Pins the placed buffer and heap for a layout that may use L0.
+    /// A closed or absent slot takes the upload path during preparation.
+    pub(crate) fn card_l0_dma(&self) -> Option<L0Source> {
         let l0 = self.card.as_ref()?.l0_dma.as_ref()?;
+        if !l0.stable.load(Ordering::Relaxed) {
+            return None;
+        }
         let slot = l0.slot.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().map(|s| (s.buffer.clone(), l0.bias, l0.off))
+        if l0.gone.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(L0Source { slot: slot.as_ref()?.clone(), bias: l0.bias, off: l0.off })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn l0_test_shadow(
+        start: usize,
+        len: usize,
+        data: *mut u8,
+        buffer: ID3D12Resource,
+        staging: ID3D12Resource,
+        placed: crate::inplace::Placed,
+    ) -> Arc<Self> {
+        let mut shadow = Self::new(buffer, data, 0, start as u64, len as u64);
+        shadow.card = Some(Card {
+            staging,
+            l0_dma: Some(L0Dma {
+                slot: Mutex::new(Some(Arc::new(L0Slot { buffer: placed.buffer, heap: placed.heap }))),
+                gone: AtomicBool::new(false),
+                bias: placed.bias,
+                off: 0,
+                span_len: len as u64,
+                allow_uav: false,
+                stable: AtomicBool::new(false),
+            }),
+            before: Default::default(),
+            before_lock: Default::default(),
+            dirty: Default::default(),
+            sent: Default::default(),
+            touched: Default::default(),
+            me: Default::default(),
+            capture_until: Default::default(),
+            size: len as u64,
+        });
+        shadow.declare_l0_stable();
+        Arc::new(shadow)
+    }
+
+    /// Simulates removing the published slot after layout. The returned probe
+    /// observes the heap lifetime without keeping an extra owning reference.
+    #[cfg(test)]
+    pub(crate) fn detach_test_l0(&self) -> impl Fn() -> bool + use<> {
+        let l0 = self.card.as_ref().unwrap().l0_dma.as_ref().unwrap();
+        let mut slot = l0.slot.lock().unwrap();
+        l0.gone.store(true, Ordering::Relaxed);
+        let weak = Arc::downgrade(&slot.take().expect("a published heap"));
+        move || weak.strong_count() > 0
     }
 
     /// `VICTORY_L0_PROMPT_CANARY`: the title memory's bytes of `[a, a + n)`
@@ -8430,22 +8489,6 @@ impl Shadow {
         l0_ring_add(ring_stat::LAND_US, us);
         l0_ring_add(ring_stat::LAND_ALL_BYTES, bytes as u64);
         l0_ring_add(ring_stat::LAND_ALL_MERGED, merged as u64);
-    }
-
-    /// `VICTORY_LOW_L0_DMA`, record: the runs were laid out to go straight
-    /// from the title's memory, but the heap was gone when the submission was
-    /// recorded (a let-go timed out, or the run went back to views first).
-    /// They go into the copy's changed ranges again, so the next refresh
-    /// sends them the CPU way, and the fallback is counted: never a silent
-    /// skip with the bytes unsent (a title store would be lost, the stretch
-    /// class). Called by [`crate::host::send`]'s record in the slot-gone
-    /// branch.
-    pub(crate) fn card_l0_again(&self, runs: &[(usize, usize)]) {
-        if runs.is_empty() || self.card.is_none() {
-            return;
-        }
-        L0_FALLBACK[L0_NO_SLOT].fetch_add(1, Ordering::Relaxed);
-        self.card_changed_runs(runs.iter().map(|&(a, n)| (a, a.saturating_add(n))));
     }
 
     /// Whether a dirty run `[from, to)` (offsets in the copy) may go straight
@@ -13862,7 +13905,7 @@ mod l0_dma_tests {
         shadow.card = Some(Card {
             staging,
             l0_dma: Some(L0Dma {
-                slot: Mutex::new(Some(L0Slot { heap: placed.heap, buffer: placed.buffer })),
+                slot: Mutex::new(Some(Arc::new(L0Slot { buffer: placed.buffer, heap: placed.heap }))),
                 gone: AtomicBool::new(false),
                 bias: placed.bias,
                 off: 0,
@@ -13887,17 +13930,26 @@ mod l0_dma_tests {
                 Entry { end: base as u64 + bytes as u64, shadow: Some(shadow.clone()), building: None, allow_uav: false },
             );
         }
+        shadow.declare_l0_stable();
+        let reader = shadow.card_l0_dma().expect("an admitted L0 reader");
         let before = L0_LET_GO[0].load(Ordering::Relaxed);
         let timeouts = L0_LET_GO[1].load(Ordering::Relaxed);
+        let l0 = shadow.card.as_ref().unwrap().l0_dma.as_ref().unwrap();
+        for _ in 0..2 {
+            assert!(!l0_dma_let_go_until(base as u64, bytes as u64, Instant::now()), "remap must retry while a reader holds the heap");
+            assert!(l0.slot.lock().unwrap().is_some(), "timeout retains the closed slot for retries");
+            assert!(shadow.card_l0_dma().is_none(), "closing the slot prevents new readers");
+        }
+        drop(reader);
         let began = Instant::now();
         assert!(low_l0_dma(), "the switch for this thread");
         assert!(buffers_read().iter().any(|((s, _), e)| *s == base as u64 && e.shadow.is_some()), "published");
-        assert_eq!(l0_dma_let_go(base as u64, bytes as u64), 1, "the heap over the run is let go");
+        assert!(l0_dma_let_go(base as u64, bytes as u64), "the heap over the run is let go");
         assert!(began.elapsed() < Duration::from_secs(1), "no 5 s timeout when nothing is in the air");
         assert!(shadow.card.as_ref().unwrap().l0_dma.as_ref().unwrap().gone.load(Ordering::Relaxed), "marked gone");
-        assert!(shadow.card_l0_dma().is_none(), "the slot is taken before the views come");
-        assert_eq!(L0_LET_GO[0].load(Ordering::Relaxed), before + 1);
-        assert_eq!(L0_LET_GO[1].load(Ordering::Relaxed), timeouts, "no timeout counted");
+        assert!(l0.slot.lock().unwrap().is_none(), "the slot is taken before the views come");
+        assert_eq!(L0_LET_GO[0].load(Ordering::Relaxed), before + 3);
+        assert_eq!(L0_LET_GO[1].load(Ordering::Relaxed), timeouts + 2);
         buffers().remove(&(base as u64, 0));
         drop(shadow);
         drop(rig);
@@ -14178,58 +14230,6 @@ mod l0_dma_tests {
         assert!(!let_go_reached(finished, let_go_target(started + 1, 0)));
         assert!(!let_go_reached(finished, let_go_target(started, 2)));
         assert!(let_go_reached(finished + 2, let_go_target(started, 2)));
-    }
-
-    /// T9 (REFUTE A P1-2, MUST FAIL): runs laid out for the heap whose slot
-    /// was taken between prepare and record are put back in the copy's
-    /// changed ranges (they go up the CPU way on the next refresh) and
-    /// counted; never a silent skip with the bytes unsent. Calls exactly what
-    /// `send`'s record calls in that branch.
-    #[test]
-    fn record_never_silently_skips_l0_runs() {
-        let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = warp13() else { return };
-        let base = one_run(MIB);
-        if base == 0 {
-            return;
-        }
-        let (shadow, rig) = carded_shadow(
-            &device,
-            base,
-            MIB,
-            L0Dma {
-                slot: Mutex::new(None), // taken between prepare and record
-                gone: AtomicBool::new(true),
-                bias: 0,
-                off: 0,
-                span_len: MIB as u64,
-                allow_uav: false,
-                stable: AtomicBool::new(false),
-            },
-        );
-        assert!(shadow.card_l0_dma().is_none(), "the heap is gone");
-        let counted = L0_FALLBACK[L0_NO_SLOT].load(Ordering::Relaxed);
-        shadow.card_l0_again(&[(4096, 8192)]);
-        assert_eq!(L0_FALLBACK[L0_NO_SLOT].load(Ordering::Relaxed), counted + 1, "the fallback is counted");
-        assert!(
-            shadow.card_dirty_now().contains(&(4096, 12288)),
-            "MUST FAIL if record drops them: the runs are in the copy's changed ranges, {:?}",
-            shadow.card_dirty_now()
-        );
-        // An empty list (the normal no-direct-run copy) does nothing.
-        shadow.card_l0_again(&[]);
-        assert_eq!(L0_FALLBACK[L0_NO_SLOT].load(Ordering::Relaxed), counted + 1);
-        drop(shadow);
-        drop(rig);
-        crate::title_memory_low_private_run(base, MIB, false);
-        for _ in 0..500 {
-            // SAFETY: ours.
-            if unsafe { mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE) } != 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("the run did not go");
     }
 }
 

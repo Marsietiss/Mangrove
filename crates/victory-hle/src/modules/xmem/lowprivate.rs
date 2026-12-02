@@ -269,7 +269,10 @@ fn back(physical: &mut Physical, at: usize, keep: bool, why: &str) -> bool {
     // fail (error 87) while it stands. Let it go and wait for the flights
     // that read it first, here where only [`PHYSICAL`] is held: no lock a
     // landing takes is held while we wait (FOX-ALL-REVIEW-1 P2-4).
-    victory_gpu::title_memory_low_private_let_go(at, len);
+    if !victory_gpu::title_memory_low_private_let_go(at, len) {
+        physical.private.insert(at, run);
+        return false;
+    }
     // No read of title memory in place meets the change; a title thread's
     // access waits for its end (`victory_gpu`'s `came_back`).
     let changing = victory_gpu::title_memory_remapping_in(|| changing_ranges(physical, [(at, len)]));

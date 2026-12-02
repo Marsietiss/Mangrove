@@ -3647,8 +3647,8 @@ struct CardPlan {
     sent_as: u64,
     /// With [`upcheck`]: the look at what it sent up.
     looks: Option<upcheck::Looks>,
-    /// With [`send`]: the memory its sends come from.
-    sends: Option<send::Memory>,
+    /// Upload memory and L0 sources that the submission reads.
+    sends: Option<send::InFlight>,
     /// With [`flight`]: its room in the arena, until `Host::card_done`.
     capture: Option<flight::Taken>,
 }
@@ -7524,16 +7524,15 @@ fn late_line(frames: f64) {
     if crate::shadow::low_l0_dma() {
         let [bytes, runs, ..] = crate::shadow::L0_DMA_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
         let [opened, opened_bytes] = crate::shadow::L0_OPENED.each_ref().map(|n| n.load(Ordering::Relaxed));
-        let [tried, no_candidate, wrong_run, host_refused, run_opened, no_slot, watch_silent] =
+        let [tried, no_candidate, wrong_run, host_refused, run_opened, watch_silent] =
             crate::shadow::L0_FALLBACK.each_ref().map(|n| n.load(Ordering::Relaxed));
         let [let_go, let_go_timeouts] = crate::shadow::L0_LET_GO.each_ref().map(|n| n.load(Ordering::Relaxed));
         tracing::info!(
             "L0_DMA per frame (VICTORY_LOW_L0_DMA=1): {:.1} MB in {:.0} runs sent straight from the title's memory to the \
              card's side; since the start a heap opened on {opened} card copies ({opened_bytes} MB); whole-buffer refused \
              and per-run fallback tried {tried} ({run_opened} opened, {no_candidate} no eligible GPU-read-only run, \
-             {wrong_run} run gone, {host_refused} host refused, {watch_silent} watch silent on the opened span); {no_slot} \
-             laid-out runs had no heap at record (sent the CPU way on the next refresh); heaps let go {let_go} \
-             ({let_go_timeouts} timed out waiting for the card)",
+             {wrong_run} run gone, {host_refused} host refused, {watch_silent} watch silent on the opened span); heaps let go {let_go} \
+             ({let_go_timeouts} had readers and must retry)",
             bytes as f64 / (1 << 20) as f64 / frames.max(1.0),
             runs as f64 / frames.max(1.0),
         );
@@ -9994,7 +9993,7 @@ impl Host {
             lists: used,
             sent_as,
             looks,
-            sends: own.map(send::Own::memory),
+            sends: own.map(send::Own::in_flight),
             capture,
         };
         work.out += 1;
@@ -10020,8 +10019,8 @@ impl Host {
         if let Some(looks) = plan.looks {
             looks.read();
         }
-        if let Some(memory) = plan.sends {
-            send::give_back(memory);
+        if let Some(sends) = plan.sends {
+            sends.retire();
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
@@ -20378,7 +20377,7 @@ mod gpu_upload_canary {
         }
     }
 
-    fn adapter_text(device: &ID3D12Device) -> String {
+    pub(super) fn adapter_text(device: &ID3D12Device) -> String {
         let name = |text: &[u16]| -> String {
             text.iter().take_while(|&&c| c != 0).map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect()
         };

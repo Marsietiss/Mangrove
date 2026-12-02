@@ -160,12 +160,10 @@ pub(crate) fn run_covers(at: u64, len: u64) -> bool {
 
 /// `VICTORY_LOW_L0_DMA`: let go of any heap the card opened on the private
 /// run `[at, at + len)` and wait for the flights that read it, before the
-/// runtime protects or releases the pages (a heap open on them makes those
-/// calls fail, error 87). Nothing when no reservation was noted.
-pub fn title_memory_low_private_let_go(at: usize, len: usize) {
-    if ANY.load(std::sync::atomic::Ordering::Acquire) {
-        crate::shadow::l0_dma_let_go(at as u64, len as u64);
-    }
+/// runtime protects or releases the pages. False leaves the private run intact
+/// for a retry once its readers have finished.
+pub fn title_memory_low_private_let_go(at: usize, len: usize) -> bool {
+    !ANY.load(std::sync::atomic::Ordering::Acquire) || crate::shadow::l0_dma_let_go(at as u64, len as u64)
 }
 
 /// Whether `[start, end)` touches a noted reservation.

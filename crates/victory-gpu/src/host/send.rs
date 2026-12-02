@@ -20,7 +20,7 @@
 //! stored by one dispatch per copy; the others as a copy each.
 
 use super::*;
-use crate::shadow::Shadow;
+use crate::shadow::{L0Source, Shadow};
 
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -208,12 +208,27 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    /// Heap leases keyed by copy index, allocated only for direct sends.
+    l0_sources: Vec<(usize, L0Source)>,
     /// `VICTORY_LOW_L0_DMA`: a hold on [`crate::shadow::L0_IN_LAYOUT`] while
     /// direct runs laid out against a heap are not yet recorded. Released at
     /// the end of [`Own::record`], or on drop if it never is, so a let-go
     /// waits for the record before it samples the flights and the counter
     /// cannot leak.
     l0_in_layout: Option<L0InLayout>,
+}
+
+/// The GPU may still read both the upload allocation and the placed heaps.
+pub(super) struct InFlight {
+    memory: Memory,
+    l0_sources: Vec<(usize, L0Source)>,
+}
+
+impl InFlight {
+    pub(super) fn retire(self) {
+        drop(self.l0_sources);
+        give_back(self.memory);
+    }
 }
 
 /// One submission's laid-out direct runs, counted in
@@ -399,12 +414,14 @@ fn prompt_send(
         tracing::warn!(error = %e, "the prompt L0 list could not be recorded or sent (VICTORY_L0_PROMPT); its runs go the deferred way too");
         return false;
     }
+    // Execution was queued. Let-go must wait for this value even if signalling
+    // fails, and the deferred list must not submit the same copies again.
+    PROMPT_VALUE.store(value, Ordering::Release);
     // SAFETY: our queue and fence.
     if let Err(e) = unsafe { queue.Signal(&gear.fence, value) } {
         tracing::warn!(error = %e, "the prompt L0 list's fence could not be signalled (VICTORY_L0_PROMPT)");
-        return false;
+        return true;
     }
-    PROMPT_VALUE.store(value, Ordering::Release);
     crate::shadow::L0_PROMPT_STATS[crate::shadow::prompt_stat::LISTS].fetch_add(1, Ordering::Relaxed);
     crate::shadow::L0_PROMPT_STATS[crate::shadow::prompt_stat::RUNS].fetch_add(runs.len() as u64, Ordering::Relaxed);
     crate::shadow::L0_PROMPT_STATS[crate::shadow::prompt_stat::BYTES]
@@ -789,41 +806,47 @@ pub(super) fn prepare<'a>(
     // places as offsets into the memory (made once its size is known).
     let mut laid: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     let mut l0_total = 0u64;
-    // The hold is taken BEFORE this loop's first gate look: a let-go that
-    // marks a heap gone after the look but before the count below waits here.
+    let mut l0_sources = Vec::new();
     let mut l0_in_layout: Option<L0InLayout> = None;
     for (shadow, ranges) in dirty {
-        if shadow.has_l0_dma() {
+        // Count the layout before acquisition so let-go also sees any
+        // prompt sends that can happen while these runs are being recorded.
+        let source = if shadow.has_l0_dma() {
             l0_in_layout.get_or_insert_with(L0InLayout::new);
-        }
-        // `VICTORY_LOW_L0_DMA`: this copy's large runs may go straight from
-        // the title's memory to the card's side (`Shadow::card_l0_dma_allows`).
-        let l0 = |a: usize, b: usize| shadow.card_l0_dma_allows(a, b);
-        if one_pass {
+            shadow.card_l0_dma()
+        } else {
+            None
+        };
+        let l0 = |a: usize, b: usize| source.is_some() && shadow.card_l0_dma_allows(a, b);
+        let copy = if one_pass {
             let (copy, pieces) = laid_out_with(ranges, &mut at, l0);
-            l0_total += copy.l0_runs.iter().map(|r| r.1 as u64).sum::<u64>();
             let from = shadow.card_data() as usize;
             laid.extend(pieces.into_iter().map(|(ranges, to)| (from, ranges, to)));
-            copies.push(copy);
-            continue;
-        }
-        let mut runs = Vec::new();
-        let mut l0_runs = Vec::new();
-        let mut words = 0usize;
-        for &(a, b) in ranges.iter() {
-            let len = b - a;
-            if short(&(a, b)) {
-                words += len / 4;
-            } else if len >= crate::shadow::L0_RUN_MIN && l0(a, b) {
-                l0_runs.push((a, len));
-            } else {
-                runs.push((a, at, len));
-                at += (len as u64).next_multiple_of(16);
+            copy
+        } else {
+            let mut runs = Vec::new();
+            let mut l0_runs = Vec::new();
+            let mut words = 0usize;
+            for &(a, b) in ranges.iter() {
+                let len = b - a;
+                if short(&(a, b)) {
+                    words += len / 4;
+                } else if len >= crate::shadow::L0_RUN_MIN && l0(a, b) {
+                    l0_runs.push((a, len));
+                } else {
+                    runs.push((a, at, len));
+                    at += (len as u64).next_multiple_of(16);
+                }
             }
+            let copy = Copy { runs, l0_runs, pairs: (at, words as u32) };
+            at += (words as u64 * 8).next_multiple_of(16);
+            copy
+        };
+        if !copy.l0_runs.is_empty() {
+            l0_total += copy.l0_runs.iter().map(|r| r.1 as u64).sum::<u64>();
+            l0_sources.push((copies.len(), source.expect("a laid-out L0 run owns its source")));
         }
-        l0_total += l0_runs.iter().map(|r| r.1 as u64).sum::<u64>();
-        copies.push(Copy { runs, l0_runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        copies.push(copy);
     }
     if at == 0 && l0_total == 0 {
         return None;
@@ -866,7 +889,7 @@ pub(super) fn prepare<'a>(
     let (moves, move_chunks) = if chunked { chunk_moves(&moves, MOVE_CHUNK_BYTES) } else { (moves, Vec::new()) };
     // Nothing went straight: no hold is kept (and it is released now).
     let l0_in_layout = l0_in_layout.filter(|_| l0_total > 0);
-    Some(Prepared { own: Own { memory, copies, l0_in_layout }, work, moves, move_chunks, began })
+    Some(Prepared { own: Own { memory, copies, l0_sources, l0_in_layout }, work, moves, move_chunks, began })
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
@@ -924,29 +947,14 @@ impl Own {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
             }
-            // `VICTORY_LOW_L0_DMA`: straight from the title's memory. The run
-            // lies inside the opened span (`card_l0_dma_allows`), so its
-            // source offset is `bias + a - off` (not `bias + a`: a per-run
-            // heap does not start at the buffer's first byte).
             let direct = deferred_l0(&copy.l0_runs, took[index]);
-            if direct.is_empty() {
-                // Nothing was laid out against the heap (or the prompt list
-                // took them, and copied them once, earlier on the queue).
-            } else if let Some((l0, bias, off)) = shadow.card_l0_dma() {
+            if !direct.is_empty() {
+                let source = self.l0_source(index);
                 for &(a, n) in direct {
-                    // SAFETY: live heap-placed buffer over the title memory's
-                    // span; the run lies inside that span, whose first byte is
-                    // at `bias` in the resource. The heap stays until this
-                    // submission's flights finish (`l0_dma_let_go`).
-                    let src = crate::shadow::l0_source_offset(bias, off, a);
-                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &l0, src, n as u64) };
+                    // SAFETY: layout checked the range, and the submission holds
+                    // the source heap and buffer until the GPU has read them.
+                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source.buffer(), source.offset(a), n as u64) };
                 }
-            } else {
-                // The heap was let go between the layout and this record (a
-                // timed-out let-go, or the run went back to views first).
-                // Count the missed send and mark the runs dirty for the next
-                // refresh. This leaves the current submission's copy stale.
-                shadow.card_l0_again(direct);
             }
             let copied_any = !copy.runs.is_empty() || !copy.l0_runs.is_empty();
             let mut state = (looked(shadow) || copied_any).then_some(dest);
@@ -1001,10 +1009,13 @@ impl Own {
         }
     }
 
-    /// The direct runs the prompt list would send at once
-    /// (`VICTORY_L0_PROMPT`), and per copy whether it took them. A copy
-    /// whose heap is gone is not taken: its runs stay in the deferred list
-    /// (counted there, never skipped).
+    fn l0_source(&self, copy: usize) -> &L0Source {
+        let index = self.l0_sources.binary_search_by_key(&copy, |(index, _)| *index).expect("a laid-out L0 run owns its source");
+        &self.l0_sources[index].1
+    }
+
+    /// The leased direct runs the prompt list sends ahead of the deferred list,
+    /// and the copies whose direct runs it takes.
     fn prompt_runs(
         &self,
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
@@ -1019,14 +1030,14 @@ impl Own {
             if copy.l0_runs.is_empty() {
                 continue;
             }
-            let Some((l0, bias, off)) = shadow.card_l0_dma() else { continue };
+            let source = self.l0_source(index);
             for &(a, n) in &copy.l0_runs {
-                let from = crate::shadow::l0_source_offset(bias, off, a);
+                let from = source.offset(a);
                 let sample = canary.then(|| shadow.l0_prompt_sample(a, n));
                 runs.push(PromptRun {
                     dest: shadow.buffer.clone(),
                     at: a as u64,
-                    src: l0.clone(),
+                    src: source.buffer().clone(),
                     from,
                     len: n as u64,
                     sample,
@@ -1037,9 +1048,8 @@ impl Own {
         (runs, took)
     }
 
-    /// The memory, to be kept until the submission has run.
-    pub(super) fn memory(self) -> Memory {
-        self.memory
+    pub(super) fn in_flight(self) -> InFlight {
+        InFlight { memory: self.memory, l0_sources: self.l0_sources }
     }
 }
 
@@ -1160,6 +1170,68 @@ mod tests {
         let (copy, _) = super::laid_out_with(&[(0usize, 64usize)], &mut at, |_, _| true);
         assert!(copy.l0_runs.is_empty());
         assert_eq!(copy.pairs.1, 16);
+    }
+
+    #[test]
+    #[ignore = "opens a placed heap on the real GPU"]
+    fn card_l0_current_send_survives_slot_removal() {
+        use super::*;
+        use crate::inplace::{Rig, place_part, tests::{card_low_allocation, card_release}};
+
+        const SPAN: usize = 16 << 20;
+        const START: usize = 4096;
+        const COUNT: usize = 4096;
+        let host = host().expect("a D3D12 device");
+        let adapter = super::super::gpu_upload_canary::adapter_text(&host.device);
+        assert!(!adapter.contains("flags 0x2"), "test requires a hardware adapter: {adapter}");
+        assert!(!crate::shadow::l0_prompt(), "this test records on its own queue");
+        let mut rig = Rig::new(&host.device).expect("a hardware queue");
+        let (base, low) = card_low_allocation(SPAN);
+        assert!(base != 0 && low, "a 32-bit private allocation");
+        let expected: Vec<u8> = (0..COUNT).map(|i| (i.wrapping_mul(13) >> 3) as u8).collect();
+        // SAFETY: the source allocation is live and initialized before layout.
+        unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), (base + START) as *mut u8, COUNT) };
+        let placed = place_part(&host.device, base as u64, SPAN as u64).expect("a heap opened on the source");
+        let (staging, data) = host.upload_buffer(SPAN as u64).expect("a mapped CPU shadow");
+        let dest = rig.committed(D3D12_HEAP_TYPE_DEFAULT, SPAN as u64, D3D12_RESOURCE_STATE_COMMON).expect("a destination");
+        let shadow = Shadow::l0_test_shadow(base, SPAN, data, dest.clone(), staging, placed);
+        let dirty = [(shadow.clone(), std::sync::Arc::new(vec![(START, START + COUNT)]))];
+        rig.store(&dest, (START - 1) as u64, &vec![0xa5; COUNT + 2]).expect("seed stale bytes and both sentinels");
+        let own = take(host, &dirty).expect("prepare a direct send");
+        assert_eq!(own.copies[0].l0_runs, vec![(START, COUNT)]);
+        assert!(own.copies[0].runs.is_empty());
+        let heap_alive = shadow.detach_test_l0();
+        assert!(shadow.card_l0_dma().is_none());
+        let mut flight = None;
+        rig.run(|list| {
+            // SAFETY: the rig provides a live open list and the dirty range lies inside the buffers.
+            unsafe { own.record(host, list, &dirty, |_| false) };
+            flight = Some(own.in_flight());
+            assert!(heap_alive(), "the flight alone keeps the detached heap alive");
+        }).expect("execute the prepared send");
+        let actual = rig.fetch(&dest, (START - 1) as u64, COUNT + 2).expect("read back the current send before any refresh");
+        assert_eq!(actual[0], 0xa5);
+        assert!(actual[1..=COUNT] == expected, "the current send must deliver its prepared bytes");
+        assert_eq!(actual[COUNT + 1], 0xa5);
+        flight.take().unwrap().retire();
+        assert!(!heap_alive(), "the lease is returned at retirement");
+
+        // A later layout sees the absent heap before admission and stages its own bytes.
+        // SAFETY: the mapped shadow lives in the fixture, and no earlier flight reads it.
+        unsafe { data.add(START).write_bytes(0x5c, COUNT) };
+        let upload = take(host, &dirty).expect("prepare the upload fallback");
+        assert!(upload.copies[0].l0_runs.is_empty());
+        assert_eq!(upload.copies[0].runs, vec![(START, 0, COUNT)]);
+        // SAFETY: as above; upload data is ready and held until the rig's fence.
+        rig.run(|list| unsafe { upload.record(host, list, &dirty, |_| false) }).expect("execute the upload fallback");
+        let fallback = rig.fetch(&dest, START as u64, COUNT).expect("read back the fallback");
+        assert!(fallback.iter().all(|&b| b == 0x5c), "a missing heap must upload in this send");
+        upload.in_flight().retire();
+        drop(dirty);
+        drop(shadow);
+        drop(rig);
+        card_release(base);
+        eprintln!("CANARY PASS ({adapter}): {COUNT} current-send bytes after slot removal, upload fallback before layout, both sentinels intact");
     }
 
     /// Chunked copies cover exactly the bytes of the whole ones, each chunk
