@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 
 use crate::host::{HostList, host};
+use crate::l0_span::{L0_DMA_MIN, l0_span_allowed};
 use crate::watch::PAGE;
 
 pub(crate) struct CopiedState {
@@ -1032,10 +1033,6 @@ fn windows_own() -> bool {
 // other path gives).
 // ---------------------------------------------------------------------------
 
-/// The smallest title buffer `VICTORY_LOW_L0_DMA` opens a heap on (16 MiB:
-/// opening locks the range into the PC's memory).
-const L0_DMA_MIN: u64 = 16 << 20;
-
 /// The smallest dirty run sent straight from the title's memory. Shorter
 /// runs go as pairs through the submission's memory as before.
 pub(crate) const L0_RUN_MIN: usize = 512;
@@ -1365,10 +1362,6 @@ fn try_open_low_l0_dma(start: u64, len: u64, allow_uav: bool) -> Option<L0Dma> {
     }
     let host = host()?;
     try_open_low_l0_dma_on(&host.device, start, len, allow_uav)
-}
-
-fn l0_span_allowed(start: u64, len: u64) -> bool {
-    len >= L0_DMA_MIN && start.checked_add(len).is_some_and(|end| end <= (1 << 32))
 }
 
 /// [`try_open_low_l0_dma`] on `device` (the host's in production, the

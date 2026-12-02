@@ -22,6 +22,10 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
+    // PB-14: `src/l0_span.rs` gates its Verus ghost annotations behind
+    // `cfg(verus)`, which only the Verus driver sets (never cargo). Declare the
+    // cfg so the ordinary build does not warn about it as unexpected.
+    println!("cargo::rustc-check-cfg=cfg(verus)");
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");
