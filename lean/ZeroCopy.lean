@@ -226,37 +226,89 @@ theorem pb13_dma_not_asked (s : State) (b : Backing) (v : Byte)
       = pages.filter (fun x => s.dirty x) := by
   simp [pb13_model_dma_dirty]
 
-/-! ## 4. PB-18 (revised): a direct copy is correct iff its source is frozen
-    between record and ACTUAL consumption, ordered by completion signals. -/
+/-! ## 4. PB-18 (revised, consumption-epoch semantics)
 
-/-- A copy scenario: `pre` before the record, `mid` between record and the card's
-    consumption, `post` after consumption. The full trace is
-    `pre ++ [copyRecord] ++ mid ++ [copyExec] ++ post`. -/
+    The console contract distinguishes FOUR properties, not the single
+    over-strict "delivered = recorded" of the pre-reversal reading:
+      (1) Visibility         : pre-submit writes are visible to the consuming
+                               operation (the card reads LIVE memory).
+      (2) Race-free outcome  : UNORDERED post-submission writes before the
+                               relevant completion MAY affect the delivered value.
+      (3) Completion safety  : source consumption must finish before the title is
+                               authorized to reuse that source (no reuse after the
+                               done signal but before the card read).
+      (4) Internal correctness: a private snapshot stays intact until consumption
+                               finishes.
+    Correctness is relative to the completion-determined consumption boundary.
+    The old `delivered = recorded` is kept as `SnapshotCorrect`, a conservative
+    deterministic-reference condition, NOT the contract. Explicit synchronization
+    (the boundary signal + wait) imposes the additional requirement that after it
+    the source is not reused before the card actually reads. -/
+
+/-- A copy scenario split at the completion boundary. The full trace is
+    `pre ++ [copyRecord] ++ midBefore ++ boundary ++ midAfter ++ [copyExec] ++ post`.
+    `midBefore` holds UNORDERED post-submission events BEFORE the relevant
+    completion; `boundary` holds the completion signal (and the title's wait) that
+    authorizes reuse relative to consumption; `midAfter` holds events AFTER the
+    completion but BEFORE the card's actual read. -/
 structure CopyTrace where
-  pre  : List Event
-  src  : Backing
-  dst  : Backing
-  mid  : List Event
-  post : List Event
+  pre       : List Event
+  src       : Backing
+  dst       : Backing
+  midBefore : List Event
+  boundary  : List Event
+  midAfter  : List Event
+  post      : List Event
+
+/-- The whole consumption window between the record and the card's read. -/
+def mid (t : CopyTrace) : List Event := t.midBefore ++ t.boundary ++ t.midAfter
 
 def S (t : CopyTrace) : State := run t.pre init
 
 /-- Bytes of the source at the submit call (the record). -/
-def recorded (t : CopyTrace) : Byte := (run t.pre init).mem t.src
+def recorded (t : CopyTrace) : Byte := (S t).mem t.src
+
+/-- State at the completion-determined boundary: after the unordered pre-completion
+    events and the completion signal, before any post-boundary event. -/
+def boundaryState (t : CopyTrace) : State := run (t.midBefore ++ t.boundary) (S t)
+
+/-- Source bytes as of the completion boundary: the value the copy must deliver. -/
+def atBoundary (t : CopyTrace) : Byte := (boundaryState t).mem t.src
 
 /-- Bytes of the source the card actually reads at execution (live). -/
-def consumedSrc (t : CopyTrace) : Byte :=
-  (run (t.pre ++ [.copyRecord t.src t.dst] ++ t.mid) init).mem t.src
+def consumedSrc (t : CopyTrace) : Byte := (run t.midAfter (boundaryState t)).mem t.src
 
-/-- Bytes delivered to the destination by the executed copy. -/
+/-- Bytes delivered to the destination by the executed copy (reads LIVE src). -/
 def delivered (t : CopyTrace) : Byte :=
-  (run (t.pre ++ [.copyRecord t.src t.dst] ++ t.mid ++ [.copyExec t.src t.dst]) init).mem t.dst
+  (step (run t.midAfter (boundaryState t)) (.copyExec t.src t.dst)).mem t.dst
 
-def CopyCorrect (t : CopyTrace) : Prop := delivered t = recorded t
+/-- (1) Visibility: the card reads LIVE memory at execution, so every write that
+    landed before consumption (including all pre-submit writes) is visible to the
+    consuming operation. A recorded copy is NOT a record-time snapshot. -/
+theorem pb18_visibility (t : CopyTrace) : delivered t = consumedSrc t := by
+  simp only [delivered, consumedSrc, step, upd_same]
 
-/-- The source bytes are unchanged across the consumption window. -/
-def WindowFrozen (t : CopyTrace) : Prop :=
-  (run t.mid (S t)).mem t.src = (S t).mem t.src
+/-- The revised contract: delivery must equal the source bytes as of the
+    completion boundary. Unordered pre-completion writes are reflected on both
+    sides and are CORRECT; only a post-boundary write that leaks breaks it. This
+    is NOT `delivered = recorded`. -/
+def CopyCorrect (t : CopyTrace) : Prop := delivered t = atBoundary t
+
+/-- No post-boundary write leaks into delivery (outcome level). -/
+def PostBoundaryFrozen (t : CopyTrace) : Prop :=
+  (run t.midAfter (boundaryState t)).mem t.src = (boundaryState t).mem t.src
+
+/-- (3) Completion safety: no reuse of the source between the relevant completion
+    signal and the card's actual read. This is the enforceable safety rule. -/
+def CompletionSafe (t : CopyTrace) : Prop := ∀ e ∈ t.midAfter, ¬ IsWriteTo t.src e
+
+/-- (4) Internal correctness / snapshot intact: no write to the source anywhere in
+    the consumption window. A conservative sufficient condition. -/
+def WindowFrozen (t : CopyTrace) : Prop := ∀ e ∈ mid t, ¬ IsWriteTo t.src e
+
+/-- The OLD pre-reversal reading, kept under a new name for deterministic
+    reference tests: delivery equals the record-time bytes. NOT the contract. -/
+def SnapshotCorrect (t : CopyTrace) : Prop := delivered t = recorded t
 
 theorem run_copyRecord (pre : List Event) (src dst : Backing) (s : State) :
     run (pre ++ [.copyRecord src dst]) s = run pre s := by
@@ -265,100 +317,197 @@ theorem run_copyRecord (pre : List Event) (src dst : Backing) (s : State) :
 theorem recorded_eq (t : CopyTrace) : recorded t = (S t).mem t.src := rfl
 
 theorem consumedSrc_eq (t : CopyTrace) :
-    consumedSrc t = (run t.mid (S t)).mem t.src := by
-  simp only [consumedSrc, S]
-  rw [run_append, run_copyRecord]
+    consumedSrc t = (run t.midAfter (boundaryState t)).mem t.src := rfl
 
-theorem delivered_eq (t : CopyTrace) : delivered t = consumedSrc t := by
-  simp only [delivered, consumedSrc]
-  rw [run_append]
-  simp only [run, step, upd_same]
+theorem delivered_eq (t : CopyTrace) : delivered t = consumedSrc t :=
+  pb18_visibility t
 
-/-- PB-18 (revised), the semantic iff: the copy is correct exactly when the
-    source bytes are frozen between the record and the actual consumption.
-    "A copy exists" is NOT the condition; the consumption window is. -/
-theorem pb18_iff (t : CopyTrace) : CopyCorrect t ↔ WindowFrozen t := by
-  simp only [CopyCorrect, WindowFrozen, delivered_eq, consumedSrc_eq, recorded_eq]
+/-- PB-18 semantic iff: correct iff no post-boundary write leaks into delivery.
+    (2) Race-free outcome: correctness does NOT depend on the unordered
+    pre-completion writes in `midBefore`; only post-boundary leakage matters. -/
+theorem pb18_iff (t : CopyTrace) : CopyCorrect t ↔ PostBoundaryFrozen t := by
+  simp only [CopyCorrect, PostBoundaryFrozen, delivered_eq, consumedSrc, atBoundary]
 
-/-- PB-18 soundness: no write to the source in the window => correct. This is
-    the enforceable (conservative) form of "frozen". -/
-theorem pb18_no_writes (t : CopyTrace)
-    (h : ∀ e ∈ t.mid, ¬ IsWriteTo t.src e) : WindowFrozen t := by
-  simp only [WindowFrozen, S]
-  exact run_preserves_mem t.src t.mid (run t.pre init) h
+/-- Completion safety implies correctness (the enforceable route). -/
+theorem pb18_completion_safe (t : CopyTrace) (h : CompletionSafe t) : CopyCorrect t := by
+  rw [pb18_iff]
+  exact run_preserves_mem t.src t.midAfter (boundaryState t) h
 
-theorem pb18_sound (t : CopyTrace)
-    (h : ∀ e ∈ t.mid, ¬ IsWriteTo t.src e) : CopyCorrect t :=
-  (pb18_iff t).mpr (pb18_no_writes t h)
+/-- No write in the window keeps the source bytes unchanged across the window. -/
+theorem pb18_no_writes (t : CopyTrace) (h : WindowFrozen t) :
+    (run (mid t) (S t)).mem t.src = (S t).mem t.src :=
+  run_preserves_mem t.src (mid t) (S t) h
 
-/-! ### 4a. The card-canary FAIL: a queued copy reads LIVE memory. -/
+/-- (4) Internal correctness: an intact window (e.g. a private snapshot never
+    written) implies correctness. The conservative route. -/
+theorem pb18_sound (t : CopyTrace) (h : WindowFrozen t) : CopyCorrect t := by
+  apply pb18_completion_safe
+  intro e he
+  exact h e (by simp only [mid]; exact List.mem_append.mpr (Or.inr he))
+
+/-- A frozen window also satisfies the conservative SnapshotCorrect reference. -/
+theorem pb18_snapshot_correct_of_frozen (t : CopyTrace) (h : WindowFrozen t) :
+    SnapshotCorrect t := by
+  simp only [SnapshotCorrect, delivered_eq, consumedSrc, recorded_eq]
+  have hBB : ∀ e ∈ t.midBefore ++ t.boundary, ¬ IsWriteTo t.src e := by
+    intro e he
+    exact h e (by simp only [mid]; exact List.mem_append.mpr (Or.inl he))
+  have hAfter : ∀ e ∈ t.midAfter, ¬ IsWriteTo t.src e := by
+    intro e he
+    exact h e (by simp only [mid]; exact List.mem_append.mpr (Or.inr he))
+  have h1 : (boundaryState t).mem t.src = (S t).mem t.src := by
+    simp only [boundaryState]
+    exact run_preserves_mem t.src (t.midBefore ++ t.boundary) (S t) hBB
+  have h2 : (run t.midAfter (boundaryState t)).mem t.src = (boundaryState t).mem t.src :=
+    run_preserves_mem t.src t.midAfter (boundaryState t) hAfter
+  rw [h2, h1]
+
+/-! ### 4a. Backings used by the traces. -/
 
 def bSrc : Backing := ⟨0, 0, 0⟩
 def bDst : Backing := ⟨1, 0, 0⟩
 def bSnap : Backing := ⟨2, 0, 0⟩
 
-/-- The measured FAIL config: record a copy, the title reuses the source before
-    the card runs the copy, the card reads the new bytes. No completion signal
-    orders the reuse after consumption. -/
+/-! ### 4b. THE regression counterexample: violates SnapshotCorrect, satisfies the
+    console contract. An UNORDERED post-submission write before the relevant
+    completion changes the delivered bytes; no post-boundary reuse leaks. This is
+    a mathematical counterexample to the original over-restrictive PB-18. -/
+
+/-- A legal unordered post-submission write BEFORE the completion boundary. It
+    changes the delivered bytes vs the recorded bytes, yet the copy is CORRECT:
+    the write is reflected at the boundary and no post-boundary write leaks. -/
+def legalWriteTrace : CopyTrace where
+  pre := []
+  src := bSrc
+  dst := bDst
+  midBefore := [.titleWrite bSrc 7]       -- unordered write before completion
+  boundary := [.signal 1, .waitSignal 1]  -- the relevant completion / synchronization
+  midAfter := []                          -- no reuse after completion before read
+  post := []
+
+theorem pb18_legal_write_correct : CopyCorrect legalWriteTrace := by
+  rw [pb18_iff]
+  simp only [PostBoundaryFrozen, legalWriteTrace, run]
+
+theorem pb18_legal_write_not_recorded : ¬ SnapshotCorrect legalWriteTrace := by
+  have hd : delivered legalWriteTrace = 7 := by
+    simp [delivered, legalWriteTrace, bSrc, boundaryState, S, run, step, init, upd]
+  have hr : recorded legalWriteTrace = 0 := by
+    simp [recorded, legalWriteTrace, bSrc, S, run, init]
+  simp only [SnapshotCorrect, hd, hr]
+  decide
+
+/-- The MOST IMPORTANT regression theorem: an execution that violates the old
+    over-strict PB-18 (SnapshotCorrect) yet satisfies the console contract
+    (CopyCorrect). A mathematical counterexample to `correct = (delivered =
+    recorded)`. -/
+theorem pb18_regression_counterexample :
+    ∃ t : CopyTrace, CopyCorrect t ∧ ¬ SnapshotCorrect t :=
+  ⟨legalWriteTrace, pb18_legal_write_correct, pb18_legal_write_not_recorded⟩
+
+/-! ### 4c. Completion-safety FAILs: reuse after the done signal, before the read. -/
+
+/-- The measured card-canary FAIL, re-read under the consumption-epoch semantics:
+    a completion signal is TOLD (the title keys reuse on it) BEFORE the card
+    actually consumes; the title reuses the source, the card then reads live
+    bytes. The reuse is ordered AFTER the boundary but BEFORE the read, so it
+    leaks into delivery: a completion-safety violation, INCORRECT. (A queued copy
+    over live source is not a snapshot.) -/
 def canaryTrace : CopyTrace where
   pre := []
   src := bSrc
   dst := bDst
-  mid := [.titleWrite bSrc 7]
+  midBefore := []
+  boundary := [.signal 1]               -- completion TOLD before the card reads
+  midAfter := [.titleWrite bSrc 7]      -- reuse after done, before read
   post := []
 
-theorem pb18_canary_fail : ¬ CopyCorrect canaryTrace := by
-  rw [pb18_iff]
-  simp [WindowFrozen, S, canaryTrace, bSrc, run, step, init, upd]
+theorem pb18_canary_unsafe : ¬ CompletionSafe canaryTrace := by
+  intro h
+  exact h (.titleWrite bSrc 7) (by simp [canaryTrace]) (by simp [IsWriteTo, canaryTrace])
 
-/-- The revised hazard made explicit: a completion signal is TOLD (and the title
-    waits on it, authorizing reuse) BEFORE the card consumes. The title reuses the
-    source, the card then reads live bytes. This is the "source read after the
-    relevant done / reuse after done before read" rung: a CONFIRMED violation. -/
+theorem pb18_canary_fail : ¬ CopyCorrect canaryTrace := by
+  have hd : delivered canaryTrace = 7 := by
+    simp [delivered, canaryTrace, bSrc, boundaryState, S, run, step, init, upd]
+  have hb : atBoundary canaryTrace = 0 := by
+    simp [atBoundary, boundaryState, canaryTrace, bSrc, S, run, step, init]
+  simp only [CopyCorrect, hd, hb]
+  decide
+
+/-- The revised hazard made explicit: the completion signal is TOLD and the title
+    WAITS on it (authorizing reuse) BEFORE the card consumes; the title reuses the
+    source, the card then reads live bytes. A completion-safety violation,
+    INCORRECT ("source read after the relevant done / reuse after done before
+    read"). -/
 def doneBeforeReadTrace : CopyTrace where
   pre := []
   src := bSrc
   dst := bDst
-  mid := [.signal 1, .waitSignal 1, .titleWrite bSrc 7]
+  midBefore := []
+  boundary := [.signal 1, .waitSignal 1]  -- told AND waited before the card reads
+  midAfter := [.titleWrite bSrc 7]
   post := []
 
+theorem pb18_done_before_read_unsafe : ¬ CompletionSafe doneBeforeReadTrace := by
+  intro h
+  exact h (.titleWrite bSrc 7) (by simp [doneBeforeReadTrace]) (by simp [IsWriteTo, doneBeforeReadTrace])
+
 theorem pb18_done_before_read_fail : ¬ CopyCorrect doneBeforeReadTrace := by
-  rw [pb18_iff]
-  simp [WindowFrozen, S, doneBeforeReadTrace, bSrc, run, step, init, upd]
+  have hd : delivered doneBeforeReadTrace = 7 := by
+    simp [delivered, doneBeforeReadTrace, bSrc, boundaryState, S, run, step, init, upd]
+  have hb : atBoundary doneBeforeReadTrace = 0 := by
+    simp [atBoundary, boundaryState, doneBeforeReadTrace, bSrc, S, run, step, init]
+  simp only [CopyCorrect, hd, hb]
+  decide
 
-/-! ### 4b. The snapshot route (a) restores correctness. -/
+/-! ### 4d. Internal correctness: the snapshot route restores correctness. -/
 
-/-- An epoch-frozen snapshot: the copy reads a private snapshot backing that is
-    never written in the window, even though the LIVE source is reused. -/
+/-- An epoch-frozen private snapshot: the copy reads a snapshot backing that is
+    never written, even though the LIVE source is reused after the completion
+    signal. The snapshot stays intact until consumption finishes. -/
 def snapshotTrace : CopyTrace where
   pre := []
   src := bSnap
   dst := bDst
-  mid := [.titleWrite bSrc 7]   -- the title reuses the live source, not the snapshot
+  midBefore := []
+  boundary := [.signal 1, .waitSignal 1]
+  midAfter := [.titleWrite bSrc 7]   -- live source reused; the snapshot is untouched
   post := []
 
 theorem pb18_snapshot_restores : CopyCorrect snapshotTrace := by
-  apply pb18_sound
+  apply pb18_completion_safe
   intro e he
   simp only [snapshotTrace, List.mem_singleton] at he
   subst he
-  simp [IsWriteTo, snapshotTrace, bSrc, bSnap]
+  simp [IsWriteTo, bSrc, bSnap, snapshotTrace]
 
-/-! ### 4c. The consumption-order bound restores correctness. -/
+/-- The intact snapshot also satisfies the deterministic SnapshotCorrect
+    reference (its bytes never change, so delivered = recorded). -/
+theorem pb18_snapshot_reference : SnapshotCorrect snapshotTrace := by
+  have hd : delivered snapshotTrace = 0 := by
+    simp [delivered, snapshotTrace, bSnap, bSrc, boundaryState, S, run, step, init, upd]
+  have hr : recorded snapshotTrace = 0 := by
+    simp [recorded, snapshotTrace, bSnap, S, run, init]
+  simp only [SnapshotCorrect, hd, hr]
+
+/-! ### 4e. The consumption-order bound restores correctness. -/
 
 /-- The reuse is ordered AFTER consumption (and after the done signal the title
-    waits on). The window `mid` is empty, so the source is frozen to the card's
-    read; the later write belongs to a later flight. -/
+    waits on), in `post`. The window is empty, so the source is frozen to the
+    card's read; the later write belongs to a later flight. -/
 def orderBoundTrace : CopyTrace where
   pre := []
   src := bSrc
   dst := bDst
-  mid := []
+  midBefore := []
+  boundary := []
+  midAfter := []
   post := [.signal 1, .waitSignal 1, .titleWrite bSrc 7]
 
 theorem pb18_order_bound_restores : CopyCorrect orderBoundTrace := by
-  apply pb18_sound
+  apply pb18_completion_safe
   intro e he
+  simp only [orderBoundTrace] at he
   cases he
 
 /-- Repeating the same write keeps the value it wrote. -/
@@ -389,21 +538,22 @@ theorem run_all_same_write (b : Backing) (v : Byte) (es : List Event) (s : State
     · intro e' he'; exact hall e' (List.mem_cons.mpr (Or.inr he'))
     · simp [step, upd_same]
 
-/-- Necessity of freeze for a value-changing write: if the window writes a
-    different value to the source, the copy is incorrect. (A same-value write is
-    the only exception; the contract conservatively forbids any write because the
-    layer cannot assume a write preserves the value.) -/
+/-- Necessity of freeze for a value-changing POST-BOUNDARY write: if `midAfter`
+    (after the completion, before the read) writes a different value to the
+    source, the copy is incorrect. A same-value write is the only outcome-level
+    exception; completion safety conservatively forbids any reuse after the done
+    signal because the layer cannot assume a write preserves the value. -/
 theorem pb18_write_breaks (t : CopyTrace) (v : Byte)
-    (hw : .titleWrite t.src v ∈ t.mid)
-    (hne : v ≠ (S t).mem t.src)
-    (honly : ∀ e ∈ t.mid, e = .titleWrite t.src v) :
+    (hw : .titleWrite t.src v ∈ t.midAfter)
+    (hne : v ≠ (boundaryState t).mem t.src)
+    (honly : ∀ e ∈ t.midAfter, e = .titleWrite t.src v) :
     ¬ CopyCorrect t := by
   rw [pb18_iff]
-  simp only [WindowFrozen]
+  simp only [PostBoundaryFrozen]
   intro hf
-  have hmidne : t.mid ≠ [] := by intro h; rw [h] at hw; cases hw
-  have hval : (run t.mid (S t)).mem t.src = v :=
-    run_all_same_write t.src v t.mid (S t) honly hmidne
+  have hmidne : t.midAfter ≠ [] := by intro h; rw [h] at hw; cases hw
+  have hval : (run t.midAfter (boundaryState t)).mem t.src = v :=
+    run_all_same_write t.src v t.midAfter (boundaryState t) honly hmidne
   rw [hval] at hf
   exact hne hf
 
@@ -684,7 +834,7 @@ theorem pb22_no_lost_write (r : Reservation) (b : Backing) (hb : b ∈ r.pages)
     marks exactly the empirical gap, never a claimed proof. -/
 theorem conjecture_pb18c_coverage_to_prevention (t : CopyTrace)
     (Coverage : Prop) (hcov : Coverage) :
-    ∀ e ∈ t.mid, ¬ IsWriteTo t.src e := by
+    ∀ e ∈ mid t, ¬ IsWriteTo t.src e := by
   sorry
 
 /-- U_Lim (OPEN, NOT PROVED, GX-A31 / PB-18 "relevant done"): which completion

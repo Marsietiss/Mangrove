@@ -6,6 +6,37 @@ run, no cargo build of the emulator, no push, no subagents. Neutral names throug
 platform text, game title or company name is reproduced. Rule ids (PB, MEM, WT, CP,
 GX, LD) are our own contract ids from `W\docs\contracts\`.
 
+## REVISION (2026-12-02, semantics fix): PB-18 is consumption-epoch, not record-time
+
+The first cut defined `CopyCorrect t := delivered t = recorded t`. That formalizes
+the OLD pre-reversal PB-18 (correctness = delivering the bytes present at submission).
+Because `delivered = consumedSrc` (the card reads LIVE memory at execution) and
+`recorded` is the source at the record, that definition collapsed to "no write at all
+in the window" (`WindowFrozen`), so it REJECTED executions the console permits:
+UNORDERED post-submission writes before the relevant completion may legally affect
+the delivered value. The fix (this revision):
+
+- `CopyTrace` is split at the completion boundary: `midBefore` (unordered
+  post-submission events BEFORE the relevant completion), `boundary` (the completion
+  signal + the title's wait that authorizes reuse), `midAfter` (events AFTER the
+  completion but BEFORE the card's actual read). The full trace is
+  `pre ++ [copyRecord] ++ midBefore ++ boundary ++ midAfter ++ [copyExec] ++ post`.
+- `CopyCorrect t := delivered t = atBoundary t`, where `atBoundary` is the source
+  bytes as of the completion boundary. Legal pre-completion writes are reflected on
+  both sides and are CORRECT; only a post-boundary write that leaks into delivery is
+  INCORRECT. Correctness is NOT `delivered = recorded`.
+- The old definition is KEPT under a new name `SnapshotCorrect t := delivered t =
+  recorded t`, a conservative deterministic-reference condition, not the contract.
+- The model now distinguishes FOUR properties (section 5): Visibility, Race-free
+  outcome, Completion safety, Internal correctness.
+- The centerpiece is `pb18_regression_counterexample`: an execution that VIOLATES
+  `SnapshotCorrect` yet SATISFIES the console contract (`CopyCorrect`), a mathematical
+  counterexample to the original over-restrictive PB-18.
+
+Re-checked after the revision: `lean ZeroCopy.lean` exit 0, `lake build` exit 0,
+`lake env lean Audit.lean` exit 0; every proved theorem depends only on standard
+axioms, no proved theorem uses `sorryAx` or `pb13_h_lim` (section 2).
+
 ## 1. Deliverables (paths)
 
 - `W\lean\ZeroCopy.lean` : the model and the contract theorems (core Lean only, no
@@ -51,9 +82,12 @@ Sorts:
   (canonical home per live page), `view`, `signaled` (completion signals told),
   `retired` (GPU fence edge), `landed` (CPU landing edge).
 - `Flight` = (id, `epoch`, `consumed : List Backing` in consumption order, `fence`).
-- `CopyTrace` = (pre, src, dst, mid, post): the full trace is
-  `pre ++ [copyRecord] ++ mid ++ [copyExec] ++ post`. `mid` is the consumption window
-  between the record (submit call) and the card's actual read.
+- `CopyTrace` = (pre, src, dst, midBefore, boundary, midAfter, post): the full trace is
+  `pre ++ [copyRecord] ++ midBefore ++ boundary ++ midAfter ++ [copyExec] ++ post`.
+  `midBefore` holds unordered post-submission events before the relevant completion;
+  `boundary` holds the completion signal (+ the title's wait) that authorizes reuse;
+  `midAfter` holds events after the completion but before the card's actual read.
+  `mid t := midBefore ++ boundary ++ midAfter` is the whole consumption window.
 
 Events (`Event`): title write, title read, GPU DMA write (bypasses the CPU dirty bit),
 GPU read-at-execution, copy record (queued CopyBufferRegion, moves no bytes), copy
@@ -79,9 +113,11 @@ PROVED (checked, standard axioms only):
 | PB-8 | `pb8_ordered_retirement` | retiring a flight only when every earlier-fence flight is retired keeps the retired set downward-closed in fence order (queue order + ordered retirement, not a numeric per-backing fence) |
 | PB-11 | `pb11_unresolved`, `pb11_nohome`, `pb11_ambiguous`, `pb11_direct_reuses` | unresolved / homeless / ambiguous requests fail closed to copy; a `direct` answer only reuses an EXISTING canonical home equal to the request, never a second home |
 | PB-13 (model) | `pb13_model_dma_dirty`, `pb13_dma_not_asked` | the model's DMA write leaves the dirty function unchanged, so it does not make a page appear in a write-watch answer (landings must be declared and compared) |
-| PB-18 | `pb18_iff`, `pb18_no_writes`, `pb18_sound`, `pb18_write_breaks` | a direct copy is correct iff the source bytes are frozen between record and ACTUAL consumption; no write in the window implies correct; a value-changing write in the window breaks it |
-| PB-18 FAIL | `pb18_canary_fail`, `pb18_done_before_read_fail` | the card-canary FAIL (queued copy reads live memory, source reused before consumption) and the revised hazard (a completion signal told and waited before the card reads, then reuse) are both proved INCORRECT |
-| PB-18 restore | `pb18_snapshot_restores`, `pb18_order_bound_restores` | an epoch-frozen snapshot backing restores correctness even when the live source is reused; ordering the reuse after consumption (after the done signal the title waits on) restores it |
+| PB-18 (1) Visibility | `pb18_visibility`, `delivered_eq` | the card reads LIVE memory at execution, so pre-submit writes are visible to the consuming operation; a recorded copy is not a record-time snapshot |
+| PB-18 (2) Race-free outcome | `pb18_iff`, `pb18_legal_write_correct`, `pb18_legal_write_not_recorded`, `pb18_regression_counterexample` | correct iff no post-boundary write leaks (`PostBoundaryFrozen`); correctness is independent of the unordered pre-completion writes; an unordered pre-completion write changes delivered vs recorded yet is CORRECT, so `SnapshotCorrect` is not necessary (the regression counterexample) |
+| PB-18 (3) Completion safety | `pb18_completion_safe`, `pb18_canary_unsafe`, `pb18_canary_fail`, `pb18_done_before_read_unsafe`, `pb18_done_before_read_fail`, `pb18_write_breaks` | no reuse of the source between the done signal and the card read (`CompletionSafe`) implies correct; the card-canary and the told+waited-before-read hazards are completion-safety violations, proved INCORRECT; a value-changing post-boundary write breaks correctness |
+| PB-18 (4) Internal correctness | `pb18_sound`, `pb18_no_writes`, `pb18_snapshot_correct_of_frozen`, `pb18_snapshot_restores`, `pb18_snapshot_reference`, `pb18_order_bound_restores` | an intact window (a private snapshot never written, `WindowFrozen`) implies correct and also satisfies the `SnapshotCorrect` reference; ordering the reuse after consumption restores correctness |
+| PB-18 reference | `SnapshotCorrect` (def), `pb18_snapshot_correct_of_frozen` | the OLD `delivered = recorded` kept under a new name for deterministic reference tests; a frozen window satisfies it, but it is NOT the contract (the regression counterexample violates it while correct) |
 | PB-22 | `pb22_no_lost_write` | a between-flush title write is named by the asking (no lost write); the answer depends only on accumulated dirty state, so coalescing asks per reservation between flushes loses nothing |
 
 AXIOM (H_Lim, hardware limit, assumed not derived):
@@ -92,38 +128,70 @@ AXIOM (H_Lim, hardware limit, assumed not derived):
 
 CONJECTURE (I_Lim / U_Lim, OPEN, marked `sorry`, never claimed proved): see section 6.
 
-## 5. The PB-18 story in the model (the revised rule)
+## 5. The PB-18 story in the model (the revised, consumption-epoch rule)
 
-PB-18 (revised) is a per-chunk consumption-ordering rule, not "a copy exists". The
-epoch window runs from the submit call to the first moment the title can have been
-TOLD the work is done; the copy is correct iff every backing it consumes is frozen
-from its record to its ACTUAL consumption, ordered by the relevant completion signals.
+PB-18 (revised) is a per-chunk consumption-ordering rule, not "a copy exists" and not
+"deliver the record-time bytes". The completion boundary is the relevant done signal
+(the signal + the title's wait) that authorizes reuse of the source. The copy is
+correct iff delivery respects that boundary: `CopyCorrect t := delivered t = atBoundary t`.
+The contract distinguishes FOUR properties, each named in the model:
 
-- `pb18_iff` : `CopyCorrect t <-> WindowFrozen t`, where `WindowFrozen` says the source
-  bytes are unchanged across `mid` (the window between record and the card's read).
-  This is the semantic iff. `pb18_no_writes` is the enforceable conservative form: no
-  write to the source in the window implies frozen implies correct.
-- `pb18_canary_fail` : record a copy, the title reuses the source (writes 7) before the
-  card runs the copy, the card reads live 7 while the record held 0. Proved INCORRECT.
-  This is the measured FAIL config (a queued GPU copy over live source is not a
-  snapshot).
-- `pb18_done_before_read_fail` : the completion signal is told and the title waits on
-  it (authorizing reuse) BEFORE the card consumes; the title reuses, the card reads
-  live. Proved INCORRECT. This is the "source read after the relevant done / reuse
-  after done before read" rung, a CONFIRMED violation.
-- `pb18_snapshot_restores` : the copy reads a private snapshot backing that is never
-  written in the window, even though the LIVE source is reused. Proved CORRECT
-  (route a).
-- `pb18_order_bound_restores` : the reuse is ordered AFTER consumption (and after the
-  done signal the title waits on), so the window is empty and the later write belongs
-  to a later flight. Proved CORRECT (the consumption-order bound).
-- `pb18_write_breaks` : necessity of freeze for a value-changing write. A same-value
-  write is the only exception; the contract conservatively forbids any write because
-  the layer cannot assume a write preserves the value.
+1. **Visibility** (`pb18_visibility`, `delivered_eq`): the card reads LIVE memory at
+   execution (`delivered = consumedSrc`), so every write that landed before consumption,
+   including all pre-submit writes, is visible to the consuming operation. A recorded
+   copy is NOT a record-time snapshot.
+2. **Race-free outcome** (`pb18_iff`): `CopyCorrect t <-> PostBoundaryFrozen t`, where
+   `PostBoundaryFrozen` says the source is unchanged across `midAfter` (from the
+   boundary to the card's read). Correctness does NOT depend on the unordered
+   pre-completion writes in `midBefore`: those MAY affect the delivered value and are
+   CORRECT. Explicit synchronization (the boundary signal + wait) imposes the additional
+   requirement that after it the source is not reused before the read.
+3. **Completion safety** (`CompletionSafe`, `pb18_completion_safe`): no reuse of the
+   source between the relevant completion signal and the card's actual read
+   (`∀ e ∈ midAfter, ¬ IsWriteTo src e`). This enforceable rule implies correctness.
+   - `pb18_canary_unsafe` / `pb18_canary_fail`: the completion signal is TOLD (the title
+     keys reuse on it) BEFORE the card consumes; the title reuses (writes 7), the card
+     reads live 7 while the boundary held 0. A completion-safety violation, proved
+     INCORRECT. This is the measured card-canary FAIL, re-read under the epoch semantics
+     (a queued copy over live source is not a snapshot).
+   - `pb18_done_before_read_unsafe` / `pb18_done_before_read_fail`: the signal is told AND
+     waited (authorizing reuse) BEFORE the card consumes; the title reuses, the card reads
+     live. A completion-safety violation, proved INCORRECT ("reuse after done before read").
+   - `pb18_write_breaks`: a value-changing POST-BOUNDARY write breaks correctness. A
+     same-value write is the only outcome-level exception; completion safety conservatively
+     forbids any reuse after the done signal because the layer cannot assume a write
+     preserves the value.
+4. **Internal correctness** (`WindowFrozen`, `pb18_sound`, `pb18_no_writes`): a private
+   snapshot stays intact until consumption finishes. No write to the source anywhere in
+   the window implies correct (the conservative route).
+   - `pb18_snapshot_restores`: the copy reads a private snapshot backing never written,
+     even though the LIVE source is reused after the completion signal. Proved CORRECT.
+   - `pb18_snapshot_reference`: the intact snapshot also satisfies `SnapshotCorrect`
+     (its bytes never change, so delivered = recorded).
+   - `pb18_order_bound_restores`: the reuse is ordered AFTER consumption (in `post`, after
+     the done signal the title waits on), so the window is empty and the later write belongs
+     to a later flight. Proved CORRECT.
 
-The contrast between `doneBeforeReadTrace` (signal+wait+write in `mid`, FAIL) and
-`orderBoundTrace` (signal+wait+write in `post`, CORRECT) is exactly the consumption
-ordering the revised rule names.
+**The regression counterexample (the most important theorem).**
+`pb18_regression_counterexample : ∃ t, CopyCorrect t ∧ ¬ SnapshotCorrect t`, witnessed by
+`legalWriteTrace`: an UNORDERED post-submission write (7) in `midBefore`, before the
+completion boundary, with no post-boundary reuse. Then `delivered = 7`, `recorded = 0`,
+`atBoundary = 7`:
+- `pb18_legal_write_correct : CopyCorrect legalWriteTrace` (delivery = boundary value);
+- `pb18_legal_write_not_recorded : ¬ SnapshotCorrect legalWriteTrace` (7 ≠ 0).
+So this execution VIOLATES the old over-strict PB-18 (`SnapshotCorrect`) yet SATISFIES the
+console contract (`CopyCorrect`). It is a mathematical counterexample to
+`correct = (delivered = recorded)`, falsifying the first cut's definition.
+
+`SnapshotCorrect t := delivered t = recorded t` is kept as a conservative
+deterministic-reference condition: `pb18_snapshot_correct_of_frozen` proves a frozen
+window satisfies it, but it is neither the contract nor necessary for correctness.
+
+The contrast between `doneBeforeReadTrace` (signal+wait in `boundary`, reuse in `midAfter`,
+FAIL) and `orderBoundTrace` (signal+wait+reuse all in `post`, CORRECT) is exactly the
+consumption ordering the revised rule names; the contrast between `legalWriteTrace`
+(unordered write in `midBefore`, CORRECT) and `canaryTrace` (reuse in `midAfter`, FAIL) is
+exactly the completion boundary.
 
 ## 6. Limitations, labelled (HARD rule)
 
