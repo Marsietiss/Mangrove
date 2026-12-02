@@ -474,8 +474,10 @@ pub(crate) const PREP_NAMES: [&str; 30] = [
 /// Indices into [`PREP_NAMES`].
 pub(crate) mod prep {
     pub(crate) const COPIES_MS: usize = 0;
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) const SPLIT: usize = 6;
     pub(crate) const HEAP_SYNC_MS: usize = 20;
+    #[cfg(test)]
     pub(crate) const GPU_SYNC: usize = 21;
     pub(crate) const COPY_BACK_WAIT_MS: usize = 24;
     pub(crate) const BUFFERS: usize = 26;
@@ -1273,6 +1275,7 @@ pub(crate) static GUARD_LOCK_SPLIT: Live = Live::new(
     "Write faults open their block outside the guards' lock (VICTORY_GUARD_LOCK_SPLIT)",
 );
 
+#[cfg(not(test))]
 pub(crate) fn guard_lock_split() -> bool {
     GUARD_LOCK_SPLIT.now_text() == "1"
 }

@@ -993,7 +993,7 @@ fn ask_early(every: std::time::Duration) {
                 idle = 0;
             }
             round += 1;
-            if round % 64 == 0 {
+            if round.is_multiple_of(64) {
                 hot.retain(|_, n| {
                     *n /= 2;
                     *n > 0
@@ -2998,7 +2998,7 @@ fn spin_on() -> bool {
         1 => true,
         _ => {
             static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 0;
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20).is_multiple_of(2);
             // (Not said in the log here: a faulting title thread asks this.
             // The frame line of [`lock_profile`] says which it was.)
             on
@@ -3012,7 +3012,7 @@ victory_core::launch_var!("VICTORY_GUARD_LOCK_PROFILE", "0", "The guards' lock t
 /// under it (`VICTORY_GUARD_LOCK_PROFILE=1`; off by default: one relaxed load
 /// a take, nothing timed or noted). Diagnostics, same output: what the lock
 /// guards and the order of its takes are as without it. For the frame line
-/// "the guards' lock per frame" ([`lock_profile_line`]): per place it is
+/// "the guards' lock per frame" (`lock_profile_line`): per place it is
 /// taken (file:line, through [`guards`] and [`guards_timed`]) the takes, the
 /// time held (from the take to the let-go, less waits on [`ARMED`]) and
 /// waited for it; and the time of what runs under it (inclusive: a
@@ -3185,6 +3185,7 @@ fn note_held(site: &'static std::panic::Location<'static>, held: u64, waited: u6
 }
 
 /// What [`lock_profile`] times under the guards' lock, by name.
+#[cfg(any(test, feature = "diagnostics"))]
 const UNDER_LOCK: [&str; 6] = ["guard_run", "protect", "protect_here", "cover", "protect_alias", "open"];
 const RUN: usize = 0;
 const PROTECT: usize = 1;
@@ -3193,12 +3194,11 @@ const COVER: usize = 3;
 const ALIAS: usize = 4;
 const OPEN: usize = 5;
 
-/// With [`lock_profile`]: per [`UNDER_LOCK`], calls, nanoseconds, the longest.
+/// With [`lock_profile`]: per operation, calls, nanoseconds, the longest.
 static UNDER: [[std::sync::atomic::AtomicU64; 3]; 6] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 6];
 
-/// A call of what [`UNDER_LOCK`] names, timed with [`lock_profile`] until it
-/// is dropped.
+/// An operation timed with [`lock_profile`] until it is dropped.
 struct Under(usize, Option<std::time::Instant>);
 
 fn under(what: usize) -> Under {
@@ -3220,6 +3220,7 @@ impl Drop for Under {
 /// With [`lock_profile`], the frame line of what it timed since the last one
 /// (taken): the places that held the lock longest, and what ran under it.
 /// `None` when off.
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn lock_profile_line(frames: f64) -> Option<String> {
     use std::sync::atomic::Ordering::Relaxed;
     if !lock_profile() {
@@ -4366,7 +4367,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
     let _timed = under(ALIAS);
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     g.aliased.insert(block);
     if g.protected.contains(block) {
         // (Unless it is being opened outside the lock, `open_unlocked`: its
@@ -4415,7 +4416,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let _timed = under(HERE);
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
         let timed = protection_timed();
@@ -5529,7 +5530,7 @@ fn open_unlocked_part(on: bool, [unlocked, found, locked, declined]: [f64; 4]) -
 
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -7893,9 +7894,8 @@ mod tests {
             ask_once_end();
             let noted = |page: usize| noted_at(page).is_some_and(|at| at > before);
             assert!(noted(p / PAGE), "the write beside was not found");
-            if p_known && both.is_some() {
+            if p_known && let Some(((p_at, _), (q_at, _))) = both {
                 assert!(noted(q / PAGE + 1), "the write asked after was not found");
-                let ((p_at, _), (q_at, _)) = both.unwrap();
                 assert_eq!(p_at, q_at, "both stand under one number");
                 stood = true;
                 break;
@@ -11443,7 +11443,7 @@ mod epochs_tests {
         epoch_waits(crate::epochs::Waits { waited: 2, ns: 700, gave_up: 1 });
         epoch_waits(crate::epochs::Waits::default());
         let after: [u64; 4] = std::array::from_fn(|i| EPOCH_WAITS[i].load(Relaxed));
-        assert!(after[0] >= before[0] + 2 && after[1] >= before[1] + 700 && after[2] >= before[2] + 1);
+        assert!(after[0] >= before[0] + 2 && after[1] >= before[1] + 700 && after[2] > before[2]);
     }
 
     /// Puts `written_epochs` back as it was, when dropped.
@@ -11482,7 +11482,7 @@ mod epochs_tests {
     fn some_pages(next: &mut dyn FnMut() -> u64, most: u64) -> Vec<(usize, u16)> {
         let mut pages: Vec<(usize, u16)> = (0..1 + next() % most)
             .map(|_| {
-                let parts = if next() % 3 == 0 { WHOLE } else { (next() as u16).max(1) };
+                let parts = if next().is_multiple_of(3) { WHOLE } else { (next() as u16).max(1) };
                 (base() + next() as usize % SPAN, parts)
             })
             .collect();
@@ -11615,7 +11615,7 @@ mod epochs_tests {
                     let mut next = rng(seed ^ 0x77);
                     for _ in 0..WRITES {
                         let blocks = some_pages(&mut next, 2);
-                        let others: Vec<usize> = if next() % 3 == 0 { vec![base() + next() as usize % SPAN] } else { Vec::new() };
+                        let others: Vec<usize> = if next().is_multiple_of(3) { vec![base() + next() as usize % SPAN] } else { Vec::new() };
                         let others: Vec<usize> = others.into_iter().filter(|o| blocks.iter().all(|b| b.0 != *o)).collect();
                         let (now, before) = note_landed(&blocks, &others);
                         let mut n = notes.lock().unwrap();
@@ -11648,7 +11648,7 @@ mod epochs_tests {
                     while running.load(std::sync::atomic::Ordering::Relaxed) != 0 {
                         std::thread::sleep(std::time::Duration::from_micros(next() % 300));
                         let was = EPOCHS_GEN.load(std::sync::atomic::Ordering::SeqCst);
-                        set_epochs(next() % 2 == 0);
+                        set_epochs(next().is_multiple_of(2));
                         if EPOCHS_GEN.load(std::sync::atomic::Ordering::SeqCst) != was {
                             flips.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -11827,7 +11827,7 @@ mod epochs_tests {
                     _ => next() as u16,
                 };
                 assert_eq!(t.note(page, epochs_parts(parts), now), j.note(page, parts, now), "seed {seed}: the last note before");
-                if next() % 4 == 0 {
+                if next().is_multiple_of(4) {
                     let a = base + next() as usize % 40;
                     let b = a + next() as usize % (base + 41 - a);
                     let mut w = crate::epochs::Waits::default();

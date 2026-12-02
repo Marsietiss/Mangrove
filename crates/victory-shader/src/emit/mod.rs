@@ -91,6 +91,7 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+pub mod native_sr_aux;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -1214,6 +1215,18 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_program_aux(c,native,p,st,io,res,None)
+}
+
+fn emit_program_aux(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    aux: Option<(&native_sr_aux::Plan,bool)>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1277,7 +1290,7 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -1287,7 +1300,8 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    };
+    let l=match aux { Some((plan,omit))=>lower::lower_aux(&parts,plan,omit)?, None=>lower::lower(&parts)? };
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

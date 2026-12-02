@@ -701,6 +701,7 @@ pub(crate) unsafe fn piece(
 ///
 /// # Safety
 /// [`piece`]'s.
+#[expect(clippy::too_many_arguments, reason = "keeps each raw pointer, its range, and the landing policy explicit at the unsafe call boundary")]
 unsafe fn piece_at(
     title: usize,
     now: *const u8,

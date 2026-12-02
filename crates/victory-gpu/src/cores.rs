@@ -466,18 +466,17 @@ pub(crate) fn keep_list_worker(what: &str) {
         return;
     }
     // Translators set no priority of their own.
-    let was = None;
-    let now = below_submit(was, SUBMIT_PRIORITY);
+    let now = below_submit(None, SUBMIT_PRIORITY);
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::info!(
-            was = was.unwrap_or(0),
+            was = 0,
             now = now.unwrap_or(0),
             submit = SUBMIT_PRIORITY,
             "list translators run below the submitting thread (VICTORY_LIST_BELOW_SUBMIT=1; 0: as before)"
         );
     });
-    if let Some(priority) = now.filter(|_| now != was) {
+    if let Some(priority) = now {
         // SAFETY: this thread's own priority.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
     }

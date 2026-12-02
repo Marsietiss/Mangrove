@@ -223,15 +223,16 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
-    /// The place in the scratch buffer of the record of `kind` at `offset`
-    /// of the host copy `id`, once the pass has run: a job of it is added if
-    /// there is none. `None` if the pass cannot read that copy or has no
-    /// room for another job.
+    /// The place in the scratch buffer when no optional flags are set.
+    #[cfg(test)]
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
         self.place_with(id, offset, kind, 0)
     }
 
-    /// [`Table::place`] for a record with A0-RIGHT's `flags`
+    /// The place in the scratch buffer of the record of `kind` at `offset`
+    /// of host copy `id`, once the pass has run: a job is added if there is
+    /// none. `None` if the pass cannot read that copy or has no room for one.
+    /// Includes A0-RIGHT's `flags`
     /// (`super::mesh_flags`; the job's fourth word, 0 before): a record
     /// read with other flags is another job.
     pub(crate) fn place_with(&mut self, id: u64, offset: u64, kind: u32, flags: u32) -> Option<u64> {

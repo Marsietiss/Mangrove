@@ -1532,11 +1532,11 @@ fn next(worker: Worker, total_workers: usize) -> Arc<Pending> {
         queue.most = crate::perf::pso_demand_most();
         queue.holes_first = crate::perf::gate_always() != 0;
         let demand = demand_lane(screens_only, reserved, total_workers);
-        if !extra_off {
-            if let Some(p) = queue.pop_with(screens_only, slow_limit_now(), active_limit, allow_prewarm, demand) {
-                note_claim(&p, now_us());
-                return p;
-            }
+        if !extra_off
+            && let Some(p) = queue.pop_with(screens_only, slow_limit_now(), active_limit, allow_prewarm, demand)
+        {
+            note_claim(&p, now_us());
+            return p;
         }
         let throttled = !screens_only
             && ((!allow_prewarm && queue.has_prewarm())
@@ -2200,7 +2200,7 @@ fn log_gate_waits(last: bool) {
         c.1 += e.1 / 1000;
     }
     let mut top: Vec<_> = waits.values().collect();
-    top.sort_by(|a, b| b.1.cmp(&a.1));
+    top.sort_by_key(|a| std::cmp::Reverse(a.1));
     let top: Vec<String> = top
         .iter()
         .take(12)

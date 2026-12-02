@@ -9,12 +9,14 @@
 //! uncached and GPU-access bits of an `XMemVirtualAlloc`, the flags of the
 //! physical pages mapped into a view. The copies' traffic accounting asks
 //! [`class_at`] for a copy's title address and adds its bytes to that
-//! class ([`count`]); a range nobody noted has a bucket of its own.
+//! class; a range nobody noted has a bucket of its own.
 //!
 //! On in diagnostics builds unless `VICTORY_ALLOC_CLASS=0`; off (nothing
 //! noted, nothing counted) in others.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(all(windows, feature = "diagnostics"))]
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, RwLock};
 
@@ -327,12 +329,14 @@ pub fn kind_at(address: usize) -> Kind {
 }
 
 /// Bytes fetched back since the last line, by [`Kind`].
+#[cfg(all(windows, feature = "diagnostics"))]
 static BACK_KIND: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The last line's MB fetched back a frame, by [`Kind`].
 static LAST_KIND: Mutex<[f64; 5]> = Mutex::new([0.0; 5]);
 
 /// `bytes` fetched back at title address `address`, for the split by kind.
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn count_back_kind(address: usize, bytes: u64) {
     if on() && bytes != 0 {
         BACK_KIND[kind_at(address) as usize].fetch_add(bytes, Relaxed);
@@ -405,6 +409,7 @@ pub(crate) fn verify(address: usize, differs: bool) {
 
 /// Bytes a class's copies moved, each way (refreshed up, fetched back),
 /// since the last line. `None`: no range noted there.
+#[cfg(all(windows, feature = "diagnostics"))]
 static BYTES: Mutex<Option<HashMap<Option<Attrs>, [u64; 2]>>> = Mutex::new(None);
 
 /// The last line's classes, most bytes first: (name, MB up, MB fetched a frame).
@@ -412,6 +417,7 @@ static LAST: Mutex<Vec<(String, f64, f64)>> = Mutex::new(Vec::new());
 
 /// `bytes` of the copy at title address `address` went `way` (0 refreshed
 /// up, 1 fetched back).
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn count(way: usize, address: u64, bytes: u64) {
     if !on() || bytes == 0 {
         return;
@@ -423,6 +429,7 @@ pub(crate) fn count(way: usize, address: u64, bytes: u64) {
 
 /// The classes by bytes moved, most first, as (name, up, fetched) per frame
 /// over `frames`, and clears the counts.
+#[cfg(all(windows, feature = "diagnostics"))]
 fn take(frames: f64) -> Vec<(String, f64, f64)> {
     let all = BYTES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut all: Vec<_> = all.into_iter().collect();
@@ -434,6 +441,7 @@ fn take(frames: f64) -> Vec<(String, f64, f64)> {
 }
 
 /// The log line over `frames` frames (with the copies' traffic line).
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn line(frames: f64) {
     if !on() {
         return;

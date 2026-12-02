@@ -42,6 +42,7 @@ use mangrove::presets::{
     Presets, Setting, SettingsFile, Skip, Source,
 };
 use mangrove::{RELEASE, WARM_CMD, cmdfile, prepared, runinfo, store};
+use mangrove::upscale::{Availability, NVIDIA_SR, PC_DXC, Preference, Route};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom};
@@ -216,7 +217,6 @@ const ID_T_CONSOLE: i32 = 131;
 const ID_T_PC: i32 = 132;
 const ID_T_PICTURE: i32 = 133;
 const ID_L_RATE: i32 = 134;
-const ID_L_UPSCALE: i32 = 135;
 const ID_L_CONSOLE: i32 = 136;
 const ID_T_PRESET: i32 = 137;
 const ID_T_APPLIED: i32 = 138;
@@ -226,6 +226,7 @@ const ID_MOTION_BLUR: i32 = 140;
 const ID_BLUR_NOTE: i32 = 141;
 /// "Experimental: skip large copy-back" (off by default).
 const ID_EXP_COPY_BACK: i32 = 142;
+const ID_DLSS_SR: i32 = 143;
 const BLUR_STATUS: &str = "X tested. S: same shader, visuals untested.";
 /// Preset rows (one radio group): Automatic, then one per listed preset file.
 const ID_ROW0: i32 = 150;
@@ -342,6 +343,8 @@ struct App {
     fastcopy_user: Cell<bool>,
     /// The experimental option as the user set it (kept while rt or Fast copy greys it).
     exp_user: Cell<bool>,
+    fg_user: Cell<bool>,
+    dlss_sr: Cell<Preference>,
     run: RefCell<Option<Running>>,
     last_run: RefCell<Option<PathBuf>>,
     /// Header chip: 0 ready, 1 not ready, 2 running.
@@ -517,7 +520,7 @@ fn text_kind(id: i32) -> Text {
         ID_T_PRESET => Text::Title(Some(Icon::Memory)),
         ID_T_APPLIED => Text::Title(Some(Icon::Sliders)),
         ID_FOUND => Text::Found,
-        ID_L_RATE | ID_L_UPSCALE => Text::Label,
+        ID_L_RATE => Text::Label,
         ID_PC => Text::Body,
         ID_SKIPPED => Text::Warn,
         ID_RUNS => Text::Runs,
@@ -631,15 +634,34 @@ impl App {
     /// The .cmd follows the preset(s) (their `# launcher:` line).
     fn choices(&self) -> Choices {
         let h = self.hwnd;
-        let console = if checked(h, ID_X) { Console::X } else { Console::S };
-        Choices {
+        let console = self.console();
+        let memory = self.effective(console).memory;
+        self.sr_route(console, memory).launch_choices(Choices {
             console,
-            memory: self.effective(console).memory,
+            memory,
             rt: checked(h, ID_RT),
             fps30: checked(h, ID_30),
             fastcopy: checked(h, ID_FASTCOPY),
             fg: checked(h, ID_FG),
+        })
+    }
+
+    fn console(&self) -> Console {
+        if checked(self.hwnd, ID_X) { Console::X } else { Console::S }
+    }
+
+    fn sr_availability(&self, memory: Memory) -> Availability {
+        let sl = self.text(memory).as_deref().and_then(|t| self.streamline_dir(t));
+        Availability {
+            nvidia_sr: sl.as_ref().is_some_and(|dir| NVIDIA_SR.iter().all(|f| dir.join(f).is_file())),
+            dxc_pair: self.play.as_ref().is_some_and(|dir| {
+                PC_DXC.iter().all(|f| dir.join("dxc-runtime").join(f).is_file())
+            }),
         }
+    }
+
+    fn sr_route(&self, console: Console, memory: Memory) -> Route {
+        self.dlss_sr.get().route(console, memory, checked(self.hwnd, ID_RT), self.sr_availability(memory))
     }
 
     /// The preset row chosen by hand, or None for Automatic.
@@ -691,6 +713,7 @@ impl App {
         let want = self.exp_user.get();
         let exp_refused = merged.skip_copy_back(want, checked(self.hwnd, ID_RT), checked(self.hwnd, ID_FASTCOPY), presets::low_ram(&self.hw, memory));
         let exp_on = want && exp_refused.is_none();
+        self.sr_route(console, memory).apply(console, &mut merged);
         Effective { ids, memory, merged, skipped, missing, blur_warning, exp_refused, exp_on }
     }
 
@@ -787,40 +810,52 @@ impl App {
         let c = self.choices();
         let text = self.text(c.memory);
 
-        // Upscaling and frame generation: the .cmd turns DLSS on where its files are.
+        let sr = self.sr_availability(c.memory);
+        let sr_unavailable = sr.unavailable(c.console, c.memory, c.rt);
+        let route = self.dlss_sr.get().route(c.console, c.memory, c.rt, sr);
+        let strict = route == Route::SeriesX;
+        set_check(h, ID_DLSS_SR, route != Route::Native);
+        enable(h, ID_DLSS_SR, sr_unavailable.is_none() && !running);
+        set_text(h, ID_DLSS, sr_unavailable.unwrap_or(match route {
+            Route::Native => "Using the title's own upscaler.",
+            Route::SeriesS => "Uses DLSS in place of FidelityFX.",
+            Route::SeriesX => "Quality mode. Frame generation and fast copy are off.",
+        }));
+
+        // Frame generation is separate. Neither Series X route supports
+        // it; the user's saved preference remains available in Series S.
+        let fg_supported = c.console == Console::S;
         let sl = text.as_deref().and_then(|t| self.streamline_dir(t));
         let has = |f: &str| sl.as_ref().is_some_and(|d| d.join(f).is_file());
-        let dlss = has(FG_FILES[0]);
         let fg_ok = FG_FILES.iter().all(|&f| has(f));
         set_text(
             h,
-            ID_DLSS,
-            if dlss {
-                "DLSS (its mode follows the title's render size). DLSS files: found."
+            ID_FG,
+            if !fg_supported {
+                "Frame generation\nNot available in Series X"
+            } else if fg_ok {
+                "Frame generation (2x)"
             } else {
-                r"The title's own upscaling. DLSS files not found: run play-coolfox\Get-DLSS.cmd once for DLSS."
+                "Frame generation (2x)\nneeds the DLSS files"
             },
         );
-        set_text(h, ID_FG, if fg_ok { "Frame generation (2x)" } else { "Frame generation (2x)\nneeds the DLSS files" });
-        if !fg_ok {
-            set_check(h, ID_FG, false);
-        }
+        set_check(h, ID_FG, fg_supported && fg_ok && self.fg_user.get());
         // Ray tracing turns fast copy off in the .cmd: untick and lock it, and say so.
-        if c.rt {
+        if c.rt || strict {
             set_check(h, ID_FASTCOPY, false);
         } else {
             set_check(h, ID_FASTCOPY, self.fastcopy_user.get());
         }
-        set_text(h, ID_FASTCOPY, if c.rt { FASTCOPY_RT_TEXT } else { FASTCOPY_TEXT });
+        set_text(h, ID_FASTCOPY, if strict { "Fast copy\nOff with Series X DLSS SR" } else if c.rt { FASTCOPY_RT_TEXT } else { FASTCOPY_TEXT });
         for id in [ID_GAME, ID_BROWSE, ID_S, ID_X, ID_RT, ID_UNCAP, ID_30] {
             enable(h, id, !running);
         }
         for id in ID_ROW0..=ID_ROW0 + self.rows.len() as i32 {
             enable(h, id, !running);
         }
-        enable(h, ID_FG, fg_ok && !running);
+        enable(h, ID_FG, fg_supported && fg_ok && !running);
         enable(h, ID_MOTION_BLUR, !running);
-        enable(h, ID_FASTCOPY, !c.rt && !running);
+        enable(h, ID_FASTCOPY, !c.rt && !strict && !running);
 
         let c = self.choices();
         let eff = self.effective(c.console);
@@ -973,9 +1008,10 @@ impl App {
     fn save_settings(&self, c: &Choices) {
         let mut c = *c;
         c.fastcopy = self.fastcopy_user.get();
+        c.fg = self.fg_user.get();
         c.memory = Memory::Normal;
         let preset = self.selected().unwrap_or_else(|| store::AUTO.to_string());
-        let s = store::Saved { game_dir: self.game_dir_field(), choices: c, preset, disable_motion_blur: !checked(self.hwnd, ID_MOTION_BLUR), exp_copy_back: self.exp_user.get() };
+        let s = store::Saved { game_dir: self.game_dir_field(), choices: c, preset, disable_motion_blur: !checked(self.hwnd, ID_MOTION_BLUR), exp_copy_back: self.exp_user.get(), dlss_sr: self.dlss_sr.get() };
         let _ = std::fs::write(self.bvh_runs().join(SETTINGS_FILE), store::to_text(&s));
     }
 
@@ -991,7 +1027,9 @@ impl App {
         set_check(h, ID_UNCAP, !c.fps30);
         set_check(h, ID_30, c.fps30);
         set_check(h, ID_FG, c.fg);
+        self.fg_user.set(c.fg);
         set_check(h, ID_MOTION_BLUR, !s.disable_motion_blur);
+        self.dlss_sr.set(s.dlss_sr);
         self.fastcopy_user.set(c.fastcopy);
         set_check(h, ID_FASTCOPY, c.fastcopy);
         self.exp_user.set(s.exp_copy_back);
@@ -1232,7 +1270,17 @@ impl App {
                 self.exp_user.set(checked(self.hwnd, ID_EXP_COPY_BACK));
                 self.refresh();
             }
-            (ID_S | ID_X | ID_FG | ID_RT | ID_MOTION_BLUR | ID_UNCAP | ID_30 | ID_ROW0..=ID_ROW_LAST, BN_CLICKED) => self.refresh(),
+            (ID_DLSS_SR, BN_CLICKED) => {
+                let mut sr = self.dlss_sr.get();
+                sr.set(self.console(), checked(self.hwnd, ID_DLSS_SR));
+                self.dlss_sr.set(sr);
+                self.refresh();
+            }
+            (ID_FG, BN_CLICKED) => {
+                self.fg_user.set(checked(self.hwnd, ID_FG));
+                self.refresh();
+            }
+            (ID_S | ID_X | ID_RT | ID_MOTION_BLUR | ID_UNCAP | ID_30 | ID_ROW0..=ID_ROW_LAST, BN_CLICKED) => self.refresh(),
             (ID_EDIT_MY, BN_CLICKED) => self.edit_my(),
             (ID_OPEN_PRESETS, BN_CLICKED) => self.open_presets(),
             (ID_APPLIED, LBN_SETFOCUS | LBN_KILLFOCUS) => {
@@ -1388,7 +1436,7 @@ impl App {
             ID_STOP => Kind::Danger,
             ID_OPEN => Kind::Ghost,
             ID_BROWSE | ID_EDIT_MY | ID_OPEN_PRESETS | ID_WARM => Kind::Secondary,
-            ID_FG | ID_RT | ID_FASTCOPY | ID_MOTION_BLUR | ID_EXP_COPY_BACK => Kind::Toggle,
+            ID_FG | ID_RT | ID_FASTCOPY | ID_MOTION_BLUR | ID_EXP_COPY_BACK | ID_DLSS_SR => Kind::Toggle,
             ID_ROW0..=ID_ROW_LAST => Kind::Choice,
             _ => return self.ui.segs.iter().find(|s| s.0 == id).map(|s| Kind::Segment(s.1)),
         })
@@ -1814,8 +1862,8 @@ fn build_controls(l: &Layout, rows: &[String]) -> (i32, i32, i32, i32) {
     l.toggle(ID_EXP_COPY_BACK, EXP_TEXT, 24, py + 138, 352, 36);
     l.stat(ID_L_RATE, "Frame rate", 408, py + 32, 100, 38);
     l.pills(&[(ID_UNCAP, "Uncapped"), (ID_30, "30")], 512, py + 34, 176, 34);
-    l.stat(ID_L_UPSCALE, "Upscaling", 408, py + 78, 280, 20);
-    l.stat(ID_DLSS, "", 408, py + 100, 280, 50);
+    l.toggle(ID_DLSS_SR, "DLSS Super Resolution", 400, py + 72, 288, 35);
+    l.stat(ID_DLSS, "", 408, py + 108, 280, 44);
 
     let ry = CARD_PICTURE.1 + CARD_PICTURE.3 + 4;
     l.stat(ID_RUNS, "", 16, ry, 688, 26);
@@ -2013,6 +2061,8 @@ fn main() {
         texts: RefCell::new([None, None, None]),
         fastcopy_user: Cell::new(false),
         exp_user: Cell::new(false),
+        fg_user: Cell::new(false),
+        dlss_sr: Cell::new(Preference::default()),
         run: RefCell::new(None),
         last_run: RefCell::new(None),
         status: Cell::new(0),

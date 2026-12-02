@@ -549,7 +549,8 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> { self.finish_observed(None) }
+    pub(super) fn finish_observed(mut self, stores:Option<&mut usize>) -> Vec<u8> {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -911,6 +912,7 @@ impl Shader {
         if *LATCHES.get_or_init(|| std::env::var("VICTORY_SINGLE_LATCHES").map_or(cfg!(test), |v| v.trim() == "1")) {
             self.m.single_latches();
         }
+        if let Some(n)=stores{*n=self.m.native_sr_float_stores();}
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

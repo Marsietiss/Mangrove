@@ -814,15 +814,16 @@ mod tests {
     fn the_taskbar_button_can_be_taken_away() {
         let null = std::ptr::null_mut();
         // SAFETY: a plain hidden window of this thread, destroyed after.
-        unsafe {
-            let hwnd = wm::CreateWindowExW(0, w!("STATIC"), w!("tab"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
-            assert!(!hwnd.is_null());
-            let h = hwnd as usize;
-            // SAFETY: a thread of the test's own.
-            let hr = std::thread::spawn(move || unsafe { background::delete_tab(h as HWND) } as u32).join().unwrap();
-            assert_eq!(hr, 0, "{hr:#010x}");
-            wm::DestroyWindow(hwnd);
-        }
+        let hwnd = unsafe {
+            wm::CreateWindowExW(0, w!("STATIC"), w!("tab"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null())
+        };
+        assert!(!hwnd.is_null());
+        let h = hwnd as usize;
+        // SAFETY: a thread of the test's own.
+        let hr = std::thread::spawn(move || unsafe { background::delete_tab(h as HWND) } as u32).join().unwrap();
+        assert_eq!(hr, 0, "{hr:#010x}");
+        // SAFETY: this thread created the window and the worker has finished.
+        unsafe { wm::DestroyWindow(hwnd) };
     }
 
     #[test]

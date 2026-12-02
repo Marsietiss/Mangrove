@@ -967,9 +967,11 @@ mod tests {
 
     /// `prep_split`'s overhead micro test: the cost of a probe off and
     /// on, and what a frame's probes cost at level 1 against a 35 ms frame
-    /// (a debug build's numbers: the release build's are lower; the line
-    /// gives the clock's cost where it runs). Run with `--nocapture`.
+    /// in an optimized build. The debug suite checks that an off probe does
+    /// not read the clock separately; unoptimized wall time is not a
+    /// release overhead measurement. Run with `--release` and `--nocapture`.
     #[test]
+    #[cfg_attr(debug_assertions, ignore = "absolute timing budget requires an optimized build")]
     fn a_frames_probes_cost_under_one_percent() {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         const N: u32 = 200_000;

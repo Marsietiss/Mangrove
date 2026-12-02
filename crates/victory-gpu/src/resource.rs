@@ -102,7 +102,7 @@ pub(crate) struct ResourceDesc {
 #[cfg(windows)]
 impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
-    fn from_level(&self, base: u32) -> ResourceDesc {
+    fn mip_tail(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
         if base > 0 {
             d.width = (d.width >> base).max(1);
@@ -689,6 +689,15 @@ impl PlacedFootprint {
         Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
     }
 
+    /// The two exact RGBA32F read-back shapes in the archived Series X run.
+    /// Keep title buffer addresses and any other footprint outside the observer.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn native_meter_width(&self) -> Option<u32> {
+        (self.offset == 0 && self.format == 2 && matches!(self.width, 1 | 5)
+            && self.height == 1 && self.depth == 1 && self.row_pitch >= self.width * 16)
+            .then_some(self.width)
+    }
+
     /// For a read back through a host buffer: this footprint at offset 0
     /// with its rows pitched as the host wants them (multiples of 256
     /// bytes), then the bytes that buffer needs, the bytes of a row, the
@@ -1204,6 +1213,9 @@ struct Resource {
 /// lists that name it).
 #[cfg(windows)]
 pub(crate) struct HostTexture {
+    // Set only for the particular successful CreateCommittedResource in host_texture_as.
+    // An unreserved host copy can still be a placed pool allocation.
+    sr_dedicated: bool,
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The one-view heap of the marched in-scatter's clamp
@@ -1669,6 +1681,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         const TEXTURE_2D: u32 = 3;
         let mut tiled = None;
         let mut texture = None;
+        let mut dedicated = false;
         let shape_fits = fills(&r.desc)
             && r.desc.dimension == TEXTURE_2D
             && r.desc.depth_or_array_size == 1
@@ -1685,7 +1698,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, &mut dedicated) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1710,7 +1723,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture(&r.desc.mip_tail(base), r.host.state, clear, &mut dedicated),
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1733,6 +1746,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        host.sr_dedicated = dedicated;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -2681,6 +2695,8 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    pub(crate) fn sr_dedicated(&self) -> bool { self.sr_dedicated }
+
     /// The UAV of mip 0 (RGBA16F) in a shader-visible heap of its own, made
     /// once and never rewritten: a recorded list may be submitted again, so
     /// its slot must keep naming this texture (DoubleGhosty/cool_fox PR #64,
@@ -2726,6 +2742,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
+            sr_dedicated: false,
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             march_uav: std::sync::OnceLock::new(),
@@ -2753,6 +2770,7 @@ impl HostTexture {
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
+            sr_dedicated: false,
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             march_uav: std::sync::OnceLock::new(),
@@ -2854,8 +2872,9 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
+    committed: &mut bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
+    host_texture_as(desc, state, clear, false, committed)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -2866,7 +2885,9 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
+    committed: &mut bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    *committed = false;
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2975,7 +2996,7 @@ fn host_texture_as(
         }
     };
     if let Err(e) = &made {
-        crate::residency::allocation_error(&e);
+        crate::residency::allocation_error(e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved
@@ -2994,6 +3015,7 @@ fn host_texture_as(
             raise_priority(&host.device, t);
         }
     }
+    *committed = !reserved && made.is_ok() && texture.is_some();
     texture
 }
 

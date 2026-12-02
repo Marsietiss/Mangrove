@@ -171,6 +171,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::deser::note_created(bytes);
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::draw::native_trace::init_wait();
             #[cfg(windows)]
             let compute = stage == "compute";
             let level = contract::level();
@@ -238,6 +240,7 @@ impl Shader {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    pub(crate) native_sr_aux: Option<Result<victory_shader::emit::native_sr_aux::Variant,String>>,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -314,6 +317,14 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// Read only a retained container under the observation gate. Never reload
+    /// from disk for diagnosis and never export shader code.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn native_trace_label(&self, stem:&str)->Option<String>{
+        let bytes=self.container.try_lock().ok()?;
+        crate::draw::native_trace::label(stem,&bytes)
+    }
+
     /// This pixel shader as translated for draws under the console's sample
     /// mask (`victory_shader::emit::with_pixel_mask`): another shader to
     /// pipelines and the pipeline library (its hash ends in "-mask").
@@ -382,8 +393,23 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    // Generate alongside the unmodified cache entry while container bytes
+    // are still held, before mem_trim. Never let a sidecar refusal drop the
+    // original pipeline. This flag does not enable SR, FG, or a dispatch.
+    static AUX:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    let native_sr_aux=if !masked && container.len()==7228 &&
+        (crate::streamline::strict_router::requested() || *AUX.get_or_init(||std::env::var("VICTORY_SR_AUX_VARIANT").as_deref()==Ok("1"))) &&
+        &blake3::hash(container).to_hex()[..16]=="df11dcd012cd7382" {
+        let result=victory_shader::emit::native_sr_aux::generate(container,&host).map_err(|e|e.to_string());
+        match &result {
+            Ok(v)=>tracing::info!(target:"victory_gpu::pipeline", writes=?v.writes,
+                dxil=%blake3::hash(&v.shader.dxil),"SR AUX generated (not issued)"),
+            Err(e)=>tracing::warn!(target:"victory_gpu::pipeline",reason=%e,"SR AUX refused; original PSO intact")
+        }
+        Some(result)
+    } else {None};
     Ok(Translated {
-        host,
+        native_sr_aux,host,
         threads,
         used,
         tables,

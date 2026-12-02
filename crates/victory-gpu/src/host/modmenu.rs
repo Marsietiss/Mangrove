@@ -333,6 +333,7 @@ pub(crate) struct Settings {
 impl Settings {
     /// As the variables `var` gives would set them at launch: the values the
     /// switches start from.
+    #[cfg(test)]
     pub(crate) fn from_vars(var: impl Fn(&str) -> Option<String>) -> Settings {
         Settings {
             lists: crate::host::parse_late_most(var("VICTORY_LATE_WAIT_LISTS").as_deref()),
@@ -855,6 +856,21 @@ impl Stats {
         }
         // The start state, the cutscene watch and the seat (`start_state`), when on.
         start_state::members(&mut members);
+        // A process-session snapshot, not an interval estimate from the FPS meter.
+        let strict=crate::streamline::strict_router::live::snapshot();
+        let dec=|v:u64|json::s(v.to_string()); // preserve full-width IDs through JSON
+        let extent=|v:[u32;2]|json::Value::Arr(vec![n(f64::from(v[0])),n(f64::from(v[1]))]);
+        let last=strict.last.map_or(json::Value::Null,|r|obj(vec![
+            ("frame",dec(r.frame)),("evaluation_id",dec(r.eval)),
+            ("protected_signal",dec(r.protected)),("present_copy_signal",dec(r.copy)),
+            ("render_extent",extent(r.render_extent)),("output_extent",extent(r.output_extent))
+        ]));
+        members.push(("strict_primary",obj(vec![
+            ("schema",n(1.0)),("session",crate::streamline::strict_router::live::session().map_or(json::Value::Null,json::s)),
+            ("dxgi_accepted_gpu_completed_total",dec(strict.completed)),("last",last),
+            ("dxgi_awaiting_gpu",n(strict.pending as f64)),("untracked_capacity_total",dec(strict.untracked)),
+            ("removed_unconfirmed_total",dec(strict.removed)),("sdk_warning_excluded_total",dec(strict.warnings)),
+        ])));
         // The live switches of `crate::perf` as they are now (the `alt`
         // half too), for samples binned by them.
         let perf: Vec<String> = crate::perf::ALL.iter().map(|l| format!("{}={}", l.name, l.now_text())).collect();
@@ -1302,7 +1318,7 @@ mod tests {
     /// Keys pressed one after the other, each only while it is held.
     #[test]
     fn pressed_keys_are_held_in_turn() {
-        let took = press(&[b'Q', b'Z'], Duration::from_millis(150), Duration::from_millis(50));
+        let took = press(b"QZ", Duration::from_millis(150), Duration::from_millis(50));
         assert_eq!(took, Duration::from_millis(400));
         let now = injected_keys();
         assert!(now.contains(&b'Q') && !now.contains(&b'Z'), "{now:?}");
@@ -1310,7 +1326,7 @@ mod tests {
         let later = injected_keys();
         assert!(later.contains(&b'Z') && !later.contains(&b'Q'), "{later:?}");
         std::thread::sleep(Duration::from_millis(250));
-        assert!(injected_keys().iter().all(|k| ![b'Q', b'Z'].contains(k)));
+        assert!(injected_keys().iter().all(|k| !b"QZ".contains(k)));
     }
 
     /// The tests that publish frames, one at a time.

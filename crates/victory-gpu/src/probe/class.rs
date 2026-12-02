@@ -234,10 +234,12 @@ pub(crate) fn reads_after_write_total() -> u64 {
     AFTER[Origin::Title as usize].load(Relaxed) + AFTER[Origin::ViaSystem as usize].load(Relaxed)
 }
 
+#[cfg(feature = "diagnostics")]
 static LAST_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PER_FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// A traffic line over `frames` frames: reads since the last line, a frame.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn roll(frames: f64) {
     if !ACTIVE.load(Relaxed) {
         return;

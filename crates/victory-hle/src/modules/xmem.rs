@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -130,6 +130,118 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+// A Series X + DLSS boot was observed to ask for this single contiguous
+// 64 KiB-page reservation after Streamline initialization. The cause of the missing
+// extent is not established.
+// This is one native placeholder, not an allocator or a physical-memory pool.
+const SERIES_X_POOL_BYTES: usize = 0x1_85c0_0000;
+const SERIES_X_POOL_FLAGS: u64 = 0x23;
+const POOL_KIND: u32 = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+
+enum StartupPool {
+    Idle,
+    Held(usize),
+    // The title owns the placeholder. Keep the startup slot occupied until
+    // this guard drops so an old guard cannot release a later reservation.
+    Claimed,
+    // An unclaimed native reservation could not be released; do not retry.
+    Quarantined,
+}
+
+static STARTUP_POOL: Mutex<StartupPool> = Mutex::new(StartupPool::Idle);
+static STARTUP_READY: AtomicBool = AtomicBool::new(false);
+
+/// Owns an uncommitted native reservation until the matching XMem request.
+/// A claimed reservation and all its later physical views belong to the title.
+pub struct SeriesXStartupVa {
+    _private: (),
+}
+
+impl SeriesXStartupVa {
+    pub fn reserve() -> Option<Self> {
+        if on_wine() || std::env::var_os("VICTORY_SERIES_X_DLSS_RESERVE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let mut slot = STARTUP_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*slot, StartupPool::Idle) {
+            return None;
+        }
+        let (lowest, highest) = address_range(SERIES_X_POOL_FLAGS);
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: lowest as *mut c_void,
+            HighestEndingAddress: highest as *mut c_void,
+            Alignment: PAGE,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        const TOP_DOWN: u32 = 0x10_0000;
+        // SAFETY: process pseudo-handle, no chosen base, one live address
+        // requirements record. PAGE_NOACCESS + reserve does not commit RAM.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                SERIES_X_POOL_BYTES,
+                POOL_KIND | TOP_DOWN,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        if at.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(size = SERIES_X_POOL_BYTES, %error, "Series X startup placeholder unavailable; using normal allocation");
+            return None;
+        }
+        *slot = StartupPool::Held(at as usize);
+        STARTUP_READY.store(true, Ordering::Release);
+        tracing::info!(base = at as usize, size = SERIES_X_POOL_BYTES, "Series X startup placeholder reserved");
+        Some(Self { _private: () })
+    }
+}
+
+impl Drop for SeriesXStartupVa {
+    fn drop(&mut self) {
+        let mut slot = STARTUP_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        STARTUP_READY.store(false, Ordering::Release);
+        if let StartupPool::Held(at) = *slot {
+            // SAFETY: this guard still owns the entire native reservation;
+            // no part can have been handed out or split before a claim.
+            if unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } == 0 {
+                let error = std::io::Error::last_os_error();
+                *slot = StartupPool::Quarantined;
+                tracing::warn!(base = at, %error, "Series X startup placeholder release failed");
+                return;
+            }
+        }
+        *slot = StartupPool::Idle;
+    }
+}
+
+fn matches_startup_pool(
+    base: *mut c_void, size: usize, kind: u32, flags: u64, placeholder: bool,
+) -> bool {
+    size == SERIES_X_POOL_BYTES && flags == SERIES_X_POOL_FLAGS && base.is_null()
+        && placeholder && kind == POOL_KIND
+}
+
+fn take_startup_pool(
+    base: *mut c_void, size: usize, kind: u32, flags: u64, placeholder: bool,
+) -> Option<*mut c_void> {
+    if !matches_startup_pool(base, size, kind, flags, placeholder)
+        || !STARTUP_READY.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let mut slot = STARTUP_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let StartupPool::Held(at) = *slot else { return None };
+    *slot = StartupPool::Claimed;
+    STARTUP_READY.store(false, Ordering::Release);
+    tracing::info!(base = at, size, "Series X startup placeholder handed to XMemVirtualAlloc");
+    Some(at as *mut c_void)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -187,22 +299,29 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    let at = if let Some(at) = take_startup_pool(base, size, kind, flags, placeholder) {
+        // Already reserved with the same constraints; do not release and race
+        // to recreate it. The original successful-allocation bookkeeping below
+        // and all later guest split/map/free paths still run.
+        at
+    } else {
+        // SAFETY: the title's own arguments, cleaned of console bits; the
+        // parameter points at `requirements`, which outlives the call.
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
     };
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -364,7 +483,9 @@ fn alloc_guarded_unwatched() -> Option<*mut c_void> {
             CloseHandle(section);
             return None;
         }
-        if (view.Value as usize) % PAGE != 0 || VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE).is_null() {
+        if !(view.Value as usize).is_multiple_of(PAGE)
+            || VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE).is_null()
+        {
             UnmapViewOfFile(view);
             CloseHandle(section);
             return None;
@@ -1805,9 +1926,11 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     lift_thread();
     let _urgent = victory_gpu::urgent_guards();
     if page_map_coalesce()
-        && ranges
-            .iter()
-            .all(|&(to, from, len)| to as usize % PAGE == 0 && (from == 0 || from as usize % PAGE == 0) && len as usize % PAGE == 0)
+        && ranges.iter().all(|&(to, from, len)| {
+            (to as usize).is_multiple_of(PAGE)
+                && (from == 0 || (from as usize).is_multiple_of(PAGE))
+                && (len as usize).is_multiple_of(PAGE)
+        })
     {
         if victory_gpu::map_decouple() != 0 {
             // `map_decouple`: the views' lock and the stripes one range at
@@ -2630,6 +2753,100 @@ mod tests {
     }
 
     #[test]
+    fn series_x_startup_matches_only_exact_reservation() {
+        let null = std::ptr::null_mut();
+        let n = SERIES_X_POOL_BYTES;
+        assert_eq!(n, 6_538_919_936);
+        assert_eq!(n % PAGE, 0);
+        assert!(matches_startup_pool(null, n, POOL_KIND, 0x23, true));
+        for (base, size, kind, flags, placeholder) in [
+            (PAGE as *mut c_void, n, POOL_KIND, 0x23, true),
+            (null, n - PAGE, POOL_KIND, 0x23, true),
+            (null, n + PAGE, POOL_KIND, 0x23, true),
+            (null, n, POOL_KIND | MEM_COMMIT, 0x23, true),
+            (null, n, POOL_KIND | MEM_REPLACE_PLACEHOLDER, 0x23, true),
+            (null, n, POOL_KIND, 0x23 | ADDRESS_32BIT, true),
+            (null, n, POOL_KIND, 0x23, false),
+        ] {
+            assert!(!matches_startup_pool(base, size, kind, flags, placeholder));
+        }
+    }
+
+    // Native 64-bit Windows, no title or device; run separately. Needs an
+    // actually free 6.09 GiB VA extent in the directory window, not 6 GiB RAM.
+    #[test]
+    #[ignore = "dedicated native Windows VA test; run alone with --ignored"]
+    fn series_x_startup_transfers_real_placeholder_and_maps_both_ends() {
+        use windows_sys::Win32::System::Memory::MEM_FREE;
+        let held_base = || {
+            let slot = STARTUP_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let StartupPool::Held(at) = *slot else { panic!("no held placeholder") };
+            at as *mut c_void
+        };
+        let reserve = |size| XMemVirtualAlloc(
+            std::ptr::null_mut(), size, MEM_RESERVE | PAGES_64K,
+            SERIES_X_POOL_FLAGS, PAGE_READWRITE,
+        );
+
+        // Simulate an early startup exit: the guard alone releases its
+        // unclaimed, uncommitted reservation.
+        let guard = SeriesXStartupVa::reserve().expect("native Series X placeholder");
+        let old = held_base();
+        assert_eq!(query(old).host.State, MEM_RESERVE);
+        assert_eq!(query(old).host.RegionSize, SERIES_X_POOL_BYTES);
+        drop(guard);
+        assert_eq!(query(old).host.State, MEM_FREE);
+
+        let guard = SeriesXStartupVa::reserve().expect("native Series X placeholder again");
+        let base = held_base();
+        let (low, high) = address_range(SERIES_X_POOL_FLAGS);
+        assert_eq!(base as usize % PAGE, 0);
+        assert!(base as usize >= low && (base as usize + SERIES_X_POOL_BYTES - 1) <= high);
+        assert!(SeriesXStartupVa::reserve().is_none());
+        let small = reserve(PAGE);
+        assert!(!small.is_null());
+        assert_eq!(held_base(), base);
+        assert_ne!(title_virtual_free(small, 0, MEM_RELEASE), 0);
+
+        assert_eq!(reserve(SERIES_X_POOL_BYTES), base);
+        assert!(take_startup_pool(std::ptr::null_mut(), SERIES_X_POOL_BYTES,
+            POOL_KIND, SERIES_X_POOL_FLAGS, true).is_none());
+        drop(guard); // Claimed: the title, not the guard, now owns it.
+        let info = query(base).host;
+        assert_eq!(info.State, MEM_RESERVE);
+        assert_eq!(info.RegionSize, SERIES_X_POOL_BYTES);
+        assert_eq!(info.AllocationBase, base);
+        let last = base.wrapping_byte_add(SERIES_X_POOL_BYTES - PAGE);
+        let middle = base.wrapping_byte_add(PAGE);
+        let mut page = 0usize;
+        let mut n = 1usize;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, &mut page), 1);
+        assert_eq!(n, 1);
+        for p in [base, last] {
+            assert_eq!(XMemMapPhysicalPages(p, 1, &page), p);
+            assert_eq!(query(p).host.State, MEM_COMMIT);
+        }
+        assert_eq!(query(middle).host.State, MEM_RESERVE);
+        // SAFETY: both addresses are live writable mappings of the same
+        // section page, obtained from the normal production mapping path.
+        unsafe {
+            base.cast::<u8>().write_volatile(0xa7);
+            assert_eq!(last.cast::<u8>().read_volatile(), 0xa7);
+            last.cast::<u8>().write_volatile(0x39);
+            assert_eq!(base.cast::<u8>().read_volatile(), 0x39);
+        }
+        for p in [base, last] {
+            assert_eq!(XMemMapPhysicalPages(p, 1, std::ptr::null()), p);
+            assert_eq!(query(p).host.State, MEM_RESERVE);
+        }
+        const COALESCE: u32 = 1; // MEM_COALESCE_PLACEHOLDERS
+        assert_ne!(title_virtual_free(base, SERIES_X_POOL_BYTES, MEM_RELEASE | COALESCE), 0);
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+        assert_eq!(query(base).host.State, MEM_FREE);
+        assert_eq!(XMemFreePhysicalPages(1, &page), 1);
+    }
+
+    #[test]
     fn title_memory_stays_within_the_by_address_directory() {
         // Every 64-bit request: no field (40 bits on the console), and fields 1..=7.
         for field in 0..8u64 {
@@ -2721,7 +2938,7 @@ mod tests {
                 } else {
                     (XMemAllocDefault(size, attributes), std::ptr::null_mut())
                 };
-                assert!(!p.is_null() && p as usize % align == 0, "field {field:#x}");
+                assert!(!p.is_null() && (p as usize).is_multiple_of(align), "field {field:#x}");
                 // SAFETY: first and last bytes of the allocation.
                 unsafe {
                     p.cast::<u8>().write(0xab);
@@ -3368,7 +3585,7 @@ mod tests {
         assert_eq!(physical().views.get(&(to as usize)).map(|(sz, _)| *sz), Some(4 * PAGE));
         // Unmapping via from=0 clears the view.
         assert!(map_aliases(&[(to, 0, len)]));
-        assert!(physical().views.get(&(to as usize)).is_none());
+        assert!(!physical().views.contains_key(&(to as usize)));
         assert_eq!(XMemMapPhysicalPages(at(0), 4, std::ptr::null()), at(0));
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }

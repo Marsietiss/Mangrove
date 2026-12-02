@@ -134,6 +134,8 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    #[cfg(all(windows,feature="diagnostics"))] coverage_pending:std::sync::atomic::AtomicU8,
+    #[cfg(all(windows,feature="diagnostics"))] coverage:coverage::Record,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -155,7 +157,9 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut state=state.lock().unwrap_or_else(|e|e.into_inner());
+    #[cfg(feature="diagnostics")] {state.coverage_taint|=unsafe{&(*this.cast::<List>()).coverage_pending}.load(std::sync::atomic::Ordering::Acquire);}
+    f(list,&mut state);drop(state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -190,6 +194,7 @@ pub(crate) fn external(this: This, work: External) -> bool {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
+        #[cfg(feature="diagnostics")] if coverage_on(){state.coverage_taint|=16;}
         if work(host) {
             state.replay(host);
         }
@@ -403,6 +408,13 @@ fn cut(this: This, wait: ValueWait) {
 
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
+#[cfg(windows)]
+pub(super) fn sr_frozen_uncut(this:This)->Option<((windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,u64),Option<(u64,u8)>)>{
+ if this.is_null(){return None}
+ // Called from its sole translator after Close, before done.store(Release).
+ let l=unsafe{&*this.cast::<List>()};
+ if !l.earlier.is_empty()||!l.gate.is_empty(){return None}Some(((l.host.as_ref()?.list.clone(),l.host.as_ref()?.sr_choice_id()),l.host.as_ref()?.sr_mark.peek_staged_kind()?))
+}
 #[cfg(windows)]
 pub(crate) fn cut_list(this: This) -> bool {
     if this.is_null() {
@@ -699,6 +711,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(all(windows,feature="diagnostics"))] coverage_pending:Default::default(),
+        #[cfg(all(windows,feature="diagnostics"))] coverage:coverage::Record::new(thin),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -758,6 +772,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        #[cfg(feature="diagnostics")] list.coverage_pending.store(0,std::sync::atomic::Ordering::Release);
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -1055,6 +1070,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            #[cfg(feature="diagnostics")] crate::draw::native_trace::history::s3::copied(list,to,from);
+            #[cfg(feature="diagnostics")] crate::draw::native_trace::history::scene_transfer(list,to,"copy-resource",windows::core::Interface::as_raw(from) as usize);
             // `VICTORY_COPY_DEST_KEEP` (`crate::copykeep`, after Xeltax/VIcky
             // 3f398f6e): the levels are kept if an upload recorded before may
             // land after.
@@ -1337,6 +1354,7 @@ extern "system" fn copy_texture_region(
         if crate::copykeep::on() && dst.kind != FOOTPRINT && crate::texture::title_written(to) {
             crate::copykeep::copied(list, dst.resource, to, Some(dst.footprint.offset as u32));
         }
+        #[cfg(feature="diagnostics")] crate::draw::native_trace::history::scene_transfer(list,to,if src.kind==FOOTPRINT{"copy-buffer-region"}else{"copy-texture-region"},from.resource as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1402,6 +1420,17 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    #[cfg(feature = "diagnostics")]
+    if src.kind == 0 && src.footprint.offset as u32 == 0 && source_box.is_null()
+        && rows == 1 && matches!(row, 16 | 80)
+        && let Some(width) = dst.footprint.native_meter_width()
+        && u64::from(width) * 16 == row
+        && let Some(frame) = crate::draw::native_trace::meter::window_for_copy()
+    {
+        crate::draw::native_trace::meter::record(
+            list, frame, src.resource, texture, &buffer, width, pitch as usize,
+        );
+    }
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -1464,6 +1493,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
+                #[cfg(feature="diagnostics")] crate::draw::native_trace::history::scene_transfer(list,to,"resolve",from.as_raw() as usize);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
@@ -1483,6 +1513,7 @@ extern "system" fn resolve(
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
+                #[cfg(feature="diagnostics")] crate::draw::native_trace::history::scene_transfer(list,to,"resolve-region",from.as_raw() as usize);
             }
         }
     }
@@ -1538,6 +1569,8 @@ extern "system" fn clear_rtv(
                 )]);
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
+            #[cfg(feature="diagnostics")] crate::draw::native_trace::history::s3::clear(list,texture,record.desc(),count==0);
+            #[cfg(feature="diagnostics")] crate::draw::native_trace::history::scene_transfer(list,texture,"clear-rtv",0);
         }
     }
     #[cfg(not(windows))]
@@ -1616,6 +1649,7 @@ static SAID_FORMAT: std::sync::Once = std::sync::Once::new();
 /// memory is the title's, written by shaders on the card, and a clear at
 /// the right place in the list's order is not made yet (counted, said once).
 /// shortcut: buffers; the ring's slots are reused after 512 clears.
+#[expect(clippy::too_many_arguments, reason = "Shared implementation mirrors both D3D clear-UAV calls and their format selector")]
 fn clear_uav(this: This, gpu: u64, cpu: u64, resource: This, values: *const [u32; 4], count: u32, rects: *const Rect, float: bool) {
     UAV_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
@@ -1687,6 +1721,7 @@ fn clear_uav(this: This, gpu: u64, cpu: u64, resource: This, values: *const [u32
             } else {
                 list.list.ClearUnorderedAccessViewUint(gpu_handle, hidden, texture, values, rects);
             }
+            #[cfg(feature="diagnostics")] crate::draw::native_trace::history::scene_transfer(list,texture,"clear-uav",0);
         }
         // The heaps and the tables set on the host list are not the draws' now.
         with_state(this, |_, state| state.host_rebound());
@@ -1802,11 +1837,111 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
+#[cfg(windows)]
+fn sr_dispatch(this:This,xyz:[u32;3],flags:u32)->bool{
+    use crate::{draw::native_sr_direct::late::Reservation,streamline::strict_router as r};
+    use r::director::staged::Edge;
+    if !r::requested(){return false}
+    // Release shared refs / state mutex BEFORE replacing List::host.
+    let mut candidate=None;let mut site=None;
+    with_state(this,|list,s|{
+        candidate=s.sr_candidate();
+        if matches!(candidate,Some(crate::draw::Candidate::Taa)) && flags==0 && xyz==[320,180,1]
+            && unsafe{list.list.GetType()}==windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT {site=s.sr_aux_site(list);}
+    });
+    let Some(kind)=candidate else{return false};
+    if let Some(s)=site.as_ref(){r::director::temporal_source(s);}
+    let Some(frame)=r::primary_at(site.as_ref().map(|v|v.hash())) else{return false};
+    let keep=r::director::staged::get(frame.frame);
+    if frame.surfaces.is_staged()&&keep.is_none(){return false}
+    let _scope=r::director::staged::scope(keep);
+
+    let staged=r::director::staged::get(frame.frame);
+    if let Some(t)=&staged && (!matches!(kind,crate::draw::Candidate::Taa)||site.is_none()||!thin::on()||!crate::queue::line_on()||!crate::queue::cuts()){
+       t.edge(Edge::dispatch_preconditions,format_args!("TAA={} physical_site={} thin={} queue_line={} cuts={}",
+           matches!(kind,crate::draw::Candidate::Taa),site.is_some(),thin::on(),crate::queue::line_on(),crate::queue::cuts()));
+       t.poison();t.native();return false
+    }
+    if !matches!(kind,crate::draw::Candidate::Taa) {r::fatal("unexpected direct dispatch on a protected primary pipeline")}
+    if !thin::on() || !crate::queue::line_on() || !crate::queue::cuts(){r::fatal("requires existing thin/queue/cut implementation")}
+    let site=site.unwrap_or_else(||r::fatal("strict temporal reservation has no retained native site"));
+    let (Some(side),Some(tail))=(fresh_list(),fresh_list())else{if let Some(t)=staged{t.edge(Edge::dispatch_fresh_lists,"could not reserve both fresh host lists");t.poison();t.native();return false}r::fatal("could not reserve both fresh host lists")};
+    // Same exclusive recording assumption as list::cut. This cannot be called on
+    // a submitted/list-replay path. The title never receives a reference to side.
+    let obj=unsafe{&mut *this.cast_mut().cast::<List>()};
+    let prefix=obj.host.as_ref().unwrap_or_else(||r::fatal("missing prefix"));
+    if let Some(t)=staged.as_ref() && (!t.same_device(prefix)||!t.same_device(&side)||!t.same_device(&tail)){
+        t.edge(Edge::dispatch_device,"prefix or either reserved command list has the wrong device");
+        t.native();return false
+    }
+    if prefix.sr_mark.has() || side.sr_mark.has() || tail.sr_mark.has(){if let Some(t)=staged{t.edge(Edge::dispatch_occupied_lists,"stale/repeated protected list");t.poison();t.native();return false}r::fatal("stale/repeated protected list")}
+    let mut s=obj.state.lock().unwrap_or_else(|p|p.into_inner());
+    let g=match s.dispatch_to_native_gap(prefix,xyz,flags,Reservation{
+        frame:frame.frame,issue:r::issue(),surfaces:frame.surfaces.clone(),depth:&frame.depth,site}){
+        Ok(g)=>g,Err(e)=>if let Some(t)=r::director::staged::get(frame.frame){
+            t.edge(Edge::dispatch_prepare_error,&e);
+            t.poison();t.native();s.replay(prefix);return t.held_native(prefix,r::director::staged::Op::Temporal)
+        }else{r::fatal(e)}
+    };
+    let k=g.key;
+    prefix.sr_mark.set(r::Role::Prefix(k));side.sr_mark.set(r::Role::Side(g));tail.sr_mark.set(r::Role::Tail(k));
+    if let Some(t)=r::director::staged::get(k.frame){
+        t.edge(Edge::dispatch_gap_prepared,"prefix, private empty side, and suffix marked");
+        side.close();
+    }
+    prefix.close();
+    let completed=obj.host.replace(tail).unwrap();let waits=std::mem::take(&mut obj.gate);
+    obj.earlier.push(Part{waits,host:completed});
+    // Side is the ONLY deliberately open earlier part. It is closed at the
+    // ordinary prelude pass under Host::submit, after the original prefix SlotFill.
+    obj.earlier.push(Part{waits:Vec::new(),host:side});
+    s.replay(obj.host.as_ref().unwrap());true
+}
+#[cfg(windows)]
+fn sr_draw(list:&crate::host::HostList,s:&mut crate::draw::State,args:[u32;4])->bool{
+    use crate::streamline::strict_router as r;
+    use crate::draw::{Candidate,native_sr_graphics::{AdmittedGraphics,GraphicsStage}};
+    use r::director::staged::Edge;
+    if !r::requested(){return false}let Some(kind)=s.sr_candidate()else{return false};
+    let pick=match s.sr_graphics_first_site(list,args){
+        Some(expected)=>r::primary_from_verified_graphics(expected),None=>r::primary(),
+    };let Some(f)=pick else{return false};
+    let keep=r::director::staged::get(f.frame);
+    if f.surfaces.is_staged()&&keep.is_none(){return false}
+    let _scope=r::director::staged::scope(keep);
+
+    if let Some(t)=r::director::staged::get(f.frame) && (!t.same_device(list)||list.sr_mark.has() || !matches!(kind,Candidate::Tone|Candidate::Spatial) ||
+       (matches!(kind,Candidate::Spatial)&&s.strict_sole_base_candidate().is_none())){
+       t.edge(Edge::graphics_preconditions,format_args!("device={} marked={} tone={} spatial={} target={}",
+           t.same_device(list),list.sr_mark.has(),matches!(kind,Candidate::Tone),matches!(kind,Candidate::Spatial),
+           s.strict_sole_base_candidate().is_some()));
+       t.poison();t.native();return false
+    }
+    let intended_base;
+    let stage=match kind{Candidate::Tone=>GraphicsStage::Tone,Candidate::Spatial=>{intended_base=s.strict_sole_base_candidate().unwrap_or_else(||r::fatal("no physical single main output at prospective finish; defer acceptance to authoritative queued Present"));GraphicsStage::SpatialReplacement{pass:&f.finish,expected_pre_hud:&intended_base}},
+        _=>r::fatal("unexpected graphics route for protected shader")};
+    if list.sr_mark.has(){r::fatal("multiple protected stages on one recording not supported")}
+    let recording=s.sr_generation();
+    let got=match s.draw_strict_native_graphics(list,args,AdmittedGraphics{sequence:f.frame,list,recording,surfaces:&f.surfaces,stage}){
+      Ok(g)=>g,Err(e)=>if let Some(t)=r::director::staged::get(f.frame){
+        t.edge(Edge::graphics_record_error,&e);t.poison();t.native();
+        let which=if matches!(kind,Candidate::Tone){r::director::staged::Op::Tone}else{r::director::staged::Op::Finish};
+        s.replay(list);return t.held_native(list,which)
+      }else{r::fatal(e)}
+    };if let Some(t)=r::director::staged::get(f.frame){
+        t.graphic(&got);
+        t.edge(Edge::graphics_recorded,if matches!(kind,Candidate::Tone){"tone"}else{"spatial finish"});
+    }
+    list.sr_mark.set(r::Role::Graphics(got));true
+}
+
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags, of which the
 /// host follows one: the counts are threads, not groups (`draw.rs`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch();
+    #[cfg(windows)]
+    if sr_dispatch(this,[x,y,z],flags) {return}
     #[cfg(windows)]
     with_state(this, |list, s| {
         s.check_contract(Some(flags));
@@ -1818,7 +1953,23 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+#[cfg(all(windows,feature="diagnostics"))]pub(crate) mod coverage;
+extern "system" fn query_mark<const BEGIN:bool>(_this: This, _heap: This, _kind: u32, _index: u32) {
+ #[cfg(all(windows,feature="diagnostics"))]
+ if coverage_on()&&!_this.is_null() {
+  if unsafe{(*_this.cast::<List>()).coverage.front}{thin::mark(_this,&[u64::from(BEGIN),_heap as u64,u64::from(_kind),u64::from(_index)])}
+  else{coverage_note(_this,1)}
+ }
+}
+#[cfg(all(windows,feature="diagnostics"))]
+pub(crate)fn coverage_on()->bool{static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+ *ON.get_or_init(||std::env::var("VICTORY_NATIVE_TAA_U_BLEND_COVERAGE").as_deref()==Ok("1"))}
+#[cfg(all(windows,feature="diagnostics"))]
+pub(crate)fn coverage_note(this:This,bit:u8){if !coverage_on()||this.is_null(){return}
+ if unsafe{(*this.cast::<List>()).coverage.front}{thin::mark(this,&[u64::from(bit)]);return}
+ // Never acquire the draw-state lock from an unimplemented COM callback.
+ unsafe{&(*this.cast::<List>()).coverage_pending}.fetch_or(bit,std::sync::atomic::Ordering::Release);}
+
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -2188,11 +2339,12 @@ mod state {
     ) {
         super::count_draw();
         with_state(this, |list, s| {
-            s.draw(list, vertices, instances, first, first_instance)
+            if !super::sr_draw(list,s,[vertices,instances,first,first_instance]){s.draw(list, vertices, instances, first, first_instance)}
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
+        if super::sr_dispatch(this,[x,y,z],0){return}
         with_state(this, |list, s| {
             s.check_contract(None);
             s.dispatch(list, x, y, z, 0)
@@ -2775,8 +2927,8 @@ const METHODS: [(usize, *const ()); 54] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, query_mark::<true> as *const ()),             // 0xe0 BeginQuery
+    (29, query_mark::<false> as *const ()),             // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310

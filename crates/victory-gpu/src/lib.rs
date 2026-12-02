@@ -15,6 +15,10 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(all(windows,feature="diagnostics"))]
+pub mod ab_pan_study;
+#[cfg(all(windows,feature="diagnostics"))]
+pub(crate) mod ac_pose;
 pub mod allocclass;
 #[cfg(windows)]
 mod background;
@@ -76,6 +80,8 @@ pub mod list;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
+mod native_dxc_runtime;
+#[cfg(windows)]
 mod picked;
 #[cfg(windows)]
 mod passframe;
@@ -113,6 +119,7 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+#[cfg(feature="diagnostics")]mod instance_writer;
 #[cfg(windows)]
 mod shared;
 #[cfg(windows)]

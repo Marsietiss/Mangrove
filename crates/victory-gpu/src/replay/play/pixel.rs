@@ -495,8 +495,7 @@ impl Player {
         states: &States,
         t: &Textures,
         copied: bool,
-        scratch: &mut u64,
-        out: &mut Vec<Cmd>,
+        (scratch, out): (&mut u64, &mut Vec<Cmd>),
     ) {
         let (mut to, mut from, mut copies) = (Vec::new(), Vec::new(), Vec::new());
         let mut moved = HashSet::new();
@@ -720,7 +719,7 @@ impl Player {
                     let runs = if c.runs_shaders() { pso } else { NONE };
                     let mut take = |before: bool, part: u32, spots: &[Spot], out: &mut Vec<Cmd>| {
                         let first = samples.len() as u64;
-                        self.take(spots, first, &states, &t, copied && !before, &mut scratch, out);
+                        self.take(spots, first, &states, &t, copied && !before, (&mut scratch, out));
                         samples.extend(spots.iter().map(|spot| Sample {
                             list: here,
                             command: n,

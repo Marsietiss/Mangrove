@@ -176,28 +176,6 @@ fn runs_of(shadow: &Shadow, pieces: &[u32]) -> Vec<CardSpan> {
     out
 }
 
-/// The hash passes after a send: of `runs`, the pending pieces are left
-/// out (and forced into this submission's compare).
-pub(super) fn hold_back(shadow: &Shadow, runs: Vec<CardSpan>) -> Vec<CardSpan> {
-    let mut kept: Vec<u32> = with(shadow, |state| {
-        let mut kept = Vec::new();
-        for run in &runs {
-            for piece in run.first..run.first + run.pieces {
-                let p = piece as usize;
-                if state.pending.get(p).copied().unwrap_or(false) {
-                    state.forced[p] = true;
-                } else {
-                    kept.push(piece);
-                }
-            }
-        }
-        kept
-    });
-    kept.sort_unstable();
-    kept.dedup();
-    runs_of(shadow, &kept)
-}
-
 /// Of a declared `span` of the copy: the runs `[i0, i1)` of its pieces (by
 /// index in the span) to compare now; the others are marked pending.
 pub(super) fn select(shadow: &Shadow, span: &CardSpan) -> Vec<(u32, u32)> {

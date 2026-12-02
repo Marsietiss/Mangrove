@@ -187,6 +187,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    sr_occurrences:std::sync::atomic::AtomicU32,
+    sr_frozen:std::sync::OnceLock<Option<((windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,u64),Option<(u64,u8)>)>>,
     /// The title's frame when it began the recording: one plus its presents
     /// (`crate::passframe`; the translating thread's list frame).
     frame: u64,
@@ -212,6 +214,7 @@ impl Recording {
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
+            sr_occurrences:0.into(),sr_frozen:Default::default(),
             abandoned: AtomicBool::new(false),
             frame: crate::passframe::issued_frame(),
         }
@@ -247,6 +250,11 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    pub(crate) fn sr_on_queue(&self){self.sr_occurrences.fetch_add(1,std::sync::atomic::Ordering::AcqRel);}
+    pub(crate) fn sr_uncut_once(&self)->Option<((windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,u64),Option<(u64,u8)>)>{
+       if !self.done()||self.abandoned.load(Acquire)||self.sr_occurrences.load(Acquire)!=1{return None}
+       self.sr_frozen.get()?.clone()
+    }
     /// Translates what there is.
     fn run(&self) {
         loop {
@@ -271,6 +279,10 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                if crate::streamline::strict_router::director::staged::enabled(){
+                   // Sole translator still owns this back; publish before done Release.
+                   let _=self.sr_frozen.set(super::sr_frozen_uncut(back));
+                }
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
@@ -508,6 +520,9 @@ const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
 const CLEAR_UAV: u64 = after(18);
+#[cfg(feature="diagnostics")]const COVERAGE_MARK:u64=after(19);
+#[cfg(feature="diagnostics")]pub(super)fn mark(this:This,words:&[u64]){front(this).put(COVERAGE_MARK,words)}
+
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -708,6 +723,7 @@ fn view_words(handle: u64) -> [u64; 2] {
     }
     words
 }
+#[expect(clippy::too_many_arguments, reason = "Serializes the D3D clear-UAV call and its format selector without changing the wire layout")]
 fn clear_uav_put(this: This, gpu: u64, cpu: u64, resource: This, values: *const [u32; 4], count: u32, rects: *const Rect, float: bool) {
     if values.is_null() {
         return;
@@ -1278,6 +1294,26 @@ fn translate_peephole<'a>(sink: &mut impl Sink, stream: &'a [u64], left: impl Fn
 
 /// One call of a stream made on `list`; whether it closed the list.
 fn emit_one(list: This, op: u64, w: &[u64]) -> bool {
+    #[cfg(feature="diagnostics")]
+    if super::coverage_on() {
+        if op == COVERAGE_MARK {
+            let t=unsafe{&*list.cast::<List>()};
+            match w {
+                [bit @ (2|4|8|16)]=>{t.coverage_pending.fetch_or(*bit as u8,Release);},
+                [begin @ (0|1),heap,kind,index] if *kind<=u32::MAX as u64 && *index<=u32::MAX as u64=>{
+                    if let Ok(mut a)=t.coverage.ledger.lock(){a.event(*begin!=0,*heap,*kind as u32,*index as u32)}
+                },
+                _=>{t.coverage_pending.fetch_or(8,Release);}
+            }
+            return false;
+        }
+        if op==Plain::DRAW as u64 || op==Plain::DRAW_INDEXED as u64 {
+            let expected=if op==Plain::DRAW as u64{4}else{5};
+            if w.len()!=expected{super::coverage_note(list,8);run_plain(op,list,w);}
+            else{super::coverage::in_draw(list,||run_plain(op,list,w));}
+            return false;
+        }
+    }
     if run_plain(op, list, w) {
         return false;
     }
@@ -1286,7 +1322,9 @@ fn emit_one(list: This, op: u64, w: &[u64]) -> bool {
         RESET => {
             // (Only whether there is an allocator is looked at.)
             let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-            super::reset(list, allocator, w[0] as This);
+            let _hr=super::reset(list, allocator, w[0] as This);
+            #[cfg(feature="diagnostics")] if super::coverage_on() && _hr==S_OK && !list.is_null()
+                && let Ok(mut a)=unsafe{&(*list.cast::<List>()).coverage.ledger}.lock(){a.reset()}
         }
         CLOSE => {
             super::close(list);
@@ -1368,7 +1406,9 @@ fn emit_one(list: This, op: u64, w: &[u64]) -> bool {
                 at(w, 2 + 2 * step, boxed),
             );
         }
-        _ => {}
+        _ => {
+            #[cfg(feature="diagnostics")]if super::coverage_on()&&!list.is_null(){super::coverage_note(list,8)}
+        }
     }
     false
 }
@@ -1581,6 +1621,7 @@ mod tests {
         let kept = record(slot.as_ptr() as u64);
         slot[1] = 99;
         assert_eq!(kept[1], 2);
+        assert_ne!(kept[1], slot[1]);
         assert_eq!(record(0), [0; RECORD]);
     }
 
@@ -1964,4 +2005,45 @@ mod tests {
         assert!(closed);
         assert_eq!(got, vec![call(RESET, &[0]), call(EXTERNAL, &[1]), call(CLOSE, &[])]);
     }
+}
+
+#[cfg(all(test, feature="diagnostics"))]
+mod coverage_wire_tests{
+ use super::*;use super::super::coverage::{self,Mode};
+ // This test touches only the explicitly selected WARP host. Exercise the actual
+ // guest vtable -> front words -> translation -> same-back authority, across chunks.
+ #[test]#[ignore="requires explicit WARP + VICTORY_THIN + coverage in a fresh process"]
+ fn r14v_thin_cover_regression_clean_direct_not_rejected_merely_for_thin(){
+  assert!(std::env::var("VICTORY_D3D12_WARP").as_deref()==Ok("1")&&wanted()&&super::super::coverage_on());
+  let mut guest=super::super::boxed(0,std::ptr::null(),true);
+  let a=std::ptr::from_mut(guest.as_mut()).cast_const().cast();front(a).begin(0,std::ptr::null());
+  let mut g=super::super::boxed(0,std::ptr::null(),false);
+  let back:This=std::ptr::from_mut(g.as_mut()).cast_const().cast();
+  let foreign=crate::host::host().expect("WARP").new_list().unwrap();
+  let h=||super::super::host_list(back).unwrap();
+  let check=||coverage::in_draw(back,||coverage::scope(h(),0));
+  let chunk=||{let w=std::mem::take(&mut front(a).words);assert!(!w.is_empty());translate(back,&w,||false);};
+  // Open host list from creation; reset marker (as in back_list) must precede any proof.
+  assert!(check().is_err());super::super::close(back);chunk();assert_eq!(check(),Ok(Mode::WholeThin));
+  assert!(coverage::scope(h(),0).is_err());
+  assert!(coverage::in_draw(back,||coverage::scope(&foreign,0)).is_err());
+  assert!(coverage::in_draw(back,||coverage::in_draw(back,||coverage::in_draw(back,||coverage::scope(h(),0)))).is_err());
+  type Query=extern "system" fn(This,This,u32,u32);
+  let begin:Query=crate::object::slot(a,28*8);let end:Query=crate::object::slot(a,29*8);
+  begin(a,a,0,5);assert_eq!(check(),Ok(Mode::WholeThin));chunk();assert_eq!(check(),Ok(Mode::TaggedRowsGuestQuery));
+  end(a,a,0,5);chunk();assert_eq!(check(),Ok(Mode::WholeThin));end(a,a,2,0);chunk();assert_eq!(check(),Ok(Mode::WholeThin));
+  end(a,a,1,8);chunk();assert!(check().is_err());
+  let reset=||{super::super::close(back);front(a).begin(0,std::ptr::null());chunk();};
+  reset();assert_eq!(check(),Ok(Mode::WholeThin));
+  for (slot,reason) in [(31,"untracked_guest_predication"),(27,"untracked_guest_bundle"),(110,"unknown_list_op_or_scope")]{
+   let op:extern "system" fn(This)->HRESULT=crate::object::slot(a,slot*8);let _=op(a);chunk();assert_eq!(check(),Err(reason));
+   reset();
+  }
+  assert_eq!(coverage::in_draw(back,||coverage::scope(h(),16)),Err("external_native_work"));
+  // External closures really execute in order on the translating host and taint its draw state.
+  let w:super::super::External=Box::new(|_|false);front(a).put(EXTERNAL,&[Box::into_raw(Box::new(w))as u64]);chunk();
+  super::super::with_state(back,|h,s|assert_eq!(coverage::in_draw(back,||coverage::scope(h,s.coverage_taint)),Err("external_native_work")));
+  reset();g.kind=1;assert_eq!(check(),Err("guest_not_DIRECT_back"));g.kind=0;assert_eq!(check(),Ok(Mode::WholeThin));
+  println!("WARP host: actual front before/after translation, clean/active/balanced/malformed/reset, missing slots, external, foreign and nested lists passed");
+ }
 }

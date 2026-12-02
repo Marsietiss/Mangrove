@@ -2,6 +2,7 @@
 //! (never through the ANSI profile functions). Pure.
 
 use crate::choices::{Choices, Console};
+use crate::upscale::Preference;
 
 /// The preset choice saved for "Automatic".
 pub const AUTO: &str = "auto";
@@ -11,6 +12,7 @@ pub struct Saved {
     pub disable_motion_blur: bool,
     /// "Experimental: skip large copy-back" (off by default; refused while rt or fast copy is on).
     pub exp_copy_back: bool,
+    pub dlss_sr: Preference,
     /// Empty = `game\` beside play-coolfox\ (the .cmd default).
     pub game_dir: String,
     /// The launcher (`choices.memory`) follows the preset and is not saved.
@@ -21,7 +23,7 @@ pub struct Saved {
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { disable_motion_blur: false, exp_copy_back: false, game_dir: String::new(), choices: Choices::default(), preset: AUTO.to_string() }
+        Saved { disable_motion_blur: false, exp_copy_back: false, dlss_sr: Preference::default(), game_dir: String::new(), choices: Choices::default(), preset: AUTO.to_string() }
     }
 }
 
@@ -30,7 +32,7 @@ pub fn to_text(s: &Saved) -> String {
     let b = |v: bool| if v { "1" } else { "0" };
     format!(
         "# Mangrove launcher settings (written by the launcher window)\r\n\
-game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\nfastcopy={}\r\nfg={}\r\ndisable_motion_blur={}\r\nexp_copy_back={}\r\n",
+game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\nfastcopy={}\r\nfg={}\r\ndisable_motion_blur={}\r\nexp_copy_back={}\r\ndlss_sr_s={}\r\ndlss_sr_x={}\r\n",
         s.game_dir,
         match c.console {
             Console::S => "s",
@@ -43,6 +45,8 @@ game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\nfastcopy={}\r\nfg
         b(c.fg),
         b(s.disable_motion_blur),
         b(s.exp_copy_back),
+        b(s.dlss_sr.enabled(Console::S)),
+        b(s.dlss_sr.enabled(Console::X)),
     )
 }
 
@@ -74,6 +78,8 @@ pub fn from_text(text: &str) -> Saved {
             "fg" => s.choices.fg = on,
             "disable_motion_blur" => s.disable_motion_blur = on,
             "exp_copy_back" => s.exp_copy_back = on,
+            "dlss_sr_s" if matches!(v.trim(), "0" | "1") => s.dlss_sr.set(Console::S, on),
+            "dlss_sr_x" if matches!(v.trim(), "0" | "1") => s.dlss_sr.set(Console::X, on),
             _ => {}
         }
     }
@@ -113,6 +119,7 @@ mod tests {
                 let s = Saved {
                     disable_motion_blur: true,
                     exp_copy_back: true,
+                    dlss_sr: Preference::default(),
                     game_dir: dir.to_string(),
                     choices: Choices {
                         console: Console::X,

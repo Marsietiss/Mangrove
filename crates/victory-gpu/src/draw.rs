@@ -24,9 +24,27 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 
 use crate::dropwhy::{Op, Why};
+#[cfg(feature = "diagnostics")]
+#[path = "native_temporal_trace.rs"]
+pub(crate) mod native_trace;
+#[path="native_lux_submit.rs"]
+pub(crate) mod native_sr_encoder;
+#[cfg(feature="diagnostics")]
+#[path="native_object_motion.rs"] pub(crate) mod object_motion;
+#[path="native_camera_frame.rs"]
+pub(crate) mod native_camera_frame;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+#[path = "native_sr_direct.rs"]
+pub(crate) mod native_sr_direct;
+#[path="native_sr_aux_issue.rs"] pub(crate) mod native_sr_aux_issue;
+#[path = "native_sr_tone.rs"]
+pub(crate) mod native_sr_tone;
+#[path = "native_sr_finish.rs"]
+pub(crate) mod native_sr_finish;
+#[path = "native_sr_graphics.rs"]
+pub(crate) mod native_sr_graphics;
 
 /// `VICTORY_AMBIENT_DEPTH_PLANE` (on unless `0`): the ambient stand-in's
 /// resolve reads a depth view of the scene, never its stencil plane
@@ -750,6 +768,15 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    // Scope is the complete guest recording. State::reset rebuilds from Default; list splits retain it.
+    #[cfg(feature="diagnostics")] pub(crate) coverage_taint:u8,
+    aux_capture: Option<native_sr_aux_issue::Capture>,
+    sr_collect: bool,
+    #[cfg(feature="diagnostics")] object_stage:bool,
+    #[cfg(feature="diagnostics")] object_root:std::collections::HashMap<(usize,u64),Result<object_motion::binding::Published,&'static str>>,
+    sr_bind_id: u64, // monotonically unique native TAA bind (no increments when off)
+    sr_heap: Option<(usize, usize)>,  // actual bound public/native heap identity
+    sr_base: Option<(usize, u64, u32)>, // list object, recording generation, actual uploaded byte offset
     pipeline: usize,
     /// `SetComputeShaderLaunchParametersX`'s override, until the next compute
     /// pipeline (`VICTORY_PIPELINE_PACKET`).
@@ -786,6 +813,7 @@ pub(crate) struct State {
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    #[cfg(feature="diagnostics")] obj_mesh_args:Option<object_motion::Args>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -805,13 +833,21 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    finish_capture: bool,
+    finish_cb: Option<u32>,
+    #[cfg(feature = "diagnostics")]
+    native_tables: Vec<(usize, u8, u32, bool)>, // sampled shader, slot, uploaded base, freshly synthesized
+    native_slot_heap: Option<(usize, usize)>, // registered handle + actual native view heap
+    native_encoder: native_sr_encoder::Prep,
+    #[cfg(feature="diagnostics")]
+    history: native_trace::history::Prepared,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
+    /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
@@ -822,7 +858,7 @@ pub(crate) struct State {
     /// contention (after RAZDA4A-XEN 4e6f7ed, GPL-3.0-or-later).
     dynamic_slab: Option<(usize, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none) → dynamic slot, and the host copy the slot
+    /// address; 0 for none) â†’ dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -970,6 +1006,7 @@ impl State {
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
+        #[cfg(feature="diagnostics")] self.object_root.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
@@ -1108,6 +1145,7 @@ impl<T> Default for HeapRanges<T> {
 }
 
 /// Descriptor-derived references belong to the heap that produced them.
+#[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
@@ -1116,16 +1154,6 @@ pub(crate) struct BufferSweep {
     last_spans: usize,
 }
 
-impl Default for BufferSweep {
-    fn default() -> Self {
-        Self {
-            passes: 0,
-            ranges: HeapRanges::default(),
-            unwatched: Default::default(),
-            last_spans: 0,
-        }
-    }
-}
 
 impl<T> HeapRanges<T> {
     fn clear(&mut self) {
@@ -2333,10 +2361,16 @@ impl State {
     /// [`State::bind`], its parts timed on `lap` (`prep_split`,
     /// `prep_split` 2; else nothing is read).
     fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool, lap: &mut crate::prepsplit::DrawLap) -> bool {
+        #[cfg(feature="diagnostics")]
+        if native_trace::history::on(){native_trace::history::begin(self,p);}
+        if native_sr_encoder::on(){native_sr_encoder::begin(self,p);}
         use crate::prepsplit::draw as part;
         let l = &list.list;
         // Drop reasons (`crate::dropwhy`): set on each way out below.
         self.drop_why = Why::Unattributed;
+        self.sr_base = None;
+        #[cfg(feature = "diagnostics")]
+        if !self.native_tables.is_empty() { self.native_tables.clear(); }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2355,6 +2389,8 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
         if !self.host_heaps_set || self.host_heaps != self.heaps {
+            self.native_slot_heap = None;
+            self.sr_heap = None;
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
             for &h in &self.heaps {
@@ -2366,6 +2402,15 @@ impl State {
                     if title_heap.samplers() {
                         sampler_heap = Some(host_heap.heap.clone());
                     } else {
+                        let needs_heap = native_sr_encoder::on();
+                        #[cfg(feature="diagnostics")]
+                        let needs_heap = needs_heap || native_trace::on();
+                        if needs_heap {
+                            self.native_slot_heap = Some((h, host_heap.heap.as_raw() as usize));
+                        }
+                        if crate::descriptor::host::sr_provenance::on() {
+                            self.sr_heap = Some((h, host_heap.heap.as_raw() as usize));
+                        }
                         view_heap = Some(host_heap.heap.clone());
                     }
                 }
@@ -2433,7 +2478,22 @@ impl State {
                 crate::picked::runs_in(list);
             }
             let zero = zero_views(&stage.shader.hash);
+            self.sr_collect = crate::descriptor::host::sr_provenance::on() && compute && p.stages.len() == 1
+                && stage.shader.hash == crate::descriptor::host::sr_provenance::TAA;
+            let sr_stage = self.sr_collect;
+            #[cfg(feature="diagnostics")]
+            {self.object_stage=object_motion::on() && !compute && p.mesh && stage.shader.hash==object_motion::M;}
             let made = self.tables(list, &t.tables, compute, &zero);
+            #[cfg(feature="diagnostics")] {self.object_stage=false;}
+            self.sr_collect = false;
+            // Only requested by record_sr_finish's own synchronous preparation.
+            // s0 must remain a real mirror; s1 must be a fresh immutable range.
+            if self.finish_capture && stage.shader.hash=="4f4ec7b16673362f" && !compute
+                && zero.is_empty() && made.iter().all(|(slot,_)|*slot!=0) {
+                self.finish_cb=made.iter().find(|(slot,_)|*slot==1)
+                    .and_then(|(_,base)| (*base!=u32::MAX && *base%32==0).then_some(*base/32))
+                    .and_then(|first|first.checked_add(1));
+            }
             STORES.set(true);
             lap.part(part::TABLES);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -2441,6 +2501,8 @@ impl State {
                 self.drop_why = Why::BindTableSlots;
                 return false;
             }
+            #[cfg(feature = "diagnostics")]
+            let trace_slot_bases = native_trace::table_sample(&stage.shader.hash);
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
@@ -2458,7 +2520,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     self.drop_why = Why::BindMemoryNoHeap;
                     return false;
@@ -2494,6 +2556,16 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 {
+                    if trace_slot_bases {
+                        // Exactly the values being sent to THIS stage's root constants,
+                        // including unmodified direct tables. Never reuse the preceding bind.
+                        for u in &t.host.user_data {
+                            if u.root == RootType::Table {
+                                native_trace::uploaded_base(self, &stage.shader.hash, u.slot,
+                                    values[u.index as usize], made.iter().any(|m| m.0 == u.slot));
+                            }
+                        }
+                    }
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
@@ -2501,10 +2573,27 @@ impl State {
                 unsafe {
                     if compute {
                         l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        if let Some(a)=self.aux_capture.as_mut(){a.uploaded(t,values,&made);}
+                        if sr_stage {
+                            let mut tables = t.host.user_data.iter().filter(|u| u.root == RootType::Table && u.slot == 1);
+                            if let Some(u) = tables.next() && tables.next().is_none()
+                                && u.dword==0 && let Some(&sent)=values.get(u.index as usize)
+                                    && made.iter().filter(|m|m.0==1).count()==1
+                                    && made.iter().any(|m| m.0 == 1 && m.1 == sent) {
+                                    static NEXT_SR_BIND: AtomicU64=AtomicU64::new(1);
+                                    self.sr_bind_id=NEXT_SR_BIND.fetch_add(1,Ordering::Relaxed);
+                                    self.sr_base = Some((l.as_raw() as usize, self.recording, sent));
+                                }
+                        }
                     } else {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
+                #[cfg(feature="diagnostics")]
+                if native_trace::history::on(){native_trace::history::bound(self,p,stage,values,&made);}
+                if native_sr_encoder::on(){native_sr_encoder::bound(self,p,stage,values,&made);}
+                #[cfg(feature="diagnostics")]
+                if object_motion::on(){object_motion::uploaded(self,p,stage,values,&made);}
             }
             lap.part(part::CONSTANTS);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -2811,7 +2900,14 @@ impl State {
                             let bias = offset & 15;
                             host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            let _range=host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            #[cfg(feature="diagnostics")]
+                            if object_motion::on(){
+                                let proof=_range.ok_or("root3_constructor_failed").and_then(|(first,n)|
+                                    object_motion::binding::root_raw(s,first,n).ok_or("root3_final_range_outside_shadow"))
+                                    .and_then(|raw|object_motion::binding::publish(raw,host,index,u64::MAX).ok_or("root3_heap_generation_or_physical_publication"));
+                                self.object_root.insert(key,proof);
+                            }
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -2820,6 +2916,7 @@ impl State {
                                 "a root SRV not on 16 bytes reads zeros"
                             );
                             host.null_raw_at(index);
+                            #[cfg(feature="diagnostics")] if object_motion::on(){self.object_root.insert(key,Err("root3_authored_null_unaligned"));}
                         }
                     }
                     None => host.null_raw_at(index),
@@ -4218,6 +4315,34 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        if crate::streamline::strict_router::requested() && self.sr_candidate().is_some() && crate::streamline::strict_router::unqualified_original_is_protected(){crate::streamline::strict_router::fatal("protected main shader on unadmitted/indirect path")}
+
+        #[cfg(feature="diagnostics")]
+        let warm=flags==0 && [x,y,z]==[320,180,1] && self.aux_capture.is_none() &&
+            crate::streamline::strict_router::requested() && native_trace::motion::selected_on() &&
+            crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p|matches!(p.stages.as_slice(),[c] if c.shader.hash=="df11dcd012cd7382")) &&
+            native_trace::selected_window(crate::passframe::list_frame());
+        #[cfg(feature="diagnostics")]
+        if warm{self.aux_capture=Some(native_sr_aux_issue::Capture::reference());}
+        self.dispatch_inner(list,x,y,z,flags,None);
+        #[cfg(feature="diagnostics")]
+        if warm{self.aux_capture=None;}
+    }
+
+    /// The scheduler uses this entry *instead of* dispatch for one admitted TAA.
+    /// Every early exit or failed partial recording remains an explicit failure.
+    /// Neither success nor failure can fall through to the original dispatch.
+    #[expect(dead_code, reason = "Retained entry for the isolated direct-issue route; the shipped path admits a paired sidecar")]
+    pub(crate) fn dispatch_strict_native_taa(&mut self, list: &HostList, groups: [u32;3], flags: u32,
+        admit: native_sr_direct::Admitted<'_>) -> Result<native_sr_direct::Produced,String> {
+        let mut outcome = Err("strict TAA did not reach its verified issue point; do not submit this frame".into());
+        let [x,y,z] = groups;
+        self.dispatch_inner(list,x,y,z,flags,Some(native_sr_direct::late::Call::Direct(admit,&mut outcome)));
+        outcome
+    }
+
+    fn dispatch_inner(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32,
+        strict: Option<native_sr_direct::late::Call<'_,'_>>) {
         // `prep_split` 2: this dispatch's parts timed.
         let mut lap = crate::prepsplit::draw_lap();
         // It may write the arguments a window holds clamped.
@@ -4311,7 +4436,43 @@ impl State {
             x
         };
         // SAFETY: an open list with everything set.
+        if let Some(call) = strict {
+            match call {
+                native_sr_direct::late::Call::Direct(admit,out) => *out=self.record_prepared_native_taa(list,p,[host_x,y,z],flags,admit),
+                native_sr_direct::late::Call::Late(r,out) => {
+                   use crate::streamline::strict_router::director::staged as ds;
+                   if [host_x,y,z]==[320,180,1]&&flags==0 && ds::write(r.frame,list,ds::Way::Native,ds::Op::Temporal){
+                       #[cfg(feature="diagnostics")] native_trace::history::s3::anchor(self,list,p,[host_x,y,z],Some(r.frame));
+                       self.buffers_written();}
+                   *out=self.prepared_gap(list,p,[host_x,y,z],flags,r)
+                },
+            }
+            // No original dispatch, writes bookkeeping, or native fallback on either outcome.
+            return;
+        }
+        crate::streamline::strict_router::director::warm_issue(self,list,p,[host_x,y,z]);
+        #[cfg(feature="diagnostics")]
+        let projected=if self.aux_capture.is_some() && native_trace::motion::selected_on(){
+            match self.warm_selected(list,p,[host_x,y,z]){Ok(v)=>Some(v),Err(reason)=>{
+                tracing::info!(target:"victory_gpu::native_taa",frame=crate::passframe::list_frame(),%reason,"NTSELECT_SKIP");None}}
+        }else{None};
+        #[cfg(feature="diagnostics")] native_trace::history::photo_path::sampled::before(self,list,p,[host_x,y,z],flags);
         unsafe { list.list.Dispatch(host_x, y, z) };
+        if self.native_encoder.role.is_some(){native_sr_encoder::issued(self,list,p,[host_x,y,z],flags);}
+        else{
+            #[cfg(feature="diagnostics")]
+            native_sr_encoder::other();
+        }
+        #[cfg(feature="diagnostics")] if flags==0{native_trace::history::s3::anchor(self,list,p,[host_x,y,z],None);}
+        if crate::streamline::strict_router::requested() && matches!(p.stages.as_slice(),[c] if c.shader.hash=="df11dcd012cd7382"){
+            crate::streamline::strict_router::director::original(list,false);
+        }
+        #[cfg(feature="diagnostics")]
+        if native_trace::history::on(){native_trace::history::issue(self,list,"dispatch",[host_x,y,z]);}
+        let input_witness=native_sr_encoder::survey_issued(self,list,p,[host_x,y,z],flags);
+        #[cfg(feature="diagnostics")]
+        let input_witness=native_trace::issue_projected(self,list,p,"dispatch",[host_x,y,z],projected.as_ref())||input_witness;
+        if input_witness{self.host_rebound();}
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.reflection(list, p);
@@ -4775,6 +4936,8 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if crate::streamline::strict_router::requested() && self.sr_candidate().is_some() && crate::streamline::strict_router::unqualified_original_is_protected(){crate::streamline::strict_router::fatal("protected main shader on unadmitted/indirect path")}
+
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -4796,7 +4959,15 @@ impl State {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature="diagnostics")] let r_measure=native_trace::history::r_buffer::begin(self,list,"mesh",x.min(65_535),1);
+            unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+            #[cfg(feature="diagnostics")] native_trace::history::r_buffer::end(list,r_measure);
+                    #[cfg(feature="diagnostics")]
+                    if object_motion::on(){object_motion::direct(self,list,&l6,x);}
+                    #[cfg(feature="diagnostics")]
+                    if native_trace::history::on(){native_trace::history::issue(self,list,"mesh",[x.min(65_535),1,1]);}
+                    #[cfg(feature = "diagnostics")]
+                    if native_trace::on() && let Some(p)=crate::pipeline::host_pipeline(self.pipeline as This) {native_trace::issue(self,list,p,"mesh",[x.min(65_535),1,1]);}
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4845,7 +5016,7 @@ impl State {
             let draws: u32 = census.1.values().sum();
             if draws > 0 {
                 let mut rects: Vec<([i32; 4], u32)> = census.1.iter().map(|(r, n)| (*r, *n)).collect();
-                rects.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                rects.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
                 let scissors: Vec<String> = rects
                     .iter()
                     .take(5)
@@ -4974,6 +5145,71 @@ impl State {
         }
     }
 
+    /// For a renderer route called after a successful native bind and before any alternate
+    /// commands. Returns only native INPUT provenance, not permission to skip TAA or present.
+    pub(crate) fn native_taa_prepared(&self,list:&HostList,p:&HostPipeline,groups:[u32;3])
+        ->Option<crate::descriptor::host::sr_provenance::PreparedNativeTaa> {
+        use crate::descriptor::host::sr_provenance::{on,PreparedNativeTaa};
+        if !on() || !p.compute || p.stages.len()!=1 || groups.contains(&0) || groups[2]!=1 || self.sr_bind_id==0{return None}
+        let inputs=self.native_taa_inputs(list,p)?;
+        let t=p.stages[0].translated();
+        if t.threads!=Some([8,8,1]){return None}
+        for (dw,reg) in [(56,129),(32,130),(80,133)] {
+            if t.used.iter().filter(|u|u.kind==ResourceType::Srv && u.root==RootType::Table && u.slot==1
+                && u.table_offset_dwords==dw && u.lower_bound==reg).count()!=1{return None}
+        }
+        let grid_extent=[groups[0].checked_mul(8)?,groups[1].checked_mul(8)?];
+        for slot in [&inputs.color,&inputs.depth,&inputs.motion]{if slot.exact_extent()!=Some(grid_extent){return None}}
+        let r=[inputs.color.copy.texture.as_raw(),inputs.depth.copy.texture.as_raw(),inputs.motion.copy.texture.as_raw()];
+        if r[0]==r[1] || r[0]==r[2] || r[1]==r[2]{return None}
+        Some(PreparedNativeTaa{
+            inputs, grid_extent, bind_id:self.sr_bind_id,
+            #[cfg(feature="diagnostics")] group_count:groups,
+            #[cfg(feature="diagnostics")] list_id:list.list.as_raw() as usize,
+            #[cfg(feature="diagnostics")] pipeline_id:p.pso.as_raw() as usize,
+            #[cfg(feature="diagnostics")] root_id:p.root.as_raw() as usize,
+        })
+    }
+
+    /// Recheck in the renderer's ownership critical section, never cache success across a
+    /// rebinding, submission or descriptor rewrite. This method does not itself lock the queue.
+    #[cfg(feature="diagnostics")]
+    pub(crate) fn native_taa_prepared_current(&self,list:&HostList,p:&HostPipeline,groups:[u32;3],
+        prior:&crate::descriptor::host::sr_provenance::PreparedNativeTaa)->bool {
+        if prior.list_id!=list.list.as_raw() as usize || prior.pipeline_id!=p.pso.as_raw() as usize
+          || prior.root_id!=p.root.as_raw() as usize || prior.group_count!=groups
+          || self.sr_bind_id!=prior.bind_id || self.tables_gone{return false}
+        let Some(curr)=self.native_taa_inputs(list,p)else{return false};
+        let a=&prior.inputs;
+        a.recording==curr.recording && a.heap_id==curr.heap_id && a.base_index==curr.base_index &&
+            [(&a.color,&curr.color),(&a.depth,&curr.depth),(&a.motion,&curr.motion)].iter().all(|(x,y)|
+                x.generation==y.generation && x.slot==y.slot && std::sync::Arc::ptr_eq(&x.copy,&y.copy))
+    }
+
+    /// Only immediately after a successful bind on the original directly recorded command.
+    /// A caller retaining a receipt must check it again before actual queue use.
+    pub(crate) fn native_taa_inputs(&self, list: &HostList, p: &HostPipeline)
+        -> Option<crate::descriptor::host::sr_provenance::Inputs>
+    {
+        let (id, rec, offset) = self.sr_base?;
+        if !p.compute || p.stages.len() != 1 || p.stages[0].shader.hash != crate::descriptor::host::sr_provenance::TAA
+            || self.tables_gone || !self.host_heaps_set || self.host_heaps != self.heaps
+            || self.host_roots[1] != p.root.as_raw() as usize || self.host_pipeline != p.pso.as_raw() as usize
+            || rec == 0 || rec != self.recording || list.list.as_raw() as usize != id || offset % 32 != 0 { return None; }
+        let base = offset / 32;
+        let last = base.checked_add(10)?;
+        let (registered,native) = self.sr_heap?;
+        crate::descriptor::with_heap(registered, |g| {
+            // State::dynamic keys are Heap data pointers (not registered public objects).
+            let hp = std::ptr::from_ref(g) as usize;
+            if !self.dynamic.iter().any(|&(heap, first, n)| heap == hp && base >= first
+                && last.checked_sub(first).is_some_and(|v| v < n)) { return None; }
+            let h = g.native_trace_host_if_made()?;
+            if g.samplers() || h.heap.as_raw() as usize != native { return None; }
+            h.sr_triplet(rec, base)
+        }).flatten()
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -4995,6 +5231,15 @@ impl State {
         compute: bool,
         zero: &[(u8, u32)],
     ) -> Few<(u8, u32), 16> {
+        self.tables_core(list, plan, compute, zero, None)
+    }
+
+    // Only the private tone recorder passes scene: its plan contains ONLY table 1,
+    // +304 is its validated HDR Texture2D. No cache entry or listed override.
+    fn tables_core(
+        &mut self, list: &HostList, plan: &TablePlan, compute: bool, zero: &[(u8, u32)],
+        scene: Option<&ID3D12Resource>,
+    ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         // Slots made afresh only for `zero`: when the table cannot be made
         // afresh after all, their direct entries go the per-entry way.
@@ -5004,7 +5249,7 @@ impl State {
         let zeroed = |slot: u8, k: u32| zero.iter().any(|&(s, d)| s == slot && d / 8 == k);
         for group in &plan.groups {
             let slot = group.slot;
-            let snapshot = group.has_cbv
+            let snapshot = self.aux_capture.is_some() || scene.is_some() || group.has_cbv
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -5104,7 +5349,7 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            if self.aux_capture.is_none() && scene.is_none() && let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -5161,7 +5406,9 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            if self.aux_capture.is_none() && scene.is_none() {
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), #[cfg(feature="diagnostics")] diagnostic:Default::default() });
+            }
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5181,11 +5428,34 @@ impl State {
             let recording = self.recording;
             // The listed views' copies: one driver call for the table
             // (`list_copy_batch`, live) or one each as before.
+            #[cfg(feature="diagnostics")]
+            let obj_tab=self.object_stage && slot==1 && n>3 && self.aux_capture.is_none() && scene.is_none();
+            #[cfg(feature="diagnostics")]
+            let mut obj:[Option<object_motion::binding::Raw>;2]=[None,None];
+            #[cfg(feature="diagnostics")]
+            let photo_tab=native_trace::history::r_buffer::on() && !compute && slot==0 && self.aux_capture.is_none() && scene.is_none();
+            #[cfg(feature="diagnostics")] let mut photo:[Option<object_motion::binding::Raw>;3]=[None,None,None];
+            #[cfg(feature="diagnostics")] let photo_j=|k:u32|match k{1=>Some(0usize),21=>Some(1),38=>Some(2),_=>None};
+            let mut lux_listed=None;
             let mut copies = crate::descriptor::host::ListCopies::new(host, crate::perf::list_copy_batch());
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
+                let _sr_writer = if self.sr_collect && slot == 1 && (matches!(k,4|7|10)||(k==9 && crate::descriptor::host::sr_provenance::t146_on())) {
+                    host.sr_watch(first + k, recording, k * 8)
+                } else { None };
                 let index = first + k;
+                if let Some(r) = scene && slot == 1 && k == 304 / 8 {
+                    // Prior to make_listed_in / CB snapshots / cached descriptor copies.
+                    // The caller has validated format and owns its pre-read barrier.
+                    let Some(device_host) = crate::host::host() else {
+                        // An unmaterialized table cannot be reported as usable.
+                        made.push((slot, u32::MAX));
+                        return made;
+                    };
+                    host.sr_texture_at_private(device_host, index, r);
+                    continue;
+                }
                 // An entry read as zeros: a null view of its kind (none,
                 // the plain null view).
                 if zeroes && zeroed(slot, k) {
@@ -5203,10 +5473,16 @@ impl State {
                 }
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
+                let lux_want=compute && native_sr_encoder::interested(self,slot,k,false);
+                if self.aux_capture.is_none() && list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed_in(recording, words, index, &mut copies)
+                    && let Some(mut listed) = host.make_listed_lux(recording, words, index, &mut copies,lux_want)
                 {
+                    if lux_want{lux_listed=Some((index,crate::descriptor::host::lux_listed(recording,words)));}
+                    #[cfg(feature="diagnostics")]
+                    if obj_tab && matches!(k,1|3){obj[usize::from(k==3)]=crate::descriptor::host::object_listed(recording,words);}
+                    #[cfg(feature="diagnostics")]
+                    if photo_tab && let Some(j)=photo_j(k){photo[j]=crate::descriptor::host::object_listed(recording,words);}
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -5257,6 +5533,7 @@ impl State {
                         }
                         if let Some((buffer, gpu)) = list.snapshot_placed_constants(address, size) {
                             host.constant_at(index, &buffer, gpu, size);
+                            if let (Some(a),Some(u))=(&mut self.aux_capture,used){a.add(index,u,crate::descriptor::host::aux_views::Live::cb(host,index))}
                             continue;
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
@@ -5267,17 +5544,57 @@ impl State {
                             }
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot, &buffer, gpu);
-                        host.constant_at(index, &buffer, gpu, size);
+                        let dest = (std::ptr::from_ref(heap) as usize, index);
+                        list.defer_constants(to, address as *const u8, size as usize, dest, &buffer, gpu);
+                        #[cfg(feature = "diagnostics")]
+                        let observe = compute && slot==1 && k==21 && size==480 && native_trace::camera::on();
+                        #[cfg(not(feature = "diagnostics"))]
+                        let observe = false;
+                        #[cfg(feature="diagnostics")]
+                        let motion=compute && slot==1 && k==22 && size==208 && native_trace::motion::on();
+                        #[cfg(not(feature="diagnostics"))]
+                        let motion=false;
+                        let frame = self.sr_collect && compute && slot==1 && k==21 && size==480 && native_camera_frame::on();
+                        let history=self.sr_collect && compute && slot==1 && k==22 && size==208 &&
+                            native_camera_frame::on() && crate::streamline::temporal_build_is_bound();
+                        let lux=compute&&native_sr_encoder::interested(self,slot,k,true);
+                        if observe || frame || motion || history || lux {
+                            if host.install_constant_at(index, &buffer, gpu, size) {
+                                if lux{native_sr_encoder::cb(self,list,host,dest.0,index,&buffer,gpu,to,size as usize);}
+                                #[cfg(feature="diagnostics")]
+                                if observe{native_trace::camera::publication(self,list,dest.0,host,index,host.camera_cpu_handle(index),&buffer,gpu,to);}
+                                #[cfg(feature="diagnostics")]
+                                if motion{native_trace::motion::b18(self,list,host,dest.0,index,&buffer,gpu,to);}
+                                if frame || history{native_camera_frame::publish(self,list,host,dest.0,index,&buffer,gpu,to,size as usize);}
+                            }
+                        } else {
+                            host.constant_at(index, &buffer, gpu, size);
+                        }
+                        if let (Some(a),Some(u))=(&mut self.aux_capture,used){a.add(index,u,crate::descriptor::host::aux_views::Live::cb(host,index))}
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        let lux_watch=compute&&native_sr_encoder::interested(self,slot,k,false);
+                        if let (Some(a),Some(u))=(&mut self.aux_capture,used){
+                            let (v,raw)=if lux_watch{host.lux_make_at_aux(index,&view,Some(u))}else{(host.make_at_aux(index,&view,Some(u)),None)};
+                            a.add_view(index,u,v,&view);
+                            if lux_watch{native_sr_encoder::raw(self,list,host,std::ptr::from_ref(heap)as usize,index,raw);}
+                        } else if lux_watch {
+                            let v=host.lux_make_at(index,&view);
+                            native_sr_encoder::raw(self,list,host,std::ptr::from_ref(heap)as usize,index,v);
+                        } else {
+                            #[cfg(feature="diagnostics")]
+                            if obj_tab && matches!(k,1|3){obj[usize::from(k==3)]=host.object_make_at(index,&view);}
+                            else if photo_tab && let Some(j)=photo_j(k){photo[j]=host.object_make_at(index,&view);}
+                            else{host.make_at(index,&view);}
+                            #[cfg(not(feature="diagnostics"))] host.make_at(index,&view);
+                        }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
-                        if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                        // Only the actual replacement omits the main UAV. The
+                        // diagnostic sidecar is followed by the original full dispatch.
+                        if let Some(kind)=kind && !self.aux_capture.as_ref().is_some_and(|a|a.elides_native_write(slot,k,kind)){
+                            readable(list,kind,&view);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -5302,6 +5619,19 @@ impl State {
                 }
             }
             copies.flush();
+            if let Some((i,Some(v)))=lux_listed{native_sr_encoder::raw(self,list,host,std::ptr::from_ref(heap)as usize,i,Some(v));}
+            // A new list-owned immutable table only. Never replace a cached table or change its draws for a probe.
+            #[cfg(feature="diagnostics")]
+            if obj_tab && let Some(tab)=self.fresh_tables.get_mut(&key) && tab.first==first{
+                for (j,v) in obj.into_iter().enumerate(){tab.diagnostic.set(j,v.and_then(|r|
+                    object_motion::binding::publish(r,host,first+1+2*j as u32,recording)))}
+            }
+            #[cfg(feature="diagnostics")]
+            if photo_tab && let Some(tab)=self.fresh_tables.get_mut(&key) && tab.first==first{
+                for(j,v)in photo.into_iter().enumerate(){tab.diagnostic.set(2+j,v.and_then(|r|
+                    object_motion::binding::publish(r,host,first+[1,21,38][j],recording)))}
+            }
+            if self.sr_collect && slot == 1 { host.sr_seal(first, recording); }
             made.push((slot, first * 32));
         }
         // A table that was only to be made afresh for `zero` and could not be:
@@ -5391,6 +5721,8 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        if crate::streamline::strict_router::requested() && self.sr_candidate().is_some() && crate::streamline::strict_router::unqualified_original_is_protected(){crate::streamline::strict_router::fatal("protected main shader on unadmitted/indirect path")}
+
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -5417,10 +5749,17 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             // SAFETY: an open list with everything set.
+            #[cfg(feature="diagnostics")] let r_measure=native_trace::history::r_buffer::begin(self,list,"draw",count,instances);
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature="diagnostics")] native_trace::history::r_buffer::end(list,r_measure);
+            #[cfg(feature="diagnostics")]
+            if native_trace::history::on(){native_trace::history::issue(self,list,"draw",[count,instances,from]);}
+            self.strict_original_graphic(list,[count,instances,from,first_instance]);
+            #[cfg(feature = "diagnostics")]
+            if native_trace::on() && let Some(p)=crate::pipeline::host_pipeline(self.pipeline as This) {native_trace::issue(self,list,p,"draw",[count,instances,from]);}
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
             crate::dropwhy::drawn_anyway(self.drawn_flags, u64::from(count) * u64::from(instances));
@@ -5528,6 +5867,8 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if crate::streamline::strict_router::requested() && self.sr_candidate().is_some() && crate::streamline::strict_router::unqualified_original_is_protected(){crate::streamline::strict_router::fatal("protected main shader on unadmitted/indirect path")}
+
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -5555,10 +5896,16 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
+            #[cfg(feature="diagnostics")] let r_measure=native_trace::history::r_buffer::begin(self,list,"indexed",indices,instances);
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature="diagnostics")] native_trace::history::r_buffer::end(list,r_measure);
+            #[cfg(feature="diagnostics")]
+            if native_trace::history::on(){native_trace::history::issue(self,list,"indexed",[indices,instances,first]);}
+            #[cfg(feature = "diagnostics")]
+            if native_trace::on() && let Some(p)=crate::pipeline::host_pipeline(self.pipeline as This) {native_trace::issue(self,list,p,"indexed",[indices,instances,first]);}
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
             crate::dropwhy::drawn_anyway(self.drawn_flags, u64::from(indices) * u64::from(instances));
@@ -5584,6 +5931,7 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
+        #[cfg(feature="diagnostics")] native_sr_encoder::other();
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
@@ -5591,6 +5939,7 @@ impl State {
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        #[cfg(feature="diagnostics")] native_sr_encoder::other();
         self.window = None;
         self.batch = None;
     }
@@ -5671,6 +6020,8 @@ impl State {
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+        if crate::streamline::strict_router::requested() && self.sr_candidate().is_some() && crate::streamline::strict_router::unqualified_original_is_protected(){crate::streamline::strict_router::fatal("protected main shader on unadmitted/indirect path")}
+
             crate::pipeline::note_drop(self.pipeline as This);
             self.flicker_indirect(kind, crate::flicker::C::IndirectRefused);
             self.drop_why = Why::Skipped;
@@ -5931,6 +6282,8 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        #[cfg(feature="diagnostics")]
+        if native_trace::history::on(){native_sr_encoder::other();native_trace::history::issue(self,list,"indirect_arguments_unknown",[max,0,0]);}
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -6151,8 +6504,37 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+// The ordinary renderer does not need five inline diagnostic receipts in every
+// prepared table. Keep no heap allocation or retained owner until a real tracked
+// binding publishes. Slots 0/1 are object, slots 2/3/4 are scene photometry.
+#[cfg(feature="diagnostics")]
+struct OptionalOwners<T>(Option<Box<[Option<T>;5]>>);
+#[cfg(feature="diagnostics")]
+impl<T> Default for OptionalOwners<T>{fn default()->Self{Self(None)}}
+#[cfg(feature="diagnostics")]
+impl<T> OptionalOwners<T>{
+    fn set(&mut self,i:usize,v:Option<T>){
+        if v.is_none() && self.0.is_none(){return}
+        let bank=self.0.get_or_insert_with(||Box::new(std::array::from_fn(|_|None)));
+        bank[i]=v;
+        if bank.iter().all(Option::is_none){self.0=None}
+    }
+    fn get(&self,i:usize)->Option<&T>{self.0.as_ref()?.get(i)?.as_ref()}
+}
+#[cfg(all(test,feature="diagnostics"))]
+#[test]fn r14s_lean_cold_tables_keep_no_diagnostic_bank_and_clear_stale_owners(){
+    type T=object_motion::binding::Published;
+    let cold=std::mem::size_of::<OptionalOwners<T>>();let eager=std::mem::size_of::<[Option<T>;5]>();
+    assert_eq!(cold,std::mem::size_of::<usize>());assert!(eager>cold);
+    eprintln!("ordinary diagnostic member was {eager} bytes inline; now {cold} bytes; full fresh table {}",std::mem::size_of::<FreshTable>());
+    let mut o=OptionalOwners::<u32>::default();for i in 0..5{o.set(i,None)}assert!(o.0.is_none());
+    o.set(1,Some(13));o.set(3,Some(19));o.set(1,None);
+    assert_eq!(o.get(1),None);assert_eq!(o.get(3),Some(&19));assert_eq!(o.get(5),None);
+    o.set(3,None);assert!(o.0.is_none());
+}
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
+    #[cfg(feature="diagnostics")] diagnostic:OptionalOwners<object_motion::binding::Published>,
     first: u32,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
@@ -6910,5 +7292,56 @@ mod record_hash_tests {
         state.bind_pipeline(0x30, true);
         assert!(state.sample_mask.is_none(), "graphics bind restores the pipeline's mask");
         assert_eq!(state.pipeline, 0x30);
+    }
+}
+
+// First-stage selector only. Real validation is in the stage recorder and the complete queue seal.
+pub(crate) enum Candidate {Taa,Tone,Spatial,Unsupported}
+impl State {
+    pub(crate) fn sr_candidate(&self)->Option<Candidate>{
+        let p=crate::pipeline::host_pipeline(self.pipeline as crate::object::This)?;
+        for st in &p.stages {
+            let h=st.shader.hash.strip_suffix("-mask").unwrap_or(st.shader.hash.as_str());
+            match h {
+                "df11dcd012cd7382"=>return Some(Candidate::Taa),
+                "6318f669e4f17d65"=>return Some(Candidate::Tone),
+                "4f4ec7b16673362f"=>return Some(Candidate::Spatial),
+                "691c456b95e4519f"=>return Some(Candidate::Unsupported),
+                _=>{}
+            }
+        }
+        None
+    }
+    /// Keep the physical site whose hash the owner will actually consult. A shader
+    /// label by itself does not identify the PSO, root ABI or native command prefix.
+    pub(crate) fn sr_aux_site(&self,list:&HostList)->Option<native_sr_direct::late::TemporalSite>{
+        let p=crate::pipeline::host_pipeline(self.pipeline as crate::object::This)?;
+        native_sr_direct::late::TemporalSite::capture(self,list,p)
+    }
+    pub(crate) fn sr_generation(&self)->u64{self.recording}
+}
+
+impl State {
+    /// Candidate at this recording site, not proof of the future Present. Accept
+    /// only after matching the separate original queued frame at Host::submit.
+    pub(crate) fn strict_sole_base_candidate(&self)->Option<ID3D12Resource>{
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let [h]=self.target_handles.as_slice() else{return None};let r=crate::descriptor::rtv_record(*h)?;
+        let v=r.desc()?;if v.Format!=DXGI_FORMAT_R8G8B8A8_UNORM || v.ViewDimension!=D3D12_RTV_DIMENSION_TEXTURE2D
+          || unsafe{v.Anonymous.Texture2D.MipSlice!=0 || v.Anonymous.Texture2D.PlaneSlice!=0}{return None}
+        let c=crate::resource::made_copy(r.resource)?;let d=unsafe{c.texture.GetDesc()};
+        let [bound]=self.host_targets.as_ref().filter(|(_,z)|z.is_none())?.0.as_slice() else{return None};
+        if c.base!=0 || c.tiled.is_some() || bound.0!=c.texture.as_raw() as usize || bound.1!=r.key()
+          || d.Width!=3840 || d.Height!=2160 || d.Format!=v.Format || d.MipLevels!=1 || d.SampleDesc.Count!=1 {return None}
+        Some(c.texture.clone())
+    }
+    fn strict_original_graphic(&self,list:&HostList,args:[u32;4]){
+        if !crate::streamline::strict_router::requested(){return}
+        let Some(p)=crate::pipeline::host_pipeline(self.pipeline as This)else{return};
+        let [_,ps]=p.stages.as_slice()else{return};let hud=match ps.shader.hash.as_str(){"4f4ec7b16673362f"=>false,"a78d088fa55aa495"=>true,_=>return};
+        if !hud{crate::streamline::strict_router::director::original(list,true)}
+        if args!=[3,1,0,0]{return}
+        let Some(target)=self.strict_sole_base_candidate()else{return};
+        crate::streamline::strict_router::director::graphic(crate::passframe::list_frame(),hud,list,target);
     }
 }

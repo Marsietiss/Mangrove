@@ -353,8 +353,7 @@ pub(crate) fn live_text() -> String {
     match live() {
         Live::Launch => format!("launch ({launch})"),
         Live::Title => "title".into(),
-        Live::Level(l) if l == 0.0 => "black".into(),
-        Live::Level(l) => format!("grey:{l}"),
+        Live::Level(l) => if l == 0.0 { "black".into() } else { format!("grey:{l}") },
     }
 }
 

@@ -1394,7 +1394,7 @@ mod tests {
         assert!(entry_line(&x, true).starts_with("h ") && entry_line(&a, true).starts_with("s "));
         assert_eq!(parse_entries(&line(&key(&some(0x95, 12.0)))), vec![a]);
         // A static sampler's ten words after `h`, a heap one's thirteen after `s`: neither.
-        let wrong = format!("h {}\ns {}\n", &entry_line(&a, false), &entry_line(&x, true)[2..]);
+        let wrong = format!("h {}\ns {}\n", entry_line(&a, false), &entry_line(&x, true)[2..]);
         assert_eq!(parse_entries(&wrong), Vec::<Entry>::new());
     }
 

@@ -431,15 +431,15 @@ impl HostList {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         wait_for_all(host, &self.list);
-                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);#[cfg(feature="diagnostics")]crate::instance_writer::gpu(&to.buffer,at,&between,0,len as u64,self.list.as_raw()as usize,"placed_native_copy");
                     }
                 } else {
-                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64);#[cfg(feature="diagnostics")]crate::instance_writer::gpu(&to.buffer,at,&from.buffer,offset,len as u64,self.list.as_raw()as usize,"placed_native_copy"); };
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);#[cfg(feature="diagnostics")]crate::instance_writer::gpu(&to.buffer,at,from,*offset,len as u64,self.list.as_raw()as usize,"placed_native_copy");
             },
             (None, None) => return false,
         }
@@ -617,6 +617,65 @@ impl HostList {
         self.keep(&buffer);
         Some(buffer)
     }
+}
+
+/// The exact source/destination of a native, title-commanded Shadow -> Shadow
+/// CopyBufferRegion already emitted earlier on this same recording. This is a
+/// *recorded edge*, not a last-writer/content/instance certificate. CPU uploads
+/// and same-resource staging are deliberately not accepted.
+#[cfg(feature="diagnostics")]
+impl HostList {
+    pub(crate) fn mesh_prior_copy(&self, instance:&ID3D12Resource, start:u64, bytes:u64)
+      -> Option<(ID3D12Resource,u64,ID3D12Resource,u64)> {
+        let need=start.checked_add(64)?;let end=need.checked_add(60)?;
+        if bytes<124{return None}
+        let g=self.deferred();if g.copies.len()>4096{return None}
+        let mut result=None;
+        for e in &g.copies {
+            let Step::Placed(p)=e else{continue};
+            if p.shadow.buffer!=*instance{continue}
+            let a=p.shadow.offset(p.dst as u64); let z=a.checked_add(p.len as u64)?;
+            if z<=need||a>=end{continue}
+            // Only a single placed edge covers all 12 previous spatial-transform words.
+            // Unknown writes outside this limited event family are not excluded by this routine.
+            if result.is_some()||a>need||z<end||p.reads_upload(){return None}
+            let from=p.source.as_ref()?;if from.buffer==*instance{return None}
+            let src=from.offset(p.src as u64).checked_add(need-a)?;
+            if src.checked_add(60)?>unsafe{from.buffer.GetDesc()}.Width{return None}
+            result=Some((from.buffer.clone(),src,p.shadow.buffer.clone(),need));
+        }
+        result
+    }
+}
+
+/// Original list's earlier *planned* CPU and placed actions, bounded to registered sparse bytes.
+/// This does not certify submission, a shader-writer address, or content generations.
+#[cfg(feature="diagnostics")]
+impl HostList{
+ pub(crate) fn instance_prior_edges(&self,arm:u64,frame:u64,epoch:u64,sh:&Shadow,off:u64){
+  let Some((title,mapped,_))=sh.instance_addresses(off)else{return};let Ok(off)=usize::try_from(off)else{return};
+  let g=self.deferred();let n=g.copies.len();if n>4096{tracing::info!(target:"victory_gpu::native_taa",arm,frame,epoch,n,"NTINST_PLAN_LIMIT same-list plan unknown");return}
+  let phys=|s:&Shadow,a:usize|{let(start,_)=s.span();s.offset_in(a as u64)?.checked_add(s.offset(start))};
+  let mut opaque=0usize;let mut clipped=0usize;let mut count=0usize;
+  for(i,e)in g.copies.iter().enumerate(){
+   let (class,base,at,len,source,so)=match e{
+    Step::Copy(d,s,n)=>("title_copy",title,*d,*n,0u64,*s as u64),
+    Step::Fill(d,s,n,how)=>{
+     if let Some(card_steps::FillTo::Buffer(r))=how && r==&sh.buffer{("potential_card_fill",off,0,*n,0,*s as u64)}
+     else{("cpu_suballocation_fill",mapped,*d,*n,0,*s as u64)}},
+    Step::Placed(p) if p.shadow.buffer==sh.buffer=>{
+     let Some(at)=phys(&p.shadow,p.dst)else{opaque+=1;continue};let at=at as usize;if let Some(src)=&p.source{let Some(so)=phys(src,p.src)else{opaque+=1;continue};("placed_copy",off,at,p.len,src.id(),so)}
+     else if p.reads_upload(){("placed_upload",off,at,p.len,0,p.src as u64)}else{continue}},
+    Step::Refresh(s,a,n) if s.buffer==sh.buffer=>{let Some(at)=phys(s,*a)else{opaque+=1;continue};("refresh_planned_not_copied",off,at as usize,*n,0,*a as u64)},
+    Step::GpuWrite(s,a,n) if s.buffer==sh.buffer=>{let Some(at)=phys(s,*a)else{opaque+=1;continue};("declared_gpu_write_not_store",off,at as usize,*n,0,0)},
+    Step::Run(_)|Step::Host(..)|Step::Plane(..)=>{opaque+=1;continue},_=>continue
+   };let hit=crate::instance_writer::bounds::lanes(base,at,len);if hit==0{continue}
+   if count>=12{clipped+=1;continue}count+=1;
+   let mask=format!("{hit:032x}");let delta=at as i128-base as i128;
+   tracing::info!(target:"victory_gpu::native_taa",arm,frame,epoch,list=self.list.as_raw()as usize,shadow=sh.id(),off,ordinal=i,class,len,source,so,op_dst_delta=%delta,mask=%mask,"NTINST_PLAN earlier same-recording action; not executed evidence");
+  }
+  tracing::info!(target:"victory_gpu::native_taa",arm,frame,epoch,list=self.list.as_raw()as usize,shadow=sh.id(),off,n,count,opaque,clipped,"NTINST_PLAN_END absence is not absence of writes");
+ }
 }
 
 #[cfg(test)]

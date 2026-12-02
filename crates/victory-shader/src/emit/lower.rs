@@ -117,9 +117,19 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_config(parts, counted, None)
+}
+
+pub(super) fn lower_aux(parts:&Parts, plan:&super::native_sr_aux::Plan, omit:bool)->Result<Lowered,ShaderError>{
+    lower_config(parts,counted_in_threads(parts),Some((plan,omit)))
+}
+
+fn lower_config(parts:&Parts, counted:bool, aux:Option<(&super::native_sr_aux::Plan,bool)>)->Result<Lowered,ShaderError>{
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        let mut l=Lower::new(parts,&bad);
+        l.aux=aux.map(|(p,omit)|super::native_sr_aux::Attempt::new(p,omit));
+        match l.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -266,6 +276,7 @@ fn half_shift(width: u32) -> u32 {
 }
 
 struct Lower<'a> {
+    aux: Option<super::native_sr_aux::Attempt<'a>>,
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
@@ -2243,6 +2254,7 @@ impl<'a> Lower<'a> {
             }
         }
         Lower {
+            aux: None,
             s,
             x,
             bad,
@@ -3114,7 +3126,13 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
-            dxil: self.s.finish(),
+            dxil: if let Some(a)=self.aux.as_ref() {
+                if !a.done(){return Err(unsupported(0,"aux: missing actual DXIL store sites"))}
+                let mut count=0;
+                let bytes=self.s.finish_observed(Some(&mut count));
+                if count!=a.expected(){return Err(unsupported(0,"aux: optimized DXIL store census disagrees"))}
+                bytes
+            } else {self.s.finish()},
             user_data,
             samplers: self.samplers,
         })
@@ -12099,14 +12117,18 @@ impl<'a> Lower<'a> {
             args.extend(vals);
             args.push(self.s.m.i8(0xF));
             let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                "textureStore.f32",
-                Attr::NoUnwind,
-                void,
-                67,
-                &args,
-            );
+            // Preserve address, value, guard and all control flow. The ONLY
+            // optional delta is the terminal void float texture-store call.
+            if !self.aux.as_mut().map(|a|a.store(site)).transpose()?.unwrap_or(false) {
+                self.s.op(
+                    self.cur,
+                    "textureStore.f32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }

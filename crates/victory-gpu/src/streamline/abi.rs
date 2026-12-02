@@ -58,6 +58,12 @@ pub const REFLEX_OPTIONS: StructType = guid(0xf03a_f81a, 0x6d0b, 0x4902, [0xa6, 
 /// `sl::kSDKVersion` of the headers mirrored here (2.14.16).
 pub const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
 
+/// sl_consts.h: this field can retain INVALID_FLOAT when camera motion
+/// is already included. This is an SDK option, not a value to store in the texture.
+pub(crate) fn motion_invalid_ok(value:f32, camera_included:bool)->bool {
+    (value.is_finite() && value.abs()!=f32::MAX) || (camera_included && value==f32::MAX)
+}
+
 // Features (`sl::Feature`).
 pub const FEATURE_DLSS: u32 = 0;
 pub const FEATURE_REFLEX: u32 = 3;
