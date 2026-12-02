@@ -84,10 +84,19 @@ Constraints measured on that line, all of which a re-implementation must keep:
   still ~10 ms better.
 - The allocation must be below 2^37, or shaders that read memory by address read zeros.
 - Writer coverage: the second allocator (a two-ended ring per buffer kind, cursors at
-  +0x77ae340) held ~60% of the guard faults in the rest of the buffer, and the transform-job
-  writer is a separate source. The reference line covers ~99.9% of guard faults; a partial
-  hook set does not.
+  +0x77ae340) and the transform-job writer are separate sources a partial hook set misses.
+  CORRECTION (2026-12-02): the figures "~99.9% of guard faults" and "~60% of the remaining
+  faults" were reported to us and are NOT in the reference package; they are withdrawn as
+  package measurements. The package's own numbers: the ring is 84-85% of ALL guard faults;
+  with the ring out of guards, 247 -> 8 faults/frame on the launcher scene and ~15 on the
+  mover scene; the instruction book MISSES 4.8-6.6% at best.
+- The direct-read host pool needs NO instruction book and NO guards: the card reads live guest
+  PC memory and there is no landing copy, so the put-back hazard does not arise on that route.
+  The elaborate writer book belongs to the separate mirror line, which is parked. Do not
+  conflate the two.
 Correctness: for the DIRECT-read route the live read is how the console works, and the guest's
-own fenced reuse of ring chunks is the mechanism that keeps it correct. That is a reported
-mechanism, not yet verified by us, and it is a concrete candidate answer for RelevantDone. For
+own fenced reuse of ring chunks is the mechanism that keeps it correct ("the pool has a chunk
+back once the card is done with it"). That is a reported mechanism, NOT proven by a must-fail
+test, and the reference's own picture check for this route is not recorded. It is U_Lim under
+our completion timing, not H_Lim, and it is a concrete candidate answer for RelevantDone. For
 the COPY route the consumption-ordering obligation still stands (OP-1).
