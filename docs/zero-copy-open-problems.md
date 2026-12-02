@@ -69,24 +69,38 @@ is unmeasured here.
 The settle census sees only room/present/drain hooks; fences and frame origin are not seen,
 so title-blocked ms is UNKNOWN. Closing this needs the missing hooks.
 
-## OP-10 (I_Lim): no road save and no coordinates, so the road artifact cannot be tested
-Reported from a parallel session: there is NO saved game at the road scene and NO recorded
-coordinates for it. The road-texture artifact therefore cannot be reproduced on demand.
+## OP-10 (I_Lim): road artifact test kit exists; the capture and the attribution are what remain
+CORRECTION (2026-12-02): the earlier entry here said there is NO road save and NO recorded
+coordinates, so the artifact cannot be reproduced on demand. That claim is WITHDRAWN. The
+coordinates and the save exist and are recorded; see `docs/road-artifact-test-kit.md`.
 
-Consequence: every claim about the road picture is UNJUDGEABLE until a save and coordinates
-exist. That includes whether an overwrite caused it, whether the confirmed put-back lost-write
-mechanism or the premature-completion mechanism is responsible (the two are distinct and
-neither is attributed), and the road ladder in the direct-read judgement plan, which requires
-a road run. The shop-front bar cannot substitute: it is a different scene, and the artifact is
-not observable there.
+What exists (evidenced in the kit doc):
+- Road spot x = -2292, y = -5547, z = 3, heading 0, clock 12:00, on foot, gameplay camera,
+  256 lists. Primary record: run 20261202-094222 `env.txt` `VICTORY_START_SPOT=-2292,-5547,3,0`
+  and `victory.log` lines 1670 / 14424 / 14942; `ledger/runs.jsonl` records the same spot for
+  16 runs on 2026-12-02.
+- Save: title 7952987A, `data-9376` on the substrate rig. The stable road-era snapshot
+  `data-9376-backup-ringhost` (2026-12-02 18:09) loads in the road scene about 66 m from the
+  spot (run 180920 `victory.log` line 5208). Progress save sha256 and size are in the kit doc.
+  The save binary is not committed (personal game progress, live/moving, 204 MB data dir).
+- Recipe: artifact config (`LOW_L0_DMA=1`, `UNIFIED_BACK=0`, `CARD_STEPS=2`, `L0_EPOCH_CLASS`
+  off) plus the teleport; clean control adds `L0_EPOCH_CLASS=1` (runs 094222 / 095849 clean).
 
-Class: I_Lim, a missing test artifact. It is not a limit on any fix, and it must not be read as
-evidence that the artifact is gone or that a mechanism is cleared.
+What is still missing (the open part):
+- A recorder capture showing the artifact at the spot. It was seen by eye in run 070512
+  (user-driven, no recording); the recorder refused starts during the road runs (disk below
+  25 GB; a stale window-pinned capture was active). No dedicated road footage exists.
+- A recorded teleport run with the artifact config at the spot (the 16 recorded road runs all
+  used the clean `L0_EPOCH_CLASS=1` config).
+- The in-game mechanism attribution: put-back lost-write (RING-PUTBACK-1, confirmed by code)
+  vs premature-completion / flight-snapshot (PB-23, card canary FAIL) are distinct and neither
+  is attributed in-game.
 
-Needed to close it: a save at the road scene, the world coordinates and heading, the time of
-day, the list count and the settings used, and a recorder capture showing the artifact. Until
-then the road artifact stays OPEN and UNATTRIBUTED, and no release note or finding may cite it
-as fixed, as reproduced, or as caused by a particular mechanism.
+Class: I_Lim. The test artifacts exist; the remaining gaps are a capture and an attribution
+run, not a hardware limit, and not a missing save or coordinates. Until the capture and the
+attribution run land, the road artifact stays OPEN and UNATTRIBUTED: no release note or
+finding may cite it as fixed, as reproduced on camera, or as caused by a particular mechanism.
+The shop-front bar still cannot substitute for the road scene.
 
 ## OP-9 (I_Lim): re-implement the direct-read ring route behind a switch
 The large prize is the ring block in PC memory read by the card DIRECTLY, not a card-side copy
