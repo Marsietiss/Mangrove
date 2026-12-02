@@ -56,3 +56,31 @@ Any pack/prune must keep array slots and refuse typed/strided views (OP-4).
 ## G-8: "accept any heap-sync round" without the done-signal guard (correctness)
 Died: the take_now guard is the stale-records fix; accepting any round without bounding by a
 relevant completion signal reads stale descriptors. Keep the guard (OP-1).
+
+## G-9: per-piece substitution inside a registered buffer (I_Lim, inert as written)
+Died as written: the serve lookup asks for a placement covering the whole registered buffer and
+the placement predicate requires `start + len <= placement.end()`, so a ring-only placement
+cannot serve it and the buffer falls back to the copy path. The smallest live unit is the
+registered buffer, not the ring. A hybrid that serves the GPU-read-only pieces live while
+filling the GPU-writable pieces by card copy inside the host region has no view and no write
+watch, and keeps the put-back lost write. Sub-range serve is a real code change, not a config.
+Confirmed independently by two refuters. Not a hardware limit.
+
+## G-10: the "tell costs more than asking, therefore a loss" headline (measurement error)
+Died: the comparison used a single-ask mirror figure (3.5 ms) against a per-submit tell cost
+(5.95-6.92 ms). The fair per-submit ask baseline is 6.6-7.4 ms, which makes tell roughly
+break-even. Withdrawn as a cost conclusion. The separate coverage argument still stands: the
+guard-fault-based coverage figure is an upper bound blind to open-page writes, and residual
+writers are never told.
+
+## G-11: a regression fallback that releases without copying out (correctness)
+Died as written: releasing a substituted sub-region with no copy-out loses the guest's live
+bytes. The correct sequence already exists in-tree (let the heap go, copy bytes out,
+release-with-preserve, re-map views), and it disproves the claim that per-piece preserve must
+fail with error 87. Any fallback must copy out first.
+
+## G-12: answering a 32-bit reservation request above 4 GiB (contract)
+Died as written: a substitution window of (2^32, 2^37) answers a flags-7 32-bit request above
+4 GiB, breaking the address-width rule and contradicting the span bound that is now
+machine-verified for the L0 gate. The below-2^37 ceiling and the request's address width are
+separate constraints and both must hold.
