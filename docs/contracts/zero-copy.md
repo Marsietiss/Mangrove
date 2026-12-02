@@ -77,10 +77,17 @@ Every rule has a must-fail test (named in the canary/test suite).
   range_is_gpu_readonly needs it to route GPU-RO runs. Clearing it makes the gate refuse
   every run: safe, no gain. Do not "fix the code to match" the old text.
 - PB-18 (FLIGHT-SNAPSHOT / source-epoch) [TEXT FROZEN 12-02: changes only from an audit or
-  measurement finding, cited] every direct L0 copy consumes bytes of its
-  submission epoch; a title write after that epoch belongs to a later flight and must not
-  alter the earlier destination. A live-memory read at GPU execution violates this when the
-  source is reused between record and execution. MEASURED (card canary FAIL for live L0; upload-snapshot control PASS); THEIRS native assumed serialized flights.
+  measurement finding, cited; AMENDED 12-02 after the snapshot-path audit: the epoch is
+  bounded by 'told done', not by the submit call; RE-FROZEN 12-02 after the event ladder:
+  next change only from a measured ladder outcome] every copy a submission reads (direct
+  or snapshot) consumes bytes of its submission EPOCH = the window from its submit call to
+  the first moment the title can have been TOLD the work is done (a fence value it can
+  read, GX-A12; a frame origin, GX-A21; any other done signal). Inside the window: every
+  title write made before the call MUST be seen (CP-A25 duty); a write after the call is
+  the title's race, either value legal (CP-A25 freedom, CP-A2), counted, not judged. A
+  write after the title was told done belongs to a later flight and must not alter the
+  earlier destination. A live-memory read at GPU execution violates this when the title
+  is told done (and reuses the source) before the card has read it. MEASURED (card canary FAIL for live L0; upload-snapshot control PASS); THEIRS native assumed serialized flights.
   Classification (HARD rule): NOT H_Lim. I_Lim (our placed-heap VA fixed at open, protect/
   release fail under a standing heap, queue backlog, guard cost) + U_Lim (epoch route below
   not measured). A source is legal only by ONE of:
@@ -136,22 +143,35 @@ Every rule has a must-fail test (named in the canary/test suite).
   torn, refuse. Arming first also catches a write in progress (a multi-store update that
   straddles the copy: its later stores land after the arm). Comparing the bytes twice is
   not enough (a write and a write-back of the same value between the reads is missed).
-  A passing recheck proves CONSISTENCY (no write overlapped the copy), NOT EPOCH: call
-  begins (epoch A) -> another thread writes B -> detection armed -> copy reads B ->
-  recheck passes = a consistent copy of B. Epoch-A correctness needs detection armed at or
-  before the submit call begins (then the write of B is seen). Otherwise the result is
-  classed 'consistent, epoch unproven': SILENT when the write came from another thread
-  during the call, a VIOLATION when it came after the call returned. An implementation
-  never reports the first as proven epoch A.
-  THE INTENDED EPOCH IS FIXED AT THE SUBMIT CALL (CP-A25: what the title wrote before the
-  call). A fallback is valid only while it can still produce THOSE bytes: they are
-  provably unchanged since the call (detection armed at or before it shows no
-  overlapping write), or a copy taken before the call returned is still held. Once they
-  are overwritten and no copy exists, no rebuild recovers them: a snapshot of the newer
-  bytes is a DIFFERENT epoch and must never be shipped as the intended one. Such a case is
-  counted as a violation (fail loud); the only cure is prevention (capture before the call
-  returns). Which epoch a write by ANOTHER title thread DURING the call belongs to is not
-  fixed by the contract: SILENT, counted, never assumed.
+  A passing recheck proves CONSISTENCY (no write overlapped the copy), not the epoch. The
+  epoch test is separate: the copy holds every write made before the submit call (the
+  journal duty, CP-A25) AND was taken before any done signal for that submission reached
+  the title. A copy of bytes written after the call (call -> write B -> copy B) is LEGAL
+  if both hold (the title's race, CP-A2); it is a VIOLATION if the copy was taken after a
+  done signal reached the title, or if a pre-call write is missing. A copy taken on another
+  thread after the call returned (async submit) is therefore legal only while no done
+  signal for its submission can have reached the title; that is counted per copy.
+  A FALLBACK is valid only while the epoch window is still open (no done signal for the
+  submission has reached the title) or a copy taken inside it is still held. Once the
+  title was told done and reused the bytes, no rebuild recovers them: a snapshot of the
+  later bytes is a later flight's epoch and must never be shipped as this one. Such a
+  case is counted as a violation (fail loud); the cure is prevention (copy, or hold the
+  done signal, before the window closes).
+  MEASURING IT (event ladder; a count names which rung it saw):
+    source read completes before done ............ legal
+    consuming fence retires before done .......... proven safe (if the fence covers the read)
+    done before the consuming fence .............. POTENTIAL violation only (the card may
+                                                   have read the source already)
+    source read after the relevant done .......... CONFIRMED violation
+    title reuses the source after done, before
+    the read ..................................... CONFIRMED hazardous reuse
+  'Relevant done' must be ESTABLISHED, not assumed: the signal counts only for memory whose
+  reuse the title actually keys on it (which fence or frame token authorizes reuse of a
+  given source is U_Lim until shown). A submission in flight after a later frame's token
+  is a potential violation, never a confirmed one by itself.
+  INTERNAL vs CONSOLE: a missing protection of ours (no second ask, no retention, admission
+  on GPU-RO alone) means safety is NOT PROVEN (an internal design violation); it is a
+  console-contract violation only when a confirmed rung above shows it observable.
   FRAME-LEVEL SYNC IS TOO COARSE: PB-18 is a per-chunk rule. Pacing (PresentX hold, origin
   gating, present drain) bounds frames, not chunks: with even one frame of CPU lead a ring
   chunk can be rewritten before the card reads it (CODE/GUESS: holds whenever a chunk is
@@ -165,7 +185,8 @@ Every rule has a must-fail test (named in the canary/test suite).
   admitted with a release or title write injected between the admitting check and the
   protection (the check-then-protect gap) or between record and the consuming fence; a
   title write overlapping a snapshot copy in progress that the recheck passes; a fallback
-  that ships a snapshot of bytes written after the submit call as the intended epoch.
+  that ships a snapshot of bytes written after a done signal reached the title; a copy that
+  misses a write made before the submit call.
 - PB-19 (overlap identity) descriptor/table and buffer views sharing backing use one backing
   identity + generation, exact inner offsets. Keeps AL-1/3, MEM-A16, PB-1/2/5. Must-fail:
   overlapping views resolve different bytes or wrongly invalidate each other.
