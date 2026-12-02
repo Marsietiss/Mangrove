@@ -1,5 +1,87 @@
 # Changes
 
+## 0.4.5-exp4 (since 0.4.5-exp3)
+
+Corrected experimental pre-release. 0.4.5-exp3 was withdrawn because the
+launcher's performance presets carried a stale picture warning. This release
+fixes that, turns the two confirmed picture fixes on in the exe itself, and
+merges the two fast-copy variables into one user-facing switch. **No zero-copy
+is in this release** (the 0.4.5-exp3 exclusion is kept, verified absent).
+
+### DEFAULT CHANGES: a bare exe run now differs from 0.4.5-exp3
+
+These are exe defaults, not launcher-only settings, so running `victory.exe`
+directly (or through a third-party launcher) now gets both fixes. Every switch
+is kept, so each can still be turned off.
+
+- **Freeze fix on** (`VICTORY_MAP_DECOUPLE`, was 0, now **3**). Level 3: a free
+  of a whole allocation finds its end before it takes the guards' lock; a batch
+  of page-mapping copies takes the views' lock one range at a time; mapping
+  calls and kernel writes into title memory take the guards' lock before other
+  takers; and a write fault on a guarded block no other view shows changes its
+  protection after letting go of the guards' lock, with waits for such an
+  opening sleeping after 20 ms. Set `VICTORY_MAP_DECOUPLE=0` for the old path.
+- **Flicker fix on** (`VICTORY_LAZY_HOLDBACK`, was 0, now **1**;
+  `VICTORY_LAZY_COMPARE_MB`, was unset/off, now **64**). The restored lazy
+  hold-back compare leaves the pieces pending since their last compare out of a
+  send's hash passes and forces them into this submission's compare, so a
+  shader write the CPU's send up would otherwise cover is found rather than
+  lost (the tree flicker, judged gone with it on, eye A/B 2026-12-01). It acts
+  only with `VICTORY_LAZY_COMPARE_MB` above 0. Set `VICTORY_LAZY_HOLDBACK=0`, or
+  `VICTORY_LAZY_COMPARE_MB=0`, for the old path. The 16 GB RAM launcher still
+  sets `VICTORY_LAZY_COMPARE_MB=0` (low-RAM shedding), so the fix stays off
+  there.
+
+### One experimental-performance switch (`VICTORY_EXPERIMENTAL_PERF`)
+
+- The launcher's `fastcopy` argument now sets **one** switch,
+  `VICTORY_EXPERIMENTAL_PERF=1` (off by default). On, it supplies the fast pair
+  where the two underlying variables are unset: copy-back by memory class
+  (`VICTORY_UNIFIED_BACK`) **1** and **256** lists in the air
+  (`VICTORY_LATE_WAIT_LISTS`). Off leaves the safe pair (everything copied
+  back, 32 lists).
+- The two old variables keep working and are documented as the underlying
+  pair: an explicit `VICTORY_UNIFIED_BACK` or `VICTORY_LATE_WAIT_LISTS` (a
+  settings file, or `rt`) wins over the switch, so an existing `my-settings.txt`
+  is not broken. `rt` turns the switch off and forces the safe pair, even with
+  `fastcopy`; the exe also holds copy-back by class at 0 under ray-traced
+  lighting. The 16 GB launcher keeps 32 lists explicit even with `fastcopy`.
+- The fast pair is the banked copy-back win (**-5.17 ms / -14.8%** at 256 lists,
+  batch 11, matched draws). It is not the console's contract: the game may read
+  older bytes where it reads memory the mode leaves out.
+
+### Preset and warning corrections
+
+- The stale claim that `fastcopy` is "measured to stretch faces and people on
+  every launch" (and that switching it off in the F8 menu does not heal it) is
+  **withdrawn**. The judged record: stretch gone with copy-back by class at 256
+  lists at the shop front, and the performance config judged good (user verdict
+  2026-12-03, run 20261203-003604). Corrected in the four Play/Warm launchers,
+  the launcher window's Fast copy text, the README, and the release-defaults
+  and drift-guard tests. Still open and stated plainly: a face close-up at 256
+  was never judged, and ray-traced lighting flicker is a separate goal.
+- The three hardware presets were audited against the launchers and the exe and
+  found accurate: `16gb-card.txt` (default, tested) sets nothing and inherits
+  the launcher and exe defaults; `16gb-ram.txt` (untested) matches the 16 GB
+  launcher (low-RAM shedding, smaller host pools, 32 lists, at most 8 pipeline
+  workers, the 8 GB sweep); `8gb-card.txt` (untested) matches the sweep launcher
+  and the exe's card-buffer cap (512 MB up to 12 GiB). Their titles and
+  tested/untested tags are unchanged. The commented `VICTORY_WINDOWS_BAR_MB`
+  line in `16gb-ram.txt` is the pre-existing Resizable BAR option, not zero-copy.
+
+### Deliberately NOT in this release
+
+- **Zero-copy, whole line, and its dependencies**, exactly as 0.4.5-exp3: the
+  in-place L0 DMA / direct-send path, the write-watched private substrate
+  (`VICTORY_LOW_PRIVATE_WATCH`), ring substitution (`VICTORY_RING_SUB`),
+  `placeonion` / `placegarlic` / `placepool`, `HOST_POOLS`, the host-opened
+  onion substrate, `VICTORY_LOW_L0_DMA` / `VICTORY_L0_*`, `VICTORY_WC_BAR`,
+  `VICTORY_L0_EPOCH_CLASS`, the ring book, `VICTORY_ASK_FLUSH`,
+  `VICTORY_GPU_RO_LEAVES`, `VICTORY_PACE_COUNT`, and the xmem
+  reservation/placement rewrite (`VICTORY_SECTION_MB` / `VICTORY_MAP_TIME`).
+  Verified absent: 0 source hits in `crates/` and `apps/`, and the launchers and
+  presets set none of them.
+
 ## 0.4.5-exp3 (since 0.4.5-exp2)
 
 Experimental pre-release: 0.4.5-exp2 plus the merged opt-in Series X DLSS Super

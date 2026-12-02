@@ -239,7 +239,7 @@ const SETTINGS_FILE: &str = "launcher-settings.txt";
 /// The picture switches' texts. The launchers copy everything back by
 /// default; Fast copy (off by default) sends `fastcopy`; `rt` turns it off.
 const RT_TEXT: &str = "Ray-traced lighting\nturns fast copy off";
-const FASTCOPY_TEXT: &str = "Fast copy\nexperimental, faster, known to stretch faces";
+const FASTCOPY_TEXT: &str = "Fast copy\nexperimental, faster; faces judged good";
 const FASTCOPY_RT_TEXT: &str = "Fast copy\noff: ray-traced lighting keeps the safe copy";
 const EXP_TEXT: &str = "Experimental: skip large copy-back\nfaster on the test PC, can flicker; off by default";
 const EXP_RAM_TEXT: &str = "Experimental: skip large copy-back\noff: needs more than 16 GB of RAM";

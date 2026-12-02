@@ -6,7 +6,9 @@
 //! What counts as a declaration:
 //! - a live switch of `crate::perf`'s kind: `pub(crate) static NAME: Live =
 //!   Live::new("name", "VICTORY_VAR", choices, "what")` at column 0 (the
-//!   type may be written with its path, `crate::perf::Live`);
+//!   type may be written with its path, `crate::perf::Live`), or
+//!   `Live::with_default("name", "VICTORY_VAR", choices, "what", default)`,
+//!   whose first two literals are still the name and the variable;
 //! - a hand-wired switch: `pub(crate) static NAME: Custom = Custom { name:
 //!   "name", var: "VICTORY_VAR", .. }` at column 0 (also with a path);
 //! - a launch-only variable: `launch_var!("VICTORY_VAR", "default", "what")`
@@ -518,7 +520,9 @@ pub fn scan(text: &str) -> Scanned {
             }
             let line = line_of(&code, p);
             let after = &code_text[from..];
-            if !after.starts_with(opener) {
+            let made_directly =
+                after.starts_with(opener) || (kind == Kind::Live && after.starts_with("Live::with_default("));
+            if !made_directly {
                 out.errors.push(format!(
                     "line {line}: static {ident}: {ty} is not made with `{opener}` directly; the switch index cannot read it"
                 ));

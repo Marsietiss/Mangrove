@@ -992,6 +992,18 @@ mod tests {
         }
     }
 
+    /// The lists in the air at launch: the experimental-performance switch
+    /// supplies 256 where the variable is unset; an explicit value wins.
+    #[test]
+    fn the_experimental_switch_supplies_the_fast_lists() {
+        assert_eq!(crate::host::late_most_launch(None, false), 32, "the safe pair");
+        assert_eq!(crate::host::late_most_launch(None, true), 256, "the switch's fast pair");
+        assert_eq!(crate::host::late_most_launch(Some("64"), true), 64, "an explicit value wins");
+        assert_eq!(crate::host::late_most_launch(Some("32"), true), 32);
+        assert_eq!(crate::host::late_most_launch(Some("0"), true), 1, "at least 1");
+        assert_eq!(crate::host::late_most_launch(Some("lots"), true), 32, "not a number: the safe pair");
+    }
+
     #[test]
     fn the_settings_file_is_launcher_lines() {
         let mut s = Settings::from_vars(vars(&[

@@ -2677,8 +2677,9 @@ fn take_spinning<T>(m: &Mutex<T>, spin: std::time::Duration) -> std::sync::Mutex
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// Freeze fix `map_decouple` (`crate::perf::MAP_DECOUPLE`, live, default 0:
-// all as before). 1: a free of a whole allocation finds the allocation's
+// Freeze fix `map_decouple` (`crate::perf::MAP_DECOUPLE`, live, default 3:
+// the freeze fix on, as the release launchers set it; 0: all as before).
+// 1: a free of a whole allocation finds the allocation's
 // end before it takes the guards' lock ([`title_memory_freed`]), and the
 // runtime's batches of page-mapping copies take the views' lock one range
 // at a time (`victory_hle` `map_aliases`). 2: that, and the takes of the

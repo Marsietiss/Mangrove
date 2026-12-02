@@ -84,8 +84,9 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
   `LICENSE-D3D12Core.txt`. The bundled `D3D12Core.dll` is Microsoft's, is covered by the terms in `LICENSE-D3D12Core.txt`, and by using this package you accept those terms for that file.
   New: a launcher window, `Mangrove.exe` (release zip, beside
   `play-coolfox\`): console mode, ray-traced lighting, 30 fps cap, frame
-  generation and Fast copy (off by default; faster, known to stretch
-  faces), hardware presets in `play-coolfox\presets\` ("8 GB card" and
+  generation and Fast copy (off by default; the experimental-performance
+  switch, faster; faces judged good at the shop front), hardware presets in
+  `play-coolfox\presets\` ("8 GB card" and
   "16 GB RAM" untested), your own settings lines, and **Warm up first**
   when the chosen lighting has made no pipelines with this cache yet. Also
   new, off by default or counting only: `VICTORY_LATE_WAIT_LISTS` unset
@@ -94,13 +95,16 @@ not affiliated with or endorsed by them. To turn it off, put `0` in
 
 ## Known issues
 
-- Copy-back by memory class (opt-in with `fastcopy` since 0.4.5-dev.2; it was
-  on by default in 0.4.5-dev.1) stretches faces and people in our runs, even
-  after switching it off in the F8 menu. It is not how the
+- Copy-back by memory class (opt-in with `fastcopy`, the experimental-performance
+  switch, since 0.4.5-dev.2; it was on by default in 0.4.5-dev.1) is not how the
   console works: the game can see older bytes where it reads memory the mode
-  leaves out. It is off with `rt`. Broken pictures at 1440p and ultrawide were
-  reported upstream on a build with it on (cause not known). Without
-  `fastcopy` it is off.
+  leaves out. The earlier "stretches faces and people on every launch" warning
+  was stale and is withdrawn: the faces were judged good in the fast config
+  (256 lists, copy-back by class) at the shop front, stretch gone (user verdict
+  2026-12-03). Still open: a face close-up at 256 was never judged, and
+  ray-traced lighting flicker is a separate goal. It is off with `rt`. Broken
+  pictures at 1440p and ultrawide were reported upstream on a build with it on
+  (cause not known). Without `fastcopy` it is off.
 - People and cars stretch with more than 32 lists in the air when copy-back
   by memory class is off; the launchers keep 32 (`rt` forces it).
 - With the experimental option on (0.4.5-exp): textures can flicker, brightness
@@ -164,10 +168,11 @@ generation on from the start) and `-rt` (ray tracing) are variants. Run
 Frame generation is off by default: switch it on in the F8 menu (Graphics,
 Frame generation) or pass `fg`.
 Since 0.4.5-dev.2 the launchers start with 32 lists in the air and everything
-copied back (correct faces). `fastcopy` anywhere in the arguments turns on 256
-lists in the air and copy-back by memory class: faster, but known to stretch
-faces and people (the 16 GB launcher keeps 32 lists; `rt` always forces the
-safe pair). `copyall` and `fast` are still accepted and change nothing.
+copied back (correct faces). `fastcopy` anywhere in the arguments sets the one
+experimental-performance switch (`VICTORY_EXPERIMENTAL_PERF=1`): 256 lists in
+the air and copy-back by memory class, faster; faces judged good at the shop
+front (the 16 GB launcher keeps 32 lists; `rt` always forces the safe pair).
+`copyall` and `fast` are still accepted and change nothing.
 The early list, the first-use order and the blocks the title was seen reading
 (`early-seed-0.4.5.bin`, `first-use-0.4.5.txt`, `unified-read-blocks.txt`)
 are in the release ZIP, not in this repository. One seed and one order serve

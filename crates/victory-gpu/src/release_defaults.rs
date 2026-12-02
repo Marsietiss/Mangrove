@@ -68,8 +68,9 @@ impl Launch {
 
 /// What 0.4.5-dev.2 starts with: the safe pair, 32 lists in the air and
 /// copy-back by memory class off (everything is copied back: correct faces;
-/// the fast pair, 256 and 1, stretches faces and is opt-in with `fastcopy`);
-/// the memory-class sub-switches as judged in the batch 11 run; the
+/// the fast pair, 256 and 1, is opt-in with `fastcopy`, the one
+/// experimental-performance switch, and its faces were judged good at the
+/// shop front); the memory-class sub-switches as judged in the batch 11 run; the
 /// baseline's launch set (own CPUs, table_same, written_at, wrote_parts,
 /// fence_narrow, alias_protect_unlocked); show_new_only off.
 const RELEASE: [(&str, &str); 13] = [
@@ -170,14 +171,15 @@ fn the_release_launchers_start_with_the_release_defaults() {
         for key in ["VICTORY_WROTE_PARTS", "VICTORY_FENCE_NARROW"] {
             assert!(l.when.iter().all(|(_, k, _, _)| k != key), "{name}: {key} the same with every argument (fast sets nothing)");
         }
-        // Lists in the air: 32; only `fastcopy` raises them (not in the 16 GB
-        // launcher), only `rt` lowers them; `copyall` sets nothing.
+        // Lists in the air: 32 by default; `fastcopy` clears the variable (not
+        // in the 16 GB launcher) so the experimental-performance switch's exe
+        // default (256) applies; `rt` sets 32; `copyall` sets nothing.
         let raise = name != "Play-mangrove-16gb.cmd";
         assert!(
-            l.when.iter().all(|(c, k, v, _)| k != "VICTORY_LATE_WAIT_LISTS" || (c == RT && v == "32") || (raise && c == FASTCOPY && v == "256")),
-            "{name}: lists in the air change only with fastcopy (to 256) or rt (to 32)"
+            l.when.iter().all(|(c, k, v, _)| k != "VICTORY_LATE_WAIT_LISTS" || (c == RT && v == "32") || (raise && c == FASTCOPY && v.is_empty())),
+            "{name}: lists in the air change only with fastcopy (cleared for the switch's 256) or rt (to 32)"
         );
-        assert_eq!(l.under(FASTCOPY, "VICTORY_LATE_WAIT_LISTS").len(), usize::from(raise), "{name}: fastcopy lists");
+        assert_eq!(l.under(FASTCOPY, "VICTORY_LATE_WAIT_LISTS").len(), usize::from(raise), "{name}: fastcopy clears lists");
         assert!(l.when.iter().all(|(c, _, _, _)| c != COPYALL), "{name}: copyall sets nothing");
     }
 }
@@ -248,13 +250,15 @@ fn the_launchers_fit_the_cpu_and_the_console() {
     }
 }
 
-/// Copy-back by memory class is off by default and opt-in with `fastcopy`
-/// (which also raises the lists in the air to 256, except in the 16 GB
-/// launcher, which keeps 32); under ray-traced lighting each release
-/// launcher's `rt` sets it to 0 and the lists to 32 after everything else, so
-/// `rt` wins even with `fastcopy` (and turns the structure builder on); the
-/// `rt` launcher passes `rt` as the 2nd argument; and the exe holds it at 0
-/// whenever the builder is on, whatever the switch says.
+/// Copy-back by memory class is off by default and opt-in with `fastcopy`,
+/// which sets the one experimental-performance switch
+/// (`VICTORY_EXPERIMENTAL_PERF=1`) and clears the pair so the exe supplies
+/// unified_back 1 and 256 lists (the 16 GB launcher keeps 32 lists explicit);
+/// under ray-traced lighting each release launcher's `rt` turns the switch
+/// off and sets the pair to 0 and 32 after everything else, so `rt` wins even
+/// with `fastcopy` (and turns the structure builder on); the `rt` launcher
+/// passes `rt` as the 2nd argument; and the exe holds it at 0 whenever the
+/// builder is on, whatever the switch says.
 #[test]
 fn unified_back_is_off_by_default_and_under_ray_traced_lighting() {
     use crate::memclass as m;
@@ -263,16 +267,23 @@ fn unified_back_is_off_by_default_and_under_ray_traced_lighting() {
         let (back, set_at) = &l.always["VICTORY_UNIFIED_BACK"];
         let (lists, lists_at) = &l.always["VICTORY_LATE_WAIT_LISTS"];
         assert_eq!((back.as_str(), lists.as_str()), ("0", "32"), "{name}: the safe pair by default");
-        // fastcopy: copy-back on, after the defaults.
+        assert_eq!(l.value("VICTORY_EXPERIMENTAL_PERF"), Some("0"), "{name}: the experimental-performance switch off by default");
+        // fastcopy: the one experimental-performance switch on, after the
+        // defaults; the pair cleared so the exe supplies the fast pair.
+        let perf = l.under(FASTCOPY, "VICTORY_EXPERIMENTAL_PERF");
+        assert!(perf.len() == 1 && perf[0].0 == "1" && perf[0].1 > *set_at, "{name}: fastcopy -> experimental_perf 1 ({perf:?})");
         let on = l.under(FASTCOPY, "VICTORY_UNIFIED_BACK");
-        assert!(on.len() == 1 && on[0].0 == "1" && on[0].1 > *set_at, "{name}: fastcopy -> unified_back 1 ({on:?})");
+        assert!(on.len() == 1 && on[0].0.is_empty() && on[0].1 > *set_at, "{name}: fastcopy clears unified_back for the switch ({on:?})");
         let more = l.under(FASTCOPY, "VICTORY_LATE_WAIT_LISTS");
         if name == "Play-mangrove-16gb.cmd" {
             assert!(more.is_empty(), "{name}: fastcopy keeps 32 lists ({more:?})");
         } else {
-            assert!(more.len() == 1 && more[0].0 == "256" && more[0].1 > *lists_at, "{name}: fastcopy -> 256 lists ({more:?})");
+            assert!(more.len() == 1 && more[0].0.is_empty() && more[0].1 > *lists_at, "{name}: fastcopy clears lists for the switch's 256 ({more:?})");
         }
-        // rt: the safe pair, after fastcopy (the last line of a name wins).
+        // rt: the switch off and the safe pair explicit, after fastcopy (the
+        // last line of a name wins).
+        let perf_off = l.under(RT, "VICTORY_EXPERIMENTAL_PERF");
+        assert!(!perf_off.is_empty() && perf_off.iter().all(|&(v, n)| v == "0" && n > perf[0].1), "{name}: rt -> experimental_perf 0 after fastcopy ({perf_off:?})");
         let off = l.under(RT, "VICTORY_UNIFIED_BACK");
         assert!(!off.is_empty() && off.iter().all(|&(v, n)| v == "0" && n > on[0].1), "{name}: rt -> unified_back 0 after fastcopy ({off:?})");
         let safe = l.under(RT, "VICTORY_LATE_WAIT_LISTS");

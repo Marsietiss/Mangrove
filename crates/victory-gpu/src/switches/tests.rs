@@ -171,12 +171,13 @@ fn this_crate() -> Vec<(String, scan::Scanned)> {
 }
 
 /// How many switches the shipped code of `text` makes, counted without the
-/// scanner's reading of a declaration: every `Live::new(`, and every
-/// `Custom { .. }` made with `=` outside a `const` (the plain value). A
-/// switch made in a form the scanner does not take shows as a difference.
+/// scanner's reading of a declaration: every `Live::new(` and
+/// `Live::with_default(`, and every `Custom { .. }` made with `=` outside a
+/// `const` (the plain value). A switch made in a form the scanner does not
+/// take shows as a difference.
 fn made_switches(text: &str) -> (usize, usize) {
     let code = scan::shipped_code(text);
-    let lives = code.matches("Live::new(").count();
+    let lives = code.matches("Live::new(").count() + code.matches("Live::with_default(").count();
     let customs = code
         .lines()
         .filter(|l| !l.split_whitespace().any(|w| w == "const"))
@@ -544,6 +545,19 @@ fn the_scanner_takes_a_switch_type_with_its_path() {
     assert_eq!(made_switches(text), (2, 1));
     let bad = scan::scan("pub(crate) static X: crate::perf::Live = make();\n");
     assert_eq!(bad.errors.len(), 1, "{:?}", bad.errors);
+}
+
+/// A live switch made with `Live::with_default` is a declaration like any
+/// other (its first two literals are still the name and the variable), and
+/// the plain count of what the code makes sees it too.
+#[test]
+fn the_scanner_takes_a_switch_with_a_declared_default() {
+    let text = "pub(crate) static D: crate::perf::Live = Live::with_default(\"d\", \"VICTORY_D\", &[\"0\", \"1\", \"2\", \"3\"], \"\", || 3);\n";
+    let s = scan::scan(text);
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    let decls: Vec<(scan::Kind, &str, &str)> = s.decls.iter().map(|d| (d.kind, d.ident.as_str(), d.var.as_str())).collect();
+    assert_eq!(decls, [(scan::Kind::Live, "D", "VICTORY_D")]);
+    assert_eq!(made_switches(text), (1, 0));
 }
 
 /// Only the old tables stop the build: a `static` or `const` named `ALL` or

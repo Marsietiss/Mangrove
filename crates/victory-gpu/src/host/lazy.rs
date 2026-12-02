@@ -1,5 +1,5 @@
 //! Fewer compares of big copies in the card's memory (`VICTORY_LAZY_COMPARE_MB=<MiB>`,
-//! off by default).
+//! 64 by default; 0 turns it off).
 //!
 //! A copy whose shader writes are declared is compared on the card after
 //! every submission, every declared piece. For the constants heap
@@ -31,13 +31,20 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::shadow::{CardSpan, Shadow};
 
-victory_core::launch_var!("VICTORY_LAZY_COMPARE_MB", "", "Big card copies at least this many MB compared lazily (unset: off)");
+victory_core::launch_var!("VICTORY_LAZY_COMPARE_MB", "64", "Big card copies at least this many MB compared lazily (unset: 64, the release default; 0: off)");
+
+/// The lazy-compare floor in MB from the variable's text: unset, 64 (the
+/// release default, the flicker fix's); an explicit 0, empty or non-number,
+/// off (`None`).
+fn compare_mb(value: Option<&str>) -> Option<u64> {
+    value.unwrap_or("64").trim().parse::<u64>().ok().filter(|&mb| mb > 0)
+}
 
 /// The smallest copy (bytes) taken this way, if on.
 pub(super) fn min() -> Option<u64> {
     static MIN: OnceLock<Option<u64>> = OnceLock::new();
     *MIN.get_or_init(|| {
-        let mb = std::env::var("VICTORY_LAZY_COMPARE_MB").ok()?.trim().parse::<u64>().ok().filter(|&mb| mb > 0)?;
+        let mb = compare_mb(std::env::var("VICTORY_LAZY_COMPARE_MB").ok().as_deref())?;
         tracing::info!(
             mb,
             hot = hot_life(),
@@ -113,17 +120,23 @@ pub(super) fn on(shadow: &Shadow) -> bool {
 
 victory_core::launch_var!(
     "VICTORY_LAZY_HOLDBACK",
-    "0",
+    "1",
     "Hash passes after a send leave the pieces pending since their last compare out, and force them into this \
-     submission's compare (1, with VICTORY_LAZY_COMPARE_MB)"
+     submission's compare (unset: 1, the flicker fix; 0: off; with VICTORY_LAZY_COMPARE_MB)"
 );
 
+/// The hold-back decision from the variable's text: unset, on (the flicker
+/// fix, the release default); an explicit `1` on, anything else off.
+fn holdback_on(value: Option<&str>) -> bool {
+    value.map_or(true, |v| v == "1")
+}
+
 /// Whether the hash passes after a send leave the pending pieces out
-/// (`VICTORY_LAZY_HOLDBACK=1`; only with `VICTORY_LAZY_COMPARE_MB`).
+/// (`VICTORY_LAZY_HOLDBACK`, on by default; only with `VICTORY_LAZY_COMPARE_MB`).
 pub(super) fn holdback() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = min().is_some() && std::env::var_os("VICTORY_LAZY_HOLDBACK").is_some_and(|v| v == "1");
+        let on = min().is_some() && holdback_on(std::env::var("VICTORY_LAZY_HOLDBACK").ok().as_deref());
         if on {
             tracing::info!(
                 "hash passes after a send leave the pieces pending since their last compare out, and force them into \
@@ -472,6 +485,21 @@ mod holdback_tests {
 
         let now = select(&shadow, &span);
         assert!(now.is_empty(), "something was forced with holdback off: {now:?}");
+    }
+
+    /// The release exe defaults (0.4.5-exp4): the lazy compare floor is 64 MB
+    /// unset (0 turns it off), and the hold-back flicker fix is on unset.
+    #[test]
+    fn the_release_lazy_defaults() {
+        assert_eq!(super::compare_mb(None), Some(64), "the flicker fix's floor is on by default");
+        assert_eq!(super::compare_mb(Some("0")), None, "0 turns it off");
+        assert_eq!(super::compare_mb(Some("")), None, "empty turns it off");
+        assert_eq!(super::compare_mb(Some("128")), Some(128));
+        assert_eq!(super::compare_mb(Some("lots")), None);
+        assert!(super::holdback_on(None), "the hold-back is on by default");
+        assert!(super::holdback_on(Some("1")));
+        assert!(!super::holdback_on(Some("0")), "0 turns it off");
+        assert!(!super::holdback_on(Some("")));
     }
 
     /// The control: a send of pieces none of which is pending forces nothing

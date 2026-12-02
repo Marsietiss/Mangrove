@@ -6,7 +6,11 @@
 //!
 //! The first choice of each is its launch default: what the code did
 //! before the switch, or (PERF7's descriptor-copy switches, whose tests
-//! prove the same slots either way) the faster way, `1`. A switch whose choices end in `alt` takes its first two
+//! prove the same slots either way) the faster way, `1`. A switch may
+//! declare a different launch default with [`Live::with_default`]: the
+//! freeze fix `map_decouple` starts at level 3, and `unified_back` follows
+//! the experimental-performance launch switch ([`experimental_perf`]).
+//! A switch whose choices end in `alt` takes its first two
 //! choices in turn, [`ALT_SECONDS`] each, from the moment `alt` was chosen
 //! (the first of them first); [`line`], on the frame lines, says which one
 //! the frames of that line ran under, or that they ran under both.
@@ -23,24 +27,46 @@ pub(crate) struct Live {
     /// The launch variable.
     pub var: &'static str,
     /// The values it takes, as text; the first is what the code did before
-    /// the switch, and the launch default.
+    /// the switch, and the launch default unless [`Live::with_default`]
+    /// declares another.
     pub choices: &'static [&'static str],
     /// What it does, for the menu.
     pub what: &'static str,
+    /// The choice index the switch starts from with its variable unset (or
+    /// not one of its choices): 0, the first choice, unless declared else.
+    launch_default: fn() -> usize,
     /// 0: not read yet; else one more than the choice.
     state: AtomicU8,
 }
 
+/// The launch default of a switch made with [`Live::new`]: its first choice.
+fn first_choice() -> usize {
+    0
+}
+
 impl Live {
     const fn new(name: &'static str, var: &'static str, choices: &'static [&'static str], what: &'static str) -> Self {
-        Self { name, var, choices, what, state: AtomicU8::new(0) }
+        Self { name, var, choices, what, launch_default: first_choice, state: AtomicU8::new(0) }
+    }
+
+    /// A live switch whose launch default (its variable unset) is the choice
+    /// index `launch_default` gives, not the first. The choices keep their
+    /// order; only the value the switch starts from changes.
+    const fn with_default(
+        name: &'static str,
+        var: &'static str,
+        choices: &'static [&'static str],
+        what: &'static str,
+        launch_default: fn() -> usize,
+    ) -> Self {
+        Self { name, var, choices, what, launch_default, state: AtomicU8::new(0) }
     }
 
     /// The choice made (`alt` itself, if that is it).
     pub(crate) fn chosen(&self) -> usize {
         match self.state.load(Relaxed) {
             0 => {
-                let at = parse(self.choices, std::env::var(self.var).ok().as_deref()).unwrap_or(0);
+                let at = parse(self.choices, std::env::var(self.var).ok().as_deref()).unwrap_or_else(|| (self.launch_default)());
                 // A value set meanwhile (the menu, the port) is kept.
                 if self.state.compare_exchange(0, at as u8 + 1, Relaxed, Relaxed).is_ok() && self.is_alt(at) {
                     alt_begin();
@@ -943,22 +969,54 @@ pub(crate) static PREP_SPLIT: Live = Live::new(
     "Time the preparing's stages (1), and list steps and draws too (2); measure only (VICTORY_PREP_SPLIT)",
 );
 
+victory_core::launch_var!(
+    "VICTORY_EXPERIMENTAL_PERF",
+    "0",
+    "Experimental performance: the fast pair (copy-back by memory class 1, 256 lists in the air) where VICTORY_UNIFIED_BACK / VICTORY_LATE_WAIT_LISTS are unset (1; an explicit value of either wins)"
+);
+
+/// Whether the experimental-performance launch switch is on
+/// (`VICTORY_EXPERIMENTAL_PERF=1`). It supplies the fast pair's launch
+/// defaults: `unified_back` 1 ([`UNIFIED_BACK`]) and 256 lists in the air
+/// (`crate::host::late_most_asked`), each only where its own variable is
+/// unset, so an explicit `VICTORY_UNIFIED_BACK` / `VICTORY_LATE_WAIT_LISTS`
+/// (a settings file, or the launchers' `rt`) still wins. Off by default: the
+/// safe pair (everything copied back, 32 lists). The launchers' `fastcopy`
+/// argument sets this one switch; the two old variables remain its
+/// underlying pair and keep working on their own.
+pub(crate) fn experimental_perf() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| perf_on(std::env::var("VICTORY_EXPERIMENTAL_PERF").ok().as_deref()))
+}
+
+/// [`experimental_perf`]'s decision from the variable's text: `1`, `on` or
+/// `true` is on; unset or anything else is off.
+fn perf_on(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1") | Some("on") | Some("true"))
+}
+
 /// `unified_back` (x86's trustno1-coder PR #3838, by hand):
 /// which declared shader writes are copied back, by the memory class of
 /// their title memory (`crate::memclass`; `VICTORY_UNIFIED_BACK`, default 0:
-/// all of them, as before). `1`: #3838's measured set, whole
+/// all of them, as before, or 1 with [`experimental_perf`] and the variable
+/// unset). `1`: #3838's measured set, whole
 /// (`VICTORY_UNIFIED_BACK_CLASSES`, `wc,coherent,cpu-only,unknown`; the
 /// write-combined floor `VICTORY_WC_NO_BACK_MIN_BYTES`, 1024; [`WC_PIECES`];
 /// [`UNIFIED_ALIAS`]); not the console's contract. `ro`: only GPU read-only
 /// memory left out, which shaders cannot write on the console. While not 0
 /// it decides for every declared write, and [`WC_NO_BACK`] is not looked at.
 /// With ray-traced lighting on it is held at 0 for the whole run
-/// (`crate::memclass::held_off`). The release launchers start it at `1`.
-pub(crate) static UNIFIED_BACK: Live = Live::new(
+/// (`crate::memclass::held_off`). The release launchers start it at 0 (the
+/// safe pair); `fastcopy` ([`experimental_perf`]) starts it at 1.
+pub(crate) static UNIFIED_BACK: Live = Live::with_default(
     "unified_back",
     "VICTORY_UNIFIED_BACK",
     UNIFIED_BACK_CHOICES,
     "Shader writes copied back by memory class: 1 #3838's set, ro GPU read-only only; held at 0 with ray-traced lighting (VICTORY_UNIFIED_BACK)",
+    // The experimental-performance launch switch supplies 1 where this
+    // variable is unset; an explicit value wins, and ray-traced lighting
+    // holds it at 0 whatever it says.
+    || if experimental_perf() { 1 } else { 0 },
 );
 
 /// With [`UNIFIED_BACK`] on: how a card copy whose shader writes were left
@@ -1447,7 +1505,8 @@ pub(crate) static TILE_LISTS: Live = Live::new(
 pub(crate) const MAP_DECOUPLE_CHOICES: &[&str] = &["0", "1", "2", "3"];
 
 /// Freeze fix: how mapping calls and frees meet the guards' lock and the
-/// views' lock (`VICTORY_MAP_DECOUPLE`, default 0: as before). `1`: a free
+/// views' lock (`VICTORY_MAP_DECOUPLE`, default 3: the freeze fix on, as the
+/// release launchers set it; 0: as before). `1`: a free
 /// of a whole allocation finds its end before it takes the guards' lock,
 /// and a batch of page-mapping copies takes the views' lock one range at a
 /// time; `2`: that, and the takes of the guards' lock made by mapping calls
@@ -1456,11 +1515,14 @@ pub(crate) const MAP_DECOUPLE_CHOICES: &[&str] = &["0", "1", "2", "3"];
 /// changes its protection after it lets go of the guards' lock (the path
 /// of `guard_lock_split`), and waits for such an opening sleep after 20 ms
 /// (`crate::watch::map_decouple`).
-pub(crate) static MAP_DECOUPLE: Live = Live::new(
+pub(crate) static MAP_DECOUPLE: Live = Live::with_default(
     "map_decouple",
     "VICTORY_MAP_DECOUPLE",
     MAP_DECOUPLE_CHOICES,
     "Mapping calls and frees off the guards' lock (VICTORY_MAP_DECOUPLE)",
+    // The freeze fix is on by default (level 3); the choices keep their
+    // order, so the index is still the level (0 to 3).
+    || 3,
 );
 
 /// The choices of [`ENTRY_BURST`].
@@ -2044,5 +2106,20 @@ mod tests {
             assert_eq!(l.choices, ["0", "1"], "{}: 0 is dev.23's behaviour, 1 dev.21's", l.name);
         }
         assert!(find("late_wait_lists").is_none());
+    }
+
+    /// The release exe defaults (0.4.5-exp4): the freeze fix starts at level
+    /// 3, and copy-back by memory class follows the experimental-performance
+    /// launch switch. The choices keep their order, so the index is the level.
+    #[test]
+    fn the_release_exe_defaults() {
+        assert_eq!(MAP_DECOUPLE.choices, ["0", "1", "2", "3"], "the index is the level");
+        assert_eq!((MAP_DECOUPLE.launch_default)(), 3, "the freeze fix is on by default");
+        // unified_back: 0 (the safe pair) with the switch off, 1 with it on.
+        assert_eq!((UNIFIED_BACK.launch_default)(), usize::from(experimental_perf()), "unified_back follows the switch");
+        assert_eq!(UNIFIED_BACK.choices[1], "1");
+        // The switch's own parsing: 1/on/true on; unset or anything else off.
+        assert!(perf_on(Some("1")) && perf_on(Some("on")) && perf_on(Some("true")));
+        assert!(!perf_on(None) && !perf_on(Some("0")) && !perf_on(Some("")) && !perf_on(Some("2")) && !perf_on(Some("off")));
     }
 }

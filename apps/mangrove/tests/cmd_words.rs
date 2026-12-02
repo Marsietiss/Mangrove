@@ -38,11 +38,22 @@ const MEANINGS: [(&str, &[&str]); 5] = [
     ("if /i \"%~1\"==\"x\"", &["set \"CONSOLE=series-x\""]),
     (
         "if /i \"%~2\"==\"rt\"",
-        &["set \"VICTORY_BVH_BUILDER=1\"", "set \"VICTORY_UNIFIED_BACK=0\"", "set \"VICTORY_LATE_WAIT_LISTS=32\""],
+        &[
+            "set \"VICTORY_BVH_BUILDER=1\"",
+            "set \"VICTORY_EXPERIMENTAL_PERF=0\"",
+            "set \"VICTORY_UNIFIED_BACK=0\"",
+            "set \"VICTORY_LATE_WAIT_LISTS=32\"",
+        ],
     ),
     ("if \"%~3\"==\"30\"", &["set \"VICTORY_FRAME_UNCAP=\""]),
     ("for %%a in (%*) do if /i \"%%~a\"==\"fg\"", &["set \"VICTORY_FRAMEGEN=1\""]),
-    ("for %%a in (%*) do if /i \"%%~a\"==\"fastcopy\"", &["set \"VICTORY_UNIFIED_BACK=1\""]),
+    // fastcopy sets the one experimental-performance switch and clears the
+    // pair so the exe supplies the fast pair; the 16 GB launcher keeps 32
+    // lists explicit (so the lists clear is not common to all three).
+    (
+        "for %%a in (%*) do if /i \"%%~a\"==\"fastcopy\"",
+        &["set \"VICTORY_EXPERIMENTAL_PERF=1\"", "set \"VICTORY_UNIFIED_BACK=\""],
+    ),
 ];
 
 /// `set "NAME=value"` -> (NAME, value).

@@ -4182,10 +4182,21 @@ fn late_most() -> usize {
 static LATE_MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `VICTORY_LATE_WAIT_LISTS`'s value as [`late_most`] takes it: a number, at
-/// least 1; unset or not a number, 32 (the safe pair's; 256 is the opt-in fast pair's, which
-/// stretches faces without copy-back by class).
+/// least 1; unset or not a number, 32 (the safe pair's; 256 is the fast
+/// pair's, opt-in with the experimental-performance switch, judged
+/// stretch-gone with copy-back by memory class at the shop front).
 pub(crate) fn parse_late_most(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(32).max(1)
+}
+
+/// The lists in the air at launch: the variable's value, or with it unset
+/// the experimental-performance switch's fast pair (256) else the safe
+/// pair's 32 ([`crate::perf::experimental_perf`]). An explicit value wins.
+pub(crate) fn late_most_launch(value: Option<&str>, perf: bool) -> usize {
+    match value {
+        Some(v) => parse_late_most(Some(v)),
+        None => parse_late_most(perf.then_some("256")),
+    }
 }
 
 /// [`LATE_MOST`], read from the variable at the first call.
@@ -4194,7 +4205,10 @@ pub(crate) fn late_most_asked() -> usize {
     if most != 0 {
         return most;
     }
-    let read = parse_late_most(std::env::var("VICTORY_LATE_WAIT_LISTS").ok().as_deref());
+    let read = late_most_launch(
+        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().as_deref(),
+        crate::perf::experimental_perf(),
+    );
     // A value the menu set meanwhile is kept.
     match LATE_MOST.compare_exchange(0, read, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => read,

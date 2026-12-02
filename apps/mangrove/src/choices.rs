@@ -72,8 +72,9 @@ pub struct Choices {
     pub rt: bool,
     /// Frame rate capped at 30 (3rd word `30`); otherwise uncapped.
     pub fps30: bool,
-    /// Fast copy (word `fastcopy`): copy-back by memory class and more lists
-    /// in the air. Experimental: faster, known to stretch faces. Off by default.
+    /// Fast copy (word `fastcopy`): the experimental-performance switch
+    /// (`VICTORY_EXPERIMENTAL_PERF`), copy-back by memory class and more lists
+    /// in the air. Faster; faces judged good at the shop front. Off by default.
     pub fastcopy: bool,
     /// Frame generation from the start (word `fg`).
     pub fg: bool,
