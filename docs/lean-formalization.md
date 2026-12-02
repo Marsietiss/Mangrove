@@ -4,9 +4,16 @@ Design sub-agent handback, 2026-12-02. Formalization only: no game launch, no ga
 run, no cargo build of the emulator, no push, no subagents. Neutral names throughout
 ("title" = the guest program, "card" = the GPU, "host" = the translation layer); no
 platform text, game title or company name is reproduced. Rule ids (PB, MEM, WT, CP,
-GX, LD) are our own contract ids from `W\docs\contracts\`.
+GX, LD) are our own contract ids from `docs/contracts/`.
 
-## REVISION (2026-12-02, semantics fix): PB-18 is consumption-epoch, not record-time
+> **SUPERSEDED (2026-12-02).** The revision below is kept for the record, not as the current
+> model. Its central claim, that `CopyCorrect t := delivered t = atBoundary t` is the console
+> contract, is WITHDRAWN: byte equality at either epoch is not the guarantee. Its
+> `legalWriteTrace` exemplar is NOT console-legal, because the completion signal precedes
+> source consumption. See `lean-revision-2.md` for the explicit correction, the ordering-based
+> contract, and the verification levels (L1-L4 established, L5/L6 not).
+
+## REVISION (2026-12-02, semantics fix): PB-18 is consumption-epoch, not record-time [SUPERSEDED]
 
 The first cut defined `CopyCorrect t := delivered t = recorded t`. That formalizes
 the OLD pre-reversal PB-18 (correctness = delivering the bytes present at submission).

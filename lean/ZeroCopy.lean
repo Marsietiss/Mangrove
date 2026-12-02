@@ -7,11 +7,45 @@
   the translation layer. No platform text is reproduced; rule ids are our own
   contract ids.
 
-  Status legend (see LEAN-FORMALIZATION-1.md):
+  Status legend (see LEAN-FORMALIZATION-1.md and LEAN-CORE-REVISION-2.md):
     PROVED    = a theorem with a checked proof.
     AXIOM     = a hardware limit, labelled H_Lim (assumed, not derived).
     CONJECTURE= an implementation / understanding limit, labelled I_Lim / U_Lim,
                 explicitly marked `sorry`, OPEN, never claimed proved.
+
+  Verification levels (this file establishes AT MOST L1-L4):
+    L1 = Lean kernel acceptance (the proof is mathematically valid).
+    L2 = axiom audit (no unauthorized assumptions; see Audit.lean).
+    L3 = vacuity / mutation tests (the spec distinguishes correct from incorrect).
+    L4 = console contract correspondence (the model represents the guarantees).
+    L5 (implementation refinement) and L6 (hardware canaries) are NOT established
+    here. Nothing in this file is a verified implementation.
+
+  REVISION 2 (2026-12-02): answers eight source-inspection defects F1..F8.
+    F1 the acceptance predicate is now an EXECUTION-ORDERING predicate over an
+       event ladder (`ContractAccepts`); byte equality is a SEPARATE property
+       (`BoundaryBytesCorrect`) that can never substitute for ordering.
+    F2 the fixed-segment `CopyTrace` bakes consumption-last; the new `Ladder`
+       has INDEPENDENTLY ordered submit / consume / done positions. The old
+       `legalWriteTrace` exemplar placed completion BEFORE consumption (it is
+       itself premature completion); it is kept only as a legacy byte-level
+       witness and the defect is documented, not silently replaced.
+    F3 `waitSignal` is guarded (`Enabled` / `ValidRun` / `stepGuard`): a wait on
+       an unsignaled signal is not a valid execution and cannot advance.
+    F4 `State.cardMem` is the card-visible memory, distinct from host `mem`;
+       `copyExec` reads `cardMem`. Visibility needs a real coherence hypothesis
+       (`CoherentSrc` / `VisibilityHyp`) and is NOT rfl.
+    F5 `CompletionSafe` now requires the relevant completion to be CAUSED BY
+       actual consumption (no done signal before the read), so premature
+       completion is rejected even with zero intervening writes.
+    F6 `snapCreate` copies source bytes into the snapshot backing at submit;
+       `snapCreate_eq` proves the snapshot equals the source at creation; an
+       uncreated zero-initialized backing FAILS snapshot correctness.
+    F7 `BookCoverage` is a concrete predicate over the ladder; the prevention
+       MECHANISM is an explicit dischargeable hypothesis (I_Lim), never an
+       axiom of impossibility. The empirical coverage gap stays a U_Lim sorry.
+    F8 `RelevantDone` is concrete (caused by consumption AND the title keys
+       reuse on it); `vacuity_canary` proves the OLD existential form trivial.
 
   Core Lean only (no Mathlib, no Batteries): the file checks with `lean` alone.
 -/
@@ -86,7 +120,14 @@ theorem pb19 (mem : Backing → Byte) (v : View) (a1 a2 : Addr) (b : Backing)
     bytesAt mem v a1 = bytesAt mem v a2 := by
   simp [bytesAt, h1, h2]
 
-/-! ## 2. State, events, and the step semantics -/
+/-! ## 2. State, events, and the step semantics
+
+    F4: `cardMem` is what the card ACTUALLY reads, distinct from host `mem`.
+    The explicit coherence mechanism is the `sync` event (publish host bytes to
+    the card-visible side). A title store updates host `mem` only; it reaches
+    the card only after a `sync` (or a DMA / copy / snapshot-creation that writes
+    the card side). This makes stale-backing flights expressible, so visibility
+    is a real hypothesis, not a definitional equality. -/
 
 /-- Function update (core-only replacement for a finite map). -/
 def upd {α β : Type} [DecidableEq α] (f : α → β) (a : α) (v : β) : α → β :=
@@ -104,7 +145,8 @@ theorem upd_ne {α β : Type} [DecidableEq α] (f : α → β) (a b : α) (v : �
   · rfl
 
 structure State where
-  mem      : Backing → Byte
+  mem      : Backing → Byte          -- host-visible bytes
+  cardMem  : Backing → Byte          -- F4: what the card actually reads
   dirty    : Backing → Bool          -- CPU write-watch dirty bit per page
   home     : Backing → Option Home   -- canonical home per live page
   view     : View                    -- address -> backing
@@ -114,6 +156,7 @@ structure State where
 
 def init : State where
   mem      := fun _ => 0
+  cardMem  := fun _ => 0
   dirty    := fun _ => false
   home     := fun _ => none
   view     := fun _ => none
@@ -122,37 +165,85 @@ def init : State where
   landed   := fun _ => false
 
 /-- The events of the model. A queued copy is split into its record (at the
-    submit call) and its execution (the card reading LIVE memory), which is the
-    heart of PB-18. -/
+    submit call) and its execution (the card reading the CARD-VISIBLE memory),
+    which is the heart of PB-18. `sync` is the explicit coherence mechanism
+    (F4); `snapCreate` is the snapshot-creation event (F6). -/
 inductive Event
-  | titleWrite (b : Backing) (v : Byte)   -- CPU store through a view
+  | titleWrite (b : Backing) (v : Byte)   -- CPU store through a view (host side)
   | titleRead  (b : Backing)
   | dmaWrite   (b : Backing) (v : Byte)   -- GPU DMA write, bypasses CPU dirty bit
   | gpuRead    (b : Backing)              -- GPU read-at-execution (live)
   | copyRecord (src dst : Backing)        -- queued CopyBufferRegion recorded
-  | copyExec   (src dst : Backing)        -- the card performs the copy: reads live src
+  | copyExec   (src dst : Backing)        -- the card performs the copy: reads cardMem src
   | land       (b : Backing) (v : Byte)   -- a declared landing writes host bytes
   | signal     (n : Nat)                  -- a completion signal is told
   | waitSignal (n : Nat)                  -- the title waits for a completion signal
   | flush      (bs : List Backing)        -- write-watch flush: clears dirty bits
   | retire     (f : Nat)                  -- GPU fence edge of flight f
   | cpuLand    (f : Nat)                  -- CPU landing edge of flight f
+  | sync       (b : Backing)              -- F4: publish host bytes to the card side
+  | snapCreate (src dst : Backing)        -- F6: create a private snapshot at submit
+  deriving DecidableEq, Repr
 
 def step (s : State) : Event → State
   | .titleWrite b v => { s with mem := upd s.mem b v, dirty := upd s.dirty b true }
   | .titleRead _    => s
-  | .dmaWrite b v   => { s with mem := upd s.mem b v }   -- dirty NOT touched (PB-13)
+  | .dmaWrite b v   => { s with mem := upd s.mem b v, cardMem := upd s.cardMem b v }
   | .gpuRead _      => s
   | .copyRecord _ _ => s                                -- recording moves no bytes
-  | .copyExec src dst => { s with mem := upd s.mem dst (s.mem src) }  -- reads LIVE src
+  | .copyExec src dst =>
+      -- F4: the card reads the CARD-VISIBLE source, and delivers those bytes.
+      { s with mem := upd s.mem dst (s.cardMem src),
+               cardMem := upd s.cardMem dst (s.cardMem src) }
   | .land b v       => { s with mem := upd s.mem b v }
   | .signal n       => { s with signaled := upd s.signaled n true }
-  | .waitSignal _   => s
+  | .waitSignal _   => s                                -- byte no-op; guarded below (F3)
   | .flush bs       => { s with dirty := fun b => if b ∈ bs then false else s.dirty b }
   | .retire f       => { s with retired := upd s.retired f true }
   | .cpuLand f      => { s with landed := upd s.landed f true }
+  | .sync b         => { s with cardMem := upd s.cardMem b (s.mem b) }   -- F4 coherence
+  | .snapCreate src dst =>
+      -- F6: the snapshot captures the host source bytes at creation.
+      { s with mem := upd s.mem dst (s.mem src),
+               cardMem := upd s.cardMem dst (s.mem src) }
 
-/-- Run a trace from a state. -/
+/-- F3: a wait is ENABLED only when its signal has already been told. Every
+    other event is enabled. This is the guard that makes a premature wait stuck. -/
+def Enabled (s : State) : Event → Prop
+  | .waitSignal n => s.signaled n = true
+  | _ => True
+
+/-- Boolean form of `Enabled`, for computation / `decide`. -/
+def enabledB (s : State) : Event → Bool
+  | .waitSignal n => s.signaled n
+  | _ => true
+
+theorem enabledB_iff (s : State) (e : Event) : enabledB s e = true ↔ Enabled s e := by
+  cases e with
+  | waitSignal n => simp [enabledB, Enabled]
+  | titleWrite => simp [enabledB, Enabled]
+  | titleRead => simp [enabledB, Enabled]
+  | dmaWrite => simp [enabledB, Enabled]
+  | gpuRead => simp [enabledB, Enabled]
+  | copyRecord => simp [enabledB, Enabled]
+  | copyExec => simp [enabledB, Enabled]
+  | land => simp [enabledB, Enabled]
+  | signal => simp [enabledB, Enabled]
+  | flush => simp [enabledB, Enabled]
+  | retire => simp [enabledB, Enabled]
+  | cpuLand => simp [enabledB, Enabled]
+  | sync => simp [enabledB, Enabled]
+  | snapCreate => simp [enabledB, Enabled]
+
+/-- F3: a guarded step. A disabled wait returns `none` (it CANNOT advance). -/
+def stepGuard (s : State) (e : Event) : Option State :=
+  if enabledB s e then some (step s e) else none
+
+theorem stepGuard_wait_unsignaled (s : State) (n : Nat) (h : s.signaled n = false) :
+    stepGuard s (.waitSignal n) = none := by
+  simp [stepGuard, enabledB, h]
+
+/-- Run a trace from a state (byte semantics). -/
 def run : List Event → State → State
   | [], s => s
   | e :: es, s => run es (step s e)
@@ -165,22 +256,54 @@ theorem run_append (xs ys : List Event) (s : State) :
     simp only [List.cons_append, run]
     exact ih (step s x)
 
-/-- Which events write a given backing. -/
+/-- Core-safe optional indexing (Lean 4.36 has no `List.get?`). -/
+def nth {α : Type} : List α → Nat → Option α
+  | [], _ => none
+  | a :: _, 0 => some a
+  | _ :: as, n + 1 => nth as n
+
+@[simp] theorem nth_cons_zero {α : Type} (a : α) (as : List α) : nth (a :: as) 0 = some a := rfl
+@[simp] theorem nth_cons_succ {α : Type} (a : α) (as : List α) (n : Nat) :
+    nth (a :: as) (n + 1) = nth as n := rfl
+@[simp] theorem nth_nil {α : Type} (n : Nat) : nth ([] : List α) n = none := rfl
+
+/-- F3: a trace is a VALID execution from `s` only when every wait is enabled
+    at the moment it is reached. A wait before its signal is NOT valid. -/
+def validRunB : List Event → State → Bool
+  | [], _ => true
+  | e :: es, s => enabledB s e && validRunB es (step s e)
+
+@[reducible] def ValidRun (es : List Event) (s : State) : Prop := validRunB es s = true
+
+theorem validRun_cons (e : Event) (es : List Event) (s : State) :
+    ValidRun (e :: es) s ↔ Enabled s e ∧ ValidRun es (step s e) := by
+  simp only [ValidRun, validRunB, Bool.and_eq_true]
+  rw [enabledB_iff]
+
+/-- Which events write a given backing's HOST bytes. `sync` is a coherence op,
+    not a host byte write; `snapCreate` writes the snapshot destination. -/
 def IsWriteTo (b : Backing) : Event → Prop
   | .titleWrite b' _ => b' = b
   | .dmaWrite b' _   => b' = b
   | .land b' _       => b' = b
   | .copyExec _ dst  => dst = b
+  | .snapCreate _ dst => dst = b
   | _ => False
 
-/-- A step that does not write `b` leaves `b`'s bytes unchanged. -/
+/-- A done signal is a `signal` event (the relevant completion is told). -/
+def IsDoneSignal : Event → Prop
+  | .signal _ => True
+  | _ => False
+
+/-- A step that does not write `b` leaves `b`'s host bytes unchanged. -/
 theorem step_mem_of_not_write (b : Backing) (e : Event) (s : State)
     (h : ¬ IsWriteTo b e) : (step s e).mem b = s.mem b := by
   cases e with
   | titleWrite b' v => exact upd_ne s.mem b' b v (by simpa [IsWriteTo] using h)
   | dmaWrite b' v   => exact upd_ne s.mem b' b v (by simpa [IsWriteTo] using h)
   | land b' v       => exact upd_ne s.mem b' b v (by simpa [IsWriteTo] using h)
-  | copyExec src dst => exact upd_ne s.mem dst b (s.mem src) (by simpa [IsWriteTo] using h)
+  | copyExec src dst => exact upd_ne s.mem dst b (s.cardMem src) (by simpa [IsWriteTo] using h)
+  | snapCreate src dst => exact upd_ne s.mem dst b (s.mem src) (by simpa [IsWriteTo] using h)
   | titleRead => rfl
   | gpuRead => rfl
   | copyRecord => rfl
@@ -189,8 +312,9 @@ theorem step_mem_of_not_write (b : Backing) (e : Event) (s : State)
   | flush => rfl
   | retire => rfl
   | cpuLand => rfl
+  | sync => rfl
 
-/-- If no event of a trace writes `b`, the bytes of `b` are preserved. -/
+/-- If no event of a trace writes `b`, the host bytes of `b` are preserved. -/
 theorem run_preserves_mem (b : Backing) (es : List Event) (s : State)
     (h : ∀ e ∈ es, ¬ IsWriteTo b e) : (run es s).mem b = s.mem b := by
   induction es generalizing s with
@@ -203,7 +327,10 @@ theorem run_preserves_mem (b : Backing) (es : List Event) (s : State)
     rw [ih (step s e) hes]
     exact step_mem_of_not_write b e s he
 
-/-! ## 3. PB-13: GPU DMA writes bypass the CPU dirty bit (H_Lim) -/
+/-! ## 3. PB-13: GPU DMA writes bypass the CPU dirty bit (H_Lim)
+
+    PB-13 is the SINGLE isolated H_Lim axiom. None of the eight modelling
+    defects F1..F8 establishes a hardware limitation; they are I_Lim / U_Lim. -/
 
 /-- H_Lim (PB-13, MEASURED on the card): a GPU DMA write does not set the CPU
     PTE dirty bit, so a write-watch answer names 0 for it. This is a hardware
@@ -226,31 +353,21 @@ theorem pb13_dma_not_asked (s : State) (b : Backing) (v : Byte)
       = pages.filter (fun x => s.dirty x) := by
   simp [pb13_model_dma_dirty]
 
-/-! ## 4. PB-18 (revised, consumption-epoch semantics)
+/-! ## 4. PB-18 legacy byte-level layer (CopyTrace)
 
-    The console contract distinguishes FOUR properties, not the single
-    over-strict "delivered = recorded" of the pre-reversal reading:
-      (1) Visibility         : pre-submit writes are visible to the consuming
-                               operation (the card reads LIVE memory).
-      (2) Race-free outcome  : UNORDERED post-submission writes before the
-                               relevant completion MAY affect the delivered value.
-      (3) Completion safety  : source consumption must finish before the title is
-                               authorized to reuse that source (no reuse after the
-                               done signal but before the card read).
-      (4) Internal correctness: a private snapshot stays intact until consumption
-                               finishes.
-    Correctness is relative to the completion-determined consumption boundary.
-    The old `delivered = recorded` is kept as `SnapshotCorrect`, a conservative
-    deterministic-reference condition, NOT the contract. Explicit synchronization
-    (the boundary signal + wait) imposes the additional requirement that after it
-    the source is not reused before the card actually reads. -/
+    IMPORTANT (F1/F2): `CopyTrace` BAKES consumption-last
+    (`pre ++ [copyRecord] ++ midBefore ++ boundary ++ midAfter ++ [copyExec] ++ post`),
+    so EVERY CopyTrace has the card read after the boundary signal. It is kept
+    for compatibility and for byte-level reference only. It is NOT the contract
+    and its ordering theorem would be vacuous. The real contract lives on the
+    `Ladder` (section 4L) with independently ordered positions.
 
-/-- A copy scenario split at the completion boundary. The full trace is
-    `pre ++ [copyRecord] ++ midBefore ++ boundary ++ midAfter ++ [copyExec] ++ post`.
-    `midBefore` holds UNORDERED post-submission events BEFORE the relevant
-    completion; `boundary` holds the completion signal (and the title's wait) that
-    authorizes reuse relative to consumption; `midAfter` holds events AFTER the
-    completion but BEFORE the card's actual read. -/
+    The old `legalWriteTrace` exemplar placed completion (boundary signal+wait)
+    BEFORE consumption: it is itself premature completion (F2). It is retained
+    as a legacy byte-level regression witness, with the defect documented; the
+    genuinely legal execution is `ladderB` on the Ladder. -/
+
+/-- A copy scenario split at the completion boundary (LEGACY, consumption-last). -/
 structure CopyTrace where
   pre       : List Event
   src       : Backing
@@ -268,46 +385,69 @@ def S (t : CopyTrace) : State := run t.pre init
 /-- Bytes of the source at the submit call (the record). -/
 def recorded (t : CopyTrace) : Byte := (S t).mem t.src
 
-/-- State at the completion-determined boundary: after the unordered pre-completion
-    events and the completion signal, before any post-boundary event. -/
+/-- State at the completion-determined boundary. -/
 def boundaryState (t : CopyTrace) : State := run (t.midBefore ++ t.boundary) (S t)
 
-/-- Source bytes as of the completion boundary: the value the copy must deliver. -/
+/-- Source bytes as of the completion boundary. -/
 def atBoundary (t : CopyTrace) : Byte := (boundaryState t).mem t.src
 
-/-- Bytes of the source the card actually reads at execution (live). -/
+/-- Host source bytes the card would read at execution (live host side). -/
 def consumedSrc (t : CopyTrace) : Byte := (run t.midAfter (boundaryState t)).mem t.src
 
-/-- Bytes delivered to the destination by the executed copy (reads LIVE src). -/
+/-- Bytes delivered to the destination by the executed copy. F4: the card reads
+    the CARD-VISIBLE source (`cardMem`), so this is `cardMem src` at the read. -/
 def delivered (t : CopyTrace) : Byte :=
   (step (run t.midAfter (boundaryState t)) (.copyExec t.src t.dst)).mem t.dst
 
-/-- (1) Visibility: the card reads LIVE memory at execution, so every write that
-    landed before consumption (including all pre-submit writes) is visible to the
-    consuming operation. A recorded copy is NOT a record-time snapshot. -/
-theorem pb18_visibility (t : CopyTrace) : delivered t = consumedSrc t := by
-  simp only [delivered, consumedSrc, step, upd_same]
+/-- F4: the coherence hypothesis. The card-visible source equals the host source
+    at the moment of consumption. This is NOT definitional: a stale backing
+    (host write not published with `sync`) violates it. -/
+def CoherentSrc (t : CopyTrace) : Prop :=
+  (run t.midAfter (boundaryState t)).cardMem t.src
+    = (run t.midAfter (boundaryState t)).mem t.src
 
-/-- The revised contract: delivery must equal the source bytes as of the
-    completion boundary. Unordered pre-completion writes are reflected on both
-    sides and are CORRECT; only a post-boundary write that leaks breaks it. This
-    is NOT `delivered = recorded`. -/
-def CopyCorrect (t : CopyTrace) : Prop := delivered t = atBoundary t
+/-- (1) Visibility, RESTATED (F4): under the coherence hypothesis the delivered
+    bytes equal the host source bytes at consumption. NOT rfl. -/
+theorem pb18_visibility (t : CopyTrace) (h : CoherentSrc t) :
+    delivered t = consumedSrc t := by
+  simp only [delivered, consumedSrc, step, upd_same]
+  exact h
+
+/-- The boundary-byte property (F1): delivery equals the source bytes as of the
+    completion boundary. This is a BYTE-EQUALITY property, NOT the contract. -/
+def BoundaryBytesCorrect (t : CopyTrace) : Prop := delivered t = atBoundary t
+
+/-- LEGACY ALIAS, NOT THE CONTRACT (F1). The old `CopyCorrect` was byte equality
+    (`delivered = atBoundary`); it is kept under its old name as an alias of
+    `BoundaryBytesCorrect` so existing imports survive. The real acceptance
+    predicate is `ContractAccepts` on the Ladder (ordering), which byte equality
+    can never substitute for. -/
+def CopyCorrect (t : CopyTrace) : Prop := BoundaryBytesCorrect t
 
 /-- No post-boundary write leaks into delivery (outcome level). -/
 def PostBoundaryFrozen (t : CopyTrace) : Prop :=
   (run t.midAfter (boundaryState t)).mem t.src = (boundaryState t).mem t.src
 
-/-- (3) Completion safety: no reuse of the source between the relevant completion
-    signal and the card's actual read. This is the enforceable safety rule. -/
-def CompletionSafe (t : CopyTrace) : Prop := ∀ e ∈ t.midAfter, ¬ IsWriteTo t.src e
+/-- The OLD F5-defective completion-safety meaning, kept as a commented alias:
+    no reuse of the source between the boundary and the read. It does NOT
+    enforce ordering, so premature completion with zero writes passes it. -/
+def CompletionSafeNoWrites (t : CopyTrace) : Prop :=
+  ∀ e ∈ t.midAfter, ¬ IsWriteTo t.src e
 
-/-- (4) Internal correctness / snapshot intact: no write to the source anywhere in
-    the consumption window. A conservative sufficient condition. -/
+/-- (3) Completion safety, FIXED (F5): the relevant completion must be CAUSED BY
+    actual consumption. On the consumption-last CopyTrace this means NO done
+    signal may appear before the card read (in `mid`), plus no reuse after the
+    boundary. Premature completion is rejected even with zero intervening
+    writes. The ordering content lives fully on the Ladder (`CompletionSafeL`). -/
+def CompletionSafe (t : CopyTrace) : Prop :=
+  (∀ e ∈ mid t, ¬ IsDoneSignal e) ∧ CompletionSafeNoWrites t
+
+/-- (4) Internal correctness / snapshot intact: no write to the source anywhere
+    in the consumption window. A conservative sufficient condition. -/
 def WindowFrozen (t : CopyTrace) : Prop := ∀ e ∈ mid t, ¬ IsWriteTo t.src e
 
-/-- The OLD pre-reversal reading, kept under a new name for deterministic
-    reference tests: delivery equals the record-time bytes. NOT the contract. -/
+/-- The OLD pre-reversal reading, kept for deterministic reference tests:
+    delivery equals the record-time bytes. NOT the contract. -/
 def SnapshotCorrect (t : CopyTrace) : Prop := delivered t = recorded t
 
 theorem run_copyRecord (pre : List Event) (src dst : Backing) (s : State) :
@@ -319,36 +459,43 @@ theorem recorded_eq (t : CopyTrace) : recorded t = (S t).mem t.src := rfl
 theorem consumedSrc_eq (t : CopyTrace) :
     consumedSrc t = (run t.midAfter (boundaryState t)).mem t.src := rfl
 
-theorem delivered_eq (t : CopyTrace) : delivered t = consumedSrc t :=
-  pb18_visibility t
+/-- RESTATED (F4): delivered = consumedSrc under coherence. -/
+theorem delivered_eq (t : CopyTrace) (h : CoherentSrc t) : delivered t = consumedSrc t :=
+  pb18_visibility t h
 
-/-- PB-18 semantic iff: correct iff no post-boundary write leaks into delivery.
-    (2) Race-free outcome: correctness does NOT depend on the unordered
-    pre-completion writes in `midBefore`; only post-boundary leakage matters. -/
-theorem pb18_iff (t : CopyTrace) : CopyCorrect t ↔ PostBoundaryFrozen t := by
-  simp only [CopyCorrect, PostBoundaryFrozen, delivered_eq, consumedSrc, atBoundary]
+/-- PB-18 semantic iff, RESTATED (F4): under coherence, boundary-byte correctness
+    iff no post-boundary write leaks. (2) Race-free outcome. -/
+theorem pb18_iff (t : CopyTrace) (h : CoherentSrc t) :
+    CopyCorrect t ↔ PostBoundaryFrozen t := by
+  simp only [CopyCorrect, BoundaryBytesCorrect, PostBoundaryFrozen, atBoundary]
+  rw [delivered_eq t h, consumedSrc]
 
-/-- Completion safety implies correctness (the enforceable route). -/
-theorem pb18_completion_safe (t : CopyTrace) (h : CompletionSafe t) : CopyCorrect t := by
-  rw [pb18_iff]
-  exact run_preserves_mem t.src t.midAfter (boundaryState t) h
+/-- Completion safety implies boundary-byte correctness, under coherence. -/
+theorem pb18_completion_safe (t : CopyTrace) (hcoh : CoherentSrc t)
+    (h : CompletionSafe t) : CopyCorrect t := by
+  rw [pb18_iff t hcoh]
+  exact run_preserves_mem t.src t.midAfter (boundaryState t) h.2
 
 /-- No write in the window keeps the source bytes unchanged across the window. -/
 theorem pb18_no_writes (t : CopyTrace) (h : WindowFrozen t) :
     (run (mid t) (S t)).mem t.src = (S t).mem t.src :=
   run_preserves_mem t.src (mid t) (S t) h
 
-/-- (4) Internal correctness: an intact window (e.g. a private snapshot never
-    written) implies correctness. The conservative route. -/
-theorem pb18_sound (t : CopyTrace) (h : WindowFrozen t) : CopyCorrect t := by
-  apply pb18_completion_safe
+/-- (4) Internal correctness: an intact window implies boundary-byte correctness,
+    under coherence. The conservative route. -/
+theorem pb18_sound (t : CopyTrace) (hcoh : CoherentSrc t) (h : WindowFrozen t) :
+    CopyCorrect t := by
+  rw [pb18_iff t hcoh]
+  apply run_preserves_mem t.src t.midAfter (boundaryState t)
   intro e he
   exact h e (by simp only [mid]; exact List.mem_append.mpr (Or.inr he))
 
-/-- A frozen window also satisfies the conservative SnapshotCorrect reference. -/
-theorem pb18_snapshot_correct_of_frozen (t : CopyTrace) (h : WindowFrozen t) :
-    SnapshotCorrect t := by
-  simp only [SnapshotCorrect, delivered_eq, consumedSrc, recorded_eq]
+/-- A frozen window also satisfies the conservative SnapshotCorrect reference,
+    under coherence. -/
+theorem pb18_snapshot_correct_of_frozen (t : CopyTrace) (hcoh : CoherentSrc t)
+    (h : WindowFrozen t) : SnapshotCorrect t := by
+  simp only [SnapshotCorrect, recorded_eq]
+  rw [delivered_eq t hcoh, consumedSrc]
   have hBB : ∀ e ∈ t.midBefore ++ t.boundary, ¬ IsWriteTo t.src e := by
     intro e he
     exact h e (by simp only [mid]; exact List.mem_append.mpr (Or.inl he))
@@ -368,135 +515,150 @@ def bSrc : Backing := ⟨0, 0, 0⟩
 def bDst : Backing := ⟨1, 0, 0⟩
 def bSnap : Backing := ⟨2, 0, 0⟩
 
-/-! ### 4b. THE regression counterexample: violates SnapshotCorrect, satisfies the
-    console contract. An UNORDERED post-submission write before the relevant
-    completion changes the delivered bytes; no post-boundary reuse leaks. This is
-    a mathematical counterexample to the original over-restrictive PB-18. -/
+theorem bSrc_ne_bSnap : bSrc ≠ bSnap := by decide
+theorem bSnap_ne_bSrc : bSnap ≠ bSrc := by decide
+theorem bSrc_ne_bDst : bSrc ≠ bDst := by decide
+theorem bSnap_ne_bDst : bSnap ≠ bDst := by decide
 
-/-- A legal unordered post-submission write BEFORE the completion boundary. It
-    changes the delivered bytes vs the recorded bytes, yet the copy is CORRECT:
-    the write is reflected at the boundary and no post-boundary write leaks. -/
+/-! ### 4b. Legacy byte-level regression witness (F2 defect documented).
+
+    `legalWriteTrace` keeps its old name and byte-level story, but its boundary
+    signal+wait precede the card read: it is PREMATURE COMPLETION (F2). It is a
+    counterexample to `correct = (delivered = recorded)` at the BYTE level only,
+    NOT a console-legal execution. The genuinely legal execution is `ladderB`.
+    A `sync` publishes the unordered write to the card side (F4 coherence). -/
+
 def legalWriteTrace : CopyTrace where
   pre := []
   src := bSrc
   dst := bDst
-  midBefore := [.titleWrite bSrc 7]       -- unordered write before completion
-  boundary := [.signal 1, .waitSignal 1]  -- the relevant completion / synchronization
-  midAfter := []                          -- no reuse after completion before read
+  midBefore := [.titleWrite bSrc 7, .sync bSrc]  -- unordered write, then published
+  boundary := [.signal 1, .waitSignal 1]         -- PREMATURE: completion before read (F2)
+  midAfter := []
   post := []
 
+theorem legalWriteTrace_coh : CoherentSrc legalWriteTrace := by
+  simp [CoherentSrc, legalWriteTrace, boundaryState, S, run, step, init, upd]
+
 theorem pb18_legal_write_correct : CopyCorrect legalWriteTrace := by
-  rw [pb18_iff]
-  simp only [PostBoundaryFrozen, legalWriteTrace, run]
+  rw [pb18_iff legalWriteTrace legalWriteTrace_coh]
+  simp [PostBoundaryFrozen, legalWriteTrace, boundaryState, S, run, step, init, upd]
 
 theorem pb18_legal_write_not_recorded : ¬ SnapshotCorrect legalWriteTrace := by
   have hd : delivered legalWriteTrace = 7 := by
-    simp [delivered, legalWriteTrace, bSrc, boundaryState, S, run, step, init, upd]
+    simp [delivered, legalWriteTrace, boundaryState, S, run, step, init, upd]
   have hr : recorded legalWriteTrace = 0 := by
-    simp [recorded, legalWriteTrace, bSrc, S, run, init]
+    simp [recorded, legalWriteTrace, S, run, init]
   simp only [SnapshotCorrect, hd, hr]
   decide
 
-/-- The MOST IMPORTANT regression theorem: an execution that violates the old
-    over-strict PB-18 (SnapshotCorrect) yet satisfies the console contract
-    (CopyCorrect). A mathematical counterexample to `correct = (delivered =
-    recorded)`. -/
+/-- Legacy BYTE-LEVEL regression counterexample: violates SnapshotCorrect yet
+    satisfies boundary-byte correctness. NOT a console-legal ordering (F2); see
+    `ladderB` for the genuinely legal execution and `contract_not_snapshot`. -/
 theorem pb18_regression_counterexample :
     ∃ t : CopyTrace, CopyCorrect t ∧ ¬ SnapshotCorrect t :=
   ⟨legalWriteTrace, pb18_legal_write_correct, pb18_legal_write_not_recorded⟩
 
-/-! ### 4c. Completion-safety FAILs: reuse after the done signal, before the read. -/
+/-! ### 4c. Completion-safety FAILs (legacy): reuse after done, before read. -/
 
-/-- The measured card-canary FAIL, re-read under the consumption-epoch semantics:
-    a completion signal is TOLD (the title keys reuse on it) BEFORE the card
-    actually consumes; the title reuses the source, the card then reads live
-    bytes. The reuse is ordered AFTER the boundary but BEFORE the read, so it
-    leaks into delivery: a completion-safety violation, INCORRECT. (A queued copy
-    over live source is not a snapshot.) -/
 def canaryTrace : CopyTrace where
   pre := []
   src := bSrc
   dst := bDst
   midBefore := []
-  boundary := [.signal 1]               -- completion TOLD before the card reads
-  midAfter := [.titleWrite bSrc 7]      -- reuse after done, before read
+  boundary := [.signal 1]
+  midAfter := [.titleWrite bSrc 7, .sync bSrc]
   post := []
+
+theorem canaryTrace_coh : CoherentSrc canaryTrace := by
+  simp [CoherentSrc, canaryTrace, boundaryState, S, run, step, init, upd]
 
 theorem pb18_canary_unsafe : ¬ CompletionSafe canaryTrace := by
   intro h
-  exact h (.titleWrite bSrc 7) (by simp [canaryTrace]) (by simp [IsWriteTo, canaryTrace])
+  have hs : IsDoneSignal (.signal 1) := by simp [IsDoneSignal]
+  exact h.1 (.signal 1) (by simp [canaryTrace, mid]) hs
 
 theorem pb18_canary_fail : ¬ CopyCorrect canaryTrace := by
   have hd : delivered canaryTrace = 7 := by
-    simp [delivered, canaryTrace, bSrc, boundaryState, S, run, step, init, upd]
+    simp [delivered, canaryTrace, boundaryState, S, run, step, init, upd]
   have hb : atBoundary canaryTrace = 0 := by
-    simp [atBoundary, boundaryState, canaryTrace, bSrc, S, run, step, init]
-  simp only [CopyCorrect, hd, hb]
+    simp [atBoundary, boundaryState, canaryTrace, S, run, step, init]
+  simp only [CopyCorrect, BoundaryBytesCorrect, hd, hb]
   decide
 
-/-- The revised hazard made explicit: the completion signal is TOLD and the title
-    WAITS on it (authorizing reuse) BEFORE the card consumes; the title reuses the
-    source, the card then reads live bytes. A completion-safety violation,
-    INCORRECT ("source read after the relevant done / reuse after done before
-    read"). -/
 def doneBeforeReadTrace : CopyTrace where
   pre := []
   src := bSrc
   dst := bDst
   midBefore := []
-  boundary := [.signal 1, .waitSignal 1]  -- told AND waited before the card reads
-  midAfter := [.titleWrite bSrc 7]
+  boundary := [.signal 1, .waitSignal 1]
+  midAfter := [.titleWrite bSrc 7, .sync bSrc]
   post := []
+
+theorem doneBeforeReadTrace_coh : CoherentSrc doneBeforeReadTrace := by
+  simp [CoherentSrc, doneBeforeReadTrace, boundaryState, S, run, step, init, upd]
 
 theorem pb18_done_before_read_unsafe : ¬ CompletionSafe doneBeforeReadTrace := by
   intro h
-  exact h (.titleWrite bSrc 7) (by simp [doneBeforeReadTrace]) (by simp [IsWriteTo, doneBeforeReadTrace])
+  exact h.1 (.signal 1) (by simp [doneBeforeReadTrace, mid]) (by simp [IsDoneSignal])
 
 theorem pb18_done_before_read_fail : ¬ CopyCorrect doneBeforeReadTrace := by
   have hd : delivered doneBeforeReadTrace = 7 := by
-    simp [delivered, doneBeforeReadTrace, bSrc, boundaryState, S, run, step, init, upd]
+    simp [delivered, doneBeforeReadTrace, boundaryState, S, run, step, init, upd]
   have hb : atBoundary doneBeforeReadTrace = 0 := by
-    simp [atBoundary, boundaryState, doneBeforeReadTrace, bSrc, S, run, step, init]
-  simp only [CopyCorrect, hd, hb]
+    simp [atBoundary, boundaryState, doneBeforeReadTrace, S, run, step, init]
+  simp only [CopyCorrect, BoundaryBytesCorrect, hd, hb]
   decide
 
-/-! ### 4d. Internal correctness: the snapshot route restores correctness. -/
+/-! ### 4d. Legacy snapshot route (F6: creation established by snapCreate). -/
 
-/-- An epoch-frozen private snapshot: the copy reads a snapshot backing that is
-    never written, even though the LIVE source is reused after the completion
-    signal. The snapshot stays intact until consumption finishes. -/
+/-- F6: the snapshot is CREATED from the source at submit (`snapCreate`), so it
+    is not a zero-initialized separate backing. The live source is reused after
+    the boundary signal, but the private snapshot is untouched. NOTE: the
+    boundary signal still precedes the read here (legacy consumption-last); the
+    genuinely legal snapshot flight is `ladderSnap` on the Ladder. -/
 def snapshotTrace : CopyTrace where
-  pre := []
+  pre := [.titleWrite bSrc 3, .sync bSrc, .snapCreate bSrc bSnap]
   src := bSnap
   dst := bDst
   midBefore := []
   boundary := [.signal 1, .waitSignal 1]
-  midAfter := [.titleWrite bSrc 7]   -- live source reused; the snapshot is untouched
+  midAfter := [.titleWrite bSrc 7]
   post := []
 
-theorem pb18_snapshot_restores : CopyCorrect snapshotTrace := by
-  apply pb18_completion_safe
-  intro e he
-  simp only [snapshotTrace, List.mem_singleton] at he
-  subst he
-  simp [IsWriteTo, bSrc, bSnap, snapshotTrace]
+theorem snapshotTrace_coh : CoherentSrc snapshotTrace := by
+  simp [CoherentSrc, snapshotTrace, boundaryState, S, run, step, init, upd,
+    bSnap_ne_bSrc]
 
-/-- The intact snapshot also satisfies the deterministic SnapshotCorrect
-    reference (its bytes never change, so delivered = recorded). -/
+/-- F6: snapshot creation copies the source bytes; the snapshot equals the
+    source at creation. -/
+theorem snapCreate_eq (s : State) (src dst : Backing) :
+    (step s (.snapCreate src dst)).mem dst = s.mem src := by
+  simp [step, upd_same]
+
+theorem snapCreate_card_eq (s : State) (src dst : Backing) :
+    (step s (.snapCreate src dst)).cardMem dst = s.mem src := by
+  simp [step, upd_same]
+
+theorem pb18_snapshot_restores : CopyCorrect snapshotTrace := by
+  rw [pb18_iff snapshotTrace snapshotTrace_coh]
+  apply run_preserves_mem bSnap [.titleWrite bSrc 7] (boundaryState snapshotTrace)
+  intro e he
+  simp only [List.mem_singleton] at he
+  subst he
+  simp [IsWriteTo, bSrc_ne_bSnap]
+
 theorem pb18_snapshot_reference : SnapshotCorrect snapshotTrace := by
-  have hd : delivered snapshotTrace = 0 := by
-    simp [delivered, snapshotTrace, bSnap, bSrc, boundaryState, S, run, step, init, upd]
-  have hr : recorded snapshotTrace = 0 := by
-    simp [recorded, snapshotTrace, bSnap, S, run, init]
+  have hd : delivered snapshotTrace = 3 := by
+    simp [delivered, snapshotTrace, boundaryState, S, run, step, init, upd]
+  have hr : recorded snapshotTrace = 3 := by
+    simp [recorded, snapshotTrace, S, run, step, init, upd]
   simp only [SnapshotCorrect, hd, hr]
 
-/-! ### 4e. The consumption-order bound restores correctness. -/
+/-! ### 4e. Legacy consumption-order bound. -/
 
-/-- The reuse is ordered AFTER consumption (and after the done signal the title
-    waits on), in `post`. The window is empty, so the source is frozen to the
-    card's read; the later write belongs to a later flight. -/
 def orderBoundTrace : CopyTrace where
-  pre := []
+  pre := [.sync bSrc]
   src := bSrc
   dst := bDst
   midBefore := []
@@ -504,11 +666,19 @@ def orderBoundTrace : CopyTrace where
   midAfter := []
   post := [.signal 1, .waitSignal 1, .titleWrite bSrc 7]
 
+theorem orderBoundTrace_coh : CoherentSrc orderBoundTrace := by
+  simp [CoherentSrc, orderBoundTrace, boundaryState, S, run, step, init, upd]
+
 theorem pb18_order_bound_restores : CopyCorrect orderBoundTrace := by
-  apply pb18_completion_safe
-  intro e he
-  simp only [orderBoundTrace] at he
-  cases he
+  apply pb18_completion_safe orderBoundTrace orderBoundTrace_coh
+  refine ⟨?_, ?_⟩
+  · intro e he
+    have hmid : mid orderBoundTrace = [] := by simp [mid, orderBoundTrace]
+    rw [hmid] at he
+    cases he
+  · intro e he
+    simp only [orderBoundTrace] at he
+    cases he
 
 /-- Repeating the same write keeps the value it wrote. -/
 theorem run_same_write_preserves (b : Backing) (v : Byte) (es : List Event) (s : State)
@@ -538,17 +708,14 @@ theorem run_all_same_write (b : Backing) (v : Byte) (es : List Event) (s : State
     · intro e' he'; exact hall e' (List.mem_cons.mpr (Or.inr he'))
     · simp [step, upd_same]
 
-/-- Necessity of freeze for a value-changing POST-BOUNDARY write: if `midAfter`
-    (after the completion, before the read) writes a different value to the
-    source, the copy is incorrect. A same-value write is the only outcome-level
-    exception; completion safety conservatively forbids any reuse after the done
-    signal because the layer cannot assume a write preserves the value. -/
-theorem pb18_write_breaks (t : CopyTrace) (v : Byte)
+/-- Necessity of freeze for a value-changing POST-BOUNDARY write (byte level),
+    under coherence. -/
+theorem pb18_write_breaks (t : CopyTrace) (v : Byte) (hcoh : CoherentSrc t)
     (hw : .titleWrite t.src v ∈ t.midAfter)
     (hne : v ≠ (boundaryState t).mem t.src)
     (honly : ∀ e ∈ t.midAfter, e = .titleWrite t.src v) :
     ¬ CopyCorrect t := by
-  rw [pb18_iff]
+  rw [pb18_iff t hcoh]
   simp only [PostBoundaryFrozen]
   intro hf
   have hmidne : t.midAfter ≠ [] := by intro h; rw [h] at hw; cases hw
@@ -556,6 +723,538 @@ theorem pb18_write_breaks (t : CopyTrace) (v : Byte)
     run_all_same_write t.src v t.midAfter (boundaryState t) honly hmidne
   rw [hval] at hf
   exact hne hf
+
+/-! ## 4L. THE EVENT LADDER (F1/F2/F5): the real contract.
+
+    Submission, source consumption and relevant completion are INDEPENDENTLY
+    ordered positions in one event list. The type imposes NO ordering, so
+    illegal executions (done before consume) are expressible and the ordering
+    theorem is NOT vacuous. `ContractAccepts` is the execution-ordering
+    predicate; byte equality is separate and can never substitute for it.
+
+    MEASURED corroboration (L6 input, contributor hardware test): CopyBufferRegion
+    reads the source WHEN THE COMMAND EXECUTES; if the title was told complete
+    before the GPU read, it may overwrite the region and the GPU reads NEW bytes
+    for the EARLIER command. The ordering `tSubmit <= tConsume <= tDone` is
+    exactly the property that test exercises. This is L6 evidence for the
+    live-read assumption, NOT L5 (our implementation preserves it). -/
+
+/-- An explicit event ladder. `pre` runs before submission; `events` is the
+    post-submit ladder. The three positions are independent Nats: the type does
+    NOT constrain their order (F2). `doneSignal` names the relevant signal. -/
+structure Ladder where
+  pre        : List Event
+  src        : Backing
+  dst        : Backing
+  events     : List Event
+  tSubmit    : Nat
+  tConsume   : Nat
+  tDone      : Nat
+  doneSignal : Nat
+
+/-- Well-formedness: the three positions name the right events. NO ordering. -/
+@[reducible] def LadderWF (l : Ladder) : Prop :=
+  l.tSubmit < l.events.length ∧
+  nth l.events l.tSubmit = some (.copyRecord l.src l.dst) ∧
+  l.tConsume < l.events.length ∧
+  nth l.events l.tConsume = some (.copyExec l.src l.dst) ∧
+  l.tDone < l.events.length ∧
+  nth l.events l.tDone = some (.signal l.doneSignal)
+
+/-- State just before position `i` of the ladder (after `pre`). -/
+def stateAt (l : Ladder) (i : Nat) : State :=
+  run (l.events.take i) (run l.pre init)
+
+/-- Host source bytes at submission. -/
+def recordedL (l : Ladder) : Byte := (stateAt l l.tSubmit).mem l.src
+
+/-- What the card actually reads at consumption (card-visible side, F4). -/
+def consumedSrcL (l : Ladder) : Byte := (stateAt l l.tConsume).cardMem l.src
+
+/-- Host source bytes at consumption. -/
+def hostSrcAtConsume (l : Ladder) : Byte := (stateAt l l.tConsume).mem l.src
+
+/-- Bytes delivered by the executed copy: the card reads the CARD-VISIBLE source
+    at the consumption position and delivers those bytes (F4). Defined via the
+    copy step at `tConsume`, so it depends only on the prefix before the read. -/
+def deliveredL (l : Ladder) : Byte :=
+  (step (stateAt l l.tConsume) (.copyExec l.src l.dst)).mem l.dst
+
+/-- Host source bytes when the relevant done signal is told. -/
+def atDoneL (l : Ladder) : Byte := (stateAt l l.tDone).mem l.src
+
+theorem deliveredL_eq (l : Ladder) :
+    deliveredL l = (stateAt l l.tConsume).cardMem l.src := by
+  simp [deliveredL, step, upd_same]
+
+/-- (1) Visibility on the ladder: the card-visible source equals the host source
+    at consumption. A REAL hypothesis (F4), discharged by coherence (`sync`). -/
+def VisibilityHyp (l : Ladder) : Prop :=
+  (stateAt l l.tConsume).cardMem l.src = (stateAt l l.tConsume).mem l.src
+
+/-- Ownership / submission lifetime: the flight owns the source from submit and
+    consumes within its lifetime, so submission precedes consumption. -/
+def OwnershipHyp (l : Ladder) : Prop := l.tSubmit ≤ l.tConsume
+
+/-- Lifetime: the relevant done signal is CAUSED BY the consuming fence. There
+    is a retire (GPU fence edge) strictly after consumption and strictly before
+    the done signal. This is the non-circular mechanism premise that yields
+    consume <= done; it is NOT assumed in the type. -/
+def LifetimeHyp (l : Ladder) : Prop :=
+  ∃ r f, l.tConsume < r ∧ r < l.tDone ∧ nth l.events r = some (.retire f)
+
+/-- THE ordering theorem (F2): submit <= consume <= done follows from the named
+    ownership and lifetime hypotheses. Visibility is the separate byte-visibility
+    family (it is not needed for the ordering itself). Non-vacuous: ladder C
+    satisfies OwnershipHyp but violates LifetimeHyp, so the conclusion fails. -/
+theorem ordering_from_hypotheses (l : Ladder)
+    (hown : OwnershipHyp l) (hlife : LifetimeHyp l) :
+    l.tSubmit ≤ l.tConsume ∧ l.tConsume ≤ l.tDone := by
+  refine ⟨hown, ?_⟩
+  obtain ⟨r, f, hr1, hr2, hf⟩ := hlife
+  exact Nat.le_of_lt (Nat.lt_trans hr1 hr2)
+
+/-- (3) Completion safety on the ladder (F5): consumption precedes the relevant
+    done signal, so the completion is caused by actual consumption. Premature
+    completion (done before consume) is rejected even with zero writes. -/
+@[reducible] def CompletionSafeL (l : Ladder) : Prop := l.tConsume ≤ l.tDone
+
+/-- THE CONTRACT (F1): an execution-ordering predicate. Well-formed, a valid
+    execution (guards satisfied), and submit <= consume <= done. Byte equality
+    is NOT part of it and can never substitute for it. -/
+def ContractAccepts (l : Ladder) : Prop :=
+  LadderWF l ∧ ValidRun (l.pre ++ l.events) init ∧
+  l.tSubmit ≤ l.tConsume ∧ l.tConsume ≤ l.tDone
+
+theorem contract_completion_safe (l : Ladder) (h : ContractAccepts l) :
+    CompletionSafeL l := h.2.2.2
+
+/-- (2) Race-free outcome on the ladder: the delivered bytes are exactly the
+    card-visible source at consumption. Unordered writes before consumption MAY
+    affect this value legally (the title's race); the outcome is pinned to the
+    consumption epoch, not to the record. -/
+def RaceFreeOutcomeL (l : Ladder) : Prop := deliveredL l = consumedSrcL l
+
+/-- Writes at or after consumption cannot change this delivery: `deliveredL`
+    depends only on the state at the consumption position (the prefix before the
+    read). So a reuse after the done signal (which is after consumption when the
+    contract holds) belongs to a later flight and never alters the earlier
+    destination. -/
+theorem deliveredL_prefix (l : Ladder) :
+    deliveredL l = (run (l.events.take l.tConsume) (run l.pre init)).cardMem l.src := by
+  rw [deliveredL_eq]; rfl
+
+/-- Boundary-byte property on the ladder (SEPARATE from the contract, F1). -/
+def BoundaryBytesCorrectL (l : Ladder) : Prop := deliveredL l = atDoneL l
+
+/-- Deterministic reference on the ladder: delivered equals record-time bytes. -/
+def SnapshotCorrectL (l : Ladder) : Prop := deliveredL l = recordedL l
+
+/-! ### 4L.1 Concrete flights A / B / C and the must-fail controls.
+
+    Every safety/correctness result has BOTH witnesses: a legal REACHABLE
+    execution that satisfies it (constructible from init, guards satisfied) and
+    a well-formed counterexample that violates it. The type does not rule out
+    the bad execution, so the results are not vacuous (L3). -/
+
+/-- A: clean legal execution. submit -> consume -> done -> wait. Coherent. -/
+def ladderA : Ladder where
+  pre := [.sync bSrc]
+  src := bSrc
+  dst := bDst
+  events := [.copyRecord bSrc bDst, .copyExec bSrc bDst, .signal 1, .waitSignal 1]
+  tSubmit := 0
+  tConsume := 1
+  tDone := 2
+  doneSignal := 1
+
+theorem ladderA_wf : LadderWF ladderA := by decide
+theorem ladderA_valid : ValidRun (ladderA.pre ++ ladderA.events) init := by decide
+theorem ladderA_accepts : ContractAccepts ladderA := by
+  refine ⟨ladderA_wf, ladderA_valid, ?_, ?_⟩ <;> decide
+
+/-- B: legal UNORDERED write between submit and consume (the title's race).
+    Consumption precedes done, so it is genuinely legal; delivered (7) differs
+    from recorded (0), so SnapshotCorrect fails while the contract holds. -/
+def ladderB : Ladder where
+  pre := [.sync bSrc]
+  src := bSrc
+  dst := bDst
+  events := [.copyRecord bSrc bDst, .titleWrite bSrc 7, .sync bSrc,
+             .copyExec bSrc bDst, .signal 1, .waitSignal 1]
+  tSubmit := 0
+  tConsume := 3
+  tDone := 4
+  doneSignal := 1
+
+theorem ladderB_wf : LadderWF ladderB := by decide
+theorem ladderB_valid : ValidRun (ladderB.pre ++ ladderB.events) init := by decide
+theorem ladderB_accepts : ContractAccepts ladderB := by
+  refine ⟨ladderB_wf, ladderB_valid, ?_, ?_⟩ <;> decide
+
+theorem ladderB_delivered : deliveredL ladderB = 7 := by
+  simp [deliveredL, stateAt, ladderB, run, step, init, upd]
+theorem ladderB_recorded : recordedL ladderB = 0 := by
+  simp [recordedL, stateAt, ladderB, run, step, init]
+theorem ladderB_not_snapshot : ¬ SnapshotCorrectL ladderB := by
+  simp only [SnapshotCorrectL, ladderB_delivered, ladderB_recorded]
+  decide
+
+/-- C: ILLEGAL ordering with CORRECT bytes (F1/F5). done+wait BEFORE consume,
+    zero intervening writes. It is a valid execution (guards satisfied) and its
+    bytes are unchanged, but consumption follows the done signal: premature
+    completion. The contract REJECTS it; byte equality would wrongly accept it. -/
+def ladderC : Ladder where
+  pre := [.sync bSrc]
+  src := bSrc
+  dst := bDst
+  events := [.copyRecord bSrc bDst, .signal 1, .waitSignal 1, .copyExec bSrc bDst]
+  tSubmit := 0
+  tConsume := 3
+  tDone := 1
+  doneSignal := 1
+
+theorem ladderC_wf : LadderWF ladderC := by decide
+theorem ladderC_valid : ValidRun (ladderC.pre ++ ladderC.events) init := by decide
+theorem ladderC_delivered : deliveredL ladderC = 0 := by
+  simp [deliveredL, stateAt, ladderC, run, step, init, upd]
+theorem ladderC_recorded : recordedL ladderC = 0 := by
+  simp [recordedL, stateAt, ladderC, run, step, init]
+theorem ladderC_atDone : atDoneL ladderC = 0 := by
+  simp [atDoneL, stateAt, ladderC, run, step, init]
+
+/-- C has CORRECT bytes (boundary-byte and snapshot reference both hold). -/
+theorem ladderC_bytes_correct : BoundaryBytesCorrectL ladderC ∧ SnapshotCorrectL ladderC := by
+  refine ⟨?_, ?_⟩
+  · simp only [BoundaryBytesCorrectL, ladderC_delivered, ladderC_atDone]
+  · simp only [SnapshotCorrectL, ladderC_delivered, ladderC_recorded]
+
+/-- F1/F5 MUST-FAIL: C is REJECTED by the contract despite correct bytes. -/
+theorem ladderC_rejected : ¬ ContractAccepts ladderC := by
+  intro h
+  have hord : ladderC.tConsume ≤ ladderC.tDone := h.2.2.2
+  simp [ladderC] at hord
+
+/-- F5 MUST-FAIL: C is completion-UNSAFE even with zero intervening writes. -/
+theorem ladderC_completion_unsafe : ¬ CompletionSafeL ladderC := by
+  intro h
+  simp [CompletionSafeL, ladderC] at h
+
+/-- C violates LifetimeHyp (no retire between consume and done; done precedes
+    consume), so the ordering theorem's hypothesis does real work. -/
+theorem ladderC_no_lifetime : ¬ LifetimeHyp ladderC := by
+  intro h
+  obtain ⟨r, f, hr1, hr2, hf⟩ := h
+  have : ladderC.tConsume < ladderC.tDone := Nat.lt_trans hr1 hr2
+  simp [ladderC] at this
+
+/-- SEPARATION direction 1 (F1): correct bytes does NOT imply contract
+    acceptance. Witness C. -/
+theorem bytes_correct_not_contract :
+    ∃ l : Ladder, BoundaryBytesCorrectL l ∧ SnapshotCorrectL l ∧ ¬ ContractAccepts l :=
+  ⟨ladderC, ladderC_bytes_correct.1, ladderC_bytes_correct.2, ladderC_rejected⟩
+
+/-- SEPARATION direction 2: contract acceptance does NOT imply SnapshotCorrect.
+    Witness B (legal unordered write). -/
+theorem contract_not_snapshot :
+    ∃ l : Ladder, ContractAccepts l ∧ ¬ SnapshotCorrectL l :=
+  ⟨ladderB, ladderB_accepts, ladderB_not_snapshot⟩
+
+/-! ### 4L.2 F3 must-fail: a wait before its signal is not a valid execution. -/
+
+def waitBeforeSignal : Ladder where
+  pre := []
+  src := bSrc
+  dst := bDst
+  events := [.copyRecord bSrc bDst, .waitSignal 1, .signal 1, .copyExec bSrc bDst]
+  tSubmit := 0
+  tConsume := 3
+  tDone := 2
+  doneSignal := 1
+
+theorem waitBeforeSignal_wf : LadderWF waitBeforeSignal := by decide
+
+/-- F3 MUST-FAIL: waiting before the signal is NOT a valid execution. -/
+theorem waitBeforeSignal_invalid : ¬ ValidRun (waitBeforeSignal.pre ++ waitBeforeSignal.events) init := by
+  intro h
+  have := (validRun_cons _ _ _).mp h
+  have hw : Enabled init (.waitSignal 1) := by
+    have h2 := (validRun_cons _ _ _).mp this.2
+    exact h2.1
+  simp [Enabled, init] at hw
+
+/-- F3: the guarded step cannot advance on the unsignaled wait. -/
+theorem waitBeforeSignal_stuck :
+    stepGuard (run [.copyRecord bSrc bDst] init) (.waitSignal 1) = none := by
+  apply stepGuard_wait_unsignaled
+  simp [run, step, init]
+
+/-- Positive control for F3: the same wait AFTER the signal is valid. -/
+theorem waitAfterSignal_valid :
+    ValidRun ([.copyRecord bSrc bDst, .signal 1, .waitSignal 1, .copyExec bSrc bDst]) init := by
+  decide
+
+/-! ### 4L.3 F4 must-fail: stale backing, a pre-submit write not visible. -/
+
+/-- Stale flight: a pre-submit host write (7) is NOT published to the card side
+    (no `sync`). The ordering is legal and the execution valid, but the card
+    reads the stale card-visible bytes (0), so visibility FAILS. -/
+def ladderStale : Ladder where
+  pre := [.titleWrite bSrc 7]
+  src := bSrc
+  dst := bDst
+  events := [.copyRecord bSrc bDst, .copyExec bSrc bDst, .signal 1, .waitSignal 1]
+  tSubmit := 0
+  tConsume := 1
+  tDone := 2
+  doneSignal := 1
+
+theorem ladderStale_wf : LadderWF ladderStale := by decide
+theorem ladderStale_valid : ValidRun (ladderStale.pre ++ ladderStale.events) init := by decide
+theorem ladderStale_accepts : ContractAccepts ladderStale := by
+  refine ⟨ladderStale_wf, ladderStale_valid, ?_, ?_⟩ <;> decide
+
+theorem ladderStale_delivered : deliveredL ladderStale = 0 := by
+  simp [deliveredL, stateAt, ladderStale, run, step, init, upd]
+theorem ladderStale_host : hostSrcAtConsume ladderStale = 7 := by
+  simp [hostSrcAtConsume, stateAt, ladderStale, run, step, init, upd]
+
+/-- F4 MUST-FAIL: the stale flight violates the visibility hypothesis; the
+    pre-submit write is NOT visible to consumption. -/
+theorem ladderStale_not_visible : ¬ VisibilityHyp ladderStale := by
+  intro h
+  simp [VisibilityHyp, stateAt, ladderStale, run, step, init, upd] at h
+
+/-- F4 positive control: the MEASURED coherent case (sync before submit)
+    discharges visibility. -/
+theorem ladderA_visible : VisibilityHyp ladderA := by
+  simp [VisibilityHyp, stateAt, ladderA, run, step, init, upd]
+
+/-- Visibility theorem on the ladder (NOT rfl): under the coherence hypothesis
+    the delivered bytes equal the host source at consumption. -/
+theorem ladder_visibility (l : Ladder) (hvis : VisibilityHyp l) :
+    deliveredL l = hostSrcAtConsume l := by
+  rw [deliveredL_eq]
+  exact hvis
+
+/-- Discharged instance: the coherent flight A satisfies visibility. -/
+theorem ladderA_visibility_discharged : deliveredL ladderA = hostSrcAtConsume ladderA :=
+  ladder_visibility ladderA ladderA_visible
+
+/-- SEPARATION: ordering acceptance does NOT imply visibility (stale flight is
+    accepted by ordering yet fails visibility). The four families are distinct. -/
+theorem contract_not_visibility :
+    ∃ l : Ladder, ContractAccepts l ∧ ¬ VisibilityHyp l :=
+  ⟨ladderStale, ladderStale_accepts, ladderStale_not_visible⟩
+
+/-! ### 4L.4 F6: snapshot creation established; uncreated backing fails. -/
+
+/-- The snapshot flight: source written (3), published, snapshot CREATED at
+    submit, then consume before done. The live source may be reused after done
+    without touching the private snapshot. -/
+def ladderSnap : Ladder where
+  pre := [.titleWrite bSrc 3, .sync bSrc, .snapCreate bSrc bSnap]
+  src := bSnap
+  dst := bDst
+  events := [.copyRecord bSnap bDst, .copyExec bSnap bDst, .signal 1, .waitSignal 1,
+             .titleWrite bSrc 7]
+  tSubmit := 0
+  tConsume := 1
+  tDone := 2
+  doneSignal := 1
+
+theorem ladderSnap_wf : LadderWF ladderSnap := by decide
+theorem ladderSnap_valid : ValidRun (ladderSnap.pre ++ ladderSnap.events) init := by decide
+theorem ladderSnap_accepts : ContractAccepts ladderSnap := by
+  refine ⟨ladderSnap_wf, ladderSnap_valid, ?_, ?_⟩ <;> decide
+
+/-- The source bytes at submit (the intended epoch the snapshot must capture). -/
+def sourceAtSubmit (l : Ladder) (origSrc : Backing) : Byte :=
+  (run l.pre init).mem origSrc
+
+/-- F6 snapshot correctness: the delivered bytes equal the ORIGINAL source bytes
+    at submit (the snapshot was created from the source). -/
+def SnapshotCreatedCorrect (l : Ladder) (origSrc : Backing) : Prop :=
+  deliveredL l = sourceAtSubmit l origSrc
+
+theorem ladderSnap_delivered : deliveredL ladderSnap = 3 := by
+  simp [deliveredL, stateAt, ladderSnap, run, step, init, upd]
+theorem ladderSnap_source : sourceAtSubmit ladderSnap bSrc = 3 := by
+  simp [sourceAtSubmit, ladderSnap, run, step, init, upd]
+
+/-- F6 positive: the created snapshot delivers the source bytes. -/
+theorem ladderSnap_created_correct : SnapshotCreatedCorrect ladderSnap bSrc := by
+  simp only [SnapshotCreatedCorrect, ladderSnap_delivered, ladderSnap_source]
+
+/-- F6: the snapshot equals the source AT CREATION (general). -/
+theorem snapshot_equals_source_at_creation (s : State) (src dst : Backing) :
+    (step s (.snapCreate src dst)).mem dst = s.mem src := snapCreate_eq s src dst
+
+/-- The uncreated flight: NO snapCreate; the snapshot backing bSnap is
+    zero-initialized. The source holds 3, but the snapshot delivers 0. -/
+def ladderUncreated : Ladder where
+  pre := [.titleWrite bSrc 3, .sync bSrc]
+  src := bSnap
+  dst := bDst
+  events := [.copyRecord bSnap bDst, .copyExec bSnap bDst, .signal 1, .waitSignal 1]
+  tSubmit := 0
+  tConsume := 1
+  tDone := 2
+  doneSignal := 1
+
+theorem ladderUncreated_wf : LadderWF ladderUncreated := by decide
+theorem ladderUncreated_valid : ValidRun (ladderUncreated.pre ++ ladderUncreated.events) init := by
+  decide
+theorem ladderUncreated_delivered : deliveredL ladderUncreated = 0 := by
+  simp [deliveredL, stateAt, ladderUncreated, run, step, init, upd,
+    bSnap_ne_bSrc]
+theorem ladderUncreated_source : sourceAtSubmit ladderUncreated bSrc = 3 := by
+  simp [sourceAtSubmit, ladderUncreated, run, step, init, upd]
+
+/-- F6 MUST-FAIL: an uncreated (zero-initialized) snapshot backing does NOT
+    satisfy snapshot correctness. -/
+theorem ladderUncreated_not_correct : ¬ SnapshotCreatedCorrect ladderUncreated bSrc := by
+  simp only [SnapshotCreatedCorrect, ladderUncreated_delivered, ladderUncreated_source]
+  decide
+
+/-! ### 4L.5 F7: concrete coverage + a dischargeable prevention mechanism.
+
+    The candidate prevention mechanism in the implementation is the strict
+    `VICTORY_L0_EPOCH_CLASS` check. MEASURED/CODE input: that check is OPTIONAL,
+    i.e. NOT ENFORCED by default, so book coverage alone does NOT prevent reuse.
+    The mechanism hypothesis below models the check being ENFORCED; it is
+    dischargeable (I_Lim: an implementation could satisfy it at a cost), never
+    an axiom of impossibility. -/
+
+/-- Concrete coverage over the ladder: every write to the source in the ladder
+    has a book line (its position is booked). NOT an uninterpreted Prop (F7). -/
+def BookCoverage (l : Ladder) (book : List Nat) : Prop :=
+  ∀ i, i < l.events.length → IsWriteTo l.src (nth l.events i |>.getD (.titleRead l.src)) →
+    i ∈ book
+
+/-- The prevention MECHANISM (I_Lim, dischargeable): a booked write in the
+    protected window (submit <= i < consume) is PREVENTED from reaching the
+    source (guard / fault / admission refusal). This is the enforced strict
+    check, not the optional one. -/
+def PreventionMechanism (l : Ladder) (book : List Nat) : Prop :=
+  ∀ i, i ∈ book → l.tSubmit ≤ i → i < l.tConsume →
+    ¬ IsWriteTo l.src (nth l.events i |>.getD (.titleRead l.src))
+
+/-- Coverage + an enforced mechanism PREVENTS writes in the window. PROVABLE
+    from the two concrete hypotheses (no sorry): this is the mechanism logic. -/
+theorem coverage_to_prevention (l : Ladder) (book : List Nat)
+    (hlen : l.tConsume ≤ l.events.length)
+    (hcov : BookCoverage l book) (hmech : PreventionMechanism l book) :
+    ∀ i, l.tSubmit ≤ i → i < l.tConsume →
+      ¬ IsWriteTo l.src (nth l.events i |>.getD (.titleRead l.src)) := by
+  intro i hi1 hi2 hw
+  have hlt : i < l.events.length := Nat.lt_of_lt_of_le hi2 hlen
+  have hb : i ∈ book := hcov i hlt hw
+  exact hmech i hb hi1 hi2 hw
+
+/-- A concrete prevented flight: the source write in the window is booked and
+    the mechanism is enforced, so no write reaches the source. Positive witness. -/
+def ladderGuarded : Ladder where
+  pre := [.sync bSrc]
+  src := bSrc
+  dst := bDst
+  events := [.copyRecord bSrc bDst, .copyExec bSrc bDst, .signal 1, .waitSignal 1]
+  tSubmit := 0
+  tConsume := 1
+  tDone := 2
+  doneSignal := 1
+
+theorem ladderGuarded_prevented :
+    ∀ i, ladderGuarded.tSubmit ≤ i → i < ladderGuarded.tConsume →
+      ¬ IsWriteTo ladderGuarded.src
+        (nth ladderGuarded.events i |>.getD (.titleRead ladderGuarded.src)) := by
+  intro i hi1 hi2
+  simp only [ladderGuarded] at hi1 hi2
+  have : i = 0 := by omega
+  subst this
+  simp [ladderGuarded, IsWriteTo]
+
+/-- F7 MUST-FAIL (coverage gap): a write in the window that is NOT booked is not
+    prevented by coverage alone. The book misses position 1 (a title write). -/
+def ladderUnguarded : Ladder where
+  pre := [.sync bSrc]
+  src := bSrc
+  dst := bDst
+  events := [.copyRecord bSrc bDst, .titleWrite bSrc 7, .copyExec bSrc bDst,
+             .signal 1, .waitSignal 1]
+  tSubmit := 0
+  tConsume := 2
+  tDone := 3
+  doneSignal := 1
+
+/-- The empty book does NOT cover the write at position 1. -/
+theorem ladderUnguarded_coverage_gap : ¬ BookCoverage ladderUnguarded [] := by
+  intro h
+  have hw : IsWriteTo bSrc (nth ladderUnguarded.events 1 |>.getD (.titleRead bSrc)) := by
+    simp [ladderUnguarded, IsWriteTo, Option.getD]
+  have hb : 1 ∈ ([] : List Nat) := h 1 (by decide) hw
+  cases hb
+
+/-- U_Lim (OPEN, NOT PROVED, PB-18 route c): establishing that the REAL ring
+    book covers every write path is the empirical census gap. The conclusion is
+    a CONCRETE prevention statement over the ladder (non-vacuous); it is not
+    trivially provable because `realBook` is arbitrary and coverage is NOT
+    given. The `sorry` marks exactly the missing empirical coverage premise.
+    The optional strict check being NOT ENFORCED is why coverage alone fails. -/
+theorem conjecture_pb18c_coverage_to_prevention (l : Ladder) (realBook : List Nat)
+    (hmech : PreventionMechanism l realBook) :
+    ∀ i, l.tSubmit ≤ i → i < l.tConsume →
+      ¬ IsWriteTo l.src (nth l.events i |>.getD (.titleRead l.src)) := by
+  sorry
+
+/-! ### 4L.6 F8: concrete RelevantDone; the old existential form was vacuous. -/
+
+/-- The title actually keys reuse of `b` on signal `n`: there is a wait on `n`
+    after the done position, and every source write after done is after that
+    wait (reuse is authorized by the signal). Concrete, not uninterpreted. -/
+def TitleKeysReuse (l : Ladder) (b : Backing) (n : Nat) : Prop :=
+  ∃ w, l.tDone < w ∧ w < l.events.length ∧
+    nth l.events w = some (.waitSignal n) ∧
+    ∀ i, l.tDone < i → i < l.events.length → IsWriteTo b (nth l.events i |>.getD (.titleRead b)) →
+      w < i
+
+/-- F8 concrete RelevantDone: the signal authorizes reuse of THIS source only
+    if it is CAUSED BY consumption of that source (consume <= done) AND the
+    title actually keys reuse on it. -/
+def RelevantDone (l : Ladder) : Prop :=
+  CompletionSafeL l ∧ TitleKeysReuse l l.src l.doneSignal
+
+/-- F8 REGRESSION CANARY: the OLD existential form `∃ (authorizes : Prop),
+    authorizes` is TRIVIAL (take True). This records why it was rejected: the
+    sorry hid a triviality, not a real establishment gap. -/
+theorem vacuity_canary : ∃ (p : Prop), p := ⟨True, trivial⟩
+
+/-- Positive witness: ladder A has a relevant done (consume <= done, and the
+    title waits on signal 1 after done; no source write after done). -/
+theorem ladderA_relevant_done : RelevantDone ladderA := by
+  refine ⟨?_, ?_⟩
+  · decide
+  · refine ⟨3, ?_, ?_, ?_, ?_⟩
+    · decide
+    · decide
+    · decide
+    · intro i hi1 hi2 hw
+      have hi3 : i = 3 := by simp [ladderA] at hi1 hi2; omega
+      subst hi3
+      simp [ladderA, IsWriteTo, Option.getD] at hw
+
+/-- U_Lim (OPEN, NOT PROVED, GX-A31 / PB-18 "relevant done"): WHICH signal
+    (fence value or frame token) authorizes reuse of a GIVEN source during
+    gameplay is NOT established. The conclusion `RelevantDone` is concrete and
+    NON-vacuous (it requires consume <= done, which is not given); the `sorry`
+    marks the empirical establishment gap. We do NOT invent which signal it is.
+    MEASURED input: the contributor's open question is exactly which signal
+    allows reuse of each region; it remains undetermined. -/
+theorem conjecture_relevant_done (l : Ladder) (source : Backing) (signal : Nat)
+    (hsrc : l.src = source) (hsig : l.doneSignal = signal)
+    (hkeys : TitleKeysReuse l source signal) :
+    RelevantDone l := by
+  sorry
 
 /-! ## 5. PB-3 / PB-11: one canonical home, fail-closed resolution -/
 
@@ -586,8 +1285,7 @@ theorem pb3_no_second_home (s : State) (b : Backing) (h1 h2 : Home) :
     rw [assignHome_some s b h1 h' hb, assignHome_some s b h2 h' hb]
 
 /-- The fail-closed resolver (PB-11). It only ever REUSES an existing canonical
-    home; it never imports a second home. Unresolved, homeless, or ambiguous
-    (aliased to a different home) requests fall back to the copy path. -/
+    home; it never imports a second home. -/
 inductive Resolution
   | direct (h : Home)
   | copy
@@ -614,7 +1312,6 @@ theorem pb11_ambiguous (s : State) (a : Addr) (want : Home) (b : Backing) (h : H
     resolve s a want = .copy := by
   simp [resolve, hv, hh, hne]
 
-/-- Auxiliary: the resolver's match, on explicit option values. -/
 theorem resolve_direct_aux (v : Option Backing) (hm : Backing → Option Home)
     (want h : Home)
     (hd : (match v with
@@ -638,8 +1335,8 @@ theorem resolve_direct_aux (v : Option Backing) (hm : Backing → Option Home)
         exact ⟨b, rfl, hb, hh.symm.trans hw⟩
       · cases hd
 
-/-- PB-11: a `direct` answer always reuses an EXISTING canonical home equal to the
-    request; it never produces a new or second home. -/
+/-- PB-11: a `direct` answer always reuses an EXISTING canonical home equal to
+    the request; it never produces a new or second home. -/
 theorem pb11_direct_reuses (s : State) (a : Addr) (want : Home) (h : Home)
     (hd : resolve s a want = .direct h) :
     ∃ b, s.view a = some b ∧ s.home b = some h ∧ h = want :=
@@ -693,8 +1390,6 @@ structure Flight where
   fence : Nat
   deriving DecidableEq, Repr
 
-/-- A flight is done only when BOTH edges retired: the GPU fence and the CPU
-    landing (PB-7: they are separate edges). -/
 def flightDone (s : State) (f : Flight) : Prop :=
   s.retired f.id = true ∧ s.landed f.id = true
 
@@ -731,9 +1426,6 @@ theorem pb7_separate_edges (s : State) (flights : List Flight) (b : Backing) (f 
   rw [hcpu] at hl
   exact Bool.noConfusion hl
 
-/-- PB-8: fence authority = queue order + ordered retirement. Retiring a flight
-    only when every earlier-fence flight is retired keeps the retired set
-    downward-closed in fence order (no numeric per-backing fence is needed). -/
 def retireGuard (flights : List Flight) (retired : Nat → Bool) (f : Flight) : Prop :=
   ∀ g ∈ flights, g.fence < f.fence → retired g.id = true
 
@@ -752,7 +1444,6 @@ structure Reservation where
   pages : List Backing
   deriving DecidableEq, Repr
 
-/-- An asking returns the dirty pages of a reservation (one walk per flush). -/
 def ask (s : State) (r : Reservation) : List Backing :=
   r.pages.filter (fun b => s.dirty b)
 
@@ -777,6 +1468,8 @@ theorem step_dirty_true (b : Backing) (e : Event) (s : State)
   | waitSignal => exact htrue
   | retire => exact htrue
   | cpuLand => exact htrue
+  | sync => exact htrue
+  | snapCreate => exact htrue
 
 /-- With no flush in the trace, a true dirty bit stays true. -/
 theorem dirty_stays_true (b : Backing) (es : List Event) (s : State)
@@ -812,38 +1505,12 @@ theorem write_sets_dirty (b : Backing) (es : List Event) (s : State) (v : Byte)
       · exact hmem
       · intro e' he' bs; exact hnf e' (List.mem_cons.mpr (Or.inr he')) bs
 
-/-- PB-22: a between-flush write is found by the asking (no lost write). Because
-    the answer depends only on the accumulated dirty state, coalescing many asks
-    per reservation between flushes loses nothing: every write since the last
-    flush is named by the next ask. -/
+/-- PB-22: a between-flush write is found by the asking (no lost write). -/
 theorem pb22_no_lost_write (r : Reservation) (b : Backing) (hb : b ∈ r.pages)
     (es : List Event) (s : State) (v : Byte)
     (hw : .titleWrite b v ∈ es) (hnf : ∀ e ∈ es, ∀ bs, e ≠ .flush bs) :
     b ∈ ask (run es s) r := by
   simp only [ask, List.mem_filter]
   exact ⟨hb, write_sets_dirty b es s v hw hnf⟩
-
-/-! ## 9. Open routes: conjectures (I_Lim / U_Lim), NOT proved impossibilities -/
-
-/-- U_Lim (OPEN, NOT PROVED, PB-18 route c): the ring-book admission step. The
-    implication "prevention => frozen" IS proved (`pb18_no_writes`). What is open
-    is deriving the prevention premise from a ring book whose COVERAGE of every
-    take / write / give-back / release / read path is established. Coverage is an
-    empirical property of the real system, not admitted in our build (the one live
-    run logged no book line). We state the open step as a conjecture; the `sorry`
-    marks exactly the empirical gap, never a claimed proof. -/
-theorem conjecture_pb18c_coverage_to_prevention (t : CopyTrace)
-    (Coverage : Prop) (hcov : Coverage) :
-    ∀ e ∈ mid t, ¬ IsWriteTo t.src e := by
-  sorry
-
-/-- U_Lim (OPEN, NOT PROVED, GX-A31 / PB-18 "relevant done"): which completion
-    signal (fence value or frame token) authorizes reuse of a GIVEN source is not
-    established. A signal counts only for memory whose reuse the title actually
-    keys on it. We state the open establishment as a conjecture. -/
-theorem conjecture_relevant_done (source : Backing) (signal : Nat)
-    (Keys : Backing → Nat → Prop) (hkeys : Keys source signal) :
-    ∃ (authorizes : Prop), authorizes := by
-  sorry
 
 end ZeroCopy

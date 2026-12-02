@@ -4,3 +4,4 @@ defaultTargets = ["ZeroCopy"]
 
 [[lean_lib]]
 name = "ZeroCopy"
+globs = ["ZeroCopy", "ZeroCopy.Ordering"]
