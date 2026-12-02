@@ -1,4 +1,4 @@
-# Zero-copy contract (ZC / PB-1..24)
+# Zero-copy contract (ZC / PB-1..22)
 
 Normative statements for title-memory zero-copy DMA. Each rule names the console guarantee
 it keeps (the console SDK contract set, own words; doc cited, no kit text reproduced), or says
@@ -55,18 +55,25 @@ Every rule has a must-fail test (named in the canary/test suite).
   Must-fail: an undeclared landing, or a title store lost in a landed page.
 
 ## E. L0 eligibility and the epoch
-- PB-14 L0 only on the 32-bit graphics reservation, start < 4GiB, span >= 16MiB. MEASURED.
-  Must-fail: L0 opens at >=4GiB or <16MiB.
+- PB-14 L0 only on the 32-bit graphics reservation: the WHOLE span [start, start+len) lies
+  below 4GiB (start + len <= 4GiB, no overflow), and len >= 16MiB. MEASURED (the floor);
+  CODE gap: try_open_low_l0_dma checks only start < 4GiB (shadow.rs:1361). Must-fail: L0
+  opens at start >= 4GiB, on a span that starts below 4GiB and ends above it, or <16MiB.
 - PB-15 a run goes direct only if !send_changed && !changes_only && (!allow_uav ||
   GPU-RO(run)) AND inside the opened span. GPU-RO necessary not sufficient. Keeps LD-A1,
   CP-A25; KIT GPU-read-only = GPU cannot write (graphics-memory-overview). Must-fail: a
-  UAV-writable run direct, a run outside the span direct, or a GPU-RO run inside refused.
+  UAV-writable run direct, a run outside the span direct, or a run that meets EVERY
+  condition above (GPU-RO, inside the span, !send_changed, !changes_only) refused. A GPU-RO
+  run refused because another condition is false is correct, not a failure.
 - PB-16 restore read-write before opening so a stale guard does not split the region; do not
   break write tracking. MEASURED. Must-fail: a guard-RO page makes the whole-region query
   refuse.
 - PB-17 placeholder coalesce inside the reservation is a no-op that KEEPS the standing run's
   GPU-RO record. MEASURED. Must-fail: coalesce splits below 16MiB, frees the home, or clears
-  the record.
+  the record. REVERSED 12-02: an earlier draft of this rule said the no-op CLEARS the
+  record; the code keeps it (xmem.rs title_virtual_free) because the run still stands and
+  range_is_gpu_readonly needs it to route GPU-RO runs. Clearing it makes the gate refuse
+  every run: safe, no gain. Do not "fix the code to match" the old text.
 - PB-18 (FLIGHT-SNAPSHOT / source-epoch) every direct L0 copy consumes bytes of its
   submission epoch; a title write after that epoch belongs to a later flight and must not
   alter the earlier destination. A live-memory read at GPU execution violates this when the
