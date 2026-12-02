@@ -13208,6 +13208,26 @@ mod refresh_tests {
     /// chunk's drop of the known ones keeps the order of the rest.
     #[test]
     fn chunked_checks_agree_with_single_ones() {
+        // A parallel test can end this process-wide asking between any two
+        // queries, so compare all three paths in a private journal.
+        const CHILD: &str = "VICTORY_TEST_CHUNKED_REFRESH";
+        if std::env::var_os(CHILD).is_none() {
+            let test = std::thread::current();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().unwrap()])
+                .env(CHILD, "1")
+                .env("VICTORY_ASK_ONCE", "1")
+                .env("VICTORY_JOURNAL_BATCH", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "isolated refresh test: {stdout}\n{}",
+                String::from_utf8_lossy(&result.stderr),
+            );
+            return;
+        }
         for view in [false, true] {
             let region = title(8 * PAGE, view);
             // SAFETY: the test's own memory.
@@ -13222,28 +13242,21 @@ mod refresh_tests {
                 (copy.clone(), region + 100, region + 200),
             ];
             let step = |what: &str, take: bool| {
-                for _ in 0..100 {
-                    crate::watch::ask_once(&[(at, at + len), (region + 7 * PAGE, region + 8 * PAGE)]);
-                    let single: Vec<bool> = spans.iter().map(|(s, a, b)| s.nothing_new(*a, *b - *a)).collect();
-                    let (dirty, skipped) = crate::shadow::nothing_new_chunk(&spans);
-                    let chunk: Vec<bool> = (0..spans.len()).map(|i| dirty >> i & 1 == 0).collect();
-                    // (The submission's asking may end between the two.)
-                    let agreed = single == chunk && skipped == single.iter().filter(|k| **k).count() as u64;
-                    let mut kept = spans.clone();
-                    let dropped = super::retain_changed(&mut kept);
-                    if agreed {
-                        let expected: Vec<usize> = (0..spans.len()).filter(|i| !single[*i]).collect();
-                        let got: Vec<usize> = kept.iter().map(|k| spans.iter().position(|s| s.1 == k.1 && s.2 == k.2).unwrap()).collect();
-                        assert_eq!(got, expected, "view {view}: {what}: order");
-                        assert_eq!(dropped, skipped, "view {view}: {what}");
-                        if take {
-                            crate::watch::ask_once_end();
-                        }
-                        return;
-                    }
+                crate::watch::ask_once(&[(at, at + len), (region + 7 * PAGE, region + 8 * PAGE)]);
+                let single: Vec<bool> = spans.iter().map(|(s, a, b)| s.nothing_new(*a, *b - *a)).collect();
+                let (dirty, skipped) = crate::shadow::nothing_new_chunk(&spans);
+                let chunk: Vec<bool> = (0..spans.len()).map(|i| dirty >> i & 1 == 0).collect();
+                assert_eq!(single, chunk, "view {view}: {what}: changed spans");
+                assert_eq!(skipped, single.iter().filter(|k| **k).count() as u64, "view {view}: {what}: skipped");
+                let mut kept = spans.clone();
+                let dropped = super::retain_changed(&mut kept);
+                let expected: Vec<usize> = (0..spans.len()).filter(|i| !single[*i]).collect();
+                let got: Vec<usize> = kept.iter().map(|k| spans.iter().position(|s| s.1 == k.1 && s.2 == k.2).unwrap()).collect();
+                assert_eq!(got, expected, "view {view}: {what}: order");
+                assert_eq!(dropped, skipped, "view {view}: {what}: dropped");
+                if take {
                     crate::watch::ask_once_end();
                 }
-                panic!("view {view}: {what}: chunk and single checks never agreed");
             };
             step("never taken", false);
             for (s, a, b) in &spans {
