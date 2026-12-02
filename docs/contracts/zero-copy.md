@@ -57,8 +57,9 @@ Every rule has a must-fail test (named in the canary/test suite).
 ## E. L0 eligibility and the epoch
 - PB-14 L0 only on the 32-bit graphics reservation: the WHOLE span [start, start+len) lies
   below 4GiB (start + len <= 4GiB, no overflow), and len >= 16MiB. MEASURED (the floor);
-  CODE gap: try_open_low_l0_dma checks only start < 4GiB (shadow.rs:1361). Must-fail: L0
-  opens at start >= 4GiB, on a span that starts below 4GiB and ends above it, or <16MiB.
+  CODE: try_open_low_l0_dma checks the whole span before opening a heap. Must-fail:
+  `l0_dma_refuses_spans_outside_the_32_bit_reservation` covers starts at 4GiB, spans
+  crossing 4GiB, overflow, and spans shorter than 16MiB, with an exact-boundary control.
 - PB-15 a run goes direct only if !send_changed && !changes_only && (!allow_uav ||
   GPU-RO(run)) AND inside the opened span AND its source is PB-18-legal (a, b or an admitted
   c) at the submit call. GPU-RO necessary not sufficient. Keeps LD-A1,

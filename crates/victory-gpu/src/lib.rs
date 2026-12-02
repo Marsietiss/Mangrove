@@ -119,6 +119,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod l0_span;
+#[cfg(windows)]
 mod shared;
 #[cfg(windows)]
 mod tiles;
