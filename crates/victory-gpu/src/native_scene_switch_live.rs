@@ -21,6 +21,7 @@ pub(crate) enum Edge {
 const BLOCKS:usize=Edge::retired_before_selection as usize+1;
 fn idx(op:Op)->usize{match op{Op::Temporal=>0,Op::Tone=>1,Op::Finish=>2}}
 pub(crate) fn enabled()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||std::env::var("VICTORY_NATIVE_SR_LATE_SELECT").as_deref()==Ok("1"))&&sr::requested()}
+victory_core::launch_var!("VICTORY_NATIVE_SR_LATE_SELECT", "0", "The split direct-queue topology's late selection registry (1; off: none; with strict SR)");
 thread_local!{static LOCAL:std::cell::RefCell<Option<Arc<Ticket>>>=const{std::cell::RefCell::new(None)};}
 pub(crate) struct Scope(Option<Arc<Ticket>>);
 impl Drop for Scope{fn drop(&mut self){LOCAL.with(|l|{l.replace(self.0.take());});}}

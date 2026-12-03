@@ -15,6 +15,7 @@ pub(crate) fn on()->bool {
     *ON.get_or_init(||std::env::var("VICTORY_NATIVE_GEOMETRY_TILES").as_deref()==Ok("1")
         && std::env::var("VICTORY_NATIVE_TAA_PHOTOMETRY").as_deref()!=Ok("1"))
 }
+victory_core::launch_var!("VICTORY_NATIVE_GEOMETRY_TILES", "0", "Depth-pattern motion at 48 fixed windows of the two native reference frames (1; off: none; not with VICTORY_NATIVE_TAA_PHOTOMETRY=1)");
 // Read only 48 fixed, predeclared 25Ã—25 windows at the very same native color/motion sites.
 // Original view heap remains bound. The typed depth view, not stencil, is the actual table.
 const SH:&str=r#"

@@ -6,6 +6,7 @@ use crate::descriptor::host::photo_book::RView;
 use logic::{Span,Position};
 use std::collections::BTreeMap;
 pub(crate) fn on()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||super::on()&&super::super::photo::on()&&std::env::var("VICTORY_NATIVE_TAA_R_BUFFER").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_R_BUFFER", "0", "Independent R buffer discrimination (1; off: none; with the photo path)");
 fn frame()->Option<u64>{if !on(){return None}let f=crate::passframe::list_frame();let first=super::super::FIRST.load(Acquire);(first>0&&f>=first&&f-first<2).then_some(f)}
 // Generated from six measured native-stage/translated-host pairs, not PSO names.
 include!("r_factor_pins.rs");

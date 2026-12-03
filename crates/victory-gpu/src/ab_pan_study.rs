@@ -34,6 +34,7 @@ pub fn counts(axis:i8,p:u16,dt_us:u64,sens:f32)->Option<(i64,i64)>{
 static STATE:Mutex<Pan>=Mutex::new(Pan{high:0,r:None});static LIVE:AtomicBool=AtomicBool::new(false);
 fn now()->u64{static I:OnceLock<Instant>=OnceLock::new();I.get_or_init(Instant::now).elapsed().as_millis()as u64}
 pub fn enabled()->bool{static ON:OnceLock<bool>=OnceLock::new();*ON.get_or_init(||["VICTORY_NORMAL_PAN_STUDY","VICTORY_NATIVE_SELECTED_TAP","VICTORY_NATIVE_PAN_SEARCH"].iter().all(|k|std::env::var(k).as_deref()==Ok("1"))&&std::env::var_os("VICTORY_KBM").is_none())}
+victory_core::launch_var!("VICTORY_NORMAL_PAN_STUDY", "0", "The local normal-input pan study (1; off: none; needs the selected tap, the pan search and no VICTORY_KBM)");
 pub fn active()->bool{LIVE.load(Ordering::Acquire)}
 fn locked<T>(f:impl FnOnce(&mut Pan)->T)->T{let mut s=STATE.lock().unwrap_or_else(|e|e.into_inner());let t=f(&mut s);LIVE.store(s.r.is_some(),Ordering::Release);t}
 thread_local!{static OWNER:Cell<u64>=const{Cell::new(0)};}
@@ -43,6 +44,7 @@ pub fn start(token:&str,pid:u32,id:u64,axis:i8,value:u16)->Result<(),&'static st
  if !enabled()||std::process::id()!=pid||token.len()!=32||!token.bytes().all(|c|c.is_ascii_hexdigit())||std::env::var("VICTORY_NORMAL_PAN_TOKEN").as_deref()!=Ok(token){return Err("normal-input study not enabled for this session")}
  locked(|s|s.begin(now(),id,axis,value))?;OWNER.with(|v|v.set(id));Ok(())
 }
+victory_core::launch_var!("VICTORY_NORMAL_PAN_TOKEN", "", "The session token a pan study client must present (unset: none)");
 pub fn cancel(id:u64){locked(|s|s.stop(id))}
 pub fn stop_client(id:u64)->Result<(),&'static str>{if id==0||OWNER.with(|v|v.get())!=id{return Err("not this connection's lease")}cancel(id);Ok(())}
 pub fn physical_input(idle:bool)->Option<(u64,i8,u16)>{if !active(){return None}locked(|s|s.drive(now(),idle))}

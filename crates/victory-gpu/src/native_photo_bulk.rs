@@ -16,6 +16,7 @@ pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_TAA_PHOTO_BULK").as_deref() == Ok("1"))
 }
+victory_core::launch_var!("VICTORY_NATIVE_TAA_PHOTO_BULK", "0", "The guarded 64 KiB bulk photo source observed (1; off: none)");
 
 pub(crate) fn arm(source: &Source) -> Result<Arc<Ticket>, &'static str> {
     if !enabled()

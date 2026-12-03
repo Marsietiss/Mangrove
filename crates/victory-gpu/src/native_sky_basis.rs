@@ -27,6 +27,7 @@ RWByteAddressBuffer dest : register(u1);
 void main(){dest.Store4(0,src.Load4(0));}
 "#;
 pub(crate) fn enabled()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||crate::switch::on("VICTORY_NATIVE_SKY_BASIS"))}
+victory_core::launch_var!("VICTORY_NATIVE_SKY_BASIS", "0", "The native sky pass's raw SRV basis recorded (1; off: none)");
 struct Pass{device:ID3D12Device,root:ID3D12RootSignature,pso:ID3D12PipelineState}
 fn compiled(device:&ID3D12Device,flavor:usize)->Option<&'static Pass>{
  static P:[OnceLock<Option<Pass>>;3]=[const{OnceLock::new()};3];let p=P.get(flavor)?.get_or_init(||{

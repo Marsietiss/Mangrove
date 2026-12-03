@@ -10,6 +10,7 @@ fn enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("VICTORY_NATIVE_INSTANCE_TRANSFER").as_deref() == Ok("1"))
 }
+victory_core::launch_var!("VICTORY_NATIVE_INSTANCE_TRANSFER", "0", "A bounded audit of an ordinary owned instance upload (1; off: none)");
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Key {
     arm: u64,

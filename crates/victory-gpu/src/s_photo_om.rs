@@ -7,6 +7,7 @@ static PS:LazyLock<Mutex<Vec<(ID3D12PipelineState,ID3D12PipelineState)>>>=LazyLo
 static CODE:[OnceLock<Result<Vec<u8>,String>>;5]=[const{OnceLock::new()};5];
 static ATT:AtomicUsize=AtomicUsize::new(0);
 pub(crate) fn enabled()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||super::on()&&std::env::var("VICTORY_NATIVE_TAA_S_EXPORT").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_S_EXPORT", "0", "A private FP16-value witness MRT on the same original draw (1; off: none; with the R buffer)");
 // Limit this proof to full, nonblended/nonlogical RGB writes; other original
 // PSOs can still yield physical factor ownership but not color-dependence here.
 pub(crate) fn register(dev:&ID3D12Device,original:&ID3D12PipelineState,d:&D3D12_GRAPHICS_PIPELINE_STATE_DESC,depth_bounds:bool){

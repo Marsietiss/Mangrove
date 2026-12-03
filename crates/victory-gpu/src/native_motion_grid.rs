@@ -63,3 +63,4 @@ pub(crate) fn active(e:[u32;2])->Option<Grid>{
    Ok(s)=>Ok(Some(s)),Err(std::env::VarError::NotPresent)=>Ok(None),Err(_)=>Err(())});
  Grid::new(e,roi.as_ref().ok()?.as_deref())
 }
+victory_core::launch_var!("VICTORY_NATIVE_MOTION_SAMPLE_RECT", "", "The 48 motion sample windows' rectangle x0,y0,x1,y1 at 2560x1440 (unset: the default grid)");

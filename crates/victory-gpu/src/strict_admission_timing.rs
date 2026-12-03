@@ -17,6 +17,7 @@ fn on() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("VICTORY_SR_ADMISSION_TIMING").as_deref() == Ok("1"))
 }
+victory_core::launch_var!("VICTORY_SR_ADMISSION_TIMING", "0", "Admission timing observed at the submit lock (1; off: none; diagnostics builds)");
 static PENDING: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn issue(frame: u64, stamp: Option<cam::Stamp>, previous: Option<cam::Stamp>, site: Option<[u8; 32]>) -> Option<Issue> {

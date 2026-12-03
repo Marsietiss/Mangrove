@@ -16,6 +16,7 @@ use windows::core::{IUnknown,Interface};
 use windows::Win32::Graphics::Direct3D12::*;
 pub(crate) fn on()->bool{static S:OnceLock<bool>=OnceLock::new();*S.get_or_init(||
     crate::descriptor::host::sr_provenance::on() && std::env::var("VICTORY_NATIVE_SR_CAMERA_FRAME").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_SR_CAMERA_FRAME", "0", "The native camera frame source observed on CPU-filled TAA scratch (1; off: none; with bound views)");
 static HINT:[AtomicU64;64]=[const{AtomicU64::new(0)};64];
 fn bit(h:usize,i:u32)->(usize,u64){let v=((h>>6)^(i as usize).wrapping_mul(0x9e3779b1))&4095;(v>>6,1u64<<(v&63))}
 static ACTIVE:AtomicBool=AtomicBool::new(false);

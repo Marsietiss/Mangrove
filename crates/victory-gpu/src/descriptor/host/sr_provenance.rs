@@ -15,9 +15,15 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_SR_BOUND_VIEWS").is_ok_and(|s| s == "1"))
 }
+victory_core::launch_var!("VICTORY_SR_BOUND_VIEWS", "0", "Native TAA dynamic descriptor writes observed on bound views (1; off: none)");
 
 /// Independent opt-in; does not make a fourth SR view globally eligible.
 pub(crate) fn t146_on()->bool{static FLAG:OnceLock<bool>=OnceLock::new();*FLAG.get_or_init(||cfg!(feature="diagnostics") && on() && std::env::var("VICTORY_NATIVE_TAA_T146_READ").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_T146_READ", "0", "The authored T146 history value read at the exact temporal dispatch (1; off: none; diagnostics builds, with bound views)");
+// VICTORY_SR_CACHE_KEYS is read in shader_cache.rs (note_sr_cache_entry). That
+// file's bytes are the translator fingerprint (build.rs), so a declaration line
+// there would start every user's shader cache again; it is declared here instead.
+victory_core::launch_var!("VICTORY_SR_CACHE_KEYS", "0", "Existing native SR host cache entries identified by their input hash (1; off: none; diagnostics builds)");
 #[cfg(any(test, feature = "diagnostics"))]
 fn mapping_red(v:u32)->bool{v&7==0 && v&(1<<12)!=0 && v&!0x1fff==0 && (0..4).all(|k|((v>>(3*k))&7)<=5)}
 #[derive(Clone)]

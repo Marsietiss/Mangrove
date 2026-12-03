@@ -1964,6 +1964,7 @@ extern "system" fn query_mark<const BEGIN:bool>(_this: This, _heap: This, _kind:
 #[cfg(all(windows,feature="diagnostics"))]
 pub(crate)fn coverage_on()->bool{static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
  *ON.get_or_init(||std::env::var("VICTORY_NATIVE_TAA_U_BLEND_COVERAGE").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_U_BLEND_COVERAGE", "0", "Query marks recorded for the U blend coverage witness (1; off: none; diagnostics builds)");
 #[cfg(all(windows,feature="diagnostics"))]
 pub(crate)fn coverage_note(this:This,bit:u8){if !coverage_on()||this.is_null(){return}
  if unsafe{(*this.cast::<List>()).coverage.front}{thin::mark(this,&[u64::from(bit)]);return}

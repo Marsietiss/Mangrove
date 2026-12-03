@@ -16,6 +16,7 @@ const MAX_EVENTS:usize=512;
 const SCAN:u64=65_536;
 static ON:OnceLock<bool>=OnceLock::new();
 pub(crate) fn on()->bool{*ON.get_or_init(||super::on() && std::env::var("VICTORY_NATIVE_TAA_LINEAGE").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_LINEAGE", "0", "Physical resource binding lineage of the native temporal chain (1; off: none; with the TAA trace)");
 fn frame()->Option<(u64,usize)>{
     if !on() || super::RAW_REARMING.load(Acquire){return None} let first=super::FIRST.load(Acquire); if first==0{return None}
     let f=crate::passframe::list_frame();let i=f.checked_sub(first)?; (i<FR && crate::passframe::issued_frame()<=first.saturating_add(FR+2)).then_some((f,i as usize))
@@ -27,6 +28,7 @@ static SCENE_FULL:AtomicBool=AtomicBool::new(false);
 const SCENE_BUDGET:usize=64;
 pub(crate) fn scene_requested()->bool{static O:OnceLock<bool>=OnceLock::new();
     *O.get_or_init(||on() && std::env::var("VICTORY_NATIVE_TAA_SCENE_WRITERS").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_SCENE_WRITERS", "0", "A third scene-writer role observed per armed epoch (1; off: none; with the lineage)");
 fn scene_active(id:usize)->bool{id!=0 && SCENE.load(Acquire)==id}
 fn scene_room()->bool{SCENE.load(Acquire)!=0 && !SCENE_FULL.load(Acquire)}
 static RTV_FULL:AtomicBool=AtomicBool::new(false);

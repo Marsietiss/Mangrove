@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Resource,D3D12_DESCRIPTOR_HEAP_
 const HASH:&str="df11dcd012cd7382";
 const N:usize=480;
 static ON:LazyLock<bool>=LazyLock::new(||std::env::var("VICTORY_NATIVE_TAA_CAMERA").as_deref()==Ok("1") && super::on());
+victory_core::launch_var!("VICTORY_NATIVE_TAA_CAMERA", "0", "The selected CPU-filled TAA scratch CBV traced (1; off: none; with the TAA trace)");
 static ACTIVE:AtomicBool=AtomicBool::new(false);
 static CUT:AtomicU64=AtomicU64::new(u64::MAX);
 static NEXT:AtomicU64=AtomicU64::new(1);

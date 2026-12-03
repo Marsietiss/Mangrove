@@ -30,6 +30,7 @@ pub(crate) fn on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_NATIVE_TAA_TRACE").as_deref()==Ok("1"));
     *ON
 }
+victory_core::launch_var!("VICTORY_NATIVE_TAA_TRACE", "0", "The native temporal chain's metadata trace (1; off: none)");
 fn which(hash: &str) -> Option<usize> {
     let h = hash.strip_suffix("-mask").unwrap_or(hash);
     HASHES.iter().position(|p| p.0 == h)
@@ -79,6 +80,7 @@ static ARM: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
         }
     }
 });
+victory_core::launch_var!("VICTORY_NATIVE_TAA_ARM_FILE", "", "Absolute path of the NATIVE-TAA-ARM marker that re-arms the raw clip window (unset: none)");
 pub(crate) fn init_wait(){
     if on(){let _=LazyLock::force(&ARM);}
 }

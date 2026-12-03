@@ -7,6 +7,7 @@ use std::sync::{Mutex,OnceLock};
 use std::sync::atomic::{AtomicBool,Ordering::{Acquire,Release,Relaxed}};
 static ON:OnceLock<bool>=OnceLock::new();
 pub(crate) fn on()->bool{*ON.get_or_init(||super::on()&&std::env::var("VICTORY_NATIVE_TAA_PHOTOMETRY").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_PHOTOMETRY", "0", "The native photometry observers: raw SRV words and the title's typed read-backs (1; off: none; with the TAA trace)");
 const SHADER:&str=r#"
 #define RS "SRV(t0),UAV(u0)"
 ByteAddressBuffer src : register(t0);

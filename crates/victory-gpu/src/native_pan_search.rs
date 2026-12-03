@@ -4,6 +4,7 @@ use super::{ImageSite,Frame,cal,cam,subgrid,image_ack_at,physical_image_referenc
 use std::{collections::VecDeque,sync::{OnceLock,atomic::{AtomicUsize,Ordering}}};
 const N:usize=48;const P:usize=625;const W:i32=25;
 pub(crate) fn on()->bool{static ON:OnceLock<bool>=OnceLock::new();*ON.get_or_init(||std::env::var("VICTORY_NATIVE_PAN_SEARCH").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_PAN_SEARCH", "0", "The CPU-only pan search over captured old tiles (1; off: none)");
 static HELD:AtomicUsize=AtomicUsize::new(0);
 pub(crate)struct Frozen{xy:[[u32;2];N],l:[Vec<f32>;2],z:[Vec<f32>;2]}
 impl Drop for Frozen{fn drop(&mut self){HELD.fetch_sub(1,Ordering::Relaxed);}}

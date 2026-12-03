@@ -1,6 +1,7 @@
 use super::*;
 use crate::streamline::strict_router::director::bootstrap::collector::subgrid;
 pub(crate) fn on()->bool{static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();*ON.get_or_init(||std::env::var("VICTORY_NATIVE_SELECTED_TAP").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_SELECTED_TAP", "0", "The selected output tapped into a private readback (1; off: none)");
 const LEN:usize=subgrid::STRIDE*subgrid::TILES;
 #[derive(Default)]struct Life{signal:Option<(ID3D12Fence,u64)>,first:Option<bool>,invalid:bool}
 type Watched=(Weak<AtomicBool>,Weak<Mutex<Life>>);

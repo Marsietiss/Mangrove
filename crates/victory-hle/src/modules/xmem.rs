@@ -157,6 +157,8 @@ pub struct SeriesXStartupVa {
     _private: (),
 }
 
+victory_core::launch_var!("VICTORY_SERIES_X_DLSS_RESERVE", "1", "The Series X startup placeholder reservation held for the title's XMem request (0: skip; unset: held; Wine skips)");
+
 impl SeriesXStartupVa {
     pub fn reserve() -> Option<Self> {
         if on_wine() || std::env::var_os("VICTORY_SERIES_X_DLSS_RESERVE").is_some_and(|v| v == "0") {

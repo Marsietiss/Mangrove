@@ -6,6 +6,7 @@ const MAX_TILE:usize=8192;
 const MAX_XY:usize=432; // predeclared 48 parent tiles x 9 samples, not adaptive
 pub(crate) fn precopy_on()->bool{static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
  *ON.get_or_init(||std::env::var("VICTORY_NATIVE_OBJECT_PRECOPY").as_deref()==Ok("1")) && super::source::on()}
+victory_core::launch_var!("VICTORY_NATIVE_OBJECT_PRECOPY", "0", "Numerical pre-copy comparisons of the object geometry (1; off: none; with the object source)");
 type Tiny=(u16,u16);
 #[derive(Default)]pub(super)struct Audit{pairs:HashMap<Tiny,Tiny>,invalid:bool,seen:HashSet<[u32;2]>,
  hist:[[[u32;3];8];2],examples:[[usize;2];2],compared:[[u32;2];2],sse:[[[f64;2];2];2],tile_refusals:usize}

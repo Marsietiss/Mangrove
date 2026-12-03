@@ -1,6 +1,7 @@
 use super::geom;
 use std::sync::OnceLock;
 pub(super) fn on()->bool{static O:OnceLock<bool>=OnceLock::new();*O.get_or_init(||std::env::var("VICTORY_NATIVE_OBJECT_SOURCE").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_OBJECT_SOURCE", "0", "Per-vertex source records kept with the object geometry (1; off: none)");
 pub(super) fn header()->usize{if on(){256}else{0}}
 pub(super) fn stride()->usize{if on(){116}else{64}}
 #[derive(Debug,Clone,PartialEq,Eq)]pub(super) struct Read{pub owner:usize,pub at:u64,pub bytes:u32}

@@ -10,6 +10,7 @@ static CODE:[OnceLock<Result<Vec<u8>,String>>;5]=[const{OnceLock::new()};5];
 static ATT:AtomicUsize=AtomicUsize::new(0);
 fn take_budget(host:usize,fi:u64)->bool{if fi>1{return false}let bit=if host==4{1usize<<fi}else{4usize};ATT.fetch_or(bit,Relaxed)&bit==0}
 pub(crate) fn enabled()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||super::om::enabled()&&std::env::var("VICTORY_NATIVE_TAA_T_BLEND_EXPORT").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_T_BLEND_EXPORT", "0", "The private FP16 blend witness MRTs on the same original draw (1; off: none; with the S export)");
 // Limit this proof to full, nonblended/nonlogical RGB writes; other original
 // PSOs can still yield physical factor ownership but not color-dependence here.
 pub(crate) fn register(dev:&ID3D12Device,original:&ID3D12PipelineState,d:&D3D12_GRAPHICS_PIPELINE_STATE_DESC,depth_bounds:bool){

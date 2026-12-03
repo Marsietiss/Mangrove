@@ -24,6 +24,7 @@ impl Ledger{
 fn book()->&'static Mutex<Ledger>{static S:OnceLock<Mutex<Ledger>>=OnceLock::new();S.get_or_init(Default::default)}
 fn now()->u64{static T:OnceLock<Instant>=OnceLock::new();T.get_or_init(Instant::now).elapsed().as_millis()as u64}
 pub(crate)fn enabled()->bool{static ON:OnceLock<bool>=OnceLock::new();*ON.get_or_init(||crate::ab_pan_study::enabled()&&std::env::var("VICTORY_RENDER_POSE_RECEIPT").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_RENDER_POSE_RECEIPT", "0", "The read-only pose continuity ledger at real Present (1; off: none; with the pan study)");
 pub(crate)fn begin(f:u64){if enabled()&&let Ok(mut s)=book().lock(){s.begin(f)}}
 #[allow(clippy::too_many_arguments)]
 pub(crate)fn accept(f:u64,prev:u64,q:usize,v:u64,h:u64,cf:u64,pf:u64,fixed:bool){if enabled()&&let Ok(mut s)=book().lock(){s.accept(f,prev,q,v,h,cf,pf,fixed,now())}}

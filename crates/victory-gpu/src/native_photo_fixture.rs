@@ -24,6 +24,7 @@ fn shader_command(l:&HostList,m:&SyntheticMirror,result:&ID3D12Resource,back:&ID
  l.list.ResourceBarrier(&[crate::host::transition(result,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
  l.list.CopyBufferRegion(back,0,result,0,8);}
 }
+victory_core::launch_var!("VICTORY_PHOTO_FIXTURE_CHILD", "0", "Marks the isolated child the ignored physical fixture test runs in (1: the child; unset: the test refuses)");
 #[test]
 #[ignore="physical 4090, debug layer, exact isolated fixture child only"]
 fn t90_offset_and_rebind(){

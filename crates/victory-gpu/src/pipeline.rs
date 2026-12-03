@@ -418,6 +418,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         picks: Default::default(),
     })
 }
+victory_core::launch_var!("VICTORY_SR_AUX_VARIANT", "0", "The native SR auxiliary variant generated alongside the cached translation (1; off: none; also with strict SR)");
 
 /// The compute pipelines of the console's ray-tracing structure builder
 /// (`XboxBvhBuilder.dll`; its programs are the ones with a spilled

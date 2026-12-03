@@ -11,6 +11,7 @@ pub(super) fn enabled()->bool{
     *E.get_or_init(||sr::provisional()&&staged::enabled()&&crate::draw::native_sr_encoder::runtime_on()
         && crate::switch::on("VICTORY_NATIVE_SR_SOURCE_ADAPTER"))
 }
+victory_core::launch_var!("VICTORY_NATIVE_SR_SOURCE_ADAPTER", "0", "The exact Series X source adapter path (1; off: none; with provisional SR and the encoder)");
 fn stamp(s:cam::Stamp)->scope::Stamp{scope::Stamp{seq:s.sequence,viewport:s.viewport,epoch:s.history_epoch}}
 pub(super) fn presented(s:cam::Stamp,p:Option<Path>,q:&ID3D12CommandQueue,native:bool){
     if enabled()&&let Ok(mut book)=PATH.lock(){book.present(stamp(s),p.map(|p|(p,q.clone())),native)}

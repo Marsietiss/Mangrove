@@ -17,6 +17,7 @@ pub fn requested()->bool {
     static ASK:OnceLock<bool>=OnceLock::new();
     *ASK.get_or_init(||std::env::var_os("VICTORY_NATIVE_SR_STRICT").is_some_and(|v|v=="1"))
 }
+victory_core::launch_var!("VICTORY_NATIVE_SR_STRICT", "0", "Strict Series X SR: launch refused without a verified frame owner (1; off: the ordinary route)");
 /// Integration is a single COMPILED backend, not a shell flag that asserts ownership.
 /// Only after its scene/route controls and downstream history+HUD are supported.
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
@@ -25,6 +26,7 @@ pub(crate) fn provisional()->bool{
     static ON:OnceLock<bool>=OnceLock::new();
     *ON.get_or_init(||std::env::var("VICTORY_NATIVE_SR_PROVISIONAL").as_deref()==Ok("1")) && requested()
 }
+victory_core::launch_var!("VICTORY_NATIVE_SR_PROVISIONAL", "0", "Provisional strict SR: graphics recorded before the temporal worker on protected frames (1; off: none; with strict)");
 /// Snapshot of the director's locked decision. A native result cannot be
 /// revalidated by looking in the book a second time after Present retires it.
 pub(crate) enum Recording {
@@ -58,6 +60,7 @@ pub fn preflight(x:bool, asked:&super::Asked)->Result<(),String>{
     director::bootstrap::start()?;
     owner().map(|_|())
 }
+victory_core::launch_var!("VICTORY_SERIES_X_DLSS_ROUTE", "", "The Series X DLSS route override; a non-empty value refuses strict SR (unset: the stock X route)");
 /// May load DXC. Only call after the Series X startup address space is reserved.
 pub fn preflight_runtime()->Result<(),String>{
     director::preflight_source()

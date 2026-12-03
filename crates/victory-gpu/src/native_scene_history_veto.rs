@@ -14,6 +14,7 @@ fn on() -> bool {
         super::on() && std::env::var("VICTORY_NATIVE_SR_HISTORY_VETO").as_deref() == Ok("1")
     })
 }
+victory_core::launch_var!("VICTORY_NATIVE_SR_HISTORY_VETO", "0", "History writes vetoed on bounded CPU records (1; off: none; with the lineage trace)");
 struct Anchor {
     point: Point<ID3D12Resource>,
     rows: [Row; 4],

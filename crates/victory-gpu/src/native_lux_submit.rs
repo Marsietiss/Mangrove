@@ -26,6 +26,7 @@ impl Role{
 fn trace_on()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||super::native_trace::history::on()&&super::native_trace::photo::on()&&crate::switch::on("VICTORY_NATIVE_LUX_PRODUCER"))}
 #[cfg(not(feature="diagnostics"))]
 fn trace_on()->bool{false}
+victory_core::launch_var!("VICTORY_NATIVE_LUX_PRODUCER", "0", "The strict encoder's diagnostic producer trace (1; off: none; diagnostics builds, with the history and photo traces)");
 fn arm_frame()->u64{
  #[cfg(feature="diagnostics")]
  {super::native_trace::FIRST.load(Acquire)}
@@ -35,6 +36,7 @@ fn arm_frame()->u64{
 pub(crate) fn runtime_on()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||
     crate::streamline::strict_router::provisional() && crate::switch::on("VICTORY_NATIVE_SR_ENCODER"))}
 pub(crate) fn on()->bool{trace_on()||runtime_on()}
+victory_core::launch_var!("VICTORY_NATIVE_SR_ENCODER", "0", "The strict renderer's original encoder write/read lease (1; off: none; with provisional SR)");
 fn capture(f:u64)->bool{let a=arm_frame();a!=0&&f.checked_sub(a).is_some_and(|d|d<2)}
 fn tracked(f:u64)->bool{if runtime_on(){f!=0}else{trace_on()&&capture(f)}}
 fn kind(p:&HostPipeline)->Option<Role>{
@@ -48,6 +50,7 @@ fn kind(p:&HostPipeline)->Option<Role>{
  let tr=st.translated();if st.shader.stage!="compute"||tr.host.dxil.len()!=n||blake3::hash(&tr.host.dxil).to_hex().as_str()!=h||!g.is_empty()&&blake3::Hash::from_bytes(st.shader.full_hash).to_hex().as_str()!=g{return None}
  Some(r)
 }
+victory_core::launch_var!("VICTORY_NATIVE_SCATTER_BASIS", "0", "The native scattering pass's raw SRV basis recorded (1; off: none; with the sky basis)");
 #[derive(Default)]pub(crate) struct Prep{pub(crate) role:Option<Role>,resolved:Option<(u32,usize,usize,bool)>,pso:usize}
 pub(super) fn begin(s:&mut State,p:&HostPipeline){s.native_encoder=Prep::default();let f=crate::passframe::list_frame();if tracked(f){
  s.native_encoder.role=kind(p).filter(|r|!r.survey()||(trace_on()&&capture(f)));s.native_encoder.pso=p.pso.as_raw()as usize;}}

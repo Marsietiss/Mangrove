@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 pub(crate) use tickets::{queue,reset,joined,monitor,touch,precopy_compare,precopy_on};
 pub(crate) fn on()->bool{static ON:OnceLock<bool>=OnceLock::new();*ON.get_or_init(||native_trace::motion::on()&&
  std::env::var("VICTORY_NATIVE_OBJECT_MOTION").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_OBJECT_MOTION", "0", "The private object-motion geometry producer (1; off: none; with the motion trace)");
 pub(super) const M:&str="38ad582f523fd7cf";const P:&str="d42a2d8a9d2c954a";
 const MH:&str="81d7e25e420958f15fdfc3223629ee1dc4890f294fc0035db754eedbd633df7d";const PH:&str="26785361a2ab763cfb7d8d0e24e028909e0c25d2dbeb9e637bf905c63619182d";
 #[derive(Clone)]pub(super) struct Args{frame:u64,epoch:u64,pso:usize,base:u32,direct:bool,valid:bool}

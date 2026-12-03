@@ -5,6 +5,7 @@ const MAX:usize=8;const N:u64=1024;const SECOND:u64=512;
 static USED:AtomicUsize=AtomicUsize::new(0);
 static MODE:OnceLock<bool>=OnceLock::new();
 pub(crate) fn enabled()->bool{*MODE.get_or_init(||super::on()&&std::env::var("VICTORY_NATIVE_TAA_S_HISTORY_VALUE").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_S_HISTORY_VALUE", "0", "The read-only 00fa history writer witness (1; off: none; with the R buffer)");
 static PS:LazyLock<Mutex<Vec<ID3D12PipelineState>>>=LazyLock::new(Default::default);
 pub(crate) fn register(p:&ID3D12PipelineState,d:&D3D12_GRAPHICS_PIPELINE_STATE_DESC){
  if !enabled()||d.PS.BytecodeLength!=6530||d.PS.pShaderBytecode.is_null(){return}

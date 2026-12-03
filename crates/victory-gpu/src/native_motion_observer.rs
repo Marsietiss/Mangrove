@@ -22,6 +22,7 @@ use evidence::subgrid;
 static PRIOR:Mutex<Option<(ImageSite,Vec<track::Tile>,Option<Vec<f32>>)>>=Mutex::new(None);
 static USED:Mutex<[bool;2]>=Mutex::new([false;2]);
 pub(crate) fn on()->bool{static O:OnceLock<bool>=OnceLock::new();*O.get_or_init(||super::on() && std::env::var("VICTORY_NATIVE_MOTION_OBSERVER").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_MOTION_OBSERVER", "0", "Two armed frames of local color and velocity observation (1; off: none; with the TAA trace)");
 pub(super) fn closed()->bool{
     FIN.load(Acquire) && !ACTIVE.load(Acquire)
         && BOOK.lock().is_ok_and(|b|b.is_empty()) && ORIGIN.lock().is_ok_and(|b|b.is_empty())
@@ -37,6 +38,7 @@ pub(crate) fn active()->bool{native_active() || crate::draw::object_motion::moni
 struct Origin{frame:u64,list:usize,epoch:u64,heap:usize,native:usize,idx:u32,cpu:usize,gpu:u64,backing:usize,data:Arc<Mutex<Aux>>}
 #[derive(Default)]struct Aux{full:u8,joined:bool,issue:Option<(u64,u64)>,invalid:bool,words:Option<[u32;52]>}
 pub(crate) fn selected_on()->bool{static ON:OnceLock<bool>=OnceLock::new();*ON.get_or_init(||on() && std::env::var("VICTORY_NATIVE_SELECTED_READBACK").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_SELECTED_READBACK", "0", "The selected-output readback added to the motion observer (1; off: none; with the observer)");
 const SELECT_BYTES:u64=BYTES + (subgrid::STRIDE*track::COUNT) as u64;
 const _:()=assert!(subgrid::TILES==track::COUNT && subgrid::SIDE as u64*8<=256 && subgrid::STRIDE.is_multiple_of(512));
 struct Selected{tap:Option<crate::draw::native_sr_aux_issue::taps::Capture>,image:ID3D12Resource,bind:u64,motion:crate::draw::native_camera_frame::MotionId,guard:Arc<AtomicBool>,digest:[u8;32]}

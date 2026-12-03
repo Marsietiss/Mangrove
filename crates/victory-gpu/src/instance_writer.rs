@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 #[path="instance_bounds.rs"]pub(crate) mod bounds;
 static ACTIVE:AtomicBool=AtomicBool::new(false);static ORDER:AtomicU64=AtomicU64::new(1);
 pub(crate) fn on()->bool{static E:OnceLock<bool>=OnceLock::new();*E.get_or_init(||std::env::var("VICTORY_NATIVE_INSTANCE_WRITER").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_INSTANCE_WRITER", "0", "The instance upload writer watched on its authenticated draw view (1; off: none)");
 struct Watch{since:u64,side:usize,off:usize,native:usize,title:usize,mapped:usize,shadow:Weak<Shadow>,id:u64,kind:&'static str}
 #[derive(Default)]struct Book{arm:u64,deadline:Option<Instant>,w:Vec<Watch>,events:usize,omitted:u64}
 static BOOK:LazyLock<Mutex<Book>>=LazyLock::new(Default::default);

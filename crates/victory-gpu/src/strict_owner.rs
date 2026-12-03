@@ -528,6 +528,7 @@ pub(crate) fn warm_after_fills(l:&HostList,runs:&[&HostList],i:usize){
   Err(e)=>ref_gate(frame,"after_fill",e)
  }
 }
+victory_core::launch_var!("VICTORY_NATIVE_SR_STAGE_FILLED_LENS", "0", "The exact current native fill lens logged after fills (1; off: none; diagnostics builds)");
 #[cfg(test)]
 mod reference_routing_tests{
  use super::unique_live;

@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicU32;
 static ENABLED:OnceLock<bool>=OnceLock::new();
 fn on()->bool{*ENABLED.get_or_init(||super::on() && super::super::photo::on() &&
   std::env::var("VICTORY_NATIVE_TAA_PHOTO_PATH").as_deref()==Ok("1"))}
+victory_core::launch_var!("VICTORY_NATIVE_TAA_PHOTO_PATH", "0", "Writer bindings to real consumer joins on the photo path (1; off: none; with the photometry)");
 static DONE_PATH:AtomicBool=AtomicBool::new(false);
 fn in_frame()->Option<u64>{
  if !on() || DONE_PATH.load(Relaxed){return None}
