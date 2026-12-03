@@ -14042,7 +14042,7 @@ mod l0_dma_tests {
             declared.card_l0_dma_allows(0, 4096),
             "MUST FAIL if a declared-immutable source is excluded from L0 (positive control)"
         );
-        assert!(!declared.card_l0_dma_allows(MIB as usize, MIB as usize + 4096), "outside the heap's span, refused");
+        assert!(!declared.card_l0_dma_allows(MIB, MIB + 4096), "outside the heap's span, refused");
         drop(shadow);
         drop(declared);
         drop(rig);
