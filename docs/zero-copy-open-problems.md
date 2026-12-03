@@ -12,6 +12,19 @@ is correct (source frozen between record and consumption), and prove or bound it
 epoch-frozen snapshot and a consumption-order bound are candidate cures; neither is verified
 on the road picture yet. A Lean formalization of the model is in progress.
 
+Sharpened 2026-12-03 by an independent refute of a proposed cure. PB-18 is a PER-CHUNK rule,
+and the hazard is a chunk given back and taken again INSIDE ONE FRAME, before the queued
+draw that reads it has executed. Frame-level pacing therefore does NOT prevent it: holding
+the next frame's origin bounds frames, not chunks, so the title can still recycle the chunk
+within the current frame. A design whose must-fail models only INTER-frame reuse passes with
+such pacing ON while the hazard remains, i.e. the test passes if the claim is false. The
+required mechanism is a per-chunk give-back hold plus write prevention, and its must-fail
+must exercise the intra-frame sequence. RelevantDone (which completion signal the title
+actually keys reuse on) is still unidentified and is a prior dependency: identifying it as
+the frame origin does not close the intra-frame case. Frame pacing is SILENT in the
+contracts, so any default change there needs sign-off; that silence is implementation
+freedom, not freedom to violate an observable synchronization guarantee.
+
 ## OP-2 (U_Lim): causal frame value of the settle wait (OPEN opportunity, not banked / not disproven)
 The ~8-9 ms settle wait is measured and card-bound (C5 card 7.8-8.85 ms). Its CAUSAL frame-ms
 is unproven. A Coz causal pass on the settle region is INCONCLUSIVE: Coz virtual-speed pauses
