@@ -9,12 +9,13 @@ const MAX_PENDING:usize=32;
 pub(super) struct Signal {
     pub(super) timeline: ID3D12Fence,
     pub(super) value:u64, pub(super) sequence:u64,
+    pub(super) framegen:Option<crate::streamline::SeriesXFrame>,
     eval:u64, warned:bool, quality:bool,
     render_extent:[u32;2], output_extent:[u32;2],
 }
 impl Signal {
     pub(super) fn new(f:&ID3D12Fence,value:u64,out:&RecordedOutput)->Self {
-        Self { timeline:f.clone(), value, sequence:out.sequence, eval:out.evaluation_id, render_extent:out.render_extent, output_extent:out.output_extent, warned:out.over_budget, quality:out.actual_mode==super::super::plan::Mode::Quality.sl_mode() }
+        Self { timeline:f.clone(), value, sequence:out.sequence, framegen:out.framegen.clone(), eval:out.evaluation_id, render_extent:out.render_extent, output_extent:out.output_extent, warned:out.over_budget, quality:out.actual_mode==super::super::plan::Mode::Quality.sl_mode() }
     }
 }
 #[derive(Clone,Copy)]
@@ -51,7 +52,9 @@ impl Book {
 // Called ONLY after the parent consumed the same-frame camera+HUD/original-zero
 // receipt, joined the same protected submission/source, and observed S_OK.
 pub(super) fn accepted(frame:u64,q:&ID3D12CommandQueue,signal:&Signal,copy_fence:&ID3D12Fence,copy:u64) {
-    if crate::streamline::framegen_live() || crate::streamline::framegen_wanted()!=0 || crate::streamline::shown_per_frame()!=1 || !signal.quality || signal.sequence!=frame || signal.eval==0 || signal.value==0 || copy<=signal.value ||
+    let other_fg = !crate::streamline::series_x_fg_ready() &&
+        (crate::streamline::framegen_live() || crate::streamline::framegen_wanted()!=0 || crate::streamline::shown_per_frame()!=1);
+    if other_fg || !signal.quality || signal.sequence!=frame || signal.eval==0 || signal.value==0 || copy<=signal.value ||
         copy==u64::MAX || &signal.timeline!=copy_fence || unsafe {q.GetDesc()}.Type!=D3D12_COMMAND_LIST_TYPE_DIRECT {return;}
     let mut b=BOOK.lock().unwrap_or_else(|e|e.into_inner());
     let done=unsafe{copy_fence.GetCompletedValue()};

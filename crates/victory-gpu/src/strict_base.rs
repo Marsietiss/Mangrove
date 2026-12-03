@@ -18,14 +18,21 @@ pub(crate) fn current_lane()->usize{ACTUAL_LANE.with(Cell::get)}
 pub(crate) fn enter(q:usize)->Lane{Lane(ACTUAL_LANE.with(|k|k.replace(q)))}
 impl Drop for Lane{fn drop(&mut self){ACTUAL_LANE.with(|k|k.set(self.0));}}
 pub(crate) fn queued(frame:u64,q:usize,texture:Option<&Arc<HostTexture>>,overlay:bool){
-    if !sr::requested(){return}
+    if !sr::observes_native(){return}
     let Some(base)=texture else{return};let d=unsafe{base.texture.GetDesc()};
     if frame==0 || q==0 || overlay || d.Format!=DXGI_FORMAT_R8G8B8A8_UNORM
         || d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Width!=3840 || d.Height!=2160
         || d.DepthOrArraySize!=1 || d.MipLevels!=1 || d.SampleDesc.Count!=1 || base.base!=0 {return}
     let mut r=ROWS.lock().unwrap();
-    if r.iter().any(|x|x.frame==frame){sr::fatal("duplicate logical base present")}
-    if r.len()>=N{sr::fatal("base present backlog at capacity; never evict an active frame")}
+    if let Some(previous)=r.iter_mut().find(|x|x.frame==frame){
+        if sr::requested(){sr::fatal("duplicate logical base present")}
+        previous.guest_queue=0;
+        return;
+    }
+    if r.len()>=N{
+        if sr::requested(){sr::fatal("base present backlog at capacity; never evict an active frame")}
+        return;
+    }
     r.push(Row{frame,guest_queue:q,base:base.clone(),sent:None});
 }
 pub(crate) fn bind(frame:u64,target:&ID3D12Resource)->Result<(),String>{
@@ -50,6 +57,34 @@ pub(super) fn committed(k:Key,queue:&ID3D12CommandQueue,signal:sr::live::Signal)
     if b.sent.is_some() || signal.value==0 || signal.sequence!=k.frame{sr::fatal("duplicate/invalid signal for primary base")}
     b.sent=Some((k,queue.clone(),signal));
 }
+
+/// The rendered frame's protected consumer and backbuffer copy have both
+/// been queued. Give FG the inputs only on that same queue and timeline.
+pub(crate) fn framegen_inputs(
+    frame: u64,
+    queue: &ID3D12CommandQueue,
+    src: &ID3D12Resource,
+    timeline: &ID3D12Fence,
+    copy_signal: u64,
+) -> Option<(crate::streamline::SeriesXFrame, u64)> {
+    if !crate::streamline::series_x_fg_ready() || crate::streamline::framegen_wanted() == 0
+        || copy_signal == 0 || copy_signal == u64::MAX {
+        return None;
+    }
+    let hudless = sr::director::framegen_hudless(frame, queue, src, copy_signal)?;
+    let mut rows = ROWS.lock().ok()?;
+    let row = rows.iter_mut().find(|r| r.frame == frame && r.guest_queue != 0 && r.base.texture == *src)?;
+    if let Some((key, submitted_queue, submitted)) = &mut row.sent {
+        if key.frame != frame || submitted.sequence != frame || submitted_queue != queue
+            || submitted.timeline != *timeline || submitted.value == 0 || submitted.value >= copy_signal
+        {
+            return None;
+        }
+        return submitted.framegen.take().map(|inputs| (inputs, hudless));
+    }
+    drop(rows);
+    sr::director::native_fg_inputs(frame, queue, src, copy_signal).map(|inputs| (inputs, hudless))
+}
 /// Actual back-buffer, source, and ordering evidence after DXGI returned.
 pub(crate) struct Returned<'a> {
     pub(crate) frame: u64,
@@ -66,13 +101,13 @@ pub(crate) struct Returned<'a> {
 /// On an unadmitted regular frame remove its escrow too. This is post-DXGI,
 /// not a test used to guess admission or re-render a frame after submission.
 pub(crate) fn returned(Returned { frame, queue, src, size, composed, back, swap, timeline, ahead_fence, hr }: Returned<'_>) {
-    if !sr::requested(){return}
+    if !sr::observes_native(){return}
     let row={let mut g=ROWS.lock().unwrap();g.iter().position(|b|b.frame==frame).map(|i|g.remove(i))};let bd=unsafe{back.GetDesc()};
     let ok=hr==0 && !composed && size==[3840,2160] && bd.Width==3840 && bd.Height==2160 && src!=back;
     // Diagnose bad strict association before consuming a valid camera proof.
     if let Some(r)=row.as_ref() && let Some((_,q,mark))=r.sent.as_ref()
         && (!ok || !crate::host::present_sync::protected(hr,ahead_fence,mark.value,queue,src,timeline,q,&r.base.texture,&mark.timeline)){sr::fatal("actual base/signal mismatch; do not advance camera history")}
-    let proof=sr::director::actual_present(frame,queue,src,swap,ok,ahead_fence,row.as_ref().map(|r|&r.base.texture));
+    let proof=sr::director::actual_present(frame,queue,src,swap,ok,ahead_fence,row.as_ref().filter(|r|r.guest_queue!=0).map(|r|&r.base.texture));
     let Some((row,(key,q,signal)))=row.and_then(|mut r|r.sent.take().map(|sent|(r,sent))) else{
         if proof.is_some(){sr::fatal("strict presentation acknowledgement without the matching protected submission")}
         return

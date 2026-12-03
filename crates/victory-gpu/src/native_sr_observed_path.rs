@@ -12,8 +12,11 @@ fn hash(domain:&str,fields:&[&[u8]])->Digest {
 }
 fn settings()->Option<[u8;2]>{
     let m=crate::streamline::dlss_live();
-    if crate::streamline::framegen_live() || m==crate::streamline::plan::LiveMode::Off{return None}
-    Some([m.encode(),u8::try_from(crate::streamline::framegen_wanted()).ok()?])
+    let proxy=crate::streamline::framegen_live();
+    if (proxy && !crate::streamline::series_x_fg_ready()) || m==crate::streamline::plan::LiveMode::Off{return None}
+    // Interpolation mode changes occur at Present. The stable proxy, not
+    // its live frame multiplication, is part of this SR rendering path.
+    Some([m.encode(),u8::from(proxy)])
 }
 struct Machine{device:ID3D12Device,adapter:Digest,binary:Digest}
 fn machine()->Option<&'static Machine>{

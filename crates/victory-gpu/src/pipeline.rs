@@ -398,7 +398,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     // original pipeline. This flag does not enable SR, FG, or a dispatch.
     static AUX:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     let native_sr_aux=if !masked && container.len()==7228 &&
-        (crate::streamline::strict_router::requested() || *AUX.get_or_init(||std::env::var("VICTORY_SR_AUX_VARIANT").as_deref()==Ok("1"))) &&
+        (crate::streamline::strict_router::observes_native() || *AUX.get_or_init(||std::env::var("VICTORY_SR_AUX_VARIANT").as_deref()==Ok("1"))) &&
         &blake3::hash(container).to_hex()[..16]=="df11dcd012cd7382" {
         let result=victory_shader::emit::native_sr_aux::generate(container,&host).map_err(|e|e.to_string());
         match &result {

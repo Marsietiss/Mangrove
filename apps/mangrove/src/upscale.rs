@@ -94,12 +94,9 @@ pub enum Route {
 }
 
 impl Route {
-    /// Disable incompatible launch words without changing the saved choices.
+    /// Keep the CPU-filled temporal bindings available for the Series X paths.
     pub fn launch_choices(self, mut choices: Choices) -> Choices {
-        if choices.console == Console::X {
-            choices.fg = false;
-        }
-        if self == Self::SeriesX {
+        if self == Self::SeriesX || (choices.console == Console::X && choices.fg) {
             choices.fastcopy = false;
         }
         choices
@@ -108,6 +105,10 @@ impl Route {
     /// Apply a UI choice last: a preset cannot silently undo it. Only the
     /// explicitly selected X route gets the shared, safe Series X settings.
     pub fn apply(self, console: Console, merged: &mut Merged) {
+        self.apply_with_framegen(console, false, merged);
+    }
+
+    pub fn apply_with_framegen(self, console: Console, fg: bool, merged: &mut Merged) {
         let mut lines: Vec<(String, String)> = match self {
             Self::Native | Self::SeriesS => vec![
                 (
@@ -127,10 +128,26 @@ impl Route {
                 profile.settings.into_iter().map(|s| (s.name, s.value)).collect()
             }
         };
-        // Series X FG alone would make the title invoke its own FidelityFX
-        // at unsupported 4K dimensions. Neither X route offers FG yet.
-        if console == Console::X && self == Self::Native {
-            lines.push(("VICTORY_FRAMEGEN".into(), "0".into()));
+        if console == Console::X {
+            let mut set = |name: &str, value: &str| {
+                lines.retain(|(key, _)| key != name);
+                lines.push((name.into(), value.into()));
+            };
+            let enabled = if fg { "1" } else { "0" };
+            set("VICTORY_SERIES_X_FRAMEGEN", enabled);
+            set("VICTORY_FRAMEGEN", enabled);
+            if fg {
+                for (name, value) in [
+                    ("VICTORY_FRAMEGEN_X", "2"), ("VICTORY_FRAMEGEN_HUDLESS", "1"),
+                    ("VICTORY_RENDERER_TEMPORAL", "0"),
+                    ("VICTORY_THIN", "1"), ("VICTORY_SAFE_COPY", "1"), ("VICTORY_READ_BACK", "1"),
+                    ("VICTORY_LATE_WAIT_LISTS", "32"), ("VICTORY_CARD_STEPS", "0"),
+                    ("VICTORY_WIDE_FILLS", "0"), ("VICTORY_UNIFIED_BACK", "0"),
+                    ("VICTORY_NATIVE_SR_CAMERA_FRAME", "1"), ("VICTORY_SR_BOUND_VIEWS", "1"),
+                ] {
+                    set(name, value);
+                }
+            }
         }
         for group in &mut merged.groups {
             let before = group.lines.len();

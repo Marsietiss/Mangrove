@@ -332,6 +332,7 @@ struct App {
     /// without changing this).
     fastcopy_user: Cell<bool>,
     fg_user: Cell<bool>,
+    series_x_fg_user: Cell<bool>,
     dlss_sr: Cell<Preference>,
     run: RefCell<Option<Running>>,
     last_run: RefCell<Option<PathBuf>>,
@@ -630,7 +631,7 @@ impl App {
             rt: checked(h, ID_RT),
             fps30: checked(h, ID_30),
             fastcopy: checked(h, ID_FASTCOPY),
-            fg: checked(h, ID_FG),
+            fg: self.fg_enabled(console, memory),
         })
     }
 
@@ -638,13 +639,39 @@ impl App {
         if checked(self.hwnd, ID_X) { Console::X } else { Console::S }
     }
 
+    fn fg_unavailable(&self, console: Console, memory: Memory) -> Option<&'static str> {
+        let sl = self.text(memory).as_deref().and_then(|text| self.streamline_dir(text));
+        let has_nvidia = sl.is_some_and(|dir| FG_FILES.iter().all(|name| dir.join(name).is_file())
+            && (console == Console::S || ["sl.common.dll", "sl.reflex.dll", "sl.pcl.dll"]
+                .iter().all(|name| dir.join(name).is_file())));
+        if !has_nvidia {
+            Some("Frame generation (2x)\nneeds the DLSS files")
+        } else if console == Console::X && !self.dxc_pair_ready() {
+            Some("Frame generation (2x)\nneeds the DXC runtime")
+        } else {
+            None
+        }
+    }
+
+    fn fg_enabled(&self, console: Console, memory: Memory) -> bool {
+        let preference = match console {
+            Console::S => &self.fg_user,
+            Console::X => &self.series_x_fg_user,
+        };
+        preference.get() && self.fg_unavailable(console, memory).is_none()
+    }
+
+    fn dxc_pair_ready(&self) -> bool {
+        self.play.as_ref().is_some_and(|dir| {
+            PC_DXC.iter().all(|file| dir.join("dxc-runtime").join(file).is_file())
+        })
+    }
+
     fn sr_availability(&self, memory: Memory) -> Availability {
         let sl = self.text(memory).as_deref().and_then(|t| self.streamline_dir(t));
         Availability {
             nvidia_sr: sl.as_ref().is_some_and(|dir| NVIDIA_SR.iter().all(|f| dir.join(f).is_file())),
-            dxc_pair: self.play.as_ref().is_some_and(|dir| {
-                PC_DXC.iter().all(|f| dir.join("dxc-runtime").join(f).is_file())
-            }),
+            dxc_pair: self.dxc_pair_ready(),
         }
     }
 
@@ -698,7 +725,7 @@ impl App {
         let memory = presets::launcher(used);
         let mut merged = presets::merge(&sources, console);
         let blur_warning = merged.motion_blur(checked(self.hwnd, ID_MOTION_BLUR));
-        self.sr_route(console, memory).apply(console, &mut merged);
+        self.sr_route(console, memory).apply_with_framegen(console, self.fg_enabled(console, memory), &mut merged);
         Effective { ids, memory, merged, skipped, missing, blur_warning }
     }
 
@@ -804,43 +831,34 @@ impl App {
         set_text(h, ID_DLSS, sr_unavailable.unwrap_or(match route {
             Route::Native => "Using the title's own upscaler.",
             Route::SeriesS => "Uses DLSS in place of FidelityFX.",
-            Route::SeriesX => "Quality mode. Frame generation and fast copy are off.",
+            Route::SeriesX => "Quality mode. Fast copy is off.",
         }));
 
-        // Frame generation is separate. Neither Series X route supports
-        // it; the user's saved preference remains available in Series S.
-        let fg_supported = c.console == Console::S;
-        let sl = text.as_deref().and_then(|t| self.streamline_dir(t));
-        let has = |f: &str| sl.as_ref().is_some_and(|d| d.join(f).is_file());
-        let fg_ok = FG_FILES.iter().all(|&f| has(f));
+        let fg_unavailable = self.fg_unavailable(c.console, c.memory);
+        let x_fg = c.console == Console::X && c.fg;
         set_text(
             h,
             ID_FG,
-            if !fg_supported {
-                "Frame generation\nNot available in Series X"
-            } else if fg_ok {
-                "Frame generation (2x)"
-            } else {
-                "Frame generation (2x)\nneeds the DLSS files"
-            },
+            fg_unavailable.unwrap_or("Frame generation (2x)"),
         );
-        set_check(h, ID_FG, fg_supported && fg_ok && self.fg_user.get());
+        set_check(h, ID_FG, c.fg);
         // Ray tracing turns fast copy off in the .cmd: untick and lock it, and say so.
-        if c.rt || strict {
+        if c.rt || strict || x_fg {
             set_check(h, ID_FASTCOPY, false);
         } else {
             set_check(h, ID_FASTCOPY, self.fastcopy_user.get());
         }
-        set_text(h, ID_FASTCOPY, if strict { "Fast copy\nOff with Series X DLSS SR" } else if c.rt { FASTCOPY_RT_TEXT } else { FASTCOPY_TEXT });
+        set_text(h, ID_FASTCOPY, if strict { "Fast copy\nOff with Series X DLSS SR" }
+            else if x_fg { "Fast copy\nOff with Series X Frame Generation" } else if c.rt { FASTCOPY_RT_TEXT } else { FASTCOPY_TEXT });
         for id in [ID_GAME, ID_BROWSE, ID_S, ID_X, ID_RT, ID_UNCAP, ID_30] {
             enable(h, id, !running);
         }
         for id in ID_ROW0..=ID_ROW0 + self.rows.len() as i32 {
             enable(h, id, !running);
         }
-        enable(h, ID_FG, fg_supported && fg_ok && !running);
+        enable(h, ID_FG, fg_unavailable.is_none() && !running);
         enable(h, ID_MOTION_BLUR, !running);
-        enable(h, ID_FASTCOPY, !c.rt && !strict && !running);
+        enable(h, ID_FASTCOPY, !c.rt && !strict && !x_fg && !running);
 
         let c = self.choices();
         let eff = self.effective(c.console);
@@ -991,7 +1009,9 @@ impl App {
         c.fg = self.fg_user.get();
         c.memory = Memory::Normal;
         let preset = self.selected().unwrap_or_else(|| store::AUTO.to_string());
-        let s = store::Saved { game_dir: self.game_dir_field(), choices: c, preset, disable_motion_blur: !checked(self.hwnd, ID_MOTION_BLUR), dlss_sr: self.dlss_sr.get() };
+        let s = store::Saved { game_dir: self.game_dir_field(), choices: c, preset,
+            disable_motion_blur: !checked(self.hwnd, ID_MOTION_BLUR), dlss_sr: self.dlss_sr.get(),
+            series_x_fg: self.series_x_fg_user.get() };
         let _ = std::fs::write(self.bvh_runs().join(SETTINGS_FILE), store::to_text(&s));
     }
 
@@ -1008,6 +1028,7 @@ impl App {
         set_check(h, ID_30, c.fps30);
         set_check(h, ID_FG, c.fg);
         self.fg_user.set(c.fg);
+        self.series_x_fg_user.set(s.series_x_fg);
         set_check(h, ID_MOTION_BLUR, !s.disable_motion_blur);
         self.dlss_sr.set(s.dlss_sr);
         self.fastcopy_user.set(c.fastcopy);
@@ -1251,7 +1272,11 @@ impl App {
                 self.refresh();
             }
             (ID_FG, BN_CLICKED) => {
-                self.fg_user.set(checked(self.hwnd, ID_FG));
+                let preference = match self.console() {
+                    Console::S => &self.fg_user,
+                    Console::X => &self.series_x_fg_user,
+                };
+                preference.set(checked(self.hwnd, ID_FG));
                 self.refresh();
             }
             (ID_S | ID_X | ID_RT | ID_MOTION_BLUR | ID_UNCAP | ID_30 | ID_ROW0..=ID_ROW_LAST, BN_CLICKED) => self.refresh(),
@@ -2034,6 +2059,7 @@ fn main() {
         texts: RefCell::new([None, None, None]),
         fastcopy_user: Cell::new(false),
         fg_user: Cell::new(false),
+        series_x_fg_user: Cell::new(false),
         dlss_sr: Cell::new(Preference::default()),
         run: RefCell::new(None),
         last_run: RefCell::new(None),

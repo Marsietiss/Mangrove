@@ -13,6 +13,7 @@ fn old_settings_preserve_series_s_but_do_not_opt_series_x_in() {
     let mut saved = store::from_text("console=x\r\nfg=1\r\n");
     assert!(saved.dlss_sr.enabled(Console::S));
     assert!(!saved.dlss_sr.enabled(Console::X));
+    assert!(!saved.series_x_fg, "the old Series S FG choice does not opt Series X in");
     saved.dlss_sr.set(Console::S, false);
     saved.dlss_sr.set(Console::X, true);
     let reloaded = store::from_text(&store::to_text(&saved));
@@ -154,7 +155,7 @@ fn launcher_does_not_request_diagnostic_captures_for_series_x_sr() {
 }
 
 #[test]
-fn fg_stays_off_in_series_x_but_fast_copy_is_only_disabled_for_sr() {
+fn series_x_fg_selects_safe_copyback_independently_of_sr() {
     let saved = Choices {
         console: Console::X,
         fg: true,
@@ -163,12 +164,29 @@ fn fg_stays_off_in_series_x_but_fast_copy_is_only_disabled_for_sr() {
     };
     assert_eq!(
         Route::SeriesX.launch_choices(saved).words(),
-        ["x", "-", "-", "-"]
+        ["x", "-", "-", "-", "fg"]
     );
     assert_eq!(
         Route::Native.launch_choices(saved).words(),
-        ["x", "-", "-", "-", "fastcopy"]
+        ["x", "-", "-", "-", "fg"]
     );
     let series_s = Choices { console: Console::S, ..saved };
     assert_eq!(Route::SeriesS.launch_choices(series_s).words(), ["s", "-", "-", "-", "fg", "fastcopy"]);
+}
+
+#[test]
+fn series_x_framegen_keeps_the_chosen_sr_route() {
+    for (route, expected_sr) in [(Route::Native, "0"), (Route::SeriesX, "1")] {
+        let preset = presets::parse("settings", "settings", "VICTORY_RENDERER_TEMPORAL=1\n");
+        let mut merged = presets::merge(&[Source { label: "Preset".into(), settings: preset.settings }], Console::X);
+        route.apply_with_framegen(Console::X, true, &mut merged);
+        let settings = merged.lines();
+        for line in [("VICTORY_DLSS", expected_sr), ("VICTORY_NATIVE_SR_STRICT", expected_sr),
+            ("VICTORY_SERIES_X_FRAMEGEN", "1"), ("VICTORY_FRAMEGEN", "1"), ("VICTORY_FRAMEGEN_X", "2"),
+            ("VICTORY_RENDERER_TEMPORAL", "0"), ("VICTORY_NATIVE_SR_CAMERA_FRAME", "1"), ("VICTORY_SR_BOUND_VIEWS", "1")] {
+            assert!(settings.contains(&line), "missing {line:?} for {route:?}");
+        }
+        assert!(!settings.contains(&("VICTORY_RENDERER_TEMPORAL", "1")));
+        assert_eq!(settings.iter().filter(|(key, _)| *key == "VICTORY_FRAMEGEN").count(), 1);
+    }
 }

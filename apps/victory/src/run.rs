@@ -64,32 +64,41 @@ pub fn run(
     victory_hle::modules::controls::configure_menu(
         cfg.source.as_deref().unwrap_or_else(|| Path::new("victory.toml")),
     )?;
-    // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
-    // is loaded before anything of the title or the host GPU, and fails soft;
-    // only if it offers one of them does the title render through its
-    // FidelityFX path, which DLSS takes over (Series S takes it by itself).
-    let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
-    if execute {victory_hle::streamline::strict_router::preflight(matches!(&console,Console::SeriesX),&asked).map_err(anyhow::Error::msg)?;}
-    // Reserve the single observed Series X graphics placeholder before
-    // Streamline can fragment title-addressable space. Hold across GPU init;
-    // paths that do not opt into strict Series X DLSS retain their allocation order.
-    let mut startup_va = if execute
-        && matches!(&console, Console::SeriesX)
-        && asked.dlss
-        && victory_hle::streamline::strict_router::requested()
-    {
-        victory_hle::modules::xmem::SeriesXStartupVa::reserve()
-    } else {
-        None
+    let console_profile = match &console {
+        Console::SeriesX => victory_hle::console::Console::SeriesX,
+        Console::SeriesS => victory_hle::console::Console::SeriesS,
     };
-    if startup_va.is_some() {
+    // Streamline initializes before the title and the host GPU. FidelityFX
+    // interposition is selected separately from Streamline availability.
+    let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    let series_x = console_profile == victory_hle::console::Console::SeriesX;
+    if series_x && asked.framegen && !victory_hle::streamline::series_x_fg_opt_in() {
+        asked.framegen = false;
+        asked.framegen_ask = victory_hle::streamline::plan::FramegenAsk::ForcedOff;
+    }
+    if execute {victory_hle::streamline::strict_router::preflight(series_x,&asked).map_err(anyhow::Error::msg)?;}
+    let strict_sr = execute && series_x && asked.dlss && victory_hle::streamline::strict_router::requested();
+    let series_x_fg = execute && series_x && asked.framegen && victory_hle::streamline::series_x_fg_opt_in();
+    let series_s_dlss = execute && !series_x && asked.any();
+    // Either plugin can occupy the title's address window during startup.
+    // Reserve the console's title-owned graphics placeholder before loading it.
+    let mut startup_va = (strict_sr || series_x_fg || series_s_dlss)
+        .then(|| victory_hle::modules::xmem::StartupVa::reserve(console_profile)).flatten();
+    if startup_va.is_some() && strict_sr {
         victory_hle::streamline::strict_router::preflight_runtime().map_err(anyhow::Error::msg)?;
     }
+    if series_x_fg && startup_va.is_none() {
+        eprintln!("Series X Frame Generation declined before Streamline initialization: startup address reservation unavailable");
+        asked.framegen = false;
+        asked.framegen_ask = victory_hle::streamline::plan::FramegenAsk::ForcedOff;
+    }
     let available = victory_hle::streamline::init(&asked);
-    if !available.dlss {
+    if !(strict_sr && available.dlss || series_x_fg && available.framegen
+        || series_s_dlss && (available.dlss || available.framegen)) {
         drop(startup_va.take());
     }
-    let upscaler = (available.dlss || available.framegen).then_some(asked.mode);
+    let upscaler = victory_hle::streamline::serves_fidelityfx(console_profile, available.dlss, available.framegen)
+        .then_some(asked.mode);
     if asked.any() {
         println!(
             "upscaling      DLSS {}, frame generation {}{}",
@@ -181,10 +190,7 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    victory_hle::console::set(match console {
-        Console::SeriesX => victory_hle::console::Console::SeriesX,
-        Console::SeriesS => victory_hle::console::Console::SeriesS,
-    });
+    victory_hle::console::set(console_profile);
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {

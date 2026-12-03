@@ -139,7 +139,7 @@ impl Ticket {
      let Some(a)=&s.native[ix]else{continue};let Ok(id)=a.list.cast()else{r.bad=true;continue};
      if r.originals.iter().any(|o|o.list==id&&o.spatial==spatial){continue}
      r.originals.push(Original{list:id,spatial,recorded:1,sent:0});
-     if spatial && let Some(target)=&s.finish_target{r.spatial=Some(Graphic{list:a.list.clone(),target:target.clone(),generation:a.generation,send:None});}
+     if spatial && let Some(target)=&s.finish_target{r.spatial=Some(Graphic{list:a.list.clone(),target:target.clone(),generation:a.generation,send:None,hudless:0});}
    }
  }
 }

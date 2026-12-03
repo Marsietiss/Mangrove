@@ -17,6 +17,9 @@ pub fn requested()->bool {
     static ASK:OnceLock<bool>=OnceLock::new();
     *ASK.get_or_init(||std::env::var_os("VICTORY_NATIVE_SR_STRICT").is_some_and(|v|v=="1"))
 }
+pub(crate) fn observes_native() -> bool {
+    requested() || super::series_x_fg_ready()
+}
 /// Integration is a single COMPILED backend, not a shell flag that asserts ownership.
 /// Only after its scene/route controls and downstream history+HUD are supported.
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
@@ -50,8 +53,9 @@ pub(crate) fn owner()->Result<&'static dyn Owner,String>{OWNER.get().copied().ok
 pub fn preflight(x:bool, asked:&super::Asked)->Result<(),String>{
     if let Some(v)=std::env::var_os("VICTORY_NATIVE_SR_STRICT")&& v!="0" && v!="1"{return Err("VICTORY_NATIVE_SR_STRICT must be 0 or 1".into())}
     if !requested(){return Ok(())}
-    if !x || !asked.dlss || asked.mode!=super::Mode::Quality || asked.framegen_ask!=super::plan::FramegenAsk::ForcedOff
-        || std::env::var_os("VICTORY_SERIES_X_DLSS_ROUTE").is_some_and(|v|!v.is_empty()) {return Err("strict SR requires stock X route, explicit Quality SR and FG off".into())}
+    if !x || !asked.dlss || asked.mode!=super::Mode::Quality
+        || !(asked.framegen_ask==super::plan::FramegenAsk::ForcedOff || super::series_x_fg_opt_in())
+        || std::env::var_os("VICTORY_SERIES_X_DLSS_ROUTE").is_some_and(|v|!v.is_empty()) {return Err("strict SR requires the stock X route, explicit Quality SR, and either FG off or the Series X FG opt-in".into())}
     if !crate::draw::native_camera_frame::on() || !crate::list::thin::wanted() {
         return Err("strict mode needs the checked native camera+bound-views and normal thin-list queue; no automatic native fallback".into())
     }
