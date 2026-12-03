@@ -79,7 +79,48 @@ pub(super) struct PreparedAux {
 #[cfg(feature="diagnostics")]
 pub(crate) struct WarmSelected{pub tap:Option<taps::Capture>,pub frame:u64,pub bind:u64,pub motion:crate::draw::native_camera_frame::MotionId,pub raw:ID3D12Resource,
  pub list:ID3D12GraphicsCommandList,pub image:ID3D12Resource,pub digest:[u8;32],pub valid:Arc<AtomicBool>}
+
+pub(crate) struct NativeFgMotion {
+    pub(crate) key: Key,
+    pub(crate) motion: crate::draw::native_camera_frame::MotionId,
+    pub(crate) bind: u64,
+    pub(crate) image: ID3D12Resource,
+    pub(crate) depth_source: crate::descriptor::host::sr_provenance::BoundSrv,
+    pub(crate) valid: Arc<AtomicBool>,
+}
+
 impl State{
+    /// Record the same read-only selected-motion variant used by SR, before
+    /// the original native dispatch. Restore its original PSO and root word.
+    pub(super) fn native_fg_motion(&mut self, l: &HostList, p: &HostPipeline, groups: [u32; 3]) -> Result<NativeFgMotion, String> {
+        let bind = self.native_taa_prepared(l, p, groups).ok_or("FG: missing actual native temporal binding")?;
+        let key = Key { frame: crate::passframe::list_frame(), recording: self.recording,
+            issue: crate::streamline::strict_router::issue(),
+            parent: l.list.cast::<windows::core::IUnknown>().map_err(|_| "FG: no real temporal list")?.as_raw() as usize };
+        let plan = self.prepare_auxiliary_at_issue(l, p, key, groups)?;
+        self.validate_aux_plan(l, key, &plan)?;
+        for resource in &plan.resources { l.keep(resource); }
+        l.keep(&plan.heap);
+        l.keep(&plan.root);
+        l.keep(&plan.selected_pso);
+        l.keep(&plan.selected_image);
+        l.keep(&plan.native);
+        // SAFETY: This is the prepared DIRECT recording whose live binding
+        // was just checked. Only the selected variant consumes root word 6.
+        unsafe {
+            l.list.SetPipelineState(&plan.selected_pso);
+            l.list.SetComputeRoot32BitConstant(0, plan.selected_slot, 6);
+            l.list.Dispatch(groups[0], groups[1], groups[2]);
+            l.list.SetComputeRoot32BitConstant(0, plan.restore_word, 6);
+            l.list.SetPipelineState(&plan.native);
+            l.list.ResourceBarrier(&[crate::host::transition(&plan.selected_image,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        }
+        let m = &bind.inputs.motion;
+        Ok(NativeFgMotion { key, motion: crate::draw::native_camera_frame::MotionId {
+            copy: m.copy.serial, generation: m.generation, slot: m.slot }, bind: bind.bind_id,
+            image: plan.selected_image, depth_source: bind.inputs.depth, valid: plan.guard })
+    }
     pub(super) fn auxiliary_at_issue(&mut self,l:&HostList,p:&HostPipeline,k:Key,groups:[u32;3])->Result<Arc<Receipt>,String>{
         let plan=self.prepare_auxiliary_at_issue(l,p,k,groups)?;
         self.issue_prepared_auxiliary(l,k,plan)

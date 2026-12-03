@@ -697,10 +697,42 @@ fn load(path: &Path) -> Result<Sl, String> {
     })
 }
 
-/// Whether the title's FidelityFX calls are to be served (DLSS or frame
-/// generation is on): `victory_hle` then puts its own in front of them.
+/// Whether the title's upscaler should use the FidelityFX interposer.
+/// Series S frame generation gets its inputs there. Series X native
+/// frame generation gets them from the title's temporal rendering path.
+pub fn serves_fidelityfx(console: crate::console::Console, dlss: bool, framegen: bool) -> bool {
+    dlss || (framegen && console == crate::console::Console::SeriesS)
+}
+
+pub fn series_x_fg_opt_in() -> bool {
+    static OPT_IN: OnceLock<bool> = OnceLock::new();
+    *OPT_IN.get_or_init(|| std::env::var_os("VICTORY_SERIES_X_FRAMEGEN").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn series_x_fg_ready() -> bool {
+    crate::console::current() == crate::console::Console::SeriesX && series_x_fg_opt_in() && framegen_live()
+}
+
+/// Whether to interpose the current title's FidelityFX imports.
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen)
+    PLAN.get().is_some_and(|p| serves_fidelityfx(crate::console::current(), p.dlss, p.framegen))
+}
+
+#[cfg(test)]
+mod title_upscale_route_tests {
+    use super::serves_fidelityfx;
+    use crate::console::Console::{SeriesS, SeriesX};
+
+    #[test]
+    fn series_x_native_fg_does_not_interpose_the_title_upscaler() {
+        assert!(!serves_fidelityfx(SeriesX, false, true));
+        assert!(serves_fidelityfx(SeriesS, false, true));
+        for console in [SeriesX, SeriesS] {
+            assert!(!serves_fidelityfx(console, false, false));
+            assert!(serves_fidelityfx(console, true, false));
+            assert!(serves_fidelityfx(console, true, true));
+        }
+    }
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
@@ -1047,6 +1079,32 @@ impl Source {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Source {}
 
+/// Series X temporal inputs with private backing and frame-owned camera data.
+#[derive(Clone)]
+pub(crate) struct SeriesXFrame {
+    depth: Source,
+    motion: Source,
+    camera: RecordingCamera,
+}
+
+// SAFETY: Both sources are free-threaded. The constructor clears the only
+// pointer in the camera constants, the unused ABI extension-chain field.
+unsafe impl Send for SeriesXFrame {}
+
+impl SeriesXFrame {
+    fn new(depth: Source, motion: Source, mut camera: RecordingCamera) -> Self {
+        camera.constants.base = abi::BaseStructure::new(abi::CONSTANTS, 2);
+        Self { depth, motion, camera }
+    }
+
+    pub(crate) fn from_native(depth: crate::host::native_sr_depth::PrivateDepth, motion: ID3D12Resource,
+        constants: abi::Constants) -> Self {
+        Self::new(Source::Fixed(depth.image, depth.state.0 as u32),
+            Source::Fixed(motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32),
+            RecordingCamera { render: depth.extent, output: [3840, 2160], motion: depth.extent, hdr: true, constants })
+    }
+}
+
 static PENDING: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 /// The latest upscaling submitted, and the one the last present tagged.
 static SUBMITTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -1318,6 +1376,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     record_frame(list, textures, &frame, pre_exposure, id, None)
 }
 
+#[derive(Clone, Copy)]
 struct RecordingCamera {
     render: [u32; 2],
     output: [u32; 2],
@@ -1450,7 +1509,8 @@ fn record_frame(
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
-    let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+    let token_id = native_frame.filter(|_| series_x_fg_ready()).unwrap_or(id);
+    let token = frame_token(sl, token_id as u32).ok_or("no frame token")?;
     let mut constants = camera.constants;
     if switched || history_reset || (native_frame.is_some() && changed) {
         // A new feature after a dlss_mode change: no history to blend.
@@ -1557,8 +1617,8 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 /// A copy of a presented texture taken in front of the interface composite.
 struct Copied {
     id: u64,
-    /// The host texture copied (its address).
-    target: usize,
+    frame: u64,
+    target: ID3D12Resource,
     texture: ID3D12Resource,
 }
 
@@ -1570,6 +1630,32 @@ unsafe impl Send for Copied {}
 static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn unique_hudless_for_frame(copies: impl IntoIterator<Item = (u64, usize)>, key: (u64, usize)) -> Option<usize> {
+    if key.0 == 0 {
+        return None;
+    }
+    let mut matches = copies.into_iter().enumerate().filter(|(_, copy)| *copy == key);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+#[cfg(test)]
+mod hudless_frame_tests {
+    use super::unique_hudless_for_frame;
+
+    #[test]
+    fn series_x_hudless_requires_one_copy_of_the_presented_target_in_this_frame() {
+        let old = (40, 0x1000);
+        let current = (41, 0x1000);
+        let later = (42, 0x1000);
+        let other_target = (41, 0x2000);
+        assert_eq!(unique_hudless_for_frame([old, current, later, other_target], current), Some(1));
+        assert_eq!(unique_hudless_for_frame([old, later, other_target], current), None);
+        assert_eq!(unique_hudless_for_frame([current, current], current), None);
+        assert_eq!(unique_hudless_for_frame([(0, 0x1000)], (0, 0x1000)), None);
+    }
+}
 
 /// The two textures the copies go to in turn (a present reads one while the
 /// next frame's lists may already be recorded), with their size and format.
@@ -1761,7 +1847,11 @@ pub(crate) fn before_target_draw(
     target: crate::object::This,
     pipeline: &crate::pipeline::host::HostPipeline,
     triangle: bool,
+    prepared: bool,
 ) {
+    if series_x_fg_ready() && framegen_wanted() == 0 {
+        return;
+    }
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
@@ -1791,6 +1881,10 @@ pub(crate) fn before_target_draw(
         return;
     }
     let began = std::time::Instant::now();
+    let frame = crate::passframe::list_frame();
+    if crate::console::current() == crate::console::Console::SeriesX && frame == 0 {
+        return;
+    }
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
     let Some(copy) = hudless_texture(texture, id) else { return };
     // The target as a copy's source: the composite's own preparation makes
@@ -1801,11 +1895,14 @@ pub(crate) fn before_target_draw(
     // ours stays a copy's destination; same size, one level, formats of one
     // family.
     unsafe { list.list.CopyResource(&copy, texture) };
+    if prepared {
+        crate::list::ensure_state(list, target, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+    }
     list.keep(&copy);
     list.keep(texture);
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.push(Copied { id, frame, target: texture.clone(), texture: copy });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Relaxed);
@@ -1845,6 +1942,11 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
+    if crate::console::current() == crate::console::Console::SeriesX {
+        // The next frame's recording must never overwrite a resource retained by FG.
+        let device = &crate::host::host()?.device;
+        return texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST).ok();
+    }
     let mut textures = lock(&HUD_TEXTURES);
     if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
         let device = &crate::host::host()?.device;
@@ -1869,6 +1971,9 @@ pub(crate) fn hudless_submitted(id: u64) {
         at.map(|i| pending.swap_remove(i))
     };
     if let Some(copied) = copied {
+        if crate::console::current() == crate::console::Console::SeriesX && copied.frame != crate::passframe::entry_frame() {
+            return;
+        }
         let mut submitted = lock(&HUD_SUBMITTED);
         if submitted.len() >= 8 {
             submitted.remove(0);
@@ -1877,17 +1982,22 @@ pub(crate) fn hudless_submitted(id: u64) {
     }
 }
 
-/// At a present of host texture `shown`: it is one the title presents
-/// ([`SHOWN`]), and the first copy of it submitted since its last present,
-/// if any, is the frame's colour without the interface.
-fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+/// Resolve the pre-UI copy against the present's original title frame and source.
+fn hudless_for(frame: u64, shown: &ID3D12Resource, required: Option<u64>) -> Option<ID3D12Resource> {
     let shown = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(shown, Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown);
+    if crate::console::current() == crate::console::Console::SeriesX {
+        let index = unique_hudless_for_frame(submitted.iter().map(|c| (c.frame, c.target.as_raw() as usize)), (frame, shown));
+        let exact = index.map(|i| submitted.remove(i))
+            .filter(|copy| required.is_none_or(|id| id == copy.id)).map(|copy| copy.texture);
+        submitted.retain(|c| c.frame > frame);
+        return exact;
+    }
+    let first = submitted.iter().position(|c| c.target.as_raw() as usize == shown).map(|i| submitted.remove(i));
+    submitted.retain(|c| c.target.as_raw() as usize != shown);
     first.map(|c| c.texture)
 }
 
@@ -1897,19 +2007,23 @@ pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
     pub overlay: Option<(&'a ID3D12Resource, u32)>,
     pub size: [u32; 2],
+    pub back: &'a ID3D12Resource,
 }
 
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
     frame: u32,
+    // These application-owned images remain live across the actual Present.
+    _series_x_inputs: Option<SeriesXFrame>,
+    _series_x_hudless: Option<ID3D12Resource>,
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
 /// since the last present).
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presenting> {
+pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, series_x: Option<(SeriesXFrame, u64)>) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
@@ -1922,7 +2036,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     }
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
-    let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+    let required = series_x.as_ref().map(|(_, id)| *id);
+    let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(frame, planes.base.0, required) } else { None };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else {
         once!(warn, "DLSS Frame Generation: present_begins: Streamline or its functions not set");
         return None;
@@ -1956,31 +2071,48 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = {
+    let exact_x = crate::console::current() == crate::console::Console::SeriesX && !CHECKING.load(Relaxed);
+    let fresh = if exact_x {
+        series_x.map(|(input, _)| input).filter(|input| {
+            let Some(hudless) = hudless.as_ref() else { return false };
+            // The copy and the swap-chain buffer must carry the same signal.
+            // The copy and the base-to-backbuffer path preserve the encoded bytes.
+            let (hud, back) = unsafe { (hudless.GetDesc(), planes.back.GetDesc()) };
+            hud.Width == back.Width && hud.Height == back.Height && hud.Format == back.Format
+                && input.camera.output == planes.size
+        })
+    } else {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
             .as_ref()
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+            .and_then(|n| {
+                let plan = PLAN.get()?;
+                PRESENTED_ID.store(n.id, Relaxed);
+                let camera = n.camera.planes_in_order();
+                let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+                apply_mv_flags(&mut constants);
+                Some(SeriesXFrame::new(n.depth.clone(), n.motion.clone(), RecordingCamera {
+                    render: camera.render, output: camera.output, motion: camera.motion_size(),
+                    hdr: camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0, constants,
+                }))
+            })
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = if let Some((id, depth, motion, camera)) = fresh {
-        PRESENTED_ID.store(id, Relaxed);
-        let plan = PLAN.get()?;
-        // (Frame generation reads the camera's planes and matrices: the
-        // nearer plane is the near one, whichever way the title names them.)
-        let camera = camera.planes_in_order();
-        let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
-        apply_mv_flags(&mut constants);
+    let on = if let Some(SeriesXFrame { depth, motion, camera }) = &fresh {
+        let mut constants = camera.constants;
+        if exact_x && !calls.framegen_on {
+            constants.reset = abi::TRUE;
+        }
         FG_TAGS[0].fetch_add(1, Relaxed);
         // SAFETY: constants for this frame and viewport.
-        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-        if code != 0 {
-            once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
+        let constants_code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        if constants_code != 0 {
+            once!(warn, "frame generation: slSetConstants: {} ({constants_code})", abi::result_name(constants_code));
         }
         let mut resources = vec![
             (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
-            (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
+            (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion),
         ];
         // Two planes: the scene is the colour without the interface, the
         // interface plane its colour and alpha (premultiplied, as `compose`
@@ -2048,9 +2180,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
         once!(
             info,
+            frame,
             render = ?camera.render,
             output = ?camera.output,
             back_buffer = ?planes.size,
+            back_buffer_format = unsafe { planes.back.GetDesc().Format.0 },
             interface_plane = planes.overlay.is_some(),
             interface_free_copy = hudless.is_some(),
             depth_state = format_args!("{:#x}", resources[0].0.state),
@@ -2058,10 +2192,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
-            depth_inverted = camera.depth_inverted(),
+            depth_inverted = constants.depth_inverted == abi::TRUE,
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
-            mvec_size = ?camera.motion_size(),
+            mvec_size = ?camera.motion,
             camera_motion_included = constants.camera_motion_included,
             mvec_jittered = constants.motion_vectors_jittered,
             mvec_dilated = constants.motion_vectors_dilated,
@@ -2069,7 +2203,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             mvec_flags = std::env::var("VICTORY_FRAMEGEN_MV").unwrap_or_default(),
             "DLSS Frame Generation: first frame with depth and motion vectors tagged"
         );
-        code == 0
+        code == 0 && (!exact_x || constants_code == 0)
     } else {
         if calls.framegen_on {
             FG_TAGS[1].fetch_add(1, Relaxed);
@@ -2165,7 +2299,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting { token, frame,
+        _series_x_inputs: if exact_x { fresh } else { None },
+        _series_x_hudless: if exact_x { hudless } else { None },
+    })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -2369,8 +2506,8 @@ pub(crate) fn shown_per_frame() -> u32 {
 
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
-pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else { return };
+pub(crate) fn present_ends(presenting: Option<Presenting>, dxgi_hr: i32) {
+    let Some(Presenting { token, frame, .. }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
@@ -2396,6 +2533,8 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             if n < 4 || n.is_multiple_of(120) {
                 tracing::info!(
                     n,
+                    frame,
+                    dxgi_hr,
                     code,
                     status = format_args!("{:#x}", state.status),
                     presented = state.num_frames_actually_presented,
@@ -2637,7 +2776,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 camera,
             });
             if let Some(copy) = &copy {
-                lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
+                lock(&HUD_SUBMITTED).push(Copied { id: frame, frame, target: base.clone(), texture: copy.clone() });
             }
             host.present_planes(&base, 0, None, frame);
             std::thread::sleep(std::time::Duration::from_millis(16));

@@ -11,6 +11,7 @@ pub const AUTO: &str = "auto";
 pub struct Saved {
     pub disable_motion_blur: bool,
     pub dlss_sr: Preference,
+    pub series_x_fg: bool,
     /// Empty = `game\` beside play-coolfox\ (the .cmd default).
     pub game_dir: String,
     /// The launcher (`choices.memory`) follows the preset and is not saved.
@@ -21,7 +22,7 @@ pub struct Saved {
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { disable_motion_blur: false, dlss_sr: Preference::default(), game_dir: String::new(), choices: Choices::default(), preset: AUTO.to_string() }
+        Saved { disable_motion_blur: false, dlss_sr: Preference::default(), series_x_fg: false, game_dir: String::new(), choices: Choices::default(), preset: AUTO.to_string() }
     }
 }
 
@@ -30,7 +31,7 @@ pub fn to_text(s: &Saved) -> String {
     let b = |v: bool| if v { "1" } else { "0" };
     format!(
         "# Mangrove launcher settings (written by the launcher window)\r\n\
-game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\nfastcopy={}\r\nfg={}\r\ndisable_motion_blur={}\r\ndlss_sr_s={}\r\ndlss_sr_x={}\r\n",
+game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\nfastcopy={}\r\nfg={}\r\nfg_x={}\r\ndisable_motion_blur={}\r\ndlss_sr_s={}\r\ndlss_sr_x={}\r\n",
         s.game_dir,
         match c.console {
             Console::S => "s",
@@ -41,6 +42,7 @@ game_dir={}\r\nconsole={}\r\npreset={}\r\nrt={}\r\nfps30={}\r\nfastcopy={}\r\nfg
         b(c.fps30),
         b(c.fastcopy),
         b(c.fg),
+        b(s.series_x_fg),
         b(s.disable_motion_blur),
         b(s.dlss_sr.enabled(Console::S)),
         b(s.dlss_sr.enabled(Console::X)),
@@ -73,6 +75,7 @@ pub fn from_text(text: &str) -> Saved {
             "fps30" => s.choices.fps30 = on,
             "fastcopy" => s.choices.fastcopy = on,
             "fg" => s.choices.fg = on,
+            "fg_x" => s.series_x_fg = on,
             "disable_motion_blur" => s.disable_motion_blur = on,
             "dlss_sr_s" if matches!(v.trim(), "0" | "1") => s.dlss_sr.set(Console::S, on),
             "dlss_sr_x" if matches!(v.trim(), "0" | "1") => s.dlss_sr.set(Console::X, on),
@@ -115,6 +118,7 @@ mod tests {
                 let s = Saved {
                     disable_motion_blur: true,
                     dlss_sr: Preference::default(),
+                    series_x_fg: true,
                     game_dir: dir.to_string(),
                     choices: Choices {
                         console: Console::X,

@@ -72,6 +72,7 @@ pub(crate) struct RecordedOutput {
     pub output: ID3D12Resource,
     pub actual_mode: u32,
     pub over_budget: bool,
+    pub(super) framegen: Option<SeriesXFrame>,
 }
 
 fn full_rect(origin: [u32; 2], extent: [u32; 2], w: u64, h: u32) -> bool {
@@ -304,11 +305,10 @@ pub(crate) fn record_native(
     let p = PLAN.get().ok_or("Streamline is not initialized")?;
     if !p.dlss
         || !DLSS_READY.load(Acquire)
-        || p.framegen
-        || p.asked.framegen_ask != plan::FramegenAsk::ForcedOff
+        || (!series_x_fg_opt_in() && (p.framegen || p.asked.framegen_ask != plan::FramegenAsk::ForcedOff))
         || dlss_live() == plan::LiveMode::Off
     {
-        return Err("native adapter requires enabled SR and explicit FG off".into());
+        return Err("native adapter requires enabled SR and either FG off or the Series X FG opt-in".into());
     }
     let r = f.scene.extent;
     let o = f.output.extent;
@@ -402,6 +402,11 @@ pub(crate) fn record_native(
         output: f.output.resource.clone(),
         actual_mode: done.mode,
         over_budget: done.over_budget,
+        framegen: (series_x_fg_ready() && !done.over_budget).then(|| SeriesXFrame::new(
+            Source::Fixed(f.depth.resource.clone(), f.depth.state.0 as u32),
+            Source::Fixed(f.motion.resource.clone(), f.motion.state.0 as u32),
+            cam,
+        )),
     })
 }
 

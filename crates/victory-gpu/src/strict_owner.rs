@@ -83,7 +83,7 @@ mod runtime_source_tests {
 struct Director;static DIRECTOR:Director=Director;
 struct Viewport{swap:IDXGISwapChain3,id:u64,epoch:u64}
 struct Binding{path:Option<observed_path::Recorded>,seen:Option<splice::Seen>,list:ID3D12GraphicsCommandList,handle:Option<cam::Handle>,key:Option<Key>}
-struct Graphic{list:ID3D12GraphicsCommandList,generation:u64,target:ID3D12Resource,send:Option<(ID3D12CommandQueue,u64,usize)>}
+struct Graphic{list:ID3D12GraphicsCommandList,generation:u64,target:ID3D12Resource,send:Option<(ID3D12CommandQueue,u64,usize)>,hudless:u64}
 struct Original{list:ID3D12CommandList,spatial:bool,recorded:u32,sent:u32}
 #[path="strict_frame_route.rs"] mod routes;
 #[cfg(test)]
@@ -94,7 +94,11 @@ struct Evidence{
     trial:Option<splice::Trial>,
     #[cfg(feature = "diagnostics")] admission_issue:Option<admission_timing::Issue>,
     frame:u64,aux:Option<AuxStamp>,originals:Vec<Original>,decision:Option<Decision>,cam:Option<Binding>,spatial:Option<Graphic>,hud:Option<Graphic>,
-    taken:Option<(cam::Sample,cam::Stamp,Option<cam::CommitProof>)>,camera_send:Option<(ID3D12CommandQueue,u64,usize)>,bad:bool}
+    taken:Option<(cam::Sample,cam::Stamp,Option<cam::CommitProof>)>,camera_send:Option<(ID3D12CommandQueue,u64,usize)>,bad:bool,
+    native_fg: Option<(crate::draw::native_sr_aux_issue::NativeFgMotion, crate::host::native_sr_depth::PrivateDepth)>,
+    native_fg_sent: bool,
+    fg_camera: Option<cam::CommitProof>,
+}
 use crate::draw::native_sr_aux_issue::Receipt as AuxReceipt;
 struct AuxStamp{rec:Arc<AuxReceipt>,recorded:bool,sealed:bool,signal:Option<(ID3D12CommandQueue,u64)>}
 pub(crate) fn reserve_aux(rec:Arc<AuxReceipt>)->Result<(),String>{
@@ -128,9 +132,12 @@ static CHAIN:Mutex<Option<(cam::Chain,cam::Stamp,Option<splice::Ack>)>>=Mutex::n
 static DEPTH:OnceLock<Arc<DepthPass>>=OnceLock::new();
 static FINISH:OnceLock<Arc<FinishPass>>=OnceLock::new();
 pub(crate) fn original(l:&HostList,spatial:bool){
- if !sr::requested(){return}
+ if !sr::observes_native(){return}
  let frame=crate::passframe::list_frame();if frame==0{return}
- let mut b=BOOK.lock().unwrap();let Some(r)=entry(frame,&mut b)else{sr::fatal("native issue bookkeeping full")};
+ let mut b=BOOK.lock().unwrap();let Some(r)=entry(frame,&mut b)else{
+    if sr::requested(){sr::fatal("native issue bookkeeping full")}
+    return;
+ };
  if !routes::lock_reference(&mut r.decision){sr::fatal("original main image recorded on a frame already reserved for SR")}
  let id=l.list.cast::<ID3D12CommandList>().unwrap_or_else(|_|sr::fatal("no typed native list identity"));
  if let Some(x)=r.originals.iter_mut().find(|x|x.list==id && x.spatial==spatial){x.recorded=x.recorded.saturating_add(1);return}
@@ -147,7 +154,8 @@ fn entry(frame:u64,g:&mut Vec<Evidence>)->Option<&mut Evidence>{
  g.push(Evidence{
     trial:None,
     #[cfg(feature = "diagnostics")] admission_issue:None,
-    frame,aux:None,originals:Vec::new(),decision:None,cam:None,spatial:None,hud:None,taken:None,camera_send:None,bad:false});g.last_mut()
+    frame,aux:None,originals:Vec::new(),decision:None,cam:None,spatial:None,hud:None,taken:None,camera_send:None,bad:false,
+    native_fg:None,native_fg_sent:false,fg_camera:None});g.last_mut()
 }
 // Called only after the session has used SR: a new unserved frame may take
 // the normal native path. Never mix native work with a reserved/submitted frame.
@@ -385,7 +393,7 @@ fn take(frame:u64,key:Option<Key>,l:&HostList,lists:&[Option<ID3D12CommandList>]
  Ok((h.take(lists,i)?,st))
 }
 pub(crate) fn warm_issue(s:&State,l:&HostList,p:&HostPipeline,groups:[u32;3]){
- if sr::requested() && matches!(p.stages.as_slice(),[cs] if cs.shader.hash=="df11dcd012cd7382"){
+ if sr::observes_native() && matches!(p.stages.as_slice(),[cs] if cs.shader.hash=="df11dcd012cd7382"){
    if groups==[320,180,1] && unsafe{l.list.GetType()}==D3D12_COMMAND_LIST_TYPE_DIRECT {bootstrap::warm_aux(p);}
    let frame=crate::passframe::list_frame();
    let result=capture(s,l,p,groups,frame,None);
@@ -498,7 +506,7 @@ pub(crate) fn deferred_camera_check(k:Key,l:&HostList,ids:&[Option<ID3D12Command
  chain.as_ref().is_some_and(|(_,p,ack)|p.viewport==st.viewport && p.history_epoch==st.history_epoch&&p.sequence.checked_add(1)==Some(st.sequence)&&ack.as_ref().is_none_or(|a|a.queue==*q)).then_some(()).ok_or("prior_stamp_or_queue_mismatch")
 }
 pub(crate) fn warm_after_fills(l:&HostList,runs:&[&HostList],i:usize){
- if !sr::requested(){return}
+ if !sr::observes_native(){return}
  let frame={let rows=BOOK.lock().unwrap();
   let matching=||rows.iter().filter(|r|!r.bad && r.cam.as_ref().is_some_and(|a|a.key.is_none() && a.handle.is_some() && a.list==l.list));
   match unique_live(matching().filter(|r|r.cam.as_ref().and_then(|a|a.handle.as_ref()).is_some_and(cam::Handle::live_reference_generation)).map(|r|r.frame)){
@@ -542,17 +550,102 @@ mod reference_routing_tests{
 pub(crate) fn graphic(frame:u64,hud:bool,l:&HostList,target:ID3D12Resource){
  let mut b=BOOK.lock().unwrap();let Some(r)=entry(frame,&mut b)else{return};let slot=if hud{&mut r.hud}else{&mut r.spatial};
  if slot.is_some(){r.bad=true;return}
- *slot=Some(Graphic{list:l.list.clone(),generation:if staged::enabled(){l.sr_choice_id()}else{0},target,send:None});
+ *slot=Some(Graphic{list:l.list.clone(),generation:if staged::enabled(){l.sr_choice_id()}else{0},target,send:None,
+    hudless:if hud {l.hudless()} else {0}});
 }
 pub(crate) fn sent(q:&ID3D12CommandQueue,fence:u64,lists:&[Option<ID3D12CommandList>],from:usize){
  #[cfg(feature="diagnostics")] crate::draw::native_trace::history::s3::sent(q,lists);
- if !sr::requested(){return}let mut b=BOOK.lock().unwrap();
+ if !sr::observes_native(){return}let mut b=BOOK.lock().unwrap();
  for r in b.iter_mut(){for (idx,l) in lists.iter().enumerate(){let Some(l)=l else{continue};
   for orig in &mut r.originals{if orig.list==*l{orig.sent=orig.sent.saturating_add(orig.recorded);}}
   let matched=|g:&ID3D12GraphicsCommandList|g.cast::<ID3D12CommandList>().ok().as_ref()==Some(l);
-  if r.cam.as_ref().is_some_and(|c|matched(&c.list)) && r.camera_send.replace((q.clone(),fence,from+idx)).is_some(){r.bad=true}
+  if r.cam.as_ref().is_some_and(|c|matched(&c.list)) {
+    if r.camera_send.replace((q.clone(),fence,from+idx)).is_some(){r.bad=true}
+    // Resolve the descriptor guard at the submission of its owning list.
+    // Present consumes the private outputs and can follow descriptor recycling.
+    if let Some((motion, _)) = &r.native_fg {
+      r.native_fg_sent = motion.valid.load(std::sync::atomic::Ordering::Acquire);
+    }
+  }
   for s in [&mut r.spatial,&mut r.hud].into_iter().flatten(){if matched(&s.list) && s.send.replace((q.clone(),fence,from+idx)).is_some(){r.bad=true}}
  }}
+}
+
+pub(crate) fn native_fg_declined(reason: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static DECLINES: AtomicU64 = AtomicU64::new(0);
+    let n = DECLINES.fetch_add(1, Relaxed);
+    if n < 24 || n.is_power_of_two() {
+        tracing::info!(target: "victory_gpu::streamline", reason, count=n+1, "Series X native FG input declined");
+    }
+}
+
+pub(super) fn framegen_hudless(frame: u64, queue: &ID3D12CommandQueue, base: &ID3D12Resource, copy: u64) -> Option<u64> {
+    let rows = BOOK.lock().ok()?;
+    let hud = rows.iter().find(|row| row.frame == frame && !row.bad)?.hud.as_ref()?;
+    let (sent, signal, _) = hud.send.as_ref()?;
+    (hud.target == *base && sent == queue && *signal > 0 && *signal <= copy && hud.hudless != 0).then_some(hud.hudless)
+}
+
+pub(crate) fn native_fg_record_depth(
+    state: &mut State,
+    list: &HostList,
+    motion: crate::draw::native_sr_aux_issue::NativeFgMotion,
+) -> Result<(), String> {
+    let host = crate::host::host().ok_or("missing host for native depth")?;
+    if DEPTH.get().is_none() {
+        let pass = DepthPass::new(&host.device).map_err(|e| e.to_string())?;
+        let _ = DEPTH.set(Arc::new(pass));
+    }
+    let bound = &motion.depth_source;
+    let depth = DEPTH.get().ok_or("missing native depth pass")?.record(list,
+        crate::host::native_sr_depth::BoundDepth { list, epoch: list.epoch(), shader: "df11dcd012cd7382",
+            table_and_dword: (1, 32), serial: bound.copy.serial, actual_resource: &bound.copy.texture,
+            actual_srv: &bound.srv }, [2560, 1440], |list| state.replay(list))?;
+    let mut rows = BOOK.lock().unwrap();
+    let row = rows.iter_mut().find(|row| row.frame == motion.key.frame && !row.bad &&
+        row.cam.as_ref().is_some_and(|cam| cam.key.is_none() && cam.list == list.list))
+        .ok_or("no unique native temporal camera binding for FG")?;
+    if row.native_fg.replace((motion, depth)).is_some() {
+        row.bad = true;
+        return Err("duplicate native temporal inputs".into());
+    }
+    Ok(())
+}
+
+fn native_originals_ordered(row: &Evidence, queue: &ID3D12CommandQueue, base: &ID3D12Resource, copy: u64) -> bool {
+    let (Some(camera), Some(spatial), Some(hud)) = (&row.cam, &row.spatial, &row.hud) else { return false };
+    let (Some(a), Some(b), Some(c)) = (&row.camera_send, &spatial.send, &hud.send) else { return false };
+    let original_once = |spatial, list: &ID3D12GraphicsCommandList| {
+        let Ok(list) = list.cast::<ID3D12CommandList>() else { return false };
+        row.originals.iter().any(|o| o.spatial == spatial && o.list == list && o.recorded == 1 && o.sent == 1)
+    };
+    spatial.target == *base && hud.target == *base && a.0 == *queue && b.0 == *queue && c.0 == *queue
+        && (a.1, a.2) < (b.1, b.2) && (b.1, b.2) < (c.1, c.2) && c.1 <= copy
+        && row.originals.len() == 2 && original_once(false, &camera.list) && original_once(true, &spatial.list)
+}
+
+pub(super) fn native_fg_inputs(frame: u64, queue: &ID3D12CommandQueue, base: &ID3D12Resource, copy: u64)
+    -> Option<crate::streamline::SeriesXFrame> {
+    let result = (|| {
+        let mut rows = BOOK.lock().unwrap();
+        let row = rows.iter_mut().find(|r| r.frame == frame && !r.bad).ok_or("missing frame observations")?;
+        if !native_originals_ordered(row, queue, base, copy) { return Err("original temporal, spatial and HUD order unproved"); }
+        let (sample, stamp, None) = row.taken.as_ref().ok_or("missing native camera sample")? else {
+            return Err("not an original native temporal frame");
+        };
+        let (motion, depth) = row.native_fg.take().ok_or("missing frame-owned native depth or motion")?;
+        let (source, bind, _, _) = sample.original_image_identity();
+        if motion.bind != bind { return Err("native temporal bind differs from camera sample"); }
+        if motion.motion != source { return Err("native motion source differs from camera sample"); }
+        if !row.native_fg_sent { return Err("native motion descriptors changed before submission"); }
+        let view = CHAIN.lock().unwrap();
+        let (chain, _, _) = view.as_ref().ok_or("no prior presented native camera")?;
+        let ready = chain.prepare_native_fg(sample, *stamp, queue, motion.key)?;
+        row.fg_camera = Some(ready.commit_proof());
+        Ok(crate::streamline::SeriesXFrame::from_native(depth, motion.image, ready.constants))
+    })();
+    result.inspect_err(|why| native_fg_declined(why)).ok()
 }
 /// A one-use acknowledgement from the camera/history owner, not a GPU completion
 /// or scanout claim. Native warmup and missing camera records cannot mint it.
@@ -565,7 +658,7 @@ impl PresentedPrimary{
 pub(super) fn actual_present(frame:u64,q:&ID3D12CommandQueue,base:&ID3D12Resource,swap:&IDXGISwapChain3,ok:bool,fence:u64,requested:Option<&ID3D12Resource>)->Option<PresentedPrimary>{
  #[cfg(feature="diagnostics")] crate::ac_pose::begin(frame);
  if sr::requested(){sr::must(lighting::poll());}
- if !sr::requested(){return None}
+ if !sr::observes_native(){return None}
  let row={let mut b=BOOK.lock().unwrap();LAST_DISPLAY.fetch_max(frame,std::sync::atomic::Ordering::Relaxed);
      let i=b.iter().position(|r|r.frame==frame);i.map(|i|b.remove(i))};
  staged::retire(frame);
@@ -605,12 +698,22 @@ pub(super) fn actual_present(frame:u64,q:&ID3D12CommandQueue,base:&ID3D12Resourc
   *chain=None;if p.is_some(){sr::fatal("submitted SR camera lacks its actual base/HUD association")}return None}
  let ack=splice::acknowledge(&r,st,q);let (c,last,source)=chain.get_or_insert_with(||(cam::Chain::default(),st,None));
  let pair=if p.is_none(){c.original_pair(&s,st,q)}else{None};
+ let render_extent=s.original_image_identity().3.extent;
  #[cfg(feature="diagnostics")]
  let anchor=(p.is_none() && crate::draw::native_trace::admission_sample(frame).is_some()).then(||
     (s.original_image_identity(),c.origin_trial(&s,st,q)));
- let committed=c.commit_proof(s,st,q,p.as_ref());
+ let committed=c.commit_proof(s,st,q,p.as_ref().or(r.fg_camera.as_ref()));
  let observed=if !committed{ref_gate(frame,"commit","sample_not_sent_on_this_queue_or_stamp_revoked");*chain=None;if p.is_some(){sr::fatal("cannot commit submitted camera")}None}else{if p.is_none(){ref_gate(frame,"commit",if pair.is_some(){"same_queue_contiguous_camera_pair"}else{"seeded_no_contiguous_prior_camera_pair"})}*last=st;*source=ack;pair};
  drop(chain);
+ if committed && p.is_none() && crate::streamline::series_x_fg_ready() {
+   use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+   static LAST_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+   let fg = crate::streamline::framegen_wanted();
+   if LAST_MODE.swap(fg, Relaxed) != fg || frame.is_multiple_of(120) {
+     tracing::info!(target:"victory_gpu::streamline", frame, fg, ?render_extent, present_fence=fence,
+       dxgi_hr=0, "Series X original temporal and spatial submissions accepted by matching Present");
+   }
+ }
  // A real original primary present only. Reuse the existing continuous *unjittered* matrix test;
  // include the original native camera fence and base-present fence. No new input or SDK authority.
  #[cfg(feature="diagnostics")] if crate::ac_pose::enabled() && let Some(pair)=observed

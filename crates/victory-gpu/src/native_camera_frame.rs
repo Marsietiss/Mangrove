@@ -220,11 +220,21 @@ impl Chain {
  /// The stamp must originate with the renderer's primary-view/base-present authority, not
  /// an estimated display frame, list epoch or our generation. No previous sample => warmup.
   pub(crate) fn prepare_native_source(&self,s:&Sample,stamp:Stamp,q:&ID3D12CommandQueue,key:crate::draw::native_sr_direct::late::Key)->Result<Ready,&'static str>{
+  if !s.life.0.lock().is_ok_and(|r|matches!(*r,Status::Taken)){return Err("native_camera_binding_not_current")}
+  self.native_source_constants(s,stamp,q,key,None)
+ }
+ pub(crate) fn prepare_native_fg(&self,s:&Sample,stamp:Stamp,q:&ID3D12CommandQueue,key:crate::draw::native_sr_direct::late::Key)->Result<Ready,&'static str>{
+  let queue=queue_id(q).ok_or("invalid_direct_queue")?.identity;
+  if !s.life.0.lock().is_ok_and(|r|matches!(&*r,Status::Sent(actual) if actual.identity==queue)){
+   return Err("native_fg_camera_not_sent_on_this_queue");
+  }
+  self.native_source_constants(s,stamp,q,key,Some(queue))
+ }
+ fn native_source_constants(&self,s:&Sample,stamp:Stamp,q:&ID3D12CommandQueue,key:crate::draw::native_sr_direct::late::Key,sent_on:Option<usize>)->Result<Ready,&'static str>{
   let p=self.prior.as_ref().ok_or("no_native_camera_predecessor")?;
-  if !s.df11_pinned||!p.df11_pinned||key.frame!=stamp.sequence||key.issue==0||key.recording==0||key.parent==0||
-     !s.life.0.lock().is_ok_and(|r|matches!(*r,Status::Taken)){return Err("native_camera_binding_not_current")}
+  if !s.df11_pinned||!p.df11_pinned||key.frame!=stamp.sequence||key.issue==0||key.recording==0||key.parent==0{return Err("native_camera_binding_not_current")}
   self.pair_checked(s,stamp,q,true)?;
-  let now=s.history.as_ref().filter(|r|r.usable(None)).and_then(|h|h.units).ok_or("no_current_native_phase")?;
+  let now=s.history.as_ref().filter(|r|r.usable(sent_on)).and_then(|h|h.units).ok_or("no_current_native_phase")?;
   let old=p.bound_units.ok_or("no_previous_native_phase")?;
   let uv=[1./2560.,1./1440.];
   now.normalized(uv).zip(old.normalized(uv)).ok_or("mvec_units_changed")?;

@@ -11196,7 +11196,7 @@ impl Host {
                 list.ResourceBarrier(&post);
             }
             copy.close();
-            let sync_copy=||if crate::streamline::strict_router::requested(){self.execute_sync_present_copy(copy)}else{self.execute(&[copy]);0};
+            let sync_copy=||if crate::streamline::strict_router::observes_native(){self.execute_sync_present_copy(copy)}else{self.execute(&[copy]);0};
             let (flown, copy_signal) = match slot {
                 Some(i) => {
                     let (flown, mark, signal) = self.execute_own_marked(copy);
@@ -11251,13 +11251,18 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             // Frame generation: the frame's markers, constants and tags.
+            let series_x_fg = crate::streamline::strict_router::base::framegen_inputs(
+                frame, &self.queue, texture, &self.fence, copy_signal,
+            );
             let presenting = crate::streamline::present_begins(
                 frame,
                 crate::streamline::Planes {
                     base: (texture, state_u32),
                     overlay: converted.as_ref().map(|(r, st)| (r, *st)).or(overlay.filter(|_| composed)),
                     size: [width, height],
+                    back: &back,
                 },
+                series_x_fg,
             );
             let called = crate::streamline::present_called(&presenting);
             crate::frame::before_present();
@@ -11292,7 +11297,7 @@ impl Host {
             crate::background::presented(presented);
             crate::picture::swap_chain(p.width, p.height);
             crate::streamline::present_returned(called);
-            crate::streamline::present_ends(presenting);
+            crate::streamline::present_ends(presenting, presented.0);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());

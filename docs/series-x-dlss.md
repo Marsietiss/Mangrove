@@ -2,7 +2,7 @@
 
 Series X uses a separate, opt-in replacement for the main-image temporal upscale.
 Series S continues to use its existing FidelityFX-dispatch integration. The Series X
-profile below is not a Series S profile and does not support frame generation.
+profile below is for Series X and starts with frame generation off.
 
 ## Build and dependencies
 
@@ -32,13 +32,21 @@ data, settings and caches outside the source tree.
 In the Mangrove launcher window, choose **X**, turn off ray-traced lighting,
 and enable **DLSS Super Resolution** under **Picture**. The toggle is off by
 default for Series X and requires the normal Play preset, the NVIDIA SR files,
-and the app-local Microsoft DXC pair. Frame generation is unavailable in
-Series X in the launcher; opting into Series X DLSS also turns off fast copy.
-These restrictions do not change your saved choices.
+and the app-local Microsoft DXC pair. Opting into Series X DLSS also turns off
+fast copy. These restrictions do not change your saved choices.
 Series S keeps its separate setting (on by default); turning it off restores
 the title's own upscaler.
 
-If you launch by command line instead, use the normal Series X launcher option
+The **Frame generation (2x)** checkbox is independent of **DLSS Super
+Resolution**. For Series X it defaults off and requires the NVIDIA Frame
+Generation and Reflex files from `Get-DLSS.cmd` and the app-local DXC pair
+described above. With Super Resolution off,
+the title still runs its own temporal and spatial passes. The Series X FG
+route uses safe copyback and runs FG only on frames with matching temporal
+inputs and a finished pre-UI image. Mangrove selects the stock Series X
+renderer for this option. Use SDR output.
+
+For an SR-only command-line launch, use the normal Series X launcher option
 with the [same settings profile](series-x-dlss-settings.txt).
 The command launcher reads settings files with CRLF line endings; this example
 writes a new private copy with Windows line endings:
@@ -51,7 +59,9 @@ try { & 'C:\path\to\play-coolfox\Play-mangrove.cmd' x - - }
 finally { Remove-Item Env:MANGROVE_SETTINGS_FILE -ErrorAction SilentlyContinue }
 ```
 
-Don't add `fg` or `fastcopy`. Leave FG disabled in F8 and disable any NVIDIA App FG override for this executable. This route requires a 3840x2160 renderer output, not a 4K desktop.
+For the SR-only command-line profile, leave FG disabled in F8 and disable any
+NVIDIA App FG override for this executable. Use safe copyback. This route
+requires a 3840x2160 renderer output, independent of the desktop resolution.
 The profile requests DLSS Quality, frame generation
 off, 32 lists, and full copyback. The feature keeps the title's existing rendering
 path for frames that cannot enter the protected route; it doesn't try to mix both

@@ -4315,15 +4315,17 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         if crate::streamline::strict_router::requested() && self.sr_candidate().is_some() && crate::streamline::strict_router::unqualified_original_is_protected(){crate::streamline::strict_router::fatal("protected main shader on unadmitted/indirect path")}
 
+        let fg = crate::streamline::series_x_fg_ready() && crate::streamline::framegen_wanted() != 0;
         #[cfg(feature="diagnostics")]
-        let warm=flags==0 && [x,y,z]==[320,180,1] && self.aux_capture.is_none() &&
-            crate::streamline::strict_router::requested() && native_trace::motion::selected_on() &&
-            crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p|matches!(p.stages.as_slice(),[c] if c.shader.hash=="df11dcd012cd7382")) &&
-            native_trace::selected_window(crate::passframe::list_frame());
-        #[cfg(feature="diagnostics")]
+        let trace = crate::streamline::strict_router::requested() && native_trace::motion::selected_on()
+            && native_trace::selected_window(crate::passframe::list_frame());
+        #[cfg(not(feature="diagnostics"))]
+        let trace = false;
+        let warm = (fg || trace) && flags == 0 && [x,y,z] == [320,180,1] && self.aux_capture.is_none()
+            && crate::pipeline::host_pipeline(self.pipeline as This)
+                .is_some_and(|p| matches!(p.stages.as_slice(), [c] if c.shader.hash=="df11dcd012cd7382"));
         if warm{self.aux_capture=Some(native_sr_aux_issue::Capture::reference());}
         self.dispatch_inner(list,x,y,z,flags,None);
-        #[cfg(feature="diagnostics")]
         if warm{self.aux_capture=None;}
     }
 
@@ -4449,6 +4451,16 @@ impl State {
             return;
         }
         crate::streamline::strict_router::director::warm_issue(self,list,p,[host_x,y,z]);
+        let fg_motion = if self.aux_capture.is_some() && crate::streamline::series_x_fg_ready()
+            && crate::streamline::framegen_wanted() != 0 {
+            match self.native_fg_motion(list, p, [host_x,y,z]) {
+                Ok(motion) => Some(motion),
+                Err(reason) => {
+                    crate::streamline::strict_router::director::native_fg_declined(&reason);
+                    None
+                }
+            }
+        } else { None };
         #[cfg(feature="diagnostics")]
         let projected=if self.aux_capture.is_some() && native_trace::motion::selected_on(){
             match self.warm_selected(list,p,[host_x,y,z]){Ok(v)=>Some(v),Err(reason)=>{
@@ -4462,7 +4474,7 @@ impl State {
             native_sr_encoder::other();
         }
         #[cfg(feature="diagnostics")] if flags==0{native_trace::history::s3::anchor(self,list,p,[host_x,y,z],None);}
-        if crate::streamline::strict_router::requested() && matches!(p.stages.as_slice(),[c] if c.shader.hash=="df11dcd012cd7382"){
+        if crate::streamline::strict_router::observes_native() && matches!(p.stages.as_slice(),[c] if c.shader.hash=="df11dcd012cd7382"){
             crate::streamline::strict_router::director::original(list,false);
         }
         #[cfg(feature="diagnostics")]
@@ -4471,6 +4483,13 @@ impl State {
         #[cfg(feature="diagnostics")]
         let input_witness=native_trace::issue_projected(self,list,p,"dispatch",[host_x,y,z],projected.as_ref())||input_witness;
         if input_witness{self.host_rebound();}
+        if let Some(motion) = fg_motion {
+            // The original dispatch has read this plane without writing it.
+            // The private depth pass can now invalidate the host bindings.
+            if let Err(reason) = crate::streamline::strict_router::director::native_fg_record_depth(self, list, motion) {
+                crate::streamline::strict_router::director::native_fg_declined(&reason);
+            }
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.reflection(list, p);
@@ -5724,8 +5743,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::streamline::hudless_wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
+        let exact_fg = crate::streamline::series_x_fg_ready();
+        if crate::streamline::hudless_wanted() && !exact_fg {
+            self.before_shown_target(list, vertices == 3 && instances == 1, false);
         }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
@@ -5738,6 +5758,9 @@ impl State {
             self.flicker_skip(crate::flicker::epoch(), crate::flicker::C::SkipRects);
         }
         if ran {
+            if exact_fg && crate::streamline::hudless_wanted() {
+                self.before_shown_target(list, !rects && vertices == 3 && instances == 1, true);
+            }
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
                 (expanded.unwrap_or(0), 0)
@@ -5777,7 +5800,7 @@ impl State {
     /// triangle, one instance (the composite's shape). Only copies and
     /// barriers are recorded; the target is moved back to a render target by
     /// the draw's own preparation.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+    fn before_shown_target(&self, list: &HostList, triangle: bool, prepared: bool) {
         if self.depth != 0 {
             return;
         }
@@ -5790,7 +5813,7 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::streamline::before_target_draw(list, target as This, p, triangle);
+        crate::streamline::before_target_draw(list, target as This, p, triangle, prepared);
     }
 
     /// Whether the bound pipeline completes rectangles itself, in the
@@ -5871,7 +5894,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if crate::streamline::hudless_wanted() {
-            self.before_shown_target(list, false);
+            self.before_shown_target(list, false, false);
         }
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
@@ -7334,7 +7357,7 @@ impl State {
         Some(c.texture.clone())
     }
     fn strict_original_graphic(&self,list:&HostList,args:[u32;4]){
-        if !crate::streamline::strict_router::requested(){return}
+        if !crate::streamline::strict_router::observes_native(){return}
         let Some(p)=crate::pipeline::host_pipeline(self.pipeline as This)else{return};
         let [_,ps]=p.stages.as_slice()else{return};let hud=match ps.shader.hash.as_str(){"4f4ec7b16673362f"=>false,"a78d088fa55aa495"=>true,_=>return};
         if !hud{crate::streamline::strict_router::director::original(list,true)}
