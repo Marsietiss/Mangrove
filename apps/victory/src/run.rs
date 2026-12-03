@@ -79,9 +79,11 @@ pub fn run(
     if execute {victory_hle::streamline::strict_router::preflight(series_x,&asked).map_err(anyhow::Error::msg)?;}
     let strict_sr = execute && series_x && asked.dlss && victory_hle::streamline::strict_router::requested();
     let series_x_fg = execute && series_x && asked.framegen && victory_hle::streamline::series_x_fg_opt_in();
+    let series_s_dlss = execute && !series_x && asked.any();
     // Either plugin can occupy the title's address window during startup.
-    // Reserve the same title-owned graphics placeholder before loading it.
-    let mut startup_va = (strict_sr || series_x_fg).then(victory_hle::modules::xmem::SeriesXStartupVa::reserve).flatten();
+    // Reserve the console's title-owned graphics placeholder before loading it.
+    let mut startup_va = (strict_sr || series_x_fg || series_s_dlss)
+        .then(|| victory_hle::modules::xmem::StartupVa::reserve(console_profile)).flatten();
     if startup_va.is_some() && strict_sr {
         victory_hle::streamline::strict_router::preflight_runtime().map_err(anyhow::Error::msg)?;
     }
@@ -91,7 +93,8 @@ pub fn run(
         asked.framegen_ask = victory_hle::streamline::plan::FramegenAsk::ForcedOff;
     }
     let available = victory_hle::streamline::init(&asked);
-    if !(strict_sr && available.dlss || series_x_fg && available.framegen) {
+    if !(strict_sr && available.dlss || series_x_fg && available.framegen
+        || series_s_dlss && (available.dlss || available.framegen)) {
         drop(startup_va.take());
     }
     let upscaler = victory_hle::streamline::serves_fidelityfx(console_profile, available.dlss, available.framegen)
