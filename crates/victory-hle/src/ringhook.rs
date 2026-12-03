@@ -128,6 +128,28 @@ fn read_u32(at: usize) -> u32 {
     unsafe { (at as *const u32).read_unaligned() }
 }
 
+/// Reads fields used by the direct-token resolver in the known title build.
+#[cfg(feature = "diagnostics")]
+fn trace_taken_token(node: usize, chunk: u64) {
+    if !ringbook::order_trace() {
+        return;
+    }
+    let base = image();
+    let pe = read_u32(base + 0x3c) as usize;
+    if pe > 0x1000 || read_u32(base + pe) != 0x4550 || read_u32(base + pe + 8) != 0x6af7_83d4 {
+        return;
+    }
+    let token = read_u64(node + 0x18);
+    let selector = token >> 56;
+    let required = token & ((1u64 << 56) - 1);
+    // Direct resolver table at RVA 0x68929d0. Leave aggregate and
+    // sentinel tokens encoded so they are not assigned a direct fence.
+    let owner = if selector < 5 { read_u64(base + 0x68929d0 + 8 * selector as usize) as usize } else { 0 };
+    let (fence, cached) = if owner != 0 { (read_u64(owner + 0x10), read_u64(owner + 0x18)) } else { (0, 0) };
+    tracing::info!(target: "victory_gpu::ringbook", qpc = ringbook::order_ticks(), frame = ringbook::order_frame(),
+        chunk, token, selector, required, fence, cached, "ring order: take condition");
+}
+
 /// The ring's `[start, start + length)`, from the title's globals (the
 /// title sets them once at start).
 fn ring_span() -> Option<(usize, usize)> {
@@ -209,6 +231,8 @@ unsafe extern "C" fn take_after(rax: u64, slot: *mut u64) {
     if rax != 0 {
         let base = read_u64(rax as usize + NODE_BASE);
         if let Some(len) = chunk_len(base) {
+            #[cfg(feature = "diagnostics")]
+            trace_taken_token(rax as usize, base);
             ringbook::chunk_taken(base, len);
         }
     }
@@ -230,6 +254,18 @@ unsafe extern "C" fn give_before(regs: *mut Regs) {
         }
         let base = read_u64(node as usize + NODE_BASE);
         if chunk_len(base).is_some() {
+            #[cfg(feature = "diagnostics")]
+            if ringbook::order_trace() {
+                tracing::info!(
+                    target: "victory_gpu::ringbook",
+                    qpc = ringbook::order_ticks(),
+                    frame = ringbook::order_frame(),
+                    chunk = base,
+                    token_arg = regs.r9,
+                    caller_rva = regs.ret.saturating_sub(image() as u64),
+                    "ring order: give-back argument"
+                );
+            }
             ringbook::chunk_given_back(base);
         }
         node = read_u64(node as usize + NODE_NEXT);

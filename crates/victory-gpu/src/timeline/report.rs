@@ -309,7 +309,7 @@ impl Trace {
                     trace.spans.entry(e.thread).or_default().push(i);
                 }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
-                Kind::Told | Kind::Poll | Kind::Sample => {}
+                Kind::Told | Kind::Poll | Kind::Sample | Kind::TitleWait(_) | Kind::FenceWake(_) => {}
             }
         }
         for waits in trace.waits.values_mut() {
@@ -500,6 +500,88 @@ fn by_cause(parts: &[Part], label: &dyn Fn(u32) -> String) -> Vec<(String, u64)>
     sums
 }
 
+#[derive(Default)]
+struct TitleWaits {
+    arrivals: usize,
+    intervals: Vec<(u32, u64, u64)>,
+}
+
+fn wait_ticks(mut intervals: Vec<(u32, u64, u64)>) -> u64 {
+    intervals.sort_unstable();
+    let (mut thread, mut end, mut total) = (0, 0, 0);
+    for (id, from, to) in intervals {
+        if id != thread {
+            (thread, end) = (id, 0);
+        }
+        total += to.saturating_sub(from.max(end));
+        end = end.max(to);
+    }
+    total
+}
+
+fn title_waits(trace: &Trace, start: u64, stop: u64) -> [TitleWaits; 3] {
+    use super::record::{FenceWake, TitleWait};
+
+    let mut notifications = HashMap::<_, Vec<_>>::new();
+    for e in &trace.events {
+        if let Kind::FenceWake(what) = e.kind {
+            notifications.entry((what, e.a)).or_default().push(e.t0);
+        }
+    }
+
+    let (mut origin, mut synchronous, mut notified) = (TitleWaits::default(), TitleWaits::default(), TitleWaits::default());
+    for e in &trace.events {
+        let from = e.t0.max(start);
+        let to = e.t1.min(stop);
+        let bucket = match e.kind {
+            Kind::TitleWait(TitleWait::Origin) => &mut origin,
+            Kind::TitleWait(TitleWait::Fence) => &mut synchronous,
+            Kind::Wait if from < to => {
+                let what = match e.name {
+                    "WaitForSingleObject" | "WaitForSingleObjectEx" => FenceWake::Event,
+                    "WaitOnAddress" => FenceWake::Address,
+                    _ => continue,
+                };
+                let Some(times) = notifications.get(&(what, e.a)) else { continue };
+                if times.get(times.partition_point(|t| *t < from)).is_none_or(|t| *t > to) {
+                    continue;
+                }
+                &mut notified
+            }
+            _ => continue,
+        };
+        if from < to {
+            bucket.intervals.push((e.thread, from, to));
+        } else if e.t0 == e.t1 && (start..stop).contains(&e.t0) {
+            bucket.arrivals += 1;
+        }
+    }
+    [origin, synchronous, notified]
+}
+
+fn write_title_waits(out: &mut String, trace: &Trace, start: u64, stop: u64, frames: f64) {
+    if start >= stop {
+        let _ = writeln!(out, "\ntitle wait census: no complete present interval");
+        return;
+    }
+    let waits = title_waits(trace, start, stop);
+    let _ = writeln!(out, "\ntitle wait census (completed scopes within the capture, ms per present interval)");
+    for (label, wait) in ["frame origin", "blocking fence call", "OS wait overlapping a guest fence notification"].into_iter().zip(&waits) {
+        if wait.arrivals == 0 && wait.intervals.is_empty() {
+            let _ = writeln!(out, "  {label}: not observed");
+        } else {
+            let thread_ms = ms(wait_ticks(wait.intervals.clone())) / frames;
+            let _ = writeln!(out, "  {label}: {} hook entries, {} timed intervals, {thread_ms:.3} thread-ms", wait.arrivals, wait.intervals.len());
+        }
+    }
+    let all: Vec<_> = waits.into_iter().flat_map(|w| w.intervals).collect();
+    if !all.is_empty() {
+        let wall_ticks = wait_ticks(all.iter().map(|&(_, from, to)| (0, from, to)).collect());
+        let _ = writeln!(out, "  union: {:.3} thread-ms, {:.3} wall-ms", ms(wait_ticks(all)) / frames, ms(wall_ticks) / frames);
+    }
+    let _ = writeln!(out, "  Unattributed OS waits, polling and waits without a recorded return are outside this census.");
+}
+
 /// The summary.
 pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]], before: &Threads, after: &Threads) -> String {
     let mut text = String::new();
@@ -519,6 +601,7 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         id => labels.get(&id).cloned().unwrap_or_else(|| id.to_string()),
     };
     let _ = writeln!(text, "{} frames in {:.1} ms ({:.1} ms a frame); {} events", frames, ms(stop - start), ms(stop - start) / frames, trace.events.len());
+    write_title_waits(&mut text, trace, start, stop, frames);
 
     // The chains.
     let mut all: Vec<Part> = Vec::new();
@@ -821,6 +904,156 @@ mod tests {
             cpu: 0,
             kind,
         }
+    }
+
+    #[test]
+    fn title_wait_census_bounds_intervals_and_unions_nested_waits() {
+        use super::super::record::{FenceWake, TitleWait};
+        let trace = Trace::new(vec![
+            event(Kind::TitleWait(TitleWait::Origin), "origin", 1, (5, 50), 0, 0),
+            event(Kind::TitleWait(TitleWait::Origin), "origin", 1, (20, 20), 0, 0),
+            event(Kind::TitleWait(TitleWait::Fence), "fence", 1, (30, 75), 0, 0),
+            event(Kind::Wait, "WaitOnAddress", 1, (31, 72), 10, 0),
+            event(Kind::FenceWake(FenceWake::Address), "address signalled", 7, (70, 70), 10, 0),
+            event(Kind::Wait, "WaitForSingleObjectEx", 2, (45, 99), 11, 0),
+            event(Kind::FenceWake(FenceWake::Event), "event signalled", 7, (76, 76), 11, 0),
+            // Same numeric key, but this API waits on an address rather than a handle.
+            event(Kind::Wait, "WaitOnAddress", 3, (62, 99), 11, 0),
+            // Matching handle signalled after the wait is over.
+            event(Kind::Wait, "WaitForSingleObject", 3, (55, 60), 11, 0),
+        ], &[]);
+        let waits = title_waits(&trace, 10, 90);
+        assert_eq!(waits[0].arrivals, 1);
+        assert_eq!(waits[0].intervals, [(1, 10, 50)]);
+        assert_eq!(waits[1].intervals, [(1, 30, 75)]);
+        assert_eq!(waits[2].intervals, [(1, 31, 72), (2, 45, 90)]);
+        let all: Vec<_> = waits.into_iter().flat_map(|w| w.intervals).collect();
+        assert_eq!(wait_ticks(all.clone()), 110, "nested waits on one thread must not be added");
+        assert_eq!(wait_ticks(all.into_iter().map(|(_, from, to)| (0, from, to)).collect()), 80);
+    }
+
+    #[test]
+    fn title_wait_census_distinguishes_a_poll_from_unobserved_hooks() {
+        use super::super::record::TitleWait;
+        let trace = Trace::new(vec![event(Kind::TitleWait(TitleWait::Origin), "origin", 1, (50, 50), 0, 0)], &[]);
+        let mut out = String::new();
+        write_title_waits(&mut out, &trace, 1, 100, 1.0);
+        assert!(out.contains("frame origin: 1 hook entries, 0 timed intervals, 0.000 thread-ms"));
+        assert!(out.contains("blocking fence call: not observed"));
+        assert!(out.contains("OS wait overlapping a guest fence notification: not observed"));
+        assert!(!out.contains("union:"));
+        out.clear();
+        write_title_waits(&mut out, &trace, 100, 100, 1.0);
+        assert!(out.contains("no complete present interval"));
+    }
+
+    #[test]
+    fn guest_fence_waits_are_censused_end_to_end() {
+        use super::super::{hooks, record};
+        use crate::object::{HRESULT, S_OK, This, slot};
+        use std::ffi::c_void;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        const CHILD: &str = "MANGROVE_TEST_OP8_FENCE_CHILD";
+        const DONE: &str = "guest fence wait controls exercised";
+        if std::env::var_os(CHILD).is_none() {
+            // The late-fence mode, timeline recorder and IAT wrappers are process-wide.
+            let result = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["timeline::report::tests::guest_fence_waits_are_censused_end_to_end", "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .env("VICTORY_LATE_WAIT", "1")
+                .env("VICTORY_D3D12_WARP", "1")
+                .env("VICTORY_RELAY", "0")
+                .env_remove("VICTORY_GPU_TIMING")
+                .output()
+                .expect("fence control process");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+            print!("{stdout}");
+            return;
+        }
+
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        let set_event = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(fence, 0x48);
+        let address = slot::<extern "system" fn(This) -> u64>(fence, 0x60)(fence);
+        // SAFETY: creates an auto-reset event, which the owned handle closes.
+        let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!raw.is_null());
+        // SAFETY: `raw` is a new, non-null handle owned by this test.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let object = handle.as_raw_handle();
+        let wait_on_event = |ms| {
+            // SAFETY: `handle` stays live until all waits and signals are done.
+            unsafe { WaitForSingleObject(object, ms) }
+        };
+        let signal_while_parked = |key, value| {
+            let fence = fence as usize;
+            std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(2);
+                while !record::stood_at(key) {
+                    assert!(Instant::now() < until, "no wrapped wait for {key:#x}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                let fence = fence as This;
+                let signal = slot::<extern "system" fn(This, u64) -> HRESULT>(fence, 0x50);
+                assert_eq!(signal(fence, value), S_OK);
+            })
+        };
+
+        // Finish optional host initialization before timing the null-event wait.
+        let _ = crate::host::host();
+        hooks::wrap_own();
+        record::make_room();
+        record::begin();
+        let control_from = record::ticks();
+        assert_eq!(set_event(fence, 0, std::ptr::null_mut()), S_OK);
+        assert_eq!(set_event(fence, 1, object), S_OK);
+        assert_eq!(wait_on_event(8), WAIT_TIMEOUT);
+        let control_to = record::ticks();
+
+        let event_from = record::ticks();
+        let worker = signal_while_parked(object as u64, 1);
+        let result = wait_on_event(2_000);
+        worker.join().expect("fence event signaller");
+        assert_eq!(result, WAIT_OBJECT_0);
+        let event_to = record::ticks();
+
+        let blocking_from = record::ticks();
+        let worker = signal_while_parked(address, 2);
+        let result = set_event(fence, 2, std::ptr::null_mut());
+        worker.join().expect("blocking fence signaller");
+        assert_eq!(result, S_OK);
+        let blocking_to = record::ticks();
+        let data = record::end();
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+        assert_eq!(data.lost, 0);
+
+        let trace = Trace::new(data.events, &[]);
+        let [_, ready, timed_out] = title_waits(&trace, control_from, control_to);
+        assert_eq!(ready.arrivals, 1);
+        assert!(ready.intervals.is_empty() && timed_out.intervals.is_empty());
+        assert!(trace.events.iter().any(|e| e.kind == Kind::Wait && e.a == object as u64 && e.t1 <= control_to));
+
+        let [_, _, notified] = title_waits(&trace, event_from, event_to);
+        let event_ms = ms(wait_ticks(notified.intervals));
+        assert!(event_ms >= 5.0, "guest fence event was not timed: {event_ms:.3} ms");
+
+        let [_, blocked, _] = title_waits(&trace, blocking_from, blocking_to);
+        assert_eq!(blocked.arrivals, 1);
+        let blocking_ms = ms(wait_ticks(blocked.intervals));
+        assert!(blocking_ms >= 5.0, "null-event fence call was not timed: {blocking_ms:.3} ms");
+
+        let mut text = String::new();
+        write_title_waits(&mut text, &trace, control_from, blocking_to, 1.0);
+        assert!(text.contains("blocking fence call: 2 hook entries, 1 timed intervals"), "{text}");
+        assert!(text.contains("OS wait overlapping a guest fence notification: 0 hook entries"), "{text}");
+        assert!(text.contains("union:"), "{text}");
+        println!("{DONE}: OS event {event_ms:.3} ms, null-event call {blocking_ms:.3} ms{text}");
     }
 
     fn causes(parts: &[Part]) -> Vec<(u32, u64, u64, &str)> {

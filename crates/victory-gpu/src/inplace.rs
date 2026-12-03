@@ -2204,6 +2204,209 @@ pub(crate) mod tests {
         up
     }
 
+    /// Two readers of disjoint ranges still hold the same guest page. One
+    /// retirement cannot make the page writable while the other can read it.
+    #[test]
+    #[ignore = "opens a two-view section on the real GPU"]
+    fn card_l0_dual_view_shared_page_survives_first_retirement() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE as RawHandle, INVALID_HANDLE_VALUE};
+
+        const SECTION_BYTES: usize = 32 * K64;
+        const PAGE_BYTES: usize = 4096;
+        const HALF: usize = PAGE_BYTES / 2;
+
+        struct Section(RawHandle);
+        impl Drop for Section {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the handle.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+
+        struct ReaderGate(ID3D12Fence);
+        impl Drop for ReaderGate {
+            fn drop(&mut self) {
+                // SAFETY: our own fence, released even when an assertion fails.
+                let _ = unsafe { self.0.Signal(1) };
+            }
+        }
+
+        assert!(crate::safecopy::on(), "the protection probe needs the safe-copy fault handler");
+        let device = card_device();
+        // SAFETY: new unnamed section of our own, with the whole range committed.
+        let handle = unsafe {
+            mem::CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, SECTION_BYTES as u32, std::ptr::null())
+        };
+        assert!(!handle.is_null(), "create the committed section: {}", std::io::Error::last_os_error());
+        let section = Section(handle);
+        let gpu = [0x3000_0000usize, 0x4000_0000, 0x5000_0000, 0x6000_0000].into_iter().find_map(|hint| {
+            // SAFETY: maps our section only if the requested low address is free.
+            let address = unsafe { mem::MapViewOfFileEx(section.0, mem::FILE_MAP_ALL_ACCESS, 0, 0, SECTION_BYTES, hint as *const c_void).Value };
+            (!address.is_null()).then(|| SectionView(address as usize))
+        }).unwrap_or_else(|| panic!("map the low section view: {}", std::io::Error::last_os_error()));
+        // SAFETY: a separately chosen address for another view of our section.
+        let view = unsafe { mem::MapViewOfFile(section.0, mem::FILE_MAP_WRITE, 0, 0, SECTION_BYTES).Value };
+        assert!(!view.is_null(), "map the guest section view: {}", std::io::Error::last_os_error());
+        let guest = SectionView(view as usize);
+        assert_ne!(gpu.0, guest.0, "two distinct views of the section");
+        let heap = open(&device, From::Region(gpu.0)).expect("open the low-address section view");
+        let source = place(&device, &heap, 0, SECTION_BYTES as u64).expect("placed source buffer");
+        let protect = |protection| {
+            let mut old = 0;
+            // SAFETY: this page belongs to the guest view and the heap uses the other view.
+            assert_ne!(unsafe { mem::VirtualProtect(guest.0 as *const c_void, PAGE_BYTES, protection, &mut old) }, 0, "change the guest page protection");
+            old
+        };
+        let retire = |rig: &mut Rig| {
+            wait(rig);
+            // SAFETY: the live native fence of this rig, signalled once per copy.
+            assert_eq!(unsafe { rig.fence.GetCompletedValue() }, rig.done, "the consuming fence is confirmed");
+        };
+
+        for early_release in [false, true] {
+            fill_epoch(guest.0, PAGE_BYTES, 1);
+            let original = cpu_bytes(guest.0, PAGE_BYTES);
+            let mut readers = 2;
+            let writable = protect(mem::PAGE_READONLY);
+            let mut first = Rig::new(&device).expect("first hardware reader");
+            let mut second = Rig::new(&device).expect("second hardware reader");
+            let first_dest = first.committed(D3D12_HEAP_TYPE_DEFAULT, HALF as u64, D3D12_RESOURCE_STATE_COMMON).expect("first destination");
+            let second_dest = second.committed(D3D12_HEAP_TYPE_DEFAULT, HALF as u64, D3D12_RESOURCE_STATE_COMMON).expect("second destination");
+            // SAFETY: our own fence ahead of the second reader on its private queue.
+            let gate = ReaderGate(unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("native gate") });
+            unsafe { second.queue.Wait(&gate.0, 1).expect("hold the second reader") };
+            record_copy(&mut second, &second_dest, 0, &source, HALF as u64, HALF as u64);
+            execute(&mut second);
+            record_copy(&mut first, &first_dest, 0, &source, 0, HALF as u64);
+            execute(&mut first);
+            retire(&mut first);
+            readers -= 1;
+
+            // SAFETY: this is the private native fence after the still-blocked copy.
+            assert_eq!(unsafe { second.fence.GetCompletedValue() }, 0, "second reader remains in flight");
+            if early_release || readers == 0 {
+                protect(writable);
+            }
+            let replacement = vec![0xA7u8; HALF];
+            // SAFETY: the write targets our guest view, and safe-copy reports a protection fault.
+            let write_guest = || unsafe { crate::safecopy::copy((guest.0 + HALF) as *mut u8, replacement.as_ptr(), HALF) };
+            assert_eq!(write_guest(), early_release, "the intervening guest write must fail while a reader holds the page");
+
+            // SAFETY: the gate releases only the second reader.
+            unsafe { gate.0.Signal(1).expect("release the second reader") };
+            retire(&mut second);
+            readers -= 1;
+            if readers == 0 {
+                protect(writable);
+            }
+            assert!(write_guest(), "the guest can write after the last reader retired");
+            let first_bytes = first.fetch(&first_dest, 0, HALF).expect("read back first destination");
+            let second_bytes = second.fetch(&second_dest, 0, HALF).expect("read back second destination");
+            assert_eq!(first_bytes, original[..HALF], "first reader saw its original bytes");
+            assert_eq!(second_bytes, if early_release { &replacement } else { &original[HALF..] }, "second reader's bytes");
+            eprintln!("CANARY PASS (dual-view shared page): early release={early_release}, both {HALF}-byte readers confirmed");
+        }
+    }
+
+    /// Brackets an actual L0 read on the hardware queue around an emulated
+    /// guest fence publication. The guest allocator is exercised separately.
+    #[test]
+    #[ignore = "opens a heap on the real GPU"]
+    fn card_l0_guest_reuse_signal_order() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON};
+
+        const SPAN: usize = 16 << 20;
+        const OFFSET: usize = 4096;
+        const LEN: usize = 4096;
+        const TOKEN: u64 = (1 << 56) | 7;
+        let device = card_device();
+        let (base, low) = card_low_allocation(SPAN);
+        assert!(base != 0 && low, "a 32-bit private allocation");
+        let placed = place_part(&device, base as u64, SPAN as u64).expect("a heap on that allocation");
+        let mut rig = Rig::new(&device).expect("a hardware queue");
+        let dest = rig.committed(D3D12_HEAP_TYPE_DEFAULT, LEN as u64, D3D12_RESOURCE_STATE_COMMON).expect("destination");
+
+        let begin = std::time::Instant::now();
+        let tick = || begin.elapsed().as_nanos();
+        // Adjacent CPU actions can land in the same clock tick. Sample a
+        // later tick before starting the next measured action.
+        let next_tick = |previous| loop {
+            let now = tick();
+            if now > previous {
+                break now;
+            }
+            std::hint::spin_loop();
+        };
+        let reached = |value: u64| value.wrapping_sub(TOKEN) & (1 << 55) == 0;
+        for (flight, early) in [(1, false), (2, true)] {
+            let at = base + OFFSET;
+            fill_epoch(at, LEN, 1);
+            let original = cpu_bytes(at, LEN);
+
+            let mut guest = std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(), 6, 0, &crate::fence::FENCE_IIDS[0], &mut guest), crate::object::S_OK);
+            assert!(!guest.is_null());
+            // SAFETY: the successful constructor returned an owned guest fence interface.
+            let guest_fence = unsafe { ID3D12Fence::from_raw(guest.cast_mut().cast()) };
+            // SAFETY: plain creation of a native fence for controlling when the copy can run.
+            let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("native gate") };
+            assert!(!reached(unsafe { guest_fence.GetCompletedValue() }));
+
+            record_copy(&mut rig, &dest, 0, &placed.buffer, placed.bias + OFFSET as u64, LEN as u64);
+            // SAFETY: a private queue and a live unsignalled gate ahead of the copy.
+            unsafe { rig.queue.Wait(&gate, 1).expect("enqueue the read gate") };
+            let submit = tick();
+            execute(&mut rig);
+
+            let mut open_gate = |previous| {
+                let read_lower = next_tick(previous);
+                // SAFETY: this is the CPU signal that releases this arm's read.
+                unsafe { gate.Signal(1).expect("open the read gate") };
+                wait(&mut rig);
+                (read_lower, tick())
+            };
+            let publish = || {
+                let lower = tick();
+                crate::fence::set(guest, 7);
+                let upper = tick();
+                // SAFETY: our live guest interface. This is the token threshold used by the allocator.
+                assert!(reached(unsafe { guest_fence.GetCompletedValue() }));
+                (lower, upper)
+            };
+            let reuse = |previous| {
+                let lower = next_tick(previous);
+                fill_epoch(at, LEN, 2);
+                (lower, tick())
+            };
+
+            let ((read_lower, retire), (done_lower, done_upper), (reuse_lower, reuse_upper)) = if early {
+                let done = publish();
+                let reuse = reuse(done.1);
+                let read = open_gate(reuse.1);
+                assert!(done.1 < reuse.0 && reuse.1 < read.0, "the native gate brackets the early reuse");
+                (read, done, reuse)
+            } else {
+                let read = open_gate(submit);
+                let done = publish();
+                let reuse = reuse(done.1);
+                assert!(read.1 <= done.0, "the consuming fence must precede publication");
+                (read, done, reuse)
+            };
+
+            let got = rig.fetch(&dest, 0, LEN).expect("read back the copy");
+            let expected = if early { cpu_bytes(at, LEN) } else { original };
+            assert!(got == expected, "the expected epoch reaches the real card");
+            let key = format!("{flight}:{base}:{flight}:{at}:{}", at + LEN);
+            eprintln!(
+                "LEAN_ORDER early={early} submit:{submit}:{submit}:{key} read:{read_lower}:{retire}:{key} retire:{retire}:{retire}:{key} verified-done:{done_lower}:{done_upper}:{key} reuse:{reuse_lower}:{reuse_upper}:{key}"
+            );
+        }
+        drop(placed);
+        drop(rig);
+        card_release(base);
+    }
+
     /// REAL-CARD canary: the L0 direct copy is byte exact on the 5080.
     ///
     /// The patchy, stale road-tile picture after a live session could be the

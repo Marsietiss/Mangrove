@@ -1,6 +1,6 @@
 //! What goes up to copies in the card's memory goes up as it was when its
-//! submission was prepared (`VICTORY_SEND_OWN`, on by default; `0`: as
-//! before).
+//! submission was prepared (`VICTORY_SEND_OWN`, on by default). Only a
+//! synchronous submission can opt out with `VICTORY_SEND_OWN=0`.
 //!
 //! The sends were copies out of the copies' CPU sides, which the card makes
 //! when it comes to the submission. By then later submissions are prepared
@@ -24,8 +24,10 @@ use crate::shadow::{L0Source, Shadow};
 
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| late() || std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
+
+victory_core::launch_var!("VICTORY_SEND_OWN", "1", "Give each submission a private upload snapshot; 0 only takes effect for synchronous submissions");
 
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
@@ -157,26 +159,35 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     if let Some(fit) = pooled(size) {
         return Some(fit);
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => {
-            // Same shared-memory gate as list scratch: trim idle bytes first, count the new ones.
-            host.ensure_shared_room(size, None);
-            let made = host.upload_buffer(size)?;
-            crate::shared::note(crate::shared::Site::Other, size);
-            made
+    let ((buffer, data), size) = allocate_snapshot(size, |size| {
+        if on_card() && let Some(mapped) = host.mapped_card_buffer(size, false) {
+            return Some(mapped);
         }
-    };
+        // Same shared-memory gate as list scratch: trim idle bytes first, count the new ones.
+        host.ensure_shared_room(size, None);
+        let made = host.upload_buffer(size)?;
+        crate::shared::note(crate::shared::Site::Other, size);
+        Some(made)
+    })?;
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
     })
+}
+
+fn allocate_snapshot<T>(needed: u64, mut allocate: impl FnMut(u64) -> Option<T>) -> Option<(T, u64)> {
+    // Round for reuse, but keep the private snapshot even when only the
+    // exact size fits the memory budget.
+    let pooled = needed.max(8 << 20).checked_next_power_of_two().unwrap_or(needed);
+    if let Some(memory) = allocate(pooled) {
+        return Some((memory, pooled));
+    }
+    if needed == pooled {
+        return None;
+    }
+    allocate(needed).map(|memory| (memory, needed))
 }
 
 /// The submission has run.
@@ -210,6 +221,8 @@ pub(super) struct Own {
     copies: Vec<Copy>,
     /// Heap leases keyed by copy index, allocated only for direct sends.
     l0_sources: Vec<(usize, L0Source)>,
+    #[cfg(feature = "diagnostics")]
+    order_reads: Vec<crate::ringbook::OrderRead>,
     /// `VICTORY_LOW_L0_DMA`: a hold on [`crate::shadow::L0_IN_LAYOUT`] while
     /// direct runs laid out against a heap are not yet recorded. Released at
     /// the end of [`Own::record`], or on drop if it never is, so a let-go
@@ -222,10 +235,16 @@ pub(super) struct Own {
 pub(super) struct InFlight {
     memory: Memory,
     l0_sources: Vec<(usize, L0Source)>,
+    #[cfg(feature = "diagnostics")]
+    order_reads: Vec<crate::ringbook::OrderRead>,
 }
 
 impl InFlight {
     pub(super) fn retire(self) {
+        #[cfg(feature = "diagnostics")]
+        for read in &self.order_reads {
+            read.log("upload_retire_upper");
+        }
         drop(self.l0_sources);
         give_back(self.memory);
     }
@@ -635,17 +654,18 @@ const RUNS_AT_A_TIME: usize = 4096;
 /// places in the memory from `at` on and the pairs come behind them (`at`
 /// is moved past both), and the pieces of work that store the pairs (their
 /// ranges, where in the memory their pairs begin, as offsets).
+#[cfg(test)]
 fn laid_out<'a>(ranges: &'a [(usize, usize)], at: &mut u64) -> (Copy, Vec<(&'a [(usize, usize)], usize)>) {
-    laid_out_with(ranges, at, |_, _| false)
+    laid_out_with(ranges, at, true, |_, _| false)
 }
 
-/// [`laid_out`], with `l0(a, b)` saying whether the run `[a, b)` of the copy
-/// goes straight from the title's memory to the card's side
-/// (`Shadow::card_l0_dma_allows`). Such runs take no room in the memory and
-/// are no pairs.
+/// Lay out the dirty ranges. Short runs become pairs only when the scatter
+/// pipeline is available. The predicate `l0(a, b)` admits a direct run,
+/// which takes no room in the upload memory.
 fn laid_out_with<'a>(
     ranges: &'a [(usize, usize)],
     at: &mut u64,
+    scatter: bool,
     l0: impl Fn(usize, usize) -> bool,
 ) -> (Copy, Vec<(&'a [(usize, usize)], usize)>) {
     let mut runs = Vec::new();
@@ -658,7 +678,7 @@ fn laid_out_with<'a>(
         for &(a, b) in piece {
             // Runs of whole words of the copy: only those are pairs. (A byte
             // beside them in a word may be the card's.)
-            if short(a, b - a) {
+            if scatter && short(a, b - a) {
                 words += (b - a) / 4;
             } else if b - a >= crate::shadow::L0_RUN_MIN && l0(a, b) {
                 l0_runs.push((a, b - a));
@@ -795,7 +815,9 @@ pub(super) fn prepare<'a>(
     // own (R0's reader kind, R1's exemption).
     let _kind = crate::readcensus::with_kind(crate::readcensus::Kind::Send);
     let began = std::time::Instant::now();
-    pass(host)?;
+    let scatter = pass(host).is_some();
+    #[cfg(feature = "diagnostics")]
+    let order_reads = crate::ringbook::order_reads(dirty);
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
@@ -819,7 +841,7 @@ pub(super) fn prepare<'a>(
         };
         let l0 = |a: usize, b: usize| source.is_some() && shadow.card_l0_dma_allows(a, b);
         let copy = if one_pass {
-            let (copy, pieces) = laid_out_with(ranges, &mut at, l0);
+            let (copy, pieces) = laid_out_with(ranges, &mut at, scatter, l0);
             let from = shadow.card_data() as usize;
             laid.extend(pieces.into_iter().map(|(ranges, to)| (from, ranges, to)));
             copy
@@ -829,7 +851,7 @@ pub(super) fn prepare<'a>(
             let mut words = 0usize;
             for &(a, b) in ranges.iter() {
                 let len = b - a;
-                if short(&(a, b)) {
+                if scatter && short(&(a, b)) {
                     words += len / 4;
                 } else if len >= crate::shadow::L0_RUN_MIN && l0(a, b) {
                     l0_runs.push((a, len));
@@ -860,7 +882,9 @@ pub(super) fn prepare<'a>(
     }
     let roomed = std::time::Instant::now();
     // (16 bytes when every run went straight: nothing to copy into it.)
-    let memory = memory(host, at.max(16))?;
+    let needed = at.max(16);
+    let memory = memory(host, needed)
+        .unwrap_or_else(|| fail(format_args!("could not allocate {needed} bytes for a submission's private upload snapshot")));
     TAKE_NS[0].fetch_add(roomed.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(copies.iter().map(|c| c.runs.len()).sum());
     let mut work: Vec<(usize, &'a [(usize, usize)], usize)> = Vec::new();
@@ -870,7 +894,7 @@ pub(super) fn prepare<'a>(
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        if one_pass {
+        if one_pass || !scatter {
             continue;
         }
         // (80,000 runs of some words a frame: in pieces of work.)
@@ -889,7 +913,15 @@ pub(super) fn prepare<'a>(
     let (moves, move_chunks) = if chunked { chunk_moves(&moves, MOVE_CHUNK_BYTES) } else { (moves, Vec::new()) };
     // Nothing went straight: no hold is kept (and it is released now).
     let l0_in_layout = l0_in_layout.filter(|_| l0_total > 0);
-    Some(Prepared { own: Own { memory, copies, l0_sources, l0_in_layout }, work, moves, move_chunks, began })
+    let own = Own {
+        memory,
+        copies,
+        l0_sources,
+        l0_in_layout,
+        #[cfg(feature = "diagnostics")]
+        order_reads,
+    };
+    Some(Prepared { own, work, moves, move_chunks, began })
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
@@ -1049,7 +1081,12 @@ impl Own {
     }
 
     pub(super) fn in_flight(self) -> InFlight {
-        InFlight { memory: self.memory, l0_sources: self.l0_sources }
+        InFlight {
+            memory: self.memory,
+            #[cfg(feature = "diagnostics")]
+            order_reads: if self.l0_sources.is_empty() { self.order_reads } else { Vec::new() },
+            l0_sources: self.l0_sources,
+        }
     }
 }
 
@@ -1151,7 +1188,7 @@ mod tests {
     fn l0_runs_take_no_upload_room_and_refused_runs_do_not() {
         let ranges = [(0usize, 4096usize), (4096, 4396), (8192, 8792), (9000, 10000)];
         let mut at = 0u64;
-        let (copy, _) = super::laid_out_with(&ranges, &mut at, |a: usize, b: usize| b - a >= 512);
+        let (copy, _) = super::laid_out_with(&ranges, &mut at, true, |a: usize, b: usize| b - a >= 512);
         // 0..4096 and 8192..8792 and 9000..10000 are long (the predicate says
         // yes: the gate is the caller's); 4096..4396 (300 bytes) is neither
         // short (pairs) nor long enough for the direct send.
@@ -1161,15 +1198,73 @@ mod tests {
         assert_eq!(at, 304);
         // Refused: every run goes through the memory, as before.
         let mut at = 0u64;
-        let (copy, _) = super::laid_out_with(&ranges, &mut at, |_, _| false);
+        let (copy, _) = super::laid_out_with(&ranges, &mut at, true, |_, _| false);
         assert!(copy.l0_runs.is_empty());
         assert_eq!(copy.runs.len(), 4);
         assert_eq!(copy.runs[0], (0, 0, 4096));
         // Short runs stay pairs whatever the gate says.
         let mut at = 0u64;
-        let (copy, _) = super::laid_out_with(&[(0usize, 64usize)], &mut at, |_, _| true);
+        let (copy, _) = super::laid_out_with(&[(0usize, 64usize)], &mut at, true, |_, _| true);
         assert!(copy.l0_runs.is_empty());
         assert_eq!(copy.pairs.1, 16);
+    }
+
+    #[test]
+    fn scatter_unavailable_copies_small_dirty_ranges_from_the_snapshot() {
+        let ranges = [(0, 64), (257, 272), (4096, 8192)];
+        let mut size = 0;
+        let (copy, pairs) = super::laid_out_with(&ranges, &mut size, false, |_, _| false);
+        assert_eq!(copy.runs, [(0, 0, 64), (257, 64, 15), (4096, 80, 4096)]);
+        assert_eq!(size, 4176);
+        assert!(pairs.is_empty());
+        assert_eq!(copy.pairs.1, 0);
+    }
+
+    #[test]
+    fn snapshot_budget_retries_only_the_exact_size() {
+        const REQUIRED: u64 = 4368;
+        let mut attempts = Vec::new();
+        let fitted = super::allocate_snapshot(REQUIRED, |size| {
+            attempts.push(size);
+            (size == REQUIRED).then_some("private snapshot")
+        });
+        assert_eq!(attempts, [8 << 20, REQUIRED]);
+        assert_eq!(fitted, Some(("private snapshot", REQUIRED)));
+
+        let mut attempts = Vec::new();
+        let exhausted = super::allocate_snapshot(8 << 20, |size| {
+            attempts.push(size);
+            None::<()>
+        });
+        assert_eq!(attempts, [8 << 20]);
+        assert_eq!(exhausted, None);
+    }
+
+    #[test]
+    fn shared_upload_opt_out_only_applies_to_synchronous_sends() {
+        const CHILD: &str = "MANGROVE_TEST_SEND_OWN_CHILD";
+        if let Ok(stage) = std::env::var(CHILD) {
+            let expected = stage == "3";
+            assert_eq!(super::own(), expected, "private snapshot requirement at late-wait stage {stage}");
+            println!("private snapshot required: {expected}");
+            return;
+        }
+        for (stage, expected) in [("0", false), ("3", true)] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "host::send::tests::shared_upload_opt_out_only_applies_to_synchronous_sends", "--nocapture"])
+                .env(CHILD, stage)
+                .env("VICTORY_LATE_WAIT", stage)
+                .env("VICTORY_SEND_OWN", "0")
+                .env_remove("VICTORY_GPU_TIMING")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(&format!("private snapshot required: {expected}")),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
@@ -1195,6 +1290,7 @@ mod tests {
         let (staging, data) = host.upload_buffer(SPAN as u64).expect("a mapped CPU shadow");
         let dest = rig.committed(D3D12_HEAP_TYPE_DEFAULT, SPAN as u64, D3D12_RESOURCE_STATE_COMMON).expect("a destination");
         let shadow = Shadow::l0_test_shadow(base, SPAN, data, dest.clone(), staging, placed);
+        shadow.declare_l0_stable();
         let dirty = [(shadow.clone(), std::sync::Arc::new(vec![(START, START + COUNT)]))];
         rig.store(&dest, (START - 1) as u64, &vec![0xa5; COUNT + 2]).expect("seed stale bytes and both sentinels");
         let own = take(host, &dirty).expect("prepare a direct send");
@@ -1232,6 +1328,85 @@ mod tests {
         drop(rig);
         card_release(base);
         eprintln!("CANARY PASS ({adapter}): {COUNT} current-send bytes after slot removal, upload fallback before layout, both sentinels intact");
+    }
+
+    /// Two sends use one mutable chunk in one frame. A native queue gate
+    /// holds the first read until both sends are queued and the CPU has
+    /// reused the chunk. The forced-direct control must see the newer bytes.
+    #[test]
+    #[ignore = "opens a placed heap on the real GPU"]
+    fn card_l0_same_frame_reuse_keeps_each_production_send() {
+        use super::*;
+        use crate::inplace::{Placed, Rig, place_part, tests::{card_low_allocation, card_release}};
+        use windows::Win32::Foundation::CloseHandle;
+
+        const SPAN: usize = 16 << 20;
+        const START: usize = 4096;
+        const COUNT: usize = 4096;
+        let host = host().expect("a D3D12 device");
+        let adapter = super::super::gpu_upload_canary::adapter_text(&host.device);
+        assert!(!adapter.contains("flags 0x2"), "test requires a hardware adapter: {adapter}");
+        assert!(!crate::shadow::l0_prompt(), "this test controls the queue that consumes the copies");
+        let (base, low) = card_low_allocation(SPAN);
+        assert!(base != 0 && low, "a 32-bit private allocation");
+        let placed = place_part(&host.device, base as u64, SPAN as u64).expect("a heap opened on the chunk");
+        let mut rig = Rig::new(&host.device).expect("a hardware readback queue");
+        let (staging, data) = host.upload_buffer(SPAN as u64).expect("a mapped CPU shadow");
+        // SAFETY: local objects on the host's device. The queue is private to the test.
+        let (queue, completion, event): (ID3D12CommandQueue, ID3D12Fence, HANDLE) = unsafe {
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+            (host.device.CreateCommandQueue(&desc).unwrap(), host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(),
+                CreateEventW(None, false, false, None).unwrap())
+        };
+        let frame = crate::frame::current();
+        for (arm, force_direct) in [(0, false), (1, true)] {
+            // SAFETY: a private queue gate and a completion marker for each send.
+            let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+            unsafe { queue.Wait(&gate, 1).unwrap() };
+            let mut flights = Vec::new();
+            for (index, tag) in [0x27, 0x6a].into_iter().enumerate() {
+                // SAFETY: neither queue can read these bytes yet. Both CPU areas are mapped.
+                unsafe {
+                    (base as *mut u8).add(START).write_bytes(tag, COUNT);
+                    data.add(START).write_bytes(tag, COUNT);
+                }
+                let dest = rig.committed(D3D12_HEAP_TYPE_DEFAULT, SPAN as u64, D3D12_RESOURCE_STATE_COMMON).unwrap();
+                let source = Placed { buffer: placed.buffer.clone(), heap: placed.heap.clone(), gpu: placed.gpu, bias: placed.bias };
+                let shadow = Shadow::l0_test_shadow(base, SPAN, data, dest.clone(), staging.clone(), source);
+                if force_direct {
+                    shadow.declare_l0_stable();
+                }
+                let dirty = [(shadow, std::sync::Arc::new(vec![(START, START + COUNT)]))];
+                let own = take(host, &dirty).expect("prepare a send using the production layout");
+                assert_eq!(!own.copies[0].l0_runs.is_empty(), force_direct);
+                let list = host.new_list().expect("an open list");
+                // SAFETY: the list is open, its ranges are valid, and the fixture keeps the resources live.
+                unsafe { own.record(host, &list.list, &dirty, |_| false) };
+                list.close();
+                let ticket = arm * 2 + index as u64 + 1;
+                // SAFETY: the closed list and every source are retained until the ticket completes.
+                unsafe {
+                    queue.ExecuteCommandLists(&[Some(list.list.cast().unwrap())]);
+                    queue.Signal(&completion, ticket).unwrap();
+                }
+                flights.push((own.in_flight(), list, dest, tag, ticket));
+            }
+            // SAFETY: the two sends are enqueued, and both CPU writes happened while the native gate was closed.
+            unsafe { gate.Signal(1).unwrap() };
+            assert_eq!(crate::frame::current(), frame, "the two sends and reuse occur within a single frame");
+            for (index, (flight, _list, dest, tag, ticket)) in flights.into_iter().enumerate() {
+                super::super::mapping_fence::wait_for_completion(&host.device, &completion, event, ticket).unwrap();
+                let actual = rig.fetch(&dest, START as u64, COUNT).expect("read the completed send");
+                let expected = if force_direct && index == 0 { 0x6a } else { tag };
+                assert!(actual.iter().all(|&b| b == expected), "send {index}, forced direct = {force_direct}, expected {expected:#x}");
+                flight.retire();
+            }
+        }
+        // SAFETY: the private event is no longer in use by either arm.
+        unsafe { CloseHandle(event).unwrap() };
+        drop(placed);
+        card_release(base);
+        eprintln!("CANARY PASS ({adapter}): separate production snapshots survive same-frame reuse; forced direct reads the newer epoch twice");
     }
 
     /// Chunked copies cover exactly the bytes of the whole ones, each chunk

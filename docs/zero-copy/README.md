@@ -41,6 +41,11 @@ visibility, consumption and title-visible completion.
   containment). Whole-buffer success keeps off=0 (byte-identical).
 - Direct sends retain the placed buffer and heap from layout through GPU completion.
   If the slot is closed or absent at layout, the same submission uses its upload buffer.
+- Asynchronous sends require a private upload snapshot even when `VICTORY_SEND_OWN=0`
+  was requested. If the rounded size cannot be allocated, retry the exact size. A second
+  failure stops the submission before a shared staging buffer can enter the queue.
+- Synchronous submission, settle and copy-back verify the host fence's completed value.
+  A failed event wait or a device-removal sentinel cannot authorize reuse.
 - Let-go closes admission before waiting for recording, prompt and flight completion.
   It releases only slots with no outstanding reader. On a timeout the runtime leaves the
   private run intact and lets the mapping call retry against the closed slot.
@@ -62,6 +67,12 @@ visibility, consumption and title-visible completion.
   GPU-RO run); ~3.5-3.9 MiB / ~127 runs per frame sent direct (the contributor's native figure
   was ~3.2 MiB / 130). 0 watch-silent, 0 run-gone, 0 host-refused; let-go and lease seams 0.
 - GPU-upload (resizable BAR) supported = true with the agility runtime present.
+- A controlled RTX 3090 run reused one chunk within a frame. Separate snapshots retained
+  their own bytes. Forced direct reads consumed the newer bytes twice. On a committed
+  section with two views, two GPU readers held different halves of one page. Protecting the
+  guest view through the second fence preserved both reads. Releasing it at the first fence
+  let a guest write change the second read. The title's live mutable ring still needs
+  protection across every writable alias and outstanding asynchronous write.
 - Asking cost before the loop: ~4.5 ms / ~4.9 GiB walked / ~95-110 askings per frame; the
   loop targets one walk per reservation per flush. Net frame delta NOT yet measured (the
   OFF->ON->OFF warm-scene A/B is owed); do not claim a win from engagement alone.

@@ -79,8 +79,19 @@ subsystem/config from the CPU-bound shop bar; the descriptor-resolve dedup / one
 is unmeasured here.
 
 ## OP-8 (U_Lim): title-blocked time is not fully observed
-The settle census sees only room/present/drain hooks; fences and frame origin are not seen,
-so title-blocked ms is UNKNOWN. Closing this needs the missing hooks.
+The settle census covers room, present and drain. A diagnostics build with
+`VICTORY_TIMELINE=<seconds>,<frames>,<file.json>` also reports a title wait census in
+the accompanying `.txt`. It counts calls reaching the frame-origin and blocking-fence
+hooks, times origin sleeps (including the loading gate and optional card pacing), and
+records pending blocking-fence calls. The census associates a recorded single-object or
+address wait with a guest fence notification when both the object and interval match.
+
+The report clips completed waits to the present interval and unions overlaps per thread
+and across threads. The subtotal includes host work inside a blocking call. An
+unreached hook is reported as `not observed`. General OS waits, unattributed asynchronous
+waits, polling and waits without a recorded return remain outside the subtotal. A Windows
+end-to-end control exercises the guest event and address waits, an already-completed fence
+and an unsignalled wait that times out. Total title-blocked time remains unmeasured.
 
 ## OP-10 (I_Lim): road artifact test kit exists; the capture and the attribution are what remain
 CORRECTION (2026-12-02): the earlier entry here said there is NO road save and NO recorded

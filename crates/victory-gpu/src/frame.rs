@@ -325,9 +325,17 @@ fn loading_gate(kind: u32) {
     static PREV: AtomicU64 = AtomicU64::new(0);
     let prev = PREV.load(Ordering::Relaxed);
     if prev != 0 && now < prev - 1 + ms {
-        std::thread::sleep(Duration::from_millis(prev - 1 + ms - now));
+        sleep(ORIGIN, Duration::from_millis(prev - 1 + ms - now));
     }
     PREV.store(since_start_ms() + 1, Ordering::Relaxed);
+}
+
+fn sleep(kind: u32, duration: Duration) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _waiting = (kind == ORIGIN && !duration.is_zero()).then(|| crate::timeline::TitleWait::Origin.waiting());
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = kind;
+    std::thread::sleep(duration);
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -343,6 +351,10 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if origin {
+        crate::timeline::TitleWait::Origin.seen();
+    }
     loading_gate(kind);
     // `VICTORY_FRAME_THROTTLE` (`crate::throttle`; 0: nothing): the origin
     // that hands out the next token, or the flip, held until the card has
@@ -369,11 +381,11 @@ pub(crate) extern "system" fn wait(
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep(kind, limit);
         TIMEOUT
     } else {
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            sleep(kind, wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if kind == FLIP {

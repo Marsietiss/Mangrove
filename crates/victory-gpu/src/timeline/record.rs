@@ -18,6 +18,10 @@ pub(super) enum Kind {
     Wait,
     /// The object `a` is signalled or released.
     Wake,
+    /// Arrival at a title wait hook, or an interval inside the wait.
+    TitleWait(TitleWait),
+    /// A guest fence notifies an OS object or the address of its value.
+    FenceWake(FenceWake),
     /// A call of the kernel's that took long; `a` its bytes.
     Kernel,
     /// Lists went to the card: `a` the value signalled behind them, `b` the
@@ -34,6 +38,71 @@ pub(super) enum Kind {
     /// Where a thread of the title's was: `a` the instruction, the stack
     /// what on its stack may be return addresses.
     Sample,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TitleWait {
+    Origin,
+    Fence,
+}
+
+impl TitleWait {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Origin => "frame origin",
+            Self::Fence => "blocking guest fence",
+        }
+    }
+
+    /// Hook reachability, including polls and already satisfied waits.
+    pub(crate) fn seen(self) {
+        if on() {
+            let t = ticks();
+            put(Kind::TitleWait(self), self.name(), (t, t), 0, 0, 0);
+        }
+    }
+
+    pub(crate) fn waiting(self) -> TitleWaitSpan {
+        TitleWaitSpan { what: self, began: on().then(ticks) }
+    }
+}
+
+pub(crate) struct TitleWaitSpan {
+    what: TitleWait,
+    began: Option<u64>,
+}
+
+impl Drop for TitleWaitSpan {
+    fn drop(&mut self) {
+        if let Some(began) = self.began.filter(|_| on()) {
+            let now = ticks();
+            if now > began {
+                put(Kind::TitleWait(self.what), self.what.name(), (began, now), 0, 0, 0);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub(crate) enum FenceWake {
+    Event,
+    Address,
+}
+
+impl FenceWake {
+    pub(crate) fn told(self, object: usize) {
+        self.told_at(object, on().then(ticks));
+    }
+
+    pub(crate) fn told_at(self, object: usize, began: Option<u64>) {
+        if let Some(t) = began.filter(|_| on()) {
+            let name = match self {
+                Self::Event => "guest fence event notified",
+                Self::Address => "guest fence address notified",
+            };
+            put(Kind::FenceWake(self), name, (t, t), object as u64, 0, 0);
+        }
+    }
 }
 
 /// The `b` of a wait for the card's copy queue.

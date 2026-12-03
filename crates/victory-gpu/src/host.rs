@@ -7529,7 +7529,7 @@ fn late_line(frames: f64) {
         let [let_go, let_go_timeouts] = crate::shadow::L0_LET_GO.each_ref().map(|n| n.load(Ordering::Relaxed));
         tracing::info!(
             "L0_DMA per frame (VICTORY_LOW_L0_DMA=1): {:.1} MB in {:.0} runs sent straight from the title's memory to the \
-             card's side; since the start a heap opened on {opened} card copies ({opened_bytes} MB); whole-buffer refused \
+             card's side; since the start a heap opened on {opened} card copies ({opened_bytes} bytes); whole-buffer refused \
              and per-run fallback tried {tried} ({run_opened} opened, {no_candidate} no eligible GPU-read-only run, \
              {wrong_run} run gone, {host_refused} host refused, {watch_silent} watch silent on the opened span); heaps let go {let_go} \
              ({let_go_timeouts} had readers and must retry)",
@@ -9664,6 +9664,10 @@ impl Host {
         };
 
         let record_sync = |sync: &Prelude, own: Option<&send::Own>, with_upcheck: bool| -> windows::core::Result<(ID3D12CommandList, Option<upcheck::Looks>)> {
+            let shared = !send::own();
+            if !shared && own.is_none() && dirty.iter().any(|(_, ranges)| ranges.iter().any(|&(a, b)| a < b)) {
+                fail(format_args!("a submission tried to record dirty copies without its upload snapshot"));
+            }
             let (allocator, list) = sync;
             // SAFETY: the list's last run finished; live buffers, and the ranges lie in them.
             unsafe {
@@ -9682,7 +9686,7 @@ impl Host {
                     let Some((staging, before, _)) = shadow.card_sides() else {
                         continue;
                     };
-                    if own.is_none() {
+                    if shared {
                         for &(a, b) in ranges.iter() {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                         }
@@ -9692,7 +9696,7 @@ impl Host {
                     crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                    if own.is_none() && before.is_some() && !ranges.is_empty() {
+                    if shared && before.is_some() && !ranges.is_empty() {
                         let raw = shadow.buffer.as_raw();
                         if !transitioned.contains(&raw) {
                             transitioned.push(raw);
@@ -10366,10 +10370,9 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    mapping_fence::wait_for_completion(&self.device, &fence, event, sent)?;
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -10381,10 +10384,9 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                mapping_fence::wait_for_completion(&self.device, &fence, event, sent)?;
                 Ok(after)
             })()
         };
@@ -10772,12 +10774,11 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    let complete = mapping_fence::wait_for_completion(&self.device, &self.fence, self.event, *submitted);
                     stood(waiting);
                     working(was_working);
-                    Ok(())
+                    complete
                 })()
             };
             if let Err(e) = ran {
@@ -11260,21 +11261,14 @@ impl Host {
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
-                // SAFETY: the fence and event are ours, under the
-                // submission lock; `submitted` is the last value signalled.
-                unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
-                    }
-                }
+                working(false);
+                let complete = {
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    mapping_fence::wait_for_completion(&self.device, &self.fence, self.event, *submitted)
+                };
+                stood(waiting);
+                working(true);
                 let gpu = waiting.elapsed();
                 drain::settled(gpu.as_micros() as u64);
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -11284,8 +11278,9 @@ impl Host {
                 crate::copystat::card_waited(gpu.as_micros() as u64, || {
                     format!("{flights} submissions sent ahead, settled together")
                 });
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                // SAFETY: a plain query. Keep the existing device-removal report
+                // even if the device was removed just after confirming the fence.
+                if let Err(error) = complete.and_then(|()| unsafe { self.device.GetDeviceRemovedReason() }) {
                     let runs: Vec<&HostList> = items
                         .iter()
                         .filter_map(|i| match i {
@@ -11295,7 +11290,7 @@ impl Host {
                         .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
                         .collect();
                     fail(format_args!(
-                        "host GPU device removed after {flights} submissions sent ahead (VICTORY_LATE_WAIT=1) of {} lists{}{}",
+                        "host GPU completion unavailable after {flights} submissions sent ahead (VICTORY_LATE_WAIT=1) of {} lists: {error}{}{}",
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
@@ -12352,22 +12347,22 @@ impl Host {
                     self.queue.ExecuteCommandLists(check);
                 }
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signalled = self.queue.Signal(&self.fence, *submitted);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
-                match waited {
-                    Ok(()) => {
-                        working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                working(false);
+                let complete = signalled.and_then(|()| {
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    mapping_fence::wait_for_completion(&self.device, &self.fence, self.event, *submitted)
+                });
+                stood(started);
+                working(true);
+                if let Err(error) = complete {
+                    fail(format_args!(
+                        "host GPU completion unavailable for a submission of {} lists: {error}{}{}",
+                        runs.len(), self.removal_data(runs), last_notes(runs)
+                    ));
                 }
             }
             // With timing on each group is one of `runs`: every
@@ -12401,8 +12396,6 @@ impl Host {
         // (A synchronous submission: its wait for the card with it.)
         lap.beside(crate::prepsplit::beside::SENDING);
         let _ = &firsts;
-        FINISHED.store(this_submission, Ordering::Release);
-        bury(this_submission, burial::SUBMIT);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -12432,6 +12425,8 @@ impl Host {
                 last_notes(runs)
             ));
         }
+        FINISHED.store(this_submission, Ordering::Release);
+        bury(this_submission, burial::SUBMIT);
         submitting(3, runs.len());
         stage.next("submit: copying back");
         // What shaders wrote goes back before the bottom-of-pipe writes,

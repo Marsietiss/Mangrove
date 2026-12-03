@@ -1,5 +1,4 @@
-//! Confirm the queue that marks new memory usable. A device-removed fence
-//! value or a failed Win32 event wait is not a successful mapping.
+//! Confirm a queue fence before exposing the results of its work.
 
 use super::{ID3D12CommandQueue, ID3D12Device, ID3D12Fence};
 use windows::Win32::Foundation::{E_UNEXPECTED, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
@@ -75,6 +74,22 @@ fn wait_event(event: HANDLE) -> Result<()> {
     }
 }
 
+fn fence_reached(device: &ID3D12Device, fence: &ID3D12Fence, value: u64) -> Result<bool> {
+    // SAFETY: plain queries on live D3D12 objects.
+    unsafe { reached(value, fence.GetCompletedValue(), || device.GetDeviceRemovedReason()) }
+}
+
+/// A successful event wait only prompts a new fence query. The requested
+/// value must be reached, and the device-removal sentinel never counts.
+pub(super) fn wait_for_completion(device: &ID3D12Device, fence: &ID3D12Fence, event: HANDLE, value: u64) -> Result<()> {
+    wait_until_complete(
+        || fence_reached(device, fence, value),
+        // SAFETY: callers own the fence and keep their event alive through the wait.
+        || unsafe { fence.SetEventOnCompletion(value, event) },
+        || wait_event(event),
+    )
+}
+
 pub(super) fn confirm(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -83,26 +98,13 @@ pub(super) fn confirm(
     value: u64,
     recovering: bool,
 ) -> Result<()> {
-    // SAFETY: these objects belong to the serialized mapping queue, whose
-    // caller retains the event, command list, and resources during recovery.
-    unsafe {
-        let complete = || {
-            reached(value, fence.GetCompletedValue(), || {
-                device.GetDeviceRemovedReason()
-            })
-        };
-        if recovering && complete()? {
-            return Ok(());
-        }
-        // On recovery, retrying the same marker cannot order ahead of the
-        // earlier submission. Only this path signals this queue's fence.
-        queue.Signal(fence, value)?;
-        wait_until_complete(
-            complete,
-            || fence.SetEventOnCompletion(value, event),
-            || wait_event(event),
-        )
+    if recovering && fence_reached(device, fence, value)? {
+        return Ok(());
     }
+    // SAFETY: only this path signals the serialized mapping queue's fence.
+    // Retrying its marker cannot order ahead of the earlier submission.
+    unsafe { queue.Signal(fence, value)? };
+    wait_for_completion(device, fence, event, value)
 }
 
 #[cfg(test)]

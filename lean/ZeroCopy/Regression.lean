@@ -536,7 +536,46 @@ theorem acceptance_both_directions :
    ⟨execC, execC_wellFormed, fun h => execC_done_before_consume h.2,
     regression_C_rejected⟩⟩
 
-/-! ## 8. Axiom audit (L2): every proved theorem here depends only on the standard
+/-! ## 8. Two flights reusing one chunk before the next frame origin -/
+
+private def secondDst : Backing := ⟨2, 0, 0⟩
+
+/-- Guest signal 1 lets the title reuse the chunk before flight 1 reads it.
+    The second copy targets a different backing. Signal 3 is the next frame origin. -/
+private def sameFrameEarly : Exec where
+  src := bSrc
+  dst := bDst
+  done := 1
+  events :=
+    [.titleWrite bSrc 5, .sync bSrc, .copyRecord bSrc bDst,
+     .signal 1, .waitSignal 1, .titleWrite bSrc 7, .sync bSrc,
+     .copyRecord bSrc secondDst, .copyExec bSrc bDst, .retire 1,
+     .copyExec bSrc secondDst, .retire 2, .signal 2, .signal 3]
+
+/-- The first copy reads and retires before the title gets its reuse signal. -/
+private def sameFrameOrdered : Exec where
+  src := bSrc
+  dst := bDst
+  done := 1
+  events :=
+    [.titleWrite bSrc 5, .sync bSrc, .copyRecord bSrc bDst,
+     .copyExec bSrc bDst, .retire 1, .signal 1, .waitSignal 1,
+     .titleWrite bSrc 7, .sync bSrc, .copyRecord bSrc secondDst,
+     .copyExec bSrc secondDst, .retire 2, .signal 2, .signal 3]
+
+/-- The next frame origin accepts both traces. The chunk's own completion
+    rejects the early trace, whose first destination sees the second write. -/
+theorem same_frame_reuse_requires_chunk_completion :
+    ValidRun sameFrameEarly.events init ∧ ValidRun sameFrameOrdered.events init ∧
+    Accepted { sameFrameEarly with done := 3 } ∧ Accepted { sameFrameOrdered with done := 3 } ∧
+    ¬ Accepted sameFrameEarly ∧ Accepted sameFrameOrdered ∧
+    delivered sameFrameEarly = 7 ∧ delivered sameFrameOrdered = 5 ∧
+    (run sameFrameEarly.events init).mem secondDst = 7 ∧
+    (run sameFrameOrdered.events init).mem secondDst = 7 := by
+  simp only [Accepted]
+  decide
+
+/-! ## 9. Axiom audit (L2): every proved theorem here depends only on the standard
     Lean axioms (propext / Classical.choice / Quot.sound), never on sorryAx and
     never on the H_Lim axiom pb13_h_lim. This file adds no sorry. -/
 
@@ -586,6 +625,7 @@ theorem acceptance_both_directions :
 #print axioms execC_mut_valid
 #print axioms regression_A_legal_reachable
 #print axioms regression_B_legal_reachable
+#print axioms same_frame_reuse_requires_chunk_completion
 
 end Regression
 end ZeroCopy

@@ -1411,7 +1411,7 @@ fn try_open_low_l0_dma_on(device: &ID3D12Device, start: u64, len: u64, allow_uav
                 span_len = len,
                 whole = true,
                 watch = ?watch,
-                "L0 DMA (VICTORY_LOW_L0_DMA=1): a heap on the title memory of a card copy; its dirty runs go straight to the card"
+                "L0 DMA (VICTORY_LOW_L0_DMA=1): opened a candidate heap over a card copy's title memory"
             );
             Some(L0Dma {
                 slot: Mutex::new(Some(Arc::new(L0Slot { buffer: placed.buffer, heap: placed.heap }))),
@@ -1461,7 +1461,7 @@ fn try_open_low_l0_dma_on(device: &ID3D12Device, start: u64, len: u64, allow_uav
                         run_base = format_args!("{cand_start:#x}"),
                         whole = false,
                         watch = ?watch,
-                        "L0 DMA (VICTORY_LOW_L0_DMA=1): a heap on one GPU-read-only private run of a card copy (the buffer is not one allocation); its dirty runs inside that span go straight to the card"
+                        "L0 DMA (VICTORY_LOW_L0_DMA=1): opened a candidate heap over one GPU-read-only private run of a card copy"
                     );
                     Some(L0Dma {
                         slot: Mutex::new(Some(Arc::new(L0Slot { buffer: placed.buffer, heap: placed.heap }))),
@@ -8395,7 +8395,6 @@ impl Shadow {
             capture_until: Default::default(),
             size: len as u64,
         });
-        shadow.declare_l0_stable();
         Arc::new(shadow)
     }
 

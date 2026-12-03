@@ -610,10 +610,14 @@ pub(crate) fn frame_wait(origin: bool, next: u64) {
     let h = match (level(), origin) {
         (2, true) => {
             let _waiting = crate::timeline::span("the title's origin waits for its last frame to land");
+            #[cfg(feature = "diagnostics")]
+            let _title_wait = crate::timeline::TitleWait::Origin.waiting();
             origin_wait(&BOOK, &HostCard, next, thread, until)
         }
         (l @ (3 | 4), true) => {
             let _waiting = crate::timeline::span("the title's origin waits for its last frame's writers to land");
+            #[cfg(feature = "diagnostics")]
+            let _title_wait = crate::timeline::TitleWait::Origin.waiting();
             origin_wait_for(&BOOK, &HostCard, next, thread, until, Want::Writers, u64::from(l - 2))
         }
         (1, false) => {

@@ -65,7 +65,13 @@ fn set_event(event: usize) {
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.
     unsafe {
-        windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
+        #[cfg(feature = "diagnostics")]
+        let began = crate::timeline::on().then(crate::timeline::ticks);
+        let _set = windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void);
+        #[cfg(feature = "diagnostics")]
+        if _set != 0 {
+            crate::timeline::FenceWake::Event.told_at(event, began);
+        }
     };
     #[cfg(not(windows))]
     let _ = event;
@@ -93,6 +99,10 @@ extern "system" fn completed_called(this: This) -> u64 {
     value
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if event.is_null() {
+        crate::timeline::TitleWait::Fence.seen();
+    }
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -110,6 +120,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         #[cfg(windows)]
         if crate::host::late() {
             drop(waiters);
+            #[cfg(feature = "diagnostics")]
+            let _title_wait = crate::timeline::TitleWait::Fence.waiting();
             // What the title gave its queues before goes to the card first.
             crate::queue::before_sync();
             // Live switch `fence_narrow` (after trustno1-coder/VIctory-NVIDIA#3500,
@@ -208,12 +220,30 @@ fn stand_for(fence: &Fence, value: u64, stand: std::time::Duration) -> bool {
 }
 
 /// Moves the fence to `value` and sets the events that waited for it.
+#[cfg_attr(all(windows, feature = "diagnostics"), track_caller)]
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let publish_start = crate::ringbook::order_trace().then(crate::ringbook::order_ticks);
     fence.value.store(value, Ordering::Release);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(lower) = publish_start {
+        let caller = std::panic::Location::caller();
+        tracing::info!(
+            target: "victory_gpu::ringbook",
+            lower,
+            upper = crate::ringbook::order_ticks(),
+            frame = crate::ringbook::order_frame(),
+            caller = caller.file(),
+            line = caller.line(),
+            fence = this as usize,
+            value,
+            "ring order: guest fence publish"
+        );
+    }
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -222,6 +252,8 @@ pub(crate) fn set(this: This, value: u64) {
         !reached
     });
     drop(waiters);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::FenceWake::Address.told((&raw const fence.value) as usize);
     #[cfg(windows)]
     // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
     unsafe {

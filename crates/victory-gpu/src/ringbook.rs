@@ -63,6 +63,97 @@ pub fn set_mode(mode: Mode) {
     }, Ordering::Release);
 }
 
+victory_core::launch_var!(
+    "VICTORY_RING_ORDER_TRACE",
+    "0",
+    "Log sampled ring generations, upload retirement and guest fence publication (diagnostics, with VICTORY_RING_BOOK=check)"
+);
+
+pub fn order_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(feature = "diagnostics")
+        && *ON.get_or_init(|| std::env::var("VICTORY_RING_ORDER_TRACE").as_deref() == Ok("1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub fn order_ticks() -> u64 {
+    crate::timeline::ticks()
+}
+
+#[cfg(feature = "diagnostics")]
+pub fn order_frame() -> u64 {
+    crate::frame::current()
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) struct OrderRead {
+    id: u64,
+    chunk: usize,
+    generation: u64,
+    from: usize,
+    to: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+impl OrderRead {
+    pub(crate) fn log(&self, event: &'static str) {
+        tracing::info!(
+            target: "victory_gpu::ringbook",
+            event,
+            qpc = order_ticks(),
+            frame = order_frame(),
+            read_id = self.id,
+            chunk = self.chunk,
+            generation = self.generation,
+            from = self.from,
+            to = self.to,
+            "ring order: submission upload"
+        );
+    }
+}
+
+/// A bounded sample of ranges read by the submission's upload commands.
+/// This records an upload-copy observation, not an L0 live-read observation.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn order_reads(
+    dirty: &[(std::sync::Arc<crate::shadow::Shadow>, crate::shadow::DirtyRanges)],
+) -> Vec<OrderRead> {
+    if !order_trace() || !on() {
+        return Vec::new();
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut reads = Vec::new();
+    with_book(|book| {
+        'copies: for (shadow, ranges) in dirty {
+            let start = shadow.span().0 as usize;
+            for &(a, b) in ranges.iter() {
+                let from = start.saturating_add(a);
+                let to = start.saturating_add(b);
+                let first = book.chunks.partition_point(|c| c.end <= from);
+                for chunk in book.chunks[first..].iter().take_while(|c| c.base < to) {
+                    if chunk.given_back {
+                        continue;
+                    }
+                    reads.push(OrderRead {
+                        id: NEXT.fetch_add(1, Ordering::Relaxed),
+                        chunk: chunk.base,
+                        generation: chunk.epoch,
+                        from: from.max(chunk.base),
+                        to: to.min(chunk.end),
+                    });
+                    if reads.len() >= 16 {
+                        break 'copies;
+                    }
+                }
+            }
+        }
+    });
+    for read in &reads {
+        read.log("upload_prepare");
+    }
+    reads
+}
+
 pub fn mode() -> Mode {
     match MODE.load(Ordering::Acquire) {
         1 => Mode::Check,
@@ -330,6 +421,10 @@ pub fn chunk_taken(base: u64, len: u64) {
             book.chunks.insert(at, Chunk::new(base, base + len, epoch));
         }
         book.counters.booked_spans += 1;
+        #[cfg(feature = "diagnostics")]
+        if order_trace() {
+            tracing::info!(qpc = order_ticks(), frame = order_frame(), chunk = base, generation = epoch, len, "ring order: take");
+        }
     });
 }
 
@@ -362,6 +457,10 @@ pub fn chunk_given_back(base: u64) {
         }
         book.chunks[at].given_back = true;
         book.counters.give_backs += 1;
+        #[cfg(feature = "diagnostics")]
+        if order_trace() {
+            tracing::info!(qpc = order_ticks(), frame = order_frame(), chunk = base, generation = book.chunks[at].epoch, "ring order: give back");
+        }
     });
 }
 
