@@ -47,7 +47,7 @@
 45	let_go_stamp_kept	VICTORY_LET_GO_STAMP_KEPT	0,1	dev.21 sweep: a copy let go keeps its used stamp (VICTORY_LET_GO_STAMP_KEPT)	0
 46	a0_count	VICTORY_A0_COUNT	log,0,1	A0-RIGHT: count mesh records drawn only because of (X,1,1), per pipeline (log: with victory_gpu::indirect=info)	log
 47	tile_lists	VICTORY_TILE_LISTS	off,keep,fence,both	GPU tile lists kept from title bytes / fenced (VICTORY_TILE_LISTS)	off
-48	map_decouple	VICTORY_MAP_DECOUPLE	0,1,2,3	Mapping calls and frees off the guards' lock (VICTORY_MAP_DECOUPLE)	0
+48	map_decouple	VICTORY_MAP_DECOUPLE	0,1,2,3	Mapping calls and frees off the guards' lock (VICTORY_MAP_DECOUPLE)	3
 49	entry_burst	VICTORY_ENTRY_BURST	0,1,2	World-entry memory burst: stock kept, windows off the table lock (VICTORY_ENTRY_BURST)	0
 50	title_raise	VICTORY_TITLE_RAISE	0,1,alt	Title threads below normal run our locked code at above normal (VICTORY_TITLE_RAISE)	0
 51	gate_always	VICTORY_GATE_ALWAYS	0,1,2,3	Draws that would leave a hole wait for their pipeline at every scene (VICTORY_GATE_ALWAYS)	0

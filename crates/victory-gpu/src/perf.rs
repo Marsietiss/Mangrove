@@ -77,6 +77,14 @@ impl Live {
         }
     }
 
+    /// The choice index in effect with nothing set at launch. Not necessarily
+    /// the first: `with_default` lets a switch default to another choice
+    /// without reordering the list, so the menu, the port registry and the
+    /// docs must read this rather than assume `choices[0]`.
+    pub(crate) fn default_index(&self) -> usize {
+        (self.launch_default)()
+    }
+
     fn is_alt(&self, at: usize) -> bool {
         self.choices.get(at) == Some(&"alt")
     }

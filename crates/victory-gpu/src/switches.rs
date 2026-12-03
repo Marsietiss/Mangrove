@@ -159,7 +159,7 @@ impl Entry {
     /// The value with nothing set at launch.
     pub(crate) fn default(self) -> &'static str {
         match self {
-            Entry::Live(l) => l.choices[0],
+            Entry::Live(l) => l.choices[l.default_index()],
             Entry::Custom(c) => c.default,
         }
     }

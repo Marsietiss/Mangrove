@@ -67,7 +67,7 @@
 65	a0_count	VICTORY_A0_COUNT	log,0,1	true	log
 66	mesh_yz_old_only	VICTORY_MESH_YZ_OLD_ONLY	none	true	none
 67	tile_lists	VICTORY_TILE_LISTS	off,keep,fence,both	true	off
-68	map_decouple	VICTORY_MAP_DECOUPLE	0,1,2,3	true	0
+68	map_decouple	VICTORY_MAP_DECOUPLE	0,1,2,3	true	3
 69	entry_burst	VICTORY_ENTRY_BURST	0,1,2	true	0
 70	title_raise	VICTORY_TITLE_RAISE	0,1,alt	true	0
 71	gate_always	VICTORY_GATE_ALWAYS	0,1,2,3	true	0

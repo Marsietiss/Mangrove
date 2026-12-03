@@ -57,8 +57,10 @@ fn the_perf_registry_keeps_its_order_and_its_switches() {
         assert_eq!((l.name, l.var), (row[1].as_str(), row[2].as_str()), "place {i}");
         assert_eq!(l.choices.join(","), row[3], "{}", l.name);
         assert_eq!(l.what, row[4], "{}", l.name);
-        // At launch (nothing set in a test process): the first choice.
-        assert_eq!(l.choices[0], row[5], "{}: default", l.name);
+        // At launch (nothing set in a test process): the launch default, which
+        // is not always the first choice (`with_default` lets a switch default
+        // to another choice without reordering the list).
+        assert_eq!(l.choices[l.default_index()], row[5], "{}: default", l.name);
     }
     let new: Vec<&str> = crate::perf::ALL[table.len()..].iter().map(|l| l.name).collect();
     let mut sorted = new.clone();
