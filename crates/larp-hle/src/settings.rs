@@ -260,6 +260,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
+        // The title's cap takes 0 as its own "no limit" (1,000 frames a
+        // second, a 1 ms frame time) and the frame clock reads the same
+        // variable (`larp_core::pacing`). Every other field keeps 1..=1000.
+        Target::Field { .. } if s.key == "frame_rate" => {
+            larp_core::pacing::parse_rate(text.trim()).map(|rate| f64::from(rate.title()))
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -1465,7 +1471,11 @@ mod tests {
         const VAR: &str = "LARP_TEST_CAMERA_FRAME_RATE";
         assert_eq!(from_env("frame_rate", VAR, "144"), Some(144.0));
         assert_eq!(from_env("frame_rate", VAR, "off"), None);
-        assert_eq!(from_env("frame_rate", VAR, "0"), None);
+        // PR 3480 (`larp_core::pacing`): 0, `uncap` and `unlimited` are the title's own
+        // "no limit" (a cap of 0); out of range and words stay refused.
+        assert_eq!(from_env("frame_rate", VAR, "0"), Some(0.0));
+        assert_eq!(from_env("frame_rate", VAR, "uncap"), Some(0.0));
+        assert_eq!(from_env("frame_rate", VAR, "1001"), None);
     }
 
     #[test]
