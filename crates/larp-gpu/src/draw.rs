@@ -3163,6 +3163,10 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
+        // `LARP_AMORTIZE`: the draw is not recorded (the caller counts it as a drop, as for the line above).
+        if self.amortized(list, false) {
+            return false;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -4331,6 +4335,113 @@ impl State {
         }
     }
 
+    /// `LARP_AMORTIZE` (`crate::amortize`): whether the bound program's
+    /// dispatch or draw is not to be recorded this frame. False at once
+    /// (nothing else evaluated) with the switch off.
+    #[inline]
+    fn amortized(&self, list: &HostList, compute: bool) -> bool {
+        crate::pipeline::is_amortized(self.pipeline as This, list.queries().open(), &mut || self.amortize_outputs(compute))
+    }
+
+    /// What `view` names as memory a program may store into, as
+    /// `LARP_AMORTIZE` follows it: a buffer by the range it views, a
+    /// texture by the title's resource (a placed one by its memory's
+    /// address); a view that stores nowhere (constants, samplers) none.
+    fn amortize_view_out(view: &View) -> Option<crate::amortize::Out> {
+        use crate::amortize::Out;
+        match (crate::descriptor::host::buffer_range(view), view) {
+            (Some((at, len)), _) => Some(Out::Range(at, at.saturating_add(len.max(1)))),
+            (None, View::Unordered(r, _, desc)) => match crate::resource::buffer_bytes(*r as This) {
+                Some((base, size)) if desc.is_none() => {
+                    Some(Out::Range(base as u64, (base as u64).saturating_add(size.max(1))))
+                }
+                _ => Some(Out::Texture(*r)),
+            },
+            (None, View::Placed(true, _, desc)) => {
+                Some(Out::Texture((u64::from(desc[10]) | u64::from(desc[11]) << 32) as usize))
+            }
+            _ => None,
+        }
+    }
+
+    /// `LARP_AMORTIZE`: what the bound program may store into, and whether
+    /// that is all of it. Seen: the root views of its stages, the table
+    /// entries each names and those it picks by a root constant (the
+    /// plan's `named` and `indexed`, as the pass recorder reads them), and
+    /// the heap slots its user data names. Not complete (so the program is
+    /// refused, never skipped): it stores through raw addresses; a root
+    /// view, a named unordered entry or a picked entry has no view now; a
+    /// table it names is not set; it reaches a view by an index the bind
+    /// cannot evaluate (read from memory, computed: `pipeline::picks_by_memory`);
+    /// or it can store yet no output was seen.
+    fn amortize_outputs(&self, compute: bool) -> crate::amortize::Seen {
+        use crate::amortize::Seen;
+        #[cfg(test)]
+        if let Some(seen) = TEST_OUTPUTS.with(std::cell::Cell::get) {
+            return seen();
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return Seen { outs: Vec::new(), complete: false };
+        };
+        let roots = self.roots_ref(compute);
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
+        let (mut outs, mut complete, mut stores) = (Vec::new(), true, false);
+        for stage in &p.stages {
+            let t = stage.translated();
+            stores |= t.stores || t.stores_images || t.stores_by_address;
+            complete &= !t.stores_by_address;
+            // A view reached by an index the bind cannot evaluate (read from memory, computed): its target is not named here.
+            complete &= !crate::pipeline::picks_by_memory(&stage.shader);
+            for &(slot, _) in &stage.root_uavs {
+                if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                    continue;
+                }
+                match roots.get(usize::from(slot)) {
+                    Some(&Root::View(address, size)) => {
+                        outs.push(crate::amortize::Out::Range(address, address.saturating_add(size.max(4))));
+                    }
+                    _ => complete = false,
+                }
+            }
+            for table_plan in &stage.plan.tables {
+                // (entry, whether it must hold a view: a named unordered one, or a picked one)
+                let mut entries: Vec<(u32, bool)> = table_plan
+                    .named
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, n)| n.map(|kind| (k as u32, kind == ResourceType::Uav)))
+                    .collect();
+                for index in &table_plan.indexed {
+                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                    entries.push((index.byte_offset.wrapping_add(constant << index.shift) / 32, true));
+                }
+                let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                    complete &= !entries.iter().any(|e| e.1);
+                    continue;
+                };
+                for (k, must) in entries {
+                    match (k < LIST_MOST).then(|| crate::descriptor::view(table + u64::from(k) * 32)).flatten() {
+                        Some(view) => outs.extend(Self::amortize_view_out(&view)),
+                        None => complete &= !must,
+                    }
+                }
+            }
+            for u in &t.host.user_data {
+                if let RootType::Other(_) = u.root {
+                    continue;
+                }
+                let v = self.user_value(compute, u.slot, u.root, u.dword);
+                let index = if u.root == RootType::Table { v / 32 } else { v };
+                if let Some(view) = heap.and_then(|h| h.handle(index)).and_then(crate::descriptor::view) {
+                    outs.extend(Self::amortize_view_out(&view));
+                }
+            }
+        }
+        // A program that can store with no output seen reaches its views by an index it reads from memory.
+        complete &= !(stores && outs.is_empty());
+        Seen { outs, complete }
+    }
+
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
@@ -4340,6 +4451,11 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            return;
+        }
+        // On purpose, not a drop: nothing of it is recorded (`LARP_AMORTIZE`).
+        if self.amortized(list, true) {
+            self.omm_unrecorded();
             return;
         }
         // The console's structure builder never runs (`crate::bvh`): reached only with its
@@ -7048,6 +7164,13 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
+        // On purpose (`LARP_AMORTIZE`): handled, nothing recorded; true, so the caller counts no drop.
+        if self.amortized(list, kind == 2) {
+            if kind == 2 {
+                self.omm_unrecorded();
+            }
+            return true;
+        }
         if crate::pipeline::is_builder(self.pipeline as This) {
             return false;
         }
@@ -8285,5 +8408,69 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: what the bound program is taken to store into, in place of the views.
+    static TEST_OUTPUTS: std::cell::Cell<Option<fn() -> crate::amortize::Seen>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_AMORTIZE` at the call site, with a real host list (a D3D12 device):
+/// dispatches of a program the title's pipeline object names, recorded
+/// through `State::dispatch`. Run twice, as the process reads the switch once:
+///   `LARP_AMORTIZE` unset: every dispatch is recorded, the listing is as before the module (all 40);
+///   `LARP_AMORTIZE=2:<the hash this test prints>`: the half of its dispatches the schedule
+///   skips are not recorded (21 of 40, the first being the warm-up), and the same dispatches
+///   in the listing are the ones the first run lists.
+/// `cargo test -p larp-gpu --features diagnostics -- --ignored amortize_site`
+/// writes the listing to the file `LARP_TEST_LISTING_OUT` names, to compare.
+#[cfg(test)]
+mod amortize_site_tests {
+    use super::*;
+
+    const BYTES: &[u8] = b"larp-120-2 amortize site test program";
+    const DISPATCHES: u64 = 40;
+
+    #[test]
+    #[ignore = "requires a D3D12 device; see the doc of the module"]
+    fn amortize_site_dispatches_are_recorded_as_before_when_off_and_halved_when_listed() {
+        let host = crate::host::host().expect("a D3D12 device");
+        let list = host.new_list().expect("a host list");
+        let (pipeline, hash) = crate::pipeline::test_compute_pipeline(BYTES);
+        eprintln!("amortize site test: the program's hash is {hash} (LARP_AMORTIZE=2:{hash})");
+        TEST_OUTPUTS.with(|o| o.set(Some(|| crate::amortize::Seen { outs: vec![crate::amortize::Out::Texture(0x1000)], complete: true })));
+        #[cfg(feature = "diagnostics")]
+        {
+            *crate::capture::TEST_OPS.lock().unwrap() = Some(Vec::new());
+        }
+        let mut state = State::default();
+        state.pipeline = pipeline as usize;
+        let before = DROPPED.load(Ordering::Relaxed);
+        for frame in 1..=DISPATCHES {
+            crate::frame::set_for_test(frame);
+            state.dispatch(&list, 1, 1, 1, false);
+        }
+        // (a dispatch that is recorded reaches the host-pipeline check and is dropped there: the pipeline is never made)
+        let recorded = DROPPED.load(Ordering::Relaxed) - before;
+        #[cfg(feature = "diagnostics")]
+        {
+            let lines = crate::capture::TEST_OPS.lock().unwrap().take().unwrap();
+            eprintln!("amortize site test: {} listing lines", lines.len());
+            if let Some(path) = std::env::var_os("LARP_TEST_LISTING_OUT") {
+                std::fs::write(path, lines.join("
+")).unwrap();
+            }
+        }
+        let listed = std::env::var("LARP_AMORTIZE").is_ok_and(|v| v.contains(&hash));
+        if listed {
+            assert!(crate::amortize::on());
+            // frame 1: the warm-up runs; frames 2..=40: even ones run (20), odd ones are skipped (19)
+            assert_eq!(recorded, 21, "the dispatches recorded with the program listed at rate 2");
+        } else {
+            assert!(!crate::amortize::on(), "LARP_AMORTIZE is set to something else");
+            assert_eq!(recorded, DISPATCHES, "with the switch off every dispatch is recorded, as before");
+        }
     }
 }

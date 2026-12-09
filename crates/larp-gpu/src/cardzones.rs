@@ -950,8 +950,11 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// heaviest thirty.
 pub(crate) fn report() {
     if !times() {
+        // `LARP_AMORTIZE`'s counters, without the card's time (off: nothing).
+        crate::amortize::report(None);
         return;
     }
+    let mut amortized = crate::amortize::card_ms();
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
@@ -976,6 +979,10 @@ pub(crate) fn report() {
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            // The whole group's card time (`LARP_AMORTIZE`), before the cut to the heaviest kinds.
+            if let Some(group) = amortized.as_mut() {
+                group.add(name, ms(s.ticks) / frames);
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
@@ -1027,11 +1034,10 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+    let heaviest = heaviest_kinds(&all, kinds_printed());
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let draws: Vec<String> = last_stage.iter().take(draws_printed()).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
@@ -1046,6 +1052,7 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    crate::amortize::report(amortized.as_ref());
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1056,6 +1063,56 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// How many kinds the report prints: the heaviest forty, as it always did,
+/// unless `LARP_CARD_TIMES_ALL` is set (every kind) or `LARP_CARD_TIMES_TOP`
+/// names a number (all wins when both are set). The sums themselves are the
+/// same either way: this only decides how much of them is printed.
+pub(crate) fn kinds_printed() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let all = std::env::var("LARP_CARD_TIMES_ALL").ok();
+        let top = std::env::var("LARP_CARD_TIMES_TOP").ok();
+        let (n, warning) = parse_kinds_printed(all.as_deref(), top.as_deref());
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+        if n != DEFAULT_KINDS {
+            tracing::info!(kinds = ?n, "LARP_CARD_TIMES_ALL / LARP_CARD_TIMES_TOP: the card report prints {} kinds", if n == usize::MAX { "every".to_owned() } else { n.to_string() });
+        }
+        n
+    })
+}
+
+/// The report's default: the heaviest forty kinds.
+const DEFAULT_KINDS: usize = 40;
+
+/// [`kinds_printed`] from the two variables' values, and a warning for a
+/// `LARP_CARD_TIMES_TOP` that is not a whole number above 0.
+fn parse_kinds_printed(all: Option<&str>, top: Option<&str>) -> (usize, Option<String>) {
+    if all.is_some_and(|v| !v.trim().is_empty() && v.trim() != "0") {
+        return (usize::MAX, None);
+    }
+    match top.map(str::trim).filter(|v| !v.is_empty()) {
+        None => (DEFAULT_KINDS, None),
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => (n, None),
+            _ => (DEFAULT_KINDS, Some(format!("LARP_CARD_TIMES_TOP: expects a whole number above 0, not {v:?}; the heaviest {DEFAULT_KINDS} are printed"))),
+        },
+    }
+}
+
+/// The draws-by-last-stage list: the heaviest thirty, every one with
+/// `LARP_CARD_TIMES_ALL`.
+fn draws_printed() -> usize {
+    if kinds_printed() == usize::MAX { usize::MAX } else { 30 }
+}
+
+/// The `n` heaviest kinds as the report prints them (`all` sorted heaviest
+/// first: milliseconds a frame, stretches a frame, longest stretch, name).
+fn heaviest_kinds(all: &[(f64, f64, f64, String)], n: usize) -> Vec<String> {
+    all.iter().take(n).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect()
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1098,6 +1155,57 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+
+    fn kinds(count: usize) -> Vec<(f64, f64, f64, String)> {
+        (0..count).map(|i| (100.0 - i as f64 * 0.01, 1.5, 0.25, format!("kind {i}"))).collect()
+    }
+
+    /// The report line the code printed before `LARP_CARD_TIMES_ALL`.
+    fn forty_as_it_was(all: &[(f64, f64, f64, String)]) -> Vec<String> {
+        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect()
+    }
+
+    #[test]
+    fn default_output_is_the_heaviest_forty_as_before() {
+        let all = kinds(1555);
+        let (n, warning) = parse_kinds_printed(None, None);
+        assert_eq!((n, warning), (40, None));
+        assert_eq!(heaviest_kinds(&all, n), forty_as_it_was(&all));
+        assert_eq!(heaviest_kinds(&all, n).len(), 40);
+        // the same with the variables present and off
+        for (a, t) in [(Some(""), None), (Some("0"), None), (None, Some("")), (Some("0"), Some(" "))] {
+            assert_eq!(parse_kinds_printed(a, t), (40, None), "{a:?} {t:?}");
+        }
+        // fewer kinds than forty: all of them, as before
+        let few = kinds(7);
+        assert_eq!(heaviest_kinds(&few, 40), forty_as_it_was(&few));
+    }
+
+    #[test]
+    fn all_prints_every_kind_and_top_prints_n() {
+        let all = kinds(1555);
+        let (n, _) = parse_kinds_printed(Some("1"), None);
+        assert_eq!(heaviest_kinds(&all, n).len(), 1555);
+        assert_eq!(heaviest_kinds(&all, n)[..40], forty_as_it_was(&all)[..], "the heaviest forty come first and read the same");
+        let (n, _) = parse_kinds_printed(None, Some("200"));
+        assert_eq!(heaviest_kinds(&all, n).len(), 200);
+        // all wins over top
+        assert_eq!(parse_kinds_printed(Some("1"), Some("5")).0, usize::MAX);
+        // a bad top is refused with a warning and leaves the default
+        for bad in ["0", "-3", "many", "1.5"] {
+            let (n, warning) = parse_kinds_printed(None, Some(bad));
+            assert_eq!(n, 40, "{bad}");
+            assert!(warning.is_some(), "{bad}");
+        }
+        // must fail: a default that prints everything is not "unchanged"
+        let planted = parse_kinds_printed(Some("1"), None).0;
+        assert_ne!(heaviest_kinds(&all, planted), forty_as_it_was(&all), "the planted default was not caught");
     }
 }
 

@@ -514,6 +514,71 @@ fn stores_images(program: &larp_shader::NativeProgram) -> bool {
     })
 }
 
+/// `LARP_AMORTIZE`: whether a program may reach a view through an index no
+/// bind can evaluate (one it reads from memory, computes, or takes from a
+/// per-lane fetch; an address from no root parameter): the views it can store
+/// to are then not all named by the layer, so the program is not skipped.
+/// Made once per program from its console code with the translator's own
+/// resource tracing (`larp_shader::resource::track`; the translation is
+/// untouched, so no translated shader on disk changes), and kept. A program
+/// that does not build, trace or parse counts as picking.
+pub(crate) fn picks_by_memory(shader: &Shader) -> bool {
+    static KEPT: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+    let known = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&shader.hash).copied());
+    if let Some(known) = known {
+        return known;
+    }
+    let picks = container_picks_by_memory(&shader.container);
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(shader.hash.clone(), picks);
+    picks
+}
+
+fn container_picks_by_memory(container: &[u8]) -> bool {
+    use larp_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return true;
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return true;
+    };
+    match larp_shader::native_programs(part.data) {
+        Ok(programs) if !programs.is_empty() => programs.iter().any(program_picks_by_memory),
+        _ => true,
+    }
+}
+
+fn program_picks_by_memory(program: &larp_shader::NativeProgram) -> bool {
+    let Ok(p) = larp_shader::spill::build(program) else {
+        return true;
+    };
+    let st = larp_shader::structure::structure(&p);
+    match larp_shader::resource::track(&p, &program.layout, program.stage, st.as_ref().ok()) {
+        Ok(res) => has_unresolved_views(&res),
+        Err(_) => true,
+    }
+}
+
+/// Whether some resource descriptor of `res` is reached through an index
+/// that is not a root constant of the bind (`root_indexed_views` are those,
+/// each from one such descriptor): a loaded one at a computed address, a
+/// per-lane fetched one, one built around an address no root parameter gives.
+pub(crate) fn has_unresolved_views(res: &larp_shader::resource::Resources) -> bool {
+    use larp_shader::resource::{MEMORY, Role, Source};
+    let dynamic = |source: &Source| {
+        source.leaves().into_iter().any(|leaf| match leaf {
+            Source::Loaded { load, .. } => match res.scalar.binary_search_by_key(load, |(site, _)| *site) {
+                Ok(i) => res.scalar[i].1.param == MEMORY || res.scalar[i].1.dynamic.is_some(),
+                Err(_) => true,
+            },
+            Source::Fetched { .. } => true,
+            Source::Built { address, .. } => address.param == MEMORY,
+            _ => false,
+        })
+    };
+    let picked = res.descriptors.iter().filter(|d| d.role == Role::Resource && dynamic(&d.source)).count();
+    picked > res.root_indexed_views.len()
+}
+
 /// Whether a console program can store through a raw address (title
 /// memory by address, `memory.rs`): a flat, global or scalar-memory store
 /// or atomic, or code that is not all known. A program that reads by
@@ -660,6 +725,18 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
+/// `LARP_AMORTIZE` (`crate::amortize`): whether this dispatch or draw of
+/// `this` is not to be recorded this frame. False at once, before anything
+/// else is looked at, when the switch is off. `outputs` names what the
+/// bound program stores into (asked only when it is not skipped).
+#[inline]
+pub(crate) fn is_amortized(this: This, query_open: bool, outputs: &mut dyn FnMut() -> crate::amortize::Seen) -> bool {
+    if !crate::amortize::on() || this.is_null() {
+        return false;
+    }
+    crate::amortize::skip(pipeline(this).shaders.iter().map(|s| s.hash.as_str()), query_open, outputs)
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(feature = "diagnostics")]
@@ -741,6 +818,12 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline: created");
+    // `LARP_AMORTIZE`: a listed program's outputs are traced now, not mid-frame.
+    if crate::amortize::on() {
+        for s in shaders.iter().filter(|s| crate::amortize::lists(&s.hash)) {
+            let _ = picks_by_memory(s);
+        }
+    }
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
     // The structure builder's are never made; every other is queued for
@@ -1130,5 +1213,115 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+/// Test only: a compute pipeline of one shader made from `bytes`, whose
+/// host pipeline is never made (the title's pipeline object, leaked), and
+/// the shader's hash as `LARP_AMORTIZE` names it.
+#[cfg(test)]
+pub(crate) fn test_compute_pipeline(bytes: &[u8]) -> (This, String) {
+    let shader = shader("compute", bytes);
+    let hash = shader.hash.clone();
+    let shaders = vec![shader];
+    let pipeline = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host: Arc::new(make::Pending::new(shaders.clone(), None)),
+        quad: OnceLock::new(),
+        builder: false,
+        shaders,
+        bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    (Box::into_raw(pipeline).cast(), hash)
+}
+
+#[cfg(test)]
+mod picks_tests {
+    use super::has_unresolved_views;
+    use larp_shader::ir::Value;
+    use larp_shader::resource::{Address, Descriptor, MEMORY, Resources, RootIndexedView, Role, Source};
+
+    fn loaded(site: (usize, usize)) -> Descriptor {
+        Descriptor { site, role: Role::Resource, source: Source::Loaded { load: site, first: 0 } }
+    }
+
+    fn at(param: usize, dynamic: Option<u32>) -> Address {
+        Address { param, offset: 0, dynamic: dynamic.map(Value) }
+    }
+
+    fn indexed() -> RootIndexedView {
+        RootIndexedView { table_slot: 0, constant_slot: 1, constant_dword: 0, byte_offset: 0, shift: 5 }
+    }
+
+    /// A rule that only looks for per-lane fetches: misses every other kind.
+    fn blind(res: &Resources) -> bool {
+        res.descriptors.iter().any(|d| matches!(d.source, Source::Fetched { .. }))
+    }
+
+    #[test]
+    fn views_reached_by_an_index_no_bind_can_evaluate_are_found() {
+        // fixed table entry: resolved
+        let fixed = Resources { scalar: vec![((0, 1), at(0, None))], descriptors: vec![loaded((0, 1))], ..Resources::default() };
+        assert!(!has_unresolved_views(&fixed));
+        // an entry picked by a root constant: resolved (the bind evaluates it)
+        let by_constant = Resources {
+            scalar: vec![((0, 1), at(0, Some(5)))],
+            descriptors: vec![loaded((0, 1))],
+            root_indexed_views: vec![indexed()],
+            ..Resources::default()
+        };
+        assert!(!has_unresolved_views(&by_constant));
+        // an entry picked by a value the program computes or reads from memory: unresolved
+        let by_memory = Resources { scalar: vec![((0, 1), at(0, Some(5)))], descriptors: vec![loaded((0, 1))], ..Resources::default() };
+        assert!(has_unresolved_views(&by_memory));
+        // one resolved and one not, with the same table: unresolved (the count of resolved ones is not enough)
+        let mixed = Resources {
+            scalar: vec![((0, 1), at(0, Some(5))), ((0, 2), at(0, Some(6)))],
+            descriptors: vec![loaded((0, 1)), loaded((0, 2))],
+            root_indexed_views: vec![indexed()],
+            ..Resources::default()
+        };
+        assert!(has_unresolved_views(&mixed));
+        // a per-lane fetch, and a descriptor built around an address no root parameter gives
+        let fetched = Resources {
+            descriptors: vec![Descriptor { site: (0, 1), role: Role::Resource, source: Source::Fetched { load: (0, 1), first: 0 } }],
+            ..Resources::default()
+        };
+        assert!(has_unresolved_views(&fetched));
+        let built = |param| Resources {
+            descriptors: vec![Descriptor {
+                site: (0, 1),
+                role: Role::Resource,
+                source: Source::Built { address: at(param, None), bits: 0, words: [0, 0] },
+            }],
+            ..Resources::default()
+        };
+        assert!(has_unresolved_views(&built(MEMORY)));
+        assert!(!has_unresolved_views(&built(2)), "a root descriptor's own address is a root view the layer names");
+        // a phi of two fixed entries is resolved; a phi with a computed one is not
+        let phi = |dynamic| Resources {
+            scalar: vec![((0, 1), at(0, None)), ((0, 2), at(0, dynamic))],
+            descriptors: vec![Descriptor {
+                site: (0, 3),
+                role: Role::Resource,
+                source: Source::Phi {
+                    block: 1,
+                    args: vec![Source::Loaded { load: (0, 1), first: 0 }, Source::Loaded { load: (0, 2), first: 0 }],
+                },
+            }],
+            ..Resources::default()
+        };
+        assert!(!has_unresolved_views(&phi(None)));
+        assert!(has_unresolved_views(&phi(Some(9))));
+        // samplers pick nothing a program stores to
+        let sampler = Resources {
+            scalar: vec![((0, 1), at(0, Some(5)))],
+            descriptors: vec![Descriptor { site: (0, 1), role: Role::Sampler, source: Source::Loaded { load: (0, 1), first: 0 } }],
+            ..Resources::default()
+        };
+        assert!(!has_unresolved_views(&sampler));
+        // must fail: a rule blind to all but per-lane fetches misses the memory-read index
+        assert!(!blind(&by_memory) && has_unresolved_views(&by_memory), "the planted blind rule was not caught");
     }
 }

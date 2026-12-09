@@ -70,6 +70,10 @@ fn recorded(window: u64) -> Option<u64> {
     }
 }
 
+/// Test only: the lines `op` was given while the sink was set.
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) static TEST_OPS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
 /// Frames listed in `LARP_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
@@ -112,6 +116,12 @@ pub(crate) fn listed(n: u64) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
+    // Test only: a sink for the listing, in place of the capture folder.
+    #[cfg(test)]
+    if let Some(lines) = TEST_OPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        lines.push(what());
+        return;
+    }
     let window = crate::queue::presented() + 1;
     let frame = recorded(window).unwrap_or(window);
     if recorded(window).is_none() {

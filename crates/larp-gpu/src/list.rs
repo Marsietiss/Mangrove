@@ -1246,6 +1246,25 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
 /// card where a side is memory the GPU owns, [`copy_owned`]).
+/// `LARP_AMORTIZE`: a copy of `len` bytes between buffers, `to` from
+/// `from`. Into memory the CPU can see (memory the GPU does not own) it is
+/// a read back of every output of a listed program in `from`: those
+/// programs run every frame from now on. Into memory the GPU alone owns it
+/// is not, and the destination becomes one of their outputs.
+fn amortize_buffer_copy(to: Option<*mut u8>, from: Option<*mut u8>, len: u64) {
+    use crate::amortize::Out;
+    let (Some(to), Some(from)) = (to, from) else {
+        return;
+    };
+    let len = len.max(1);
+    let source = Out::Range(from as u64, from as u64 + len);
+    if crate::regions::owned(to as usize, len as usize) {
+        crate::amortize::derive(source, Out::Range(to as u64, to as u64 + len));
+    } else {
+        crate::amortize::read_back(source);
+    }
+}
+
 extern "system" fn copy_buffer_region(
     this: This,
     dst: This,
@@ -1255,6 +1274,9 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+    if crate::amortize::on() {
+        amortize_buffer_copy(buffer_range(dst, dst_offset, len), buffer_range(src, src_offset, len), len);
+    }
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1291,6 +1313,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if unlike(dst, src) {
             return;
         }
+        // The copy is an output of a listed program that stored into the source (`LARP_AMORTIZE`).
+        if crate::amortize::on() {
+            crate::amortize::derive(
+                crate::amortize::Out::Texture(src as usize),
+                crate::amortize::Out::Texture(dst as usize),
+            );
+        }
         // A source the title fills holds what its statements put there
         // (diagnostics: a use before any, counted).
         #[cfg(feature = "diagnostics")]
@@ -1307,8 +1336,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
-    ) && !copy_owned(list, to as u64, from as u64, a.min(b))
-    {
+    ) && {
+        if crate::amortize::on() {
+            amortize_buffer_copy(Some(to), Some(from), a.min(b));
+        }
+        !copy_owned(list, to as u64, from as u64, a.min(b))
+    } {
         list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
     }
 }
@@ -1358,6 +1391,10 @@ extern "system" fn copy_texture_region(
         // nobody wrote.
         static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        // A listed program (`LARP_AMORTIZE`) that stored into this texture runs every frame from now on.
+        if crate::amortize::on() {
+            crate::amortize::read_back(crate::amortize::Out::Texture(src.resource as usize));
+        }
         let made = read_back(list, dst, x, y, z, src, source_box);
         if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1384,6 +1421,17 @@ extern "system" fn copy_texture_region(
     };
     if unlike(dst.resource, src.resource) {
         return;
+    }
+    // The copy is an output of a listed program that stored into the source (`LARP_AMORTIZE`).
+    if crate::amortize::on() {
+        use crate::amortize::Out;
+        if src.kind != FOOTPRINT {
+            crate::amortize::derive(Out::Texture(src.resource as usize), Out::Texture(dst.resource as usize));
+        } else if let Some(bytes) = src.footprint.bytes()
+            && let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes)
+        {
+            crate::amortize::derive(Out::Range(data as u64, data as u64 + bytes.max(1)), Out::Texture(dst.resource as usize));
+        }
     }
     let mut from = src;
     let _upload; // keeps the source alive while this call records it
