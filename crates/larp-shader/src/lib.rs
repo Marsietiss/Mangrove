@@ -18,6 +18,11 @@ pub mod resource;
 pub mod spill;
 pub mod structure;
 
+// LARP-CACHE-KEY-2: also compiled into `larp-gpu`'s build script (`#[path]`), which
+// hashes the code a pipeline's description follows from with it.
+mod key_text;
+pub use key_text::key_text;
+
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
@@ -71,7 +76,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
-        include_str!("emit/bitcode/legacy.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
@@ -85,9 +89,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/threading.rs"),
         include_str!("emit/wave.rs"),
         include_str!("emit/xcost.rs"),
-        include_str!("emit/xcost_tests.rs"),
-        include_str!("emit/cache_key_tests.rs"),
-        include_str!("emit/equiv_tests.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
@@ -98,6 +99,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("native.rs"),
         include_str!("resource.rs"),
         include_str!("spill.rs"),
+        include_str!("key_text.rs"),
         include_str!("structure.rs"),
     ]
 }
@@ -120,15 +122,78 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
 /// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, and
-/// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
+/// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only). LARP-CACHE-KEY-2: the
+/// modules `emit/mod.rs` declares only for tests (`xcost_tests`, `cache_key_tests`,
+/// `equiv_tests`, `occ_tests`) are here, not in [`sources`]: an edit of a test changed
+/// every kept translation's key.
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/xcost_tests.rs"),
+        include_str!("emit/cache_key_tests.rs"),
+        include_str!("emit/equiv_tests.rs"),
+        include_str!("emit/occ_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
     ]
+}
+
+/// LARP-CACHE-KEY-2: translator files only a switch reaches, with the switch and what says
+/// whether its code runs (the accessor the code is gated by): in [`translator_digest`]
+/// only when it does. `emit/bitcode/legacy.rs` is reached only by
+/// `bitcode::opt`'s `prove_legacy_muls()` under `emit::xcost::legacy_mul_prove()`
+/// (`LARP_LEGACY_MUL_PROVE`), and by `xcost::counts` for the end-of-load report, which
+/// makes nothing (`tests/sources.rs` holds the references to these known sites).
+pub fn switched_sources() -> &'static [(&'static str, fn() -> bool, &'static str)] {
+    &[("LARP_LEGACY_MUL_PROVE", emit::xcost::legacy_mul_prove, include_str!("emit/bitcode/legacy.rs"))]
+}
+
+/// LARP-CACHE-KEY-2: the translator's identity in a kept translation's key when
+/// `LARP_CACHE_KEY_STABLE` is on (the default): the BLAKE3 of [`sources`], each
+/// [`key_text`] (carriage returns and the modules only tests compile left out), and of
+/// [`switched_sources`] each whose switch runs its code, so a build that changed none of
+/// the code a translation runs keeps every translation, whatever else it changed and
+/// whichever checkout's line endings it was built from.
+pub fn translator_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| digest_of(sources()))
+}
+
+/// The tag [`digest_with`] starts with: a change of what the digest takes changes it.
+pub const DIGEST_TAG: &[u8] = b"larp translator sources, key text v1 (LARP-CACHE-KEY-2)";
+
+/// [`translator_digest`] of the sources `texts`, with this run's [`switched_sources`].
+pub fn digest_of(texts: &[&str]) -> [u8; 32] {
+    let switched: Vec<(&str, bool, &str)> = switched_sources().iter().map(|&(name, on, text)| (name, on(), text)).collect();
+    digest_with(texts, &switched)
+}
+
+/// [`translator_digest`] of the sources `texts` and of the switched sources `switched`
+/// (name, whether its code runs, text): each one's name and whether it runs are in it,
+/// its text only when it runs.
+pub fn digest_with(texts: &[&str], switched: &[(&str, bool, &str)]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(DIGEST_TAG);
+    hash.update(&(texts.len() as u64).to_le_bytes());
+    for text in texts {
+        let text = key_text(text);
+        hash.update(&(text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
+    }
+    hash.update(&(switched.len() as u64).to_le_bytes());
+    for &(name, on, text) in switched {
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(&[u8::from(on)]);
+        if on {
+            let text = key_text(text);
+            hash.update(&(text.len() as u64).to_le_bytes());
+            hash.update(text.as_bytes());
+        }
+    }
+    *hash.finalize().as_bytes()
 }
 
 /// The switches the translation of a shader reads (`LARP_...`): part of

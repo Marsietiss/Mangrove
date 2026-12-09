@@ -36,6 +36,8 @@ windows = { workspace = true, features = [
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
 cc = "1"
+# LARP-CACHE-KEY-2: the digest of the code a pipeline's description follows from (`build.rs`).
+blake3.workspace = true
 
 [dev-dependencies]
 larp-shader = { workspace = true, features = ["host"] }

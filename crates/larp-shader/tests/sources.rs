@@ -29,11 +29,117 @@ fn test_only(src: &Path, name: &str) -> bool {
     } else {
         vec![src.join(dir).join("mod.rs"), src.join(dir.with_extension("rs"))]
     };
-    let decl = format!("#[cfg(test)]\nmod {stem};");
-    parents
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .any(|t| t.replace("\r\n", "\n").lines().map(str::trim).collect::<Vec<_>>().join("\n").contains(&decl))
+    // `#[cfg(test)]` or (LARP-CACHE-KEY-2) `#[cfg(all(test, ...))]` on the line before.
+    let decl = format!("mod {stem};");
+    parents.iter().filter_map(|p| std::fs::read_to_string(p).ok()).any(|t| {
+        let lines: Vec<&str> = t.lines().map(str::trim).collect();
+        lines.windows(2).any(|w| {
+            w[1] == decl && (w[0] == "#[cfg(test)]" || (w[0].starts_with("#[cfg(all(test,") && w[0].ends_with(")]")))
+        })
+    })
+}
+
+/// LARP-CACHE-KEY-2: the files of `src` the translator compiles (not data entries, not a
+/// scoped subsystem, not an auxiliary file) whose text is not in `core`: each one a
+/// translator file left out of the key. The completeness test wants none; the must-fail
+/// test leaves one out and wants it named.
+fn left_out_of(src: &Path, core: &[&str]) -> Vec<String> {
+    let mut files = Vec::new();
+    rust_files(src, &mut files);
+    files.sort();
+    let mut out = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = path.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
+        if text.starts_with(DATA_ENTRIES) || SCOPED.contains(&name.as_str()) || AUX.contains(&name.as_str()) || SWITCHED.contains(&name.as_str()) {
+            continue;
+        }
+        if !core.iter().any(|s| *s == text) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// LARP-CACHE-KEY-2: the files of `core` that only tests compile (named): a test edit in
+/// one of them would change every kept translation's key.
+fn test_only_in(src: &Path, core: &[&str]) -> Vec<String> {
+    let mut files = Vec::new();
+    rust_files(src, &mut files);
+    files.sort();
+    let mut out = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = path.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
+        if test_only(src, &name) && core.iter().any(|s| *s == text) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// (d) Completeness: every file the translator compiles is in `sources()`, and no file
+/// only tests compile is. Must fail: the same check with `emit/lower.rs` left out of the
+/// list names it, and with a test module put in names that.
+#[test]
+fn key_sources_are_complete_and_a_file_left_out_is_named() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let core = larp_shader::sources();
+    assert_eq!(left_out_of(&src, core), Vec::<String>::new(), "translator files left out of the key");
+    assert_eq!(test_only_in(&src, core), Vec::<String>::new(), "test-only files in the key");
+    // Must fail: a translator file left out is named.
+    let lower = std::fs::read_to_string(src.join("emit/lower.rs")).unwrap();
+    let short: Vec<&str> = core.iter().copied().filter(|s| *s != lower).collect();
+    assert_eq!(short.len() + 1, core.len(), "emit/lower.rs is in sources() once");
+    assert_eq!(left_out_of(&src, &short), vec!["emit/lower.rs".to_owned()]);
+    // Must fail: a test-only module put in the key is named.
+    let tests = std::fs::read_to_string(src.join("emit/xcost_tests.rs")).unwrap();
+    let mut long: Vec<&str> = core.to_vec();
+    long.push(&tests);
+    assert_eq!(test_only_in(&src, &long), vec!["emit/xcost_tests.rs".to_owned()]);
+    // The `#[cfg(all(test, windows))]` modules are seen as test-only.
+    assert!(test_only(&src, "emit/equiv_tests.rs") && test_only(&src, "emit/occ_tests.rs"));
+}
+
+/// (a) and (c) on the digest itself: a planted edit of translator code changes it; an edit
+/// of an auxiliary file, of a module only tests compile written inline, or the checkout's
+/// line endings do not.
+#[test]
+fn translator_digest_follows_translator_code_only() {
+    let core = larp_shader::sources();
+    let base = larp_shader::digest_of(core);
+    assert_eq!(&base, larp_shader::translator_digest(), "the run's digest is the digest of sources()");
+    // (a) must fail: one character of translator code changed.
+    let at = core.iter().position(|s| s.contains("fn ")).unwrap();
+    let mut planted: Vec<String> = core.iter().map(|s| s.to_string()).collect();
+    planted[at] = planted[at].replacen("fn ", "fn  ", 1);
+    let planted_refs: Vec<&str> = planted.iter().map(String::as_str).collect();
+    assert_ne!(larp_shader::digest_of(&planted_refs), base, "a translator edit must change the key");
+    // (c) line endings: the same sources with LF only, and with CRLF everywhere.
+    let lf: Vec<String> = core.iter().map(|s| s.replace('\r', "")).collect();
+    let crlf: Vec<String> = lf.iter().map(|s| s.replace('\n', "\r\n")).collect();
+    let lf_refs: Vec<&str> = lf.iter().map(String::as_str).collect();
+    let crlf_refs: Vec<&str> = crlf.iter().map(String::as_str).collect();
+    assert_eq!(larp_shader::digest_of(&lf_refs), base);
+    assert_eq!(larp_shader::digest_of(&crlf_refs), base);
+    // (c) an inline test module edited.
+    let text = "fn real() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(super::real(), 1);\n    }\n}\n";
+    let edited = text.replace("assert_eq!(super::real(), 1);", "assert!(super::real() > 0);");
+    assert_eq!(larp_shader::key_text(text), larp_shader::key_text(&edited));
+    assert_eq!(larp_shader::key_text(text), "fn real() -> u32 {\n    1\n}\n\n");
+    // Must fail: code outside the module changed, a module with another attribute between
+    // the two lines edited, and a module of another cfg, all stay in the key.
+    let outside = text.replace("    1\n", "    2\n");
+    assert_ne!(larp_shader::key_text(text), larp_shader::key_text(&outside));
+    let attr = text.replace("#[cfg(test)]\nmod tests {", "#[cfg(test)]\n#[allow(dead_code)]\nmod tests {");
+    let attr_edited = attr.replace("assert_eq!(super::real(), 1);", "assert_eq!(super::real(), 2);");
+    assert_ne!(larp_shader::key_text(&attr), larp_shader::key_text(&attr_edited));
+    let not_test = text.replace("#[cfg(test)]", "#[cfg(windows)]");
+    assert!(larp_shader::key_text(&not_test).contains("mod tests"), "only test modules leave the key");
+    // (c) no auxiliary file is in the digest's input.
+    for aux in larp_shader::aux_sources() {
+        assert!(!core.contains(aux));
+    }
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -57,8 +163,14 @@ const SCOPED: &[&str] = &[
     "emit/rayquery.rs",
     "emit/sites/plan.rs",
 ];
+/// LARP-CACHE-KEY-2: translator files only a switch reaches (`larp_shader::switched_sources`).
+const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs"];
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
+    "emit/cache_key_tests.rs",
+    "emit/equiv_tests.rs",
+    "emit/occ_tests.rs",
+    "emit/xcost_tests.rs",
     "emit/host.rs",
     "emit/rect.rs",
     "emit/validator.rs",
@@ -74,6 +186,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
     let core = larp_shader::sources();
     let scoped = larp_shader::scoped_sources();
     let aux = larp_shader::aux_sources();
+    let switched: Vec<&str> = larp_shader::switched_sources().iter().map(|s| s.2).collect();
     let mut code = 0;
     let mut missing = Vec::new();
     for path in &files {
@@ -86,6 +199,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         let in_core = core.iter().any(|s| *s == text);
         let in_scoped = scoped.iter().any(|s| *s == text);
         let in_aux = aux.iter().any(|s| *s == text);
+        let in_switched = switched.iter().any(|s| *s == text);
         if text.starts_with(DATA_ENTRIES) {
             assert!(
                 name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
@@ -107,7 +221,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 );
             }
             code += 1;
-            let count = usize::from(in_core) + usize::from(in_scoped) + usize::from(in_aux);
+            let count = usize::from(in_core) + usize::from(in_scoped) + usize::from(in_aux) + usize::from(in_switched);
             assert!(
                 count <= 1,
                 "{name}: listed across multiple source buckets ({in_core}/{in_scoped}/{in_aux})"
@@ -119,6 +233,8 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 assert!(in_scoped, "{name}: expected in `scoped_sources`");
             } else if AUX.contains(&name.as_str()) {
                 assert!(in_aux, "{name}: expected in `aux_sources`");
+            } else if SWITCHED.contains(&name.as_str()) {
+                assert!(in_switched, "{name}: expected in `switched_sources`");
             } else {
                 assert!(in_core, "{name}: expected in core `sources`");
             }
@@ -130,7 +246,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
     );
     assert_eq!(
         code,
-        core.len() + scoped.len() + aux.len(),
+        core.len() + scoped.len() + aux.len() + switched.len(),
         "`larp_shader` source lists hold an entry twice"
     );
 }
@@ -304,4 +420,88 @@ fn only_modules_declared_for_tests_are_left_out() {
     let sources = larp_shader::sources();
     let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
     assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
+}
+
+/// LARP-CACHE-KEY-2: the lines of the files other than `emit/bitcode/legacy.rs` (and the
+/// modules only tests compile) that reach into it, from `texts` (name, text).
+fn legacy_reaches(texts: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, text) in texts {
+        if SWITCHED.contains(&name.as_str()) || AUX.contains(&name.as_str()) {
+            continue;
+        }
+        for line in larp_shader::key_text(text).lines() {
+            let l = line.trim();
+            if l.starts_with("//") {
+                continue;
+            }
+            if l.contains("legacy::") || l.contains("mod legacy") || l.contains("prove_legacy_muls") || l.contains("exact_when_zero") || l.contains("Fact::") {
+                out.push((name.clone(), l.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// LARP-CACHE-KEY-2: `emit/bitcode/legacy.rs` is reached only at its known sites: its
+/// module line, the pass under `legacy_mul_prove()` (the line before the call is the
+/// gate), and the report's counts; so its code runs only with `LARP_LEGACY_MUL_PROVE` on
+/// and stays out of the key off. Must fail: a planted call from the lowering is named.
+#[test]
+fn switched_code_is_reached_only_under_its_switch() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let mut texts: Vec<(String, String)> = files
+        .iter()
+        .map(|p| (p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(p).unwrap()))
+        .collect();
+    let mut expected: Vec<(String, String)> = [
+        ("emit/bitcode.rs", "pub mod legacy;"),
+        ("emit/bitcode/opt.rs", "self.prove_legacy_muls();"),
+        ("emit/xcost.rs", "let (seen, proven) = super::bitcode::legacy::counts();"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    expected.sort();
+    let mut found = legacy_reaches(&texts);
+    found.sort();
+    assert_eq!(found, expected, "a new reach into a switched file: audit the key");
+    let opt = &texts.iter().find(|(n, _)| n == "emit/bitcode/opt.rs").unwrap().1;
+    let lines: Vec<&str> = opt.lines().map(str::trim).collect();
+    let at = lines.iter().position(|l| *l == "self.prove_legacy_muls();").unwrap();
+    assert_eq!(lines[at - 1], "if crate::emit::xcost::legacy_mul_prove() {", "the pass is not under its switch");
+    // The switched list is these files, with their switch.
+    let switched = larp_shader::switched_sources();
+    assert_eq!(switched.len(), SWITCHED.len());
+    assert_eq!(switched[0].0, "LARP_LEGACY_MUL_PROVE");
+    assert_eq!(switched[0].2, std::fs::read_to_string(src.join("emit/bitcode/legacy.rs")).unwrap());
+    // Must fail: a planted reach from the lowering is named.
+    let lower = texts.iter_mut().find(|(n, _)| n == "emit/lower.rs").unwrap();
+    lower.1.push_str("\nfn planted() { let _ = super::bitcode::legacy::counts(); }\n");
+    let found = legacy_reaches(&texts);
+    assert!(found.iter().any(|(n, l)| n == "emit/lower.rs" && l.contains("legacy::counts")), "the planted reach was not seen");
+}
+
+/// LARP-CACHE-KEY-2: a switched file is in the digest only with its code running: off, an
+/// edit of it leaves the digest (so the key) as it is; on, the edit changes it (must fail),
+/// and on and off are different digests.
+#[test]
+fn a_switched_file_is_in_the_key_only_when_its_switch_runs_it() {
+    let core = larp_shader::sources();
+    let (name, _, text) = larp_shader::switched_sources()[0];
+    let edited = text.replacen("fn ", "fn  ", 1);
+    assert_ne!(edited, text);
+    let off = larp_shader::digest_with(core, &[(name, false, text)]);
+    assert_eq!(off, larp_shader::digest_with(core, &[(name, false, &edited)]), "off: an edit of the switched file changed the key");
+    let on = larp_shader::digest_with(core, &[(name, true, text)]);
+    assert_ne!(on, off, "on and off the same key");
+    assert_ne!(on, larp_shader::digest_with(core, &[(name, true, &edited)]), "on: an edit of the switched file kept the key");
+    // This run (the switch unset in the test's environment unless set): the run's digest is
+    // the one its accessor says.
+    let running = (larp_shader::switched_sources()[0].1)();
+    let expect = if running { on } else { off };
+    assert_eq!(&expect, larp_shader::translator_digest());
 }

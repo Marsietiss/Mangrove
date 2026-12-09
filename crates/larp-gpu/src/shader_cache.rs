@@ -172,6 +172,74 @@ fn build_per_program() -> &'static [u8; 32] {
 /// The per-program key's tag: in its identity and in each program's switch digest.
 const PER_PROGRAM_TAG: &[u8] = b"LARP-CACHE-KEY-1 per-program key v1";
 
+/// This file's text, as the key takes it ([`code_identity`]).
+const OWN_SOURCE: &str = include_str!("shader_cache.rs");
+
+/// `LARP_CACHE_KEY_STABLE` (LARP-CACHE-KEY-2, launch, read once): unset, empty, `1`,
+/// `on`: the translator's code enters the key as [`code_identity`] (the default); `0` or
+/// `off`: as before, every source of `larp_shader::sources` and the whole of this file
+/// byte for byte, so a rebuild that edited only a test of the translator, a counter here,
+/// or the checkout's line endings, translated every shader again. Any other value warns
+/// and is on.
+pub(crate) fn stable_key() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("LARP_CACHE_KEY_STABLE").ok();
+        let on = parse_stable(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(value = value.as_deref().unwrap_or(""), "LARP_CACHE_KEY_STABLE: not a value it takes (0, 1): on");
+            true
+        });
+        tracing::info!(
+            stable = on,
+            translator = %blake3::Hash::from_bytes(*larp_shader::translator_digest()).to_hex(),
+            entry_code = %blake3::Hash::from_bytes(*blake3::hash(larp_shader::key_text(keyed_region(OWN_SOURCE)).as_bytes()).as_bytes()).to_hex(),
+            "shader cache: the translator's identity in the key (LARP_CACHE_KEY_STABLE; translator = its sources' digest)"
+        );
+        on
+    })
+}
+
+/// What `LARP_CACHE_KEY_STABLE`'s value `v` asks for; `None`: a value it does not take.
+fn parse_stable(v: Option<&str>) -> Option<bool> {
+    match v.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("" | "1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some(_) => None,
+    }
+}
+
+/// The tag [`code_identity`] starts with.
+const STABLE_TAG: &[u8] = b"LARP-CACHE-KEY-2 stable code identity v1";
+
+/// The marks around the part of this file in the key, spelt in two pieces so that the
+/// marks' own text here is not taken for them.
+const KEYED_OPEN: &str = concat!("// CACHE-", "KEY{");
+const KEYED_CLOSE: &str = concat!("// CACHE-", "KEY}");
+
+/// The part of `own` between the marks, the marks' lines included; all of `own` when they
+/// are not both there in order (more in the key, never less).
+fn keyed_region(own: &str) -> &str {
+    let Some(open) = own.find(KEYED_OPEN) else { return own };
+    let Some(close) = own[open..].find(KEYED_CLOSE) else { return own };
+    let end = open + close + KEYED_CLOSE.len();
+    &own[open..end]
+}
+
+/// LARP-CACHE-KEY-2: the code in the key with `LARP_CACHE_KEY_STABLE` on: the translator's
+/// digest (`larp_shader::translator_digest`: its sources, without carriage returns or the
+/// modules only tests compile) and this file's part that makes, reads and writes an entry
+/// ([`keyed_region`], as `larp_shader::key_text` takes it). Nothing of the executable:
+/// a build that changed neither keeps every translation.
+fn code_identity(translator: &[u8; 32], own: &str) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(STABLE_TAG);
+    hash.update(translator);
+    let entry = larp_shader::key_text(keyed_region(own));
+    hash.update(&(entry.len() as u64).to_le_bytes());
+    hash.update(entry.as_bytes());
+    *hash.finalize().as_bytes()
+}
+
 /// [`build`]'s hash; `per_program`: [`build_per_program`]'s. Without it, the bytes hashed
 /// are those of the key before LARP-CACHE-KEY-1, in the same order.
 fn build_hash(per_program: bool) -> [u8; 32] {
@@ -184,9 +252,17 @@ fn build_hash(per_program: bool) -> [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+        if stable_key() {
+            hash.update(&code_identity(larp_shader::translator_digest(), OWN_SOURCE));
+        } else {
+            // The sources as before (`emit/bitcode/legacy.rs`, now among the switched ones,
+            // in its place at the end of the list's order is not kept: this formula's key
+            // changed with this file anyway).
+            let switched = larp_shader::switched_sources().iter().map(|s| s.2);
+            for source in larp_shader::sources().iter().copied().chain(switched).chain([OWN_SOURCE]) {
+                hash.update(&(source.len() as u64).to_le_bytes());
+                hash.update(source.as_bytes());
+            }
         }
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
@@ -271,6 +347,10 @@ fn program_key(container: &[u8]) -> [u8; 32] {
     }
     program_switches(admitted.as_ref().map(|a| &a[..]), |name| std::env::var_os(name))
 }
+
+// CACHE-KEY{ (LARP-CACHE-KEY-2: from here to the closing mark, the part of this file that
+// makes, reads and writes an entry; with `LARP_CACHE_KEY_STABLE` on it is in every key,
+// [`code_identity`], and the rest of the file is not.)
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
@@ -679,6 +759,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     })
 }
 
+// CACHE-KEY} (the end of the part in the key)
+
 #[cfg(test)]
 #[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
 mod page_boundary;
@@ -943,6 +1025,170 @@ mod key_tests {
         let (_, mismatched3, _) = check_counts();
         assert_eq!(lookup(&truth, true).dxil[0], 1);
         assert_eq!(check_counts().1, mismatched3, "a correct entry counted as a mismatch");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// LARP-CACHE-KEY-2: the stable key (`LARP_CACHE_KEY_STABLE`, [`code_identity`]) on a cache
+/// in a temporary folder with translations made up by the test (no device, no title).
+#[cfg(test)]
+mod stable_key_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn shader(tag: u8) -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x49, 0x4c, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    /// The sources with one character of translator code changed (`fn ` -> `fn  ` in the
+    /// first source that has one): a change of translation.
+    fn planted_sources() -> Vec<String> {
+        let core = larp_shader::sources();
+        let at = core.iter().position(|s| s.contains("fn ")).unwrap();
+        let mut planted: Vec<String> = core.iter().map(|s| s.to_string()).collect();
+        planted[at] = planted[at].replacen("fn ", "fn  ", 1);
+        planted
+    }
+
+    fn digest(sources: &[String]) -> [u8; 32] {
+        larp_shader::digest_of(&sources.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn stable_switch_parses() {
+        for v in [None, Some(""), Some("1"), Some("on"), Some(" TRUE ")] {
+            assert_eq!(parse_stable(v), Some(true), "{v:?}");
+        }
+        for v in [Some("0"), Some("off"), Some("no")] {
+            assert_eq!(parse_stable(v), Some(false), "{v:?}");
+        }
+        assert_eq!(parse_stable(Some("2")), None);
+    }
+
+    /// The marks are found, in order, around the code that makes, reads and writes an
+    /// entry, and the rest of the file (key modes, counters, reports, tests) is outside.
+    #[test]
+    fn the_keyed_region_holds_the_entry_code_and_only_it() {
+        let region = keyed_region(OWN_SOURCE);
+        assert_ne!(region.len(), OWN_SOURCE.len(), "the marks were not found: the whole file is in the key");
+        for inside in ["fn host_shader(", "fn host_shader_quad_masked(", "fn translation(", "fn cached(", "fn encode(", "fn decode(", "fn root_code(", "fn root_type(", "const VERSION: u32", "const KEYED: usize", "const MAGIC", "impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F>"] {
+            assert!(region.contains(inside), "{inside} is not in the keyed region");
+        }
+        for not_in in ["fn key_report(", "fn counts(", "fn parse_key_mode(", "fn stable_key(", "fn code_identity(", "mod key_tests", "mod stable_key_tests"] {
+            assert!(!region.contains(not_in), "{not_in} is in the keyed region");
+        }
+        // The translator is called from inside the region, and not from the code before it
+        // (after it come only tests).
+        assert!(region.contains("larp_shader::emit::translate(c)") && region.contains("larp_shader::emit::translate_quad_masked(c)"));
+        let before = &OWN_SOURCE[..OWN_SOURCE.find(region).unwrap()];
+        assert!(!before.contains("emit::translate"), "a call of the translator before the keyed region");
+        // Must fail: without its closing mark, the whole file is taken.
+        let open_only = OWN_SOURCE.replace(KEYED_CLOSE, "// CLOSE GONE");
+        assert_eq!(keyed_region(&open_only), open_only.as_str());
+    }
+
+    /// (a) A changed translator source changes the key; (c) a change outside the translator
+    /// (a test of the translator, this file's code outside the keyed region, a comment
+    /// there, the line endings) leaves it unchanged; a change inside the keyed region
+    /// changes it.
+    #[test]
+    fn the_key_follows_translator_code_only() {
+        let base = code_identity(larp_shader::translator_digest(), OWN_SOURCE);
+        println!("LARP-CACHE-KEY-2 code identity (this build): {}", blake3::Hash::from_bytes(base).to_hex());
+        // (a) must fail: a planted translator edit.
+        let planted = code_identity(&digest(&planted_sources()), OWN_SOURCE);
+        println!("LARP-CACHE-KEY-2 code identity (planted translator edit): {}", blake3::Hash::from_bytes(planted).to_hex());
+        assert_ne!(planted, base, "a translator edit kept the key");
+        // (c) outside the keyed region of this file: a counter's report line edited.
+        let outside = OWN_SOURCE.replacen("fn key_report() -> Option<String> {", "fn key_report() -> Option<String> {\n    // edited", 1);
+        assert_ne!(outside, OWN_SOURCE);
+        assert_eq!(code_identity(larp_shader::translator_digest(), &outside), base, "an edit outside the keyed region changed the key");
+        // (c) the line endings of this file.
+        let crlf = OWN_SOURCE.replace('\r', "").replace('\n', "\r\n");
+        assert_eq!(code_identity(larp_shader::translator_digest(), &crlf), base, "line endings changed the key");
+        // (c) a test module of the translator edited: not among the sources at all.
+        let tests = larp_shader::aux_sources();
+        assert!(tests.iter().any(|s| s.contains("fn ") && s.contains("#[test]")));
+        assert!(!larp_shader::sources().iter().any(|s| tests.contains(s)));
+        // Must fail: inside the keyed region (the entry's encoding) the key changes.
+        let inside = OWN_SOURCE.replacen("const MAGIC: &[u8; 4] = b\"VSH1\";", "const MAGIC: &[u8; 4] = b\"VSH2\";", 1);
+        assert_ne!(inside, OWN_SOURCE);
+        assert_ne!(code_identity(larp_shader::translator_digest(), &inside), base, "an edit of the entry's encoding kept the key");
+        // The legacy formula, for the record: a test edit or line endings changed it.
+        let legacy = |own: &str, sources: &[&str]| {
+            let mut hash = blake3::Hasher::new();
+            for source in sources.iter().copied().chain([own]) {
+                hash.update(&(source.len() as u64).to_le_bytes());
+                hash.update(source.as_bytes());
+            }
+            *hash.finalize().as_bytes()
+        };
+        let core = larp_shader::sources();
+        let switched: Vec<&str> = larp_shader::switched_sources().iter().map(|s| s.2).collect();
+        let all: Vec<&str> = core.iter().copied().chain(switched).collect();
+        println!("LARP-CACHE-KEY-2 legacy code identity (this build, LARP_CACHE_KEY_STABLE=0): {}", blake3::Hash::from_bytes(legacy(OWN_SOURCE, &all)).to_hex());
+        assert_ne!(legacy(OWN_SOURCE, core), legacy(&outside, core), "legacy: an edit outside the region changed the key");
+        assert_ne!(legacy(OWN_SOURCE, core), legacy(&crlf, core), "legacy: line endings changed the key");
+    }
+
+    /// (b) A stale entry is never served after a translation change: stored under the key of
+    /// this translator, looked up with the key of a translator one character different, the
+    /// lookup misses and returns the new translation. Must fail: with the old key kept for
+    /// the changed translator (what an identity that left the change out would do), the
+    /// stale entry is served, and the test sees it.
+    #[test]
+    fn a_stale_entry_is_never_served_after_a_translation_change() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-cache-key2-{}-{unique}", std::process::id()));
+        let cache = Cache::open(&dir).expect("temporary cache");
+        let made = AtomicUsize::new(0);
+        let rules = [3u8; 32];
+        let lookup = |build: &[u8; 32], tag: u8| {
+            cached(&cache, "shader.dxil", build, true, false, &rules, None, false, b"container-1", |_| {
+                made.fetch_add(1, Ordering::Relaxed);
+                Ok(shader(tag))
+            })
+            .expect("lookup")
+        };
+        let key_a = code_identity(larp_shader::translator_digest(), OWN_SOURCE);
+        let key_b = code_identity(&digest(&planted_sources()), OWN_SOURCE);
+        // Stored under key A (translation 1), served from the cache on the next lookup.
+        assert_eq!(lookup(&key_a, 1).dxil[4], 1);
+        assert_eq!(lookup(&key_a, 1).dxil[4], 1);
+        assert_eq!(made.load(Ordering::Relaxed), 1, "key A: not served from the cache");
+        // The translation changed (translator B makes translation 2): the lookup misses.
+        let got = lookup(&key_b, 2);
+        println!(
+            "LARP-CACHE-KEY-2 stale-entry test: key A {} stored translation 1; key B {} (translator changed) got translation {} with {} translations made",
+            &blake3::Hash::from_bytes(key_a).to_hex()[..16],
+            &blake3::Hash::from_bytes(key_b).to_hex()[..16],
+            got.dxil[4],
+            made.load(Ordering::Relaxed)
+        );
+        assert_eq!(got.dxil[4], 2, "a stale entry was served after a translation change");
+        assert_eq!(made.load(Ordering::Relaxed), 2, "the changed translator did not translate");
+        // Must fail: the changed translator under the old key is served the stale entry.
+        assert_eq!(lookup(&key_a, 2).dxil[4], 1, "must-fail control: the old key should serve the stale entry");
+        assert_eq!(made.load(Ordering::Relaxed), 2);
+        // (c) a rebuild that changed nothing of the translator (key A again): served, no translation.
+        assert_eq!(lookup(&code_identity(larp_shader::translator_digest(), &OWN_SOURCE.replace('\r', "")), 1).dxil[4], 1);
+        assert_eq!(made.load(Ordering::Relaxed), 2, "an unchanged translator translated again");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

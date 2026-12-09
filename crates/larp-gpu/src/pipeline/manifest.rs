@@ -366,7 +366,8 @@ struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
     /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
+    /// pipeline and every other compiled part; with `LARP_CACHE_KEY_STABLE` on, the
+    /// digest of the code a description follows from instead ([`code_part`]).
     exe: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
     /// are in [`Parts::exe`].
@@ -419,6 +420,11 @@ impl Parts {
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+    // LARP-CACHE-KEY-2: with `LARP_CACHE_KEY_STABLE` on (the default), the code a
+    // description follows from ([`code_part`]) stands where the executable's hash stood.
+    if crate::shader_cache::stable_key() {
+        return Some(parts_now(dir, code_part(env!("LARP_DESCRIPTION_CODE"), larp_shader::translator_digest())).identity());
+    }
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -426,8 +432,29 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
+    Some(parts_now(dir, exe).identity())
+}
+
+/// LARP-CACHE-KEY-2: the part that stands for the code with `LARP_CACHE_KEY_STABLE` on:
+/// the digest of the code a description follows from (`LARP_DESCRIPTION_CODE`, made by
+/// `build.rs`: this crate, the crates it builds on, the lock file, the toolchain, the
+/// shaders compiled in, the profile and features) and the translator's digest. Every other
+/// part (the blobs' folder with the adapter and driver, the translation's settings, the
+/// replacements, the NVIDIA driver, the static samplers' places with their generation, the
+/// D3D12 runtime, the environment) is as before.
+fn code_part(description: &str, translator: &[u8; 32]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"LARP-CACHE-KEY-2 warm manifest code part v1");
+    hash.update(&(description.len() as u64).to_le_bytes());
+    hash.update(description.as_bytes());
+    hash.update(translator);
+    *hash.finalize().as_bytes()
+}
+
+/// This run's [`Parts`] with `exe` as the code's part.
+fn parts_now(dir: &Path, exe: [u8; 32]) -> Parts {
     let host = crate::host::host();
-    let parts = Parts {
+    Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
         translation: translation_settings(),
@@ -439,8 +466,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
-    };
-    Some(parts.identity())
+    }
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -584,6 +610,31 @@ mod tests {
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
         assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
         assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+    }
+
+    /// LARP-CACHE-KEY-2: the code part follows the description code's digest and the
+    /// translator's (must fail: one digit of either changed changes it), and not the
+    /// executable: it is a constant of the build (`env!`), the same for two executables
+    /// built from the same code.
+    #[test]
+    fn the_code_part_follows_the_code_not_the_executable() {
+        let code = env!("LARP_DESCRIPTION_CODE");
+        assert_eq!(code.len(), 64, "LARP_DESCRIPTION_CODE is a BLAKE3 in hex");
+        let translator = larp_shader::translator_digest();
+        let base = code_part(code, translator);
+        assert_eq!(base, code_part(code, translator), "deterministic");
+        let mut other = code.to_owned().into_bytes();
+        other[0] = if other[0] == b'0' { b'1' } else { b'0' };
+        assert_ne!(code_part(std::str::from_utf8(&other).unwrap(), translator), base, "a description code change kept the part");
+        let mut t2 = *translator;
+        t2[0] ^= 1;
+        assert_ne!(code_part(code, &t2), base, "a translator change kept the part");
+        let mut p = parts();
+        p.exe = base;
+        let mut q = parts();
+        q.exe = code_part(code, &t2);
+        assert_ne!(p.identity(), q.identity(), "the code part is not in the identity");
+        println!("LARP-CACHE-KEY-2 description code (this build): {code}");
     }
 
     #[test]

@@ -519,3 +519,41 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+/// LARP-CACHE-KEY-2: a blob's file is keyed by what decides the blob and by nothing of the
+/// executable: its name by the kind, the root signature, the translated code (the DXIL)
+/// and the state (the static samplers' places with their generation, #2206, are in it),
+/// its folder by the adapter, the driver and PIX. Two builds that make the same DXIL,
+/// root signature and state on one adapter and driver share it; must fail: one byte of
+/// any of them changed is another file.
+#[test]
+fn a_blob_is_keyed_by_what_decides_it_not_by_the_executable() {
+    let root_sig: &[u8] = b"root signature";
+    let vs: &[u8] = b"DXIL vs";
+    let ps: &[u8] = b"DXIL ps";
+    let state = "graphics state; sampler places gen 1";
+    let base = name("graphics", root_sig, &[vs, ps], state);
+    assert_eq!(base, name("graphics", root_sig, &[vs, ps], state), "the same inputs, the same name");
+    for (what, other) in [
+        ("kind", name("mesh triangles", root_sig, &[vs, ps], state)),
+        ("root signature", name("graphics", b"root signaturf", &[vs, ps], state)),
+        ("DXIL", name("graphics", root_sig, &[vs, b"DXIL pt"], state)),
+        ("state", name("graphics", root_sig, &[vs, ps], "graphics state; sampler places gen 2")),
+        ("a byte moved between parts", name("graphics", root_sig, &[b"DXIL vsD", b"XIL ps"], state)),
+    ] {
+        assert_ne!(other, base, "{what} did not change the blob's name");
+    }
+    let scratch = Scratch::new();
+    let folder = |identity| disk(&scratch.0, identity).entries.unwrap();
+    let a = folder(A);
+    assert_eq!(a, folder(A), "the same adapter and driver, the same folder");
+    assert_ne!(a, folder(WindowsIdentity { driver: 11, ..A }), "the driver did not change the folder");
+    assert_ne!(a, folder(WindowsIdentity { adapter: [0xA2; 32], ..A }), "the adapter did not change the folder");
+    assert_ne!(a, folder(WindowsIdentity { pix: true, ..A }), "PIX did not change the folder");
+    // Nothing of the executable: the folder's name holds the adapter, the driver and the
+    // mode only.
+    let leaf = a.file_name().unwrap().to_string_lossy().into_owned();
+    let exe = std::env::current_exe().unwrap();
+    let exe_name = exe.file_stem().unwrap().to_string_lossy();
+    assert!(!leaf.contains(&*exe_name), "{leaf}");
+    assert_eq!(leaf, format!("blobs-windows-v1-{}-{:016x}-plain", blake3::Hash::from_bytes(A.adapter), A.driver));
+}
