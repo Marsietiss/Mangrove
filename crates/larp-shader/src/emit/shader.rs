@@ -240,6 +240,11 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// LowPrecisionPresent and UseNativeLowPrecision: 16-bit types, native
+    /// (`SFI0` NativeLowPrecision). Only a module with a 16-bit float
+    /// (`LARP_F16_NATIVE=1`, `Module::uses_half`) has them.
+    pub const LOW_PRECISION: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
 }
 
 pub(crate) struct Types {
@@ -825,6 +830,15 @@ impl Shader {
                 }
             }
         }
+        // Native 16-bit types where a 16-bit float is left (`LARP_F16_NATIVE=1`); no
+        // module has one otherwise, and nothing changes for it.
+        let half = self.m.uses_half();
+        self.m.native_low_precision = half;
+        if half {
+            self.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+        } else {
+            self.flags &= !(flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION);
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1184,6 +1198,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

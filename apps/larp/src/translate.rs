@@ -294,6 +294,13 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    let (f16_sites, legacy_seen, legacy_proven) = larp_shader::emit::xcost::counts();
+    println!(
+        "cost         {f16_sites} f16 narrowings to nearest even (LARP_F16_NATIVE={}); legacy-multiply          guards {legacy_seen} seen, {legacy_proven} left out (LARP_LEGACY_MUL_PROVE={}, 0 seen when off);          LARP_XLATE_LOADS={}",
+        larp_shader::emit::xcost::f16_native(),
+        u8::from(larp_shader::emit::xcost::legacy_mul_prove()),
+        larp_shader::emit::xcost::xlate_loads()
+    );
     println!(
         "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
          without a live lane leaves at, {} every lane goes on past; listed with --list); {} \

@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub mod legacy;
 pub mod opt;
 mod pairs;
 
@@ -92,6 +93,9 @@ enum TypeDef {
     Int(u32),
     Float,
     Double,
+    /// A 16-bit float (`LARP_F16_NATIVE=1` only: a module with one declares native
+    /// 16-bit types, [`Module::native_low_precision`]).
+    Half,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
@@ -169,6 +173,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// A float narrowed to a smaller float (`LARP_F16_NATIVE=1` only).
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -296,9 +302,41 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// The module declares native 16-bit types (`UseNativeLowPrecision`): its data
+    /// layout is then the one of 16-bit scalars stored as 16 bits, as the validator
+    /// requires of such a module. Off for every module but one with a [`TypeDef::Half`]
+    /// value (`LARP_F16_NATIVE=1`).
+    pub(crate) native_low_precision: bool,
 }
 
 impl Module {
+    /// The module's data layout: DXIL's legacy one (16-bit scalars stored as 32 bits,
+    /// minimum precision), or with native 16-bit types the one DXC writes for them.
+    fn data_layout(&self) -> &'static [u8] {
+        if self.native_low_precision {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        }
+    }
+
+    /// Whether any reached instruction has a 16-bit float result or operand.
+    pub(crate) fn uses_half(&self) -> bool {
+        let half = |t: Ty| self.types[t.0 as usize] == TypeDef::Half;
+        if !self.types.iter().any(|t| *t == TypeDef::Half) {
+            return false;
+        }
+        let reached = self.reached();
+        self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).any(|(_, blk)| {
+            blk.phis.iter().chain(&blk.body).any(|&i| {
+                let inst = &self.insts[i as usize];
+                let mut any = half(inst.ty);
+                for_each_operand(&inst.op, |v| any |= half(self.type_of(v)));
+                any
+            })
+        })
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -352,6 +390,10 @@ impl Module {
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
+    }
+    /// The 16-bit float type (`LARP_F16_NATIVE=1` only).
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -749,6 +791,119 @@ impl Module {
         live
     }
 
+    /// `LARP_MESH_LOOP` (LARP-SHADER-2): a mesh program of `passes` waves of 32 threads
+    /// becomes a program of one wave that runs its code `passes` times, pass `k` as the
+    /// threads `32 k` to `32 k + 31` (its flat thread index, `flattenedThreadIdInGroup`,
+    /// is `32 k` plus the lane's). NVIDIA runs a mesh group in one warp, and so keeps the
+    /// state of all its threads in each lane's registers at once (measured on the RTX
+    /// 5080: one program 64 registers at 32 threads, 112 at 64, 197 at 128); in the loop a
+    /// lane holds one pass's at a time. The caller declares the group 32 threads wide.
+    ///
+    /// The same program, thread for thread: each pass is one host wave of the threads it
+    /// stands for, in the order the host makes waves of a group's flat indices, so wave
+    /// operations see the same lanes; the loop is uniform, so every lane takes every pass.
+    /// The output counts are set once, before the loop. Refused (`Err`, the module
+    /// unchanged) where a pass would see another's work or its thread index otherwise:
+    /// thread-group shared memory, a barrier, a thread id other than the flat index, a
+    /// count call not in the entry block, or no flat index read at all.
+    ///
+    /// `planted` (tests only) starts at the second pass, so the first wave's threads (0 to 31,
+    /// which every program that writes an output has) never run: a wrong form the
+    /// equivalence check must catch. (Swapping lanes in pairs is not one: it relabels every
+    /// use of the index alike; stopping a pass early is not seen where threads 96 and up
+    /// write nothing.)
+    pub(crate) fn mesh_loop(&mut self, passes: u32, planted: bool) -> Result<(), &'static str> {
+        if passes < 2 {
+            return Err("one wave: nothing to loop");
+        }
+        if self.globals.iter().any(|g| g.space == 3) {
+            return Err("thread-group shared memory");
+        }
+        let reached = self.reached();
+        let mut flats = Vec::new();
+        let mut counts = None;
+        for (b, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let Op::Call(f, _) = &self.insts[i as usize].op else { continue };
+                let name = self.funcs[*f as usize].name.as_str();
+                if name.starts_with("dx.op.flattenedThreadIdInGroup") {
+                    flats.push(i);
+                } else if name.starts_with("dx.op.threadId") || name.starts_with("dx.op.barrier") {
+                    return Err("a thread id other than the flat index, or a barrier");
+                } else if name.starts_with("dx.op.setMeshOutputCounts") {
+                    if counts.is_some() || b != 0 {
+                        return Err("output counts set twice or not in the entry block");
+                    }
+                    counts = Some(i);
+                }
+            }
+        }
+        let Some(&first_flat) = flats.first() else {
+            return Err("no flat thread index read");
+        };
+        let rets: Vec<usize> = (0..self.blocks.len())
+            .filter(|&b| reached[b] && matches!(self.blocks[b].term, Some(Term::Ret)))
+            .collect();
+        // The entry's code moves to the loop's header; the entry keeps the counts.
+        let header = self.new_block();
+        let moved = std::mem::take(&mut self.blocks[0]);
+        self.blocks[header] = moved;
+        for inst in &mut self.insts {
+            if let Op::Phi(inc) = &mut inst.op {
+                for x in inc.iter_mut().filter(|x| x.1 == 0) {
+                    x.1 = header;
+                }
+            }
+        }
+        if let Some(c) = counts {
+            self.blocks[header].body.retain(|&i| i != c);
+            self.blocks[0].body.push(c);
+        }
+        self.blocks[0].term = Some(Term::Br(header));
+        // The pass number and the thread's index in the console's group, at the header's top.
+        let i32t = self.int(32);
+        let pass = self.phi(header, i32t);
+        let made = self.new_block();
+        let Op::Call(flat_fn, flat_args) = self.insts[first_flat as usize].op.clone() else { unreachable!() };
+        let lane = self.push(made, i32t, Op::Call(flat_fn, flat_args));
+        let five = self.i32(5);
+        let base = self.bin(made, Bin::Shl, pass, five);
+        let index = self.bin(made, Bin::Add, base, lane);
+        let mut top = std::mem::take(&mut self.blocks[made].body);
+        let fresh = top.clone();
+        top.append(&mut self.blocks[header].body);
+        self.blocks[header].body = top;
+        let olds: Vec<V> = flats.iter().map(|&i| V::Inst(i)).collect();
+        for i in 0..self.insts.len() as u32 {
+            if !fresh.contains(&i) {
+                map_operands(&mut self.insts[i as usize].op, |v| {
+                    if olds.contains(v) {
+                        *v = index;
+                    }
+                });
+            }
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|i| !flats.contains(i));
+        }
+        // Every return ends a pass; the last pass returns.
+        let latch = self.new_block();
+        let exit = self.new_block();
+        for b in rets {
+            let b = if b == 0 { header } else { b };
+            self.blocks[b].term = Some(Term::Br(latch));
+        }
+        let one = self.i32(1);
+        let next = self.bin(latch, Bin::Add, pass, one);
+        let limit = self.i32(passes);
+        let more = self.cmp(latch, pred::IULT, next, limit);
+        self.blocks[latch].term = Some(Term::CondBr(more, header, exit));
+        self.blocks[exit].term = Some(Term::Ret);
+        let first = self.i32(u32::from(planted));
+        self.set_phi(pass, vec![(first, 0), (next, latch)]);
+        Ok(())
+    }
+
     /// Gives every loop one latch ([`Self::split_shared_latches`],
     /// [`Self::unify_latches`]) and changes nothing else: no value is
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
@@ -977,6 +1132,7 @@ impl Module {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -1003,11 +1159,7 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        w.record_bytes(3, &[], self.data_layout());
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id

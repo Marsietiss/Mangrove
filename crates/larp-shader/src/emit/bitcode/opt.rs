@@ -70,6 +70,19 @@ pub const FIRST: u32 = 32;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+/// Not in [`ALL`], never set by `LARP_SHADER_OPT`: `LARP_XLATE_LOADS=wide`
+/// (`crate::emit::xcost`; ported from the open upstream pull request 3145,
+/// `coalesce_raw_loads`, GPL-3.0-or-later): one-dword raw reads of one read-only view
+/// at adjacent places in one block, with no write between them, read as one read of
+/// up to four dwords. D3D bounds each dword of a raw read on its own (an out-of-bounds
+/// dword reads 0), so the wide read gives each dword what its own read gave.
+pub const WIDE: u32 = 128;
+/// Not in [`ALL`]: `LARP_XLATE_LOADS=dom` (pull request 3145, `DOM_LOADS`): a raw
+/// read of a read-only view gives the result of the same read in a block above it
+/// when no write (a store, an atomic, a barrier) lies on any path between them
+/// ([`Module::memory_regions`]): [`LOADS`] across blocks, under the same reasoning
+/// (another thread's unsynchronised store may fall before both reads).
+pub const DOM_LOADS: u32 = 256;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -397,7 +410,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -457,7 +470,16 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        // `LARP_XLATE_LOADS`; unset, `passes` is as given.
+        let loads = crate::emit::xcost::xlate_loads();
+        let mut passes = passes;
+        if loads & crate::emit::xcost::LOADS_WIDE != 0 {
+            passes |= WIDE;
+        }
+        if loads & crate::emit::xcost::LOADS_DOM != 0 {
+            passes |= DOM_LOADS;
+        }
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | WIDE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -466,10 +488,17 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
+                if passes & WIDE != 0 {
+                    changed |= self.coalesce_raw_loads();
+                }
                 if !changed {
                     break;
                 }
             }
+        }
+        // `LARP_LEGACY_MUL_PROVE` (`bitcode/legacy.rs`); off, nothing here runs.
+        if crate::emit::xcost::legacy_mul_prove() {
+            self.prove_legacy_muls();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -1011,17 +1040,25 @@ impl Module {
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
+        // [`DOM_LOADS`]: the raw reads of read-only views every path to the block has
+        // made, by memory region (no write between); empty unless the pass runs.
+        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
+        let mut dom: FxHashMap<(usize, u32, Vec<V>), V> = FxHashMap::default();
+        let mut dom_undo: Vec<(usize, u32, Vec<V>)> = Vec::new();
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize),
+            Leave(usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark) => {
+                Step::Leave(known_mark, bits_mark, cmp_mark, dom_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
+                    }
+                    for k in dom_undo.drain(dom_mark..) {
+                        dom.remove(&k);
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -1035,6 +1072,8 @@ impl Module {
             let known_mark = known_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
+            let dom_mark = dom_undo.len();
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -1130,6 +1169,21 @@ impl Module {
                         Lookup::Unkeyable => {}
                     }
                 }
+                // [`DOM_LOADS`]: the same raw read of a read-only view above, in the
+                // same memory region.
+                if regions.is_some()
+                    && class == Effect::Reads
+                    && let Some((f, args, _)) = self.raw_srv_load(i)
+                {
+                    let key = (region, f, args.to_vec());
+                    if let Some(&first) = dom.get(&key) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    dom.insert(key.clone(), V::Inst(i));
+                    dom_undo.push(key);
+                }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
                 if passes & LOADS != 0
@@ -1142,6 +1196,7 @@ impl Module {
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    region = self.blocks.len() + i as usize;
                 }
                 kept.push(i);
             }
@@ -1151,7 +1206,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
+            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, dom_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -1174,6 +1229,381 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`DOM_LOADS`] (pull request 3145, `memory_regions`): per block, the memory
+    /// region it begins in. A block takes its predecessors' last region only when they
+    /// all end in one; a back edge not yet walked begins a new region at the loop's
+    /// head, and a write (a store, an atomic, a barrier) begins one after it. Region
+    /// ids: a block's number, or the number of blocks plus the write's instruction.
+    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<usize> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
+    /// A raw read of a read-only raw view (`rawBufferLoad` through a handle annotated
+    /// as a raw SRV, kind 11 with no UAV bit): `(function, arguments, the handle's
+    /// source)` (pull request 3145, `raw_srv_load`).
+    fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V], V)> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        let src = *a.get(1)?;
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11))).then_some((*f, args.as_slice(), src))
+    }
+
+    /// [`WIDE`] (pull request 3145, `coalesce_raw_loads`): one-, two- and three-dword
+    /// raw reads of one read-only view in one block and memory region, at adjacent
+    /// places from one base, whose results are only taken apart, read as one read of
+    /// up to four dwords at the earliest one's place.
+    fn coalesce_raw_loads(&mut self) -> bool {
+        use std::collections::BTreeMap;
+        let mut repl_extract: FxHashMap<(u32, u32), (V, u32)> = FxHashMap::default();
+        let mut only_extract_uses = vec![true; self.insts.len()];
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(id) = v {
+                        only_extract_uses[id as usize] = false;
+                    }
+                });
+            }
+            for &id in &blk.body {
+                if matches!(self.insts[id as usize].op, Op::Extract(V::Inst(_), 0..=3)) {
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        only_extract_uses[src as usize] = false;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(id), _, _)) = blk.term {
+                only_extract_uses[id as usize] = false;
+            }
+        }
+        let effects = self.effects();
+        let i32_ty = self.int(32);
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        let mut def_pos = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for (pos, &id) in blk.body.iter().enumerate() {
+                def_block[id as usize] = b;
+                def_pos[id as usize] = pos;
+            }
+        }
+        let is_before = |v: V, b: usize, pos: usize| -> bool {
+            let V::Inst(id) = v else {
+                return true;
+            };
+            (id as usize) < def_block.len() && (def_block[id as usize] != b || def_pos[id as usize] < pos)
+        };
+
+        #[derive(Clone, Copy)]
+        struct Candidate {
+            pos: usize,
+            inst: u32,
+            handle: V,
+            base: Option<V>,
+            off: u32,
+            width: u32,
+            addr: V,
+            clamped: bool,
+        }
+
+        let mut any_changed = false;
+        let num_blocks = self.blocks.len();
+        for b in 0..num_blocks {
+            let body_len = self.blocks[b].body.len();
+            let mut region_id = 0usize;
+            let mut by_key: BTreeMap<(usize, V, Option<V>, u32), Vec<Candidate>> = BTreeMap::new();
+            for pos in 0..body_len {
+                let id = self.blocks[b].body[pos];
+                if self.class(&effects, id) == Effect::Writes {
+                    region_id += 1;
+                    continue;
+                }
+                let Some((f, args, _)) = self.raw_srv_load(id) else {
+                    continue;
+                };
+                if !only_extract_uses[id as usize] {
+                    continue;
+                }
+                let [_, handle, index, elem_off, mask_v, align_v] = args else {
+                    continue;
+                };
+                if !matches!(elem_off, V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)) {
+                    continue;
+                }
+                if self.int_k(*align_v) != Some((32, 4)) {
+                    continue;
+                }
+                let Some((8, mask_bits)) = self.int_k(*mask_v) else {
+                    continue;
+                };
+                let width = match mask_bits {
+                    1 => 1,
+                    3 => 2,
+                    7 => 3,
+                    _ => continue,
+                };
+                let (index_inner, clamped) = match self.raw_clamp(*index) {
+                    Some(x) => (x, true),
+                    None => (*index, false),
+                };
+                let Some((base, off)) = self.raw_addr_base_offset(index_inner) else {
+                    continue;
+                };
+                if base.is_some() && off >= 0x1000_0000 {
+                    continue;
+                }
+                by_key.entry((region_id, *handle, base, f)).or_default().push(Candidate {
+                    pos,
+                    inst: id,
+                    handle: *handle,
+                    base,
+                    off,
+                    width,
+                    addr: *index,
+                    clamped,
+                });
+            }
+            if by_key.is_empty() {
+                continue;
+            }
+            let mut removed = vec![false; body_len];
+            let mut insertions: Vec<(usize, u32)> = Vec::new();
+            for (_, mut cands) in by_key {
+                if cands.len() < 2 {
+                    continue;
+                }
+                cands.sort_by_key(|c| (c.off, c.pos));
+                let mut i = 0;
+                while i < cands.len() {
+                    let run_start = cands[i].off;
+                    let Some(mut cur_end) = run_start.checked_add(4 * cands[i].width) else {
+                        i += 1;
+                        continue;
+                    };
+                    let mut run = vec![cands[i]];
+                    let mut j = i + 1;
+                    while j < cands.len() && cur_end - run_start < 16 {
+                        if let Some(new_end) = cands[j].off.checked_add(4 * cands[j].width)
+                            && cands[j].off >= cur_end
+                            && cur_end.checked_add(4).is_some_and(|max_off| cands[j].off <= max_off)
+                            && new_end - run_start <= 16
+                            && cands[j].clamped == cands[i].clamped
+                        {
+                            cur_end = new_end;
+                            run.push(cands[j]);
+                            j += 1;
+                        } else if cands[j].off < cur_end {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let total_dwords = (cur_end - run_start) / 4;
+                    i = if run.len() >= 2 { j } else { i + 1 };
+                    if run.len() < 2 {
+                        continue;
+                    }
+                    // A gap of one dword inside the run reads a dword nothing asked
+                    // for: harmless (bounded per dword), but kept as the pull request
+                    // has it (runs of adjacent places only, `off <= cur_end + 4`).
+                    let first_pos = run.iter().map(|c| c.pos).min().unwrap();
+                    let min_cand = run[0];
+                    if !is_before(min_cand.handle, b, first_pos) {
+                        continue;
+                    }
+                    if let Some(base) = min_cand.base
+                        && !is_before(base, b, first_pos)
+                    {
+                        continue;
+                    }
+                    let wide_mask = self.i8(((1u32 << total_dwords) - 1) as u8);
+                    let wide_addr = if is_before(min_cand.addr, b, first_pos) {
+                        min_cand.addr
+                    } else if min_cand.clamped {
+                        // The clamp is the earliest read's own: not made again here.
+                        continue;
+                    } else if let Some(base) = min_cand.base {
+                        if min_cand.off == 0 {
+                            base
+                        } else {
+                            let off_c = self.i32(min_cand.off);
+                            let add_id = self.insts.len() as u32;
+                            self.insts.push(Inst { ty: i32_ty, op: Op::Bin(Bin::Add, base, off_c) });
+                            insertions.push((first_pos, add_id));
+                            V::Inst(add_id)
+                        }
+                    } else {
+                        continue;
+                    };
+                    if let Op::Call(_, ref mut args) = self.insts[min_cand.inst as usize].op {
+                        args[2] = wide_addr;
+                        args[4] = wide_mask;
+                    }
+                    if min_cand.pos != first_pos {
+                        removed[min_cand.pos] = true;
+                        insertions.push((first_pos, min_cand.inst));
+                    }
+                    let wide_v = V::Inst(min_cand.inst);
+                    for c in &run {
+                        let lane_base = (c.off - run_start) / 4;
+                        if c.inst != min_cand.inst {
+                            removed[c.pos] = true;
+                        }
+                        for k in 0..c.width {
+                            let dst_lane = lane_base + k;
+                            if !(c.inst == min_cand.inst && dst_lane == k) {
+                                repl_extract.insert((c.inst, k), (wide_v, dst_lane));
+                            }
+                        }
+                    }
+                    any_changed = true;
+                }
+            }
+            if !removed.iter().any(|&r| r) && insertions.is_empty() {
+                continue;
+            }
+            insertions.sort_by_key(|&(pos, _)| pos);
+            let old_body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(old_body.len() + insertions.len());
+            let mut ins_it = insertions.into_iter().peekable();
+            for (pos, id) in old_body.into_iter().enumerate() {
+                while let Some(&(ins_pos, ins_id)) = ins_it.peek()
+                    && ins_pos == pos
+                {
+                    new_body.push(ins_id);
+                    ins_it.next();
+                }
+                if !removed[pos] {
+                    new_body.push(id);
+                }
+            }
+            for (_, ins_id) in ins_it {
+                new_body.push(ins_id);
+            }
+            self.blocks[b].body = new_body;
+        }
+        if !repl_extract.is_empty() {
+            for inst in &mut self.insts {
+                if let Op::Extract(V::Inst(src), k) = inst.op
+                    && let Some(&(new_v, new_k)) = repl_extract.get(&(src, k))
+                {
+                    inst.op = Op::Extract(new_v, new_k);
+                }
+            }
+        }
+        any_changed
+    }
+
+    /// The offset inside the host's bound on a raw access (`Shader::op`: `UMin(x,
+    /// 0x7FFFFFC0)`), if `v` is that bound. (Not in pull request 3145, whose passes
+    /// see the bound as an opaque value and so join no read of a computed place:
+    /// reads at `min(base + k, L)` for adjacent `k` read the same dwords as one read
+    /// at `min(base + k0, L)` wherever `base + k` stays at or below `L`; past it every
+    /// form reads past the end of every host view, which bounds the access: zeros.)
+    fn raw_clamp(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        if self.funcs[*f as usize].name != "dx.op.binary.i32" {
+            return None;
+        }
+        let [op, x, limit] = args.as_slice() else { return None };
+        (self.int_k(*op) == Some((32, 40)) && self.int_k(*limit) == Some((32, 0x7FFF_FFC0))).then_some(*x)
+    }
+
+    /// `v` as a base plus a constant byte offset (pull request 3145).
+    fn raw_addr_base_offset(&self, v: V) -> Option<(Option<V>, u32)> {
+        if let Some((32, k)) = self.int_k(v) {
+            return Some((None, k as u32));
+        }
+        if let V::Inst(id) = v {
+            match &self.insts[id as usize].op {
+                Op::Bin(Bin::Add, a, b) => {
+                    if let Some((32, k)) = self.int_k(*b) {
+                        return Some((Some(*a), k as u32));
+                    }
+                    if let Some((32, k)) = self.int_k(*a) {
+                        return Some((Some(*b), k as u32));
+                    }
+                }
+                Op::Bin(Bin::Or, a, b) => {
+                    let (base, k) = if let Some((32, k)) = self.int_k(*b) {
+                        (*a, k as u32)
+                    } else if let Some((32, k)) = self.int_k(*a) {
+                        (*b, k as u32)
+                    } else {
+                        return Some((Some(v), 0));
+                    };
+                    if k == 0 || self.low_zero_bits(base) >= (32 - k.leading_zeros()) {
+                        return Some((Some(base), k));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some((Some(v), 0))
+    }
+
+    /// Low bits of `v` known to be zero (pull request 3145).
+    fn low_zero_bits(&self, v: V) -> u32 {
+        if let Some((32, k)) = self.int_k(v) {
+            return (k as u32).trailing_zeros();
+        }
+        let V::Inst(id) = v else {
+            return 0;
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(Bin::Shl, _, s) => self.int_k(*s).map_or(0, |(_, k)| k.min(32) as u32),
+            Op::Bin(Bin::Mul | Bin::And, a, b) => {
+                let za = self.int_k(*a).map_or(0, |(_, k)| (k as u32).trailing_zeros());
+                let zb = self.int_k(*b).map_or(0, |(_, k)| (k as u32).trailing_zeros());
+                za.max(zb)
+            }
+            _ => 0,
+        }
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -1870,5 +2300,107 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+
+    /// Three one-dword reads of one read-only raw view at a base plus 0, 4 and 8 (each
+    /// result only taken apart), summed and stored; with `store`, a store to the written
+    /// view between the first read and the second.
+    fn three_read_module(store: bool) -> Module {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(f_bind_ty);
+        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_store_ty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(f_store_ty);
+        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let (c0, c1, c4, c8, c11) = (m.i32(0), m.i32(1), m.i32(4), m.i32(8), m.i32(11));
+        let space = m.i32(ROOT_CBV_SPACE);
+        let (srv_cls, uav_cls) = (m.i8(0), m.i8(1));
+        let bind_srv = m.aggregate(bind_ty, &[c0, c0, space, srv_cls]);
+        let bind_uav = m.aggregate(bind_ty, &[c1, c1, space, uav_cls]);
+        let (op_bind, op_ann, op_load, op_store) = (m.i32(217), m.i32(216), m.i32(139), m.i32(140));
+        let no = m.bool(false);
+        let props = m.aggregate(props_ty, &[c11, c0]);
+        let h = m.call(b, f_bind, vec![op_bind, bind_srv, c0, no]);
+        let srv = m.call(b, f_ann, vec![op_ann, h, props]);
+        let h = m.call(b, f_bind, vec![op_bind, bind_uav, c1, no]);
+        let uav = m.call(b, f_ann, vec![op_ann, h, props]);
+        let undef = m.undef(i32t);
+        let (one, all) = (m.i8(1), m.i8(15));
+        let read = |m: &mut Module, at: V| {
+            let r = m.call(b, f_load, vec![op_load, srv, at, undef, one, c4]);
+            m.extract(b, r, 0)
+        };
+        let base = read(&mut m, c0);
+        let x0 = read(&mut m, base);
+        if store {
+            m.call(b, f_store, vec![op_store, uav, base, undef, x0, x0, x0, x0, all, c4]);
+        }
+        let a4 = m.bin(b, Bin::Add, base, c4);
+        let x1 = read(&mut m, a4);
+        let a8 = m.bin(b, Bin::Add, base, c8);
+        let x2 = read(&mut m, a8);
+        let s = m.bin(b, Bin::Add, x0, x1);
+        let s = m.bin(b, Bin::Add, s, x2);
+        m.call(b, f_store, vec![op_store, uav, c0, undef, s, s, s, s, all, c4]);
+        m.terminate(b, Term::Ret);
+        m
+    }
+
+    /// The dwords each raw read of `m` reads (its mask's bits), in order.
+    fn read_widths(m: &Module) -> Vec<u32> {
+        m.blocks
+            .iter()
+            .flat_map(|blk| blk.body.iter())
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") => {
+                    m.int_k(args[4]).map(|(_, k)| (k as u32).count_ones())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `LARP_XLATE_LOADS=wide` ([`WIDE`]): the three adjacent reads are one three-dword
+    /// read; off, they stay; a store between them keeps them apart (the must-fail case: a
+    /// join across it reads before the store what the program read after it).
+    #[test]
+    fn wide_joins_three_adjacent_reads_and_not_across_a_store() {
+        use crate::emit::xcost::{LOADS_WIDE, Override};
+        let run = |store: bool, loads: u32| {
+            let _o = Override::set(0, false, loads);
+            let mut m = three_read_module(store);
+            m.optimise(ALL);
+            read_widths(&m)
+        };
+        let off = run(false, 0);
+        assert_eq!(off, vec![1, 1, 1, 1], "the four reads are not there off (positive control)");
+        let on = run(false, LOADS_WIDE);
+        assert_eq!(on, vec![1, 3], "the three adjacent reads were not joined into one");
+        let off = run(true, 0);
+        let on = run(true, LOADS_WIDE);
+        assert_eq!(off, vec![1, 1, 1, 1]);
+        assert!(!on.contains(&3), "joined across a store: {on:?}");
+        assert_eq!(on, vec![1, 1, 2], "the two reads after the store were not joined: {on:?}");
     }
 }

@@ -1,0 +1,1020 @@
+//! The occupancy harness: a title's translated programs, each in its own named
+//! pipeline (`ID3D12Object::SetName` = the job's label), run on the device in a loop
+//! for a profiler to read registers per thread, occupancy and its limiter per program
+//! (Nsight Graphics GPU Trace through `W\tools\ngfx-trace.ps1`), and its card time a
+//! call from timestamps around every call. No output is compared: the inputs are a
+//! heap of raw views of one buffer (every slot; zeros, or the pattern with
+//! `LARP_OCC_FILL`), zero user data, root views of that buffer, and the programs do
+//! what those make them do. A program reading an acceleration structure
+//! (root SRV `t<SLOT_RTAS>`) is left out and said so.
+//!
+//! - `LARP_OCC_JOBS`: a file, a job a line: `<label> cs <container>`,
+//!   `<label> ms <mesh container> <pixel container>` (mesh and pixel pipeline;
+//!   zero positions: the pixel program rarely runs), `<label> vs <vertex container>
+//!   <pixel container>`, or `<label> fs <pixel container>` (the pixel program under
+//!   a full-target triangle from [`host::stub_vs_positioned`]);
+//! - `LARP_OCC_SECS` (default 6): how long the loop runs;
+//! - `LARP_OCC_GROUPS` (default 2048): groups a dispatch, mesh groups a dispatch, or
+//!   triangles a vertex draw;
+//! - `LARP_OCC_SIZE` (default 1024): the targets' width and height;
+//! - `LARP_OCC_REPS` (default 1): calls a job a round, inside one marker named by its label
+//!   (the profiler's per-range table), timed together and divided;
+//! - `LARP_OCC_DUMP`: a folder for each listed container's translation (see the test);
+//! - `LARP_OCC_UD=pattern`: user data from the pattern too (the equivalence test's);
+//! - `LARP_OCC_SEEDS` (equivalence check, default 1): seeds of the pattern a mesh job is
+//!   tried on, in order, until its off form writes an output value other than zero;
+//! - `LARP_OCC_MAGIC=<hex>[,..]` (equivalence check): from seed 16 on, one dword in four of the
+//!   views' buffer holds one of these marker values (programs gated on a marker word);
+//! - `LARP_OCC_FILL=pattern`: the views' buffer holds a fixed pseudo-random pattern
+//!   ([`pattern`]: floats of magnitude 0.5 to 1 and packed vertex indices below 128)
+//!   instead of zeros, so programs that zeros send home early do their work.
+//!
+//! [`occ_mesh_equivalence`] (`LARP_MESH_LOOP`, LARP-SHADER-2): each `ms` job of the list
+//! drawn with the mesh program translated off, on and in the planted wrong form, on the
+//! pattern; every output value each thread writes (a test-only copy, `Lower::tap`), the
+//! pipeline statistics and the targets compared.
+//!
+//! The translator's switches (`LARP_F16_NATIVE`, ...) are read from the environment as
+//! a launch reads them: one process per arm.
+//!
+//! `cargo test -p larp-shader --lib occ_programs -- --ignored --nocapture`.
+
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::{HSTRING, Interface};
+
+use super::HostShader;
+use super::host::{self, Host};
+
+const HEAP: u32 = 1_000_000;
+const TITLE_LIMIT: u32 = HEAP - 1 - 1 - (1 << 17) - (1 << 18);
+const SAMPLERS: u32 = 2048;
+const ZEROS: u64 = 1 << 24;
+/// What the equivalence check's tap holds where no thread wrote.
+const SENTINEL: u32 = 0xA5A5_5A5A;
+/// The first seed on which `LARP_OCC_MAGIC` values are planted in the views' buffer.
+const MAGIC_FROM: u32 = 16;
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn translate_as_launched(container: &str) -> Result<HostShader, String> {
+    super::shader::set_view_heap_limit(HEAP - 1);
+    super::shader::set_view_title_limit(TITLE_LIMIT);
+    let bytes = std::fs::read(container).map_err(|e| format!("{container}: {e}"))?;
+    super::translate(&bytes).map_err(|e| format!("{container}: {e}"))
+}
+
+enum Call {
+    Dispatch(u32),
+    Mesh(u32),
+    Draw { vertices: u32, stride: u32 },
+}
+
+struct Job {
+    label: String,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    compute: bool,
+    /// Root parameters: user data (zeros) per stage, then (parameter, kind) of each root view.
+    stages: Vec<u32>,
+    views: Vec<(u32, u8, u8)>,
+    targets: Vec<(u32, DXGI_FORMAT)>,
+    dsv: DXGI_FORMAT,
+    call: Call,
+    ticks: Vec<u64>,
+}
+
+/// Root views of these stages, as `Host::root_signature_for` orders them: (parameter, slot, kind).
+fn root_views(stages: &[&HostShader]) -> Vec<(u32, u8, u8)> {
+    let mut v: Vec<(u8, u8)> = stages
+        .iter()
+        .flat_map(|s| {
+            let c = s.root_cbvs.iter().map(|&r| (r, 0));
+            c.chain(s.root_srvs.iter().map(|&r| (r, 1))).chain(s.root_uavs.iter().map(|&r| (r, 2)))
+        })
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v.into_iter().enumerate().map(|(k, (slot, kind))| (stages.len() as u32 + k as u32, slot, kind)).collect()
+}
+
+fn job(host: &Host, line: &str, groups: u32) -> Result<Job, String> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    let (label, kind) = (f[0].to_owned(), f[1]);
+    let made = |stages: Vec<&HostShader>| -> Result<(), String> {
+        for s in &stages {
+            if s.root_srvs.contains(&super::sites::SLOT_RTAS) {
+                return Err("reads an acceleration structure: not run here".into());
+            }
+        }
+        Ok(())
+    };
+    let (root, pso, compute, stages, views, ps_dxil, call) = match (kind, &f[2..]) {
+        ("cs", [c]) => {
+            let cs = translate_as_launched(c)?;
+            made(vec![&cs])?;
+            let (root, pso) = host.compute_pipeline(&cs)?;
+            let views = root_views(&[&cs]);
+            (root, pso, true, vec![cs.user_data_dwords().max(1)], views, None, Call::Dispatch(groups))
+        }
+        ("ms", [m, p]) => {
+            // `-`: a mesh program the ranking shows alone, with a pixel program that reads nothing.
+            let ps = if *p == "-" { host::stub_ps() } else { translate_as_launched(p)? };
+            let ms = translate_as_launched(m)?;
+            made(vec![&ms, &ps])?;
+            let (root, pso) = host.mesh_pipeline(&ms, &ps)?;
+            let views = root_views(&[&ms, &ps]);
+            let st = vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
+            (root, pso, false, st, views, Some(ps.dxil.clone()), Call::Mesh(groups))
+        }
+        ("vs", [v, p]) => {
+            let (vs, ps) = (translate_as_launched(v)?, translate_as_launched(p)?);
+            made(vec![&vs, &ps])?;
+            let (root, pso) = host.pipeline(&vs, &ps)?;
+            let views = root_views(&[&vs, &ps]);
+            let st = vec![vs.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
+            let stride = host::vertex_stride(&vs.dxil)?;
+            (root, pso, false, st, views, Some(ps.dxil.clone()), Call::Draw { vertices: 3 * groups, stride })
+        }
+        ("fs", [p]) => {
+            let ps = translate_as_launched(p)?;
+            made(vec![&ps])?;
+            let vs = host::stub_vs_positioned(&ps)?;
+            let (root, pso) = host.pipeline(&vs, &ps)?;
+            let views = root_views(&[&vs, &ps]);
+            let st = vec![1, ps.user_data_dwords().max(1)];
+            (root, pso, false, st, views, Some(ps.dxil.clone()), Call::Draw { vertices: 3, stride: 16 })
+        }
+        _ => return Err(format!("bad job line {line:?}")),
+    };
+    // SAFETY: naming a live object.
+    unsafe { pso.SetName(&HSTRING::from(label.as_str())) }.map_err(|e| e.to_string())?;
+    let (targets, dsv) = match &ps_dxil {
+        Some(d) => host::targets(d)?,
+        None => (Vec::new(), DXGI_FORMAT_UNKNOWN),
+    };
+    Ok(Job { label, root, pso, compute, stages, views, targets, dsv, call, ticks: Vec::new() })
+}
+
+/// A mesh job of the equivalence check: the mesh container translated as the current
+/// `LARP_MESH_LOOP` override says, drawn with [`host::probe_ps`] of its own outputs.
+fn mesh_probe_job(host: &Host, label: &str, m: &str, groups: u32) -> Result<Job, String> {
+    let ms = translate_as_launched(m)?;
+    if ms.root_srvs.contains(&super::sites::SLOT_RTAS) {
+        return Err("reads an acceleration structure: not run here".into());
+    }
+    let ps = host::probe_ps(&ms.dxil)?;
+    let (root, pso) = host.mesh_pipeline(&ms, &ps)?;
+    let views = root_views(&[&ms, &ps]);
+    let stages = vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
+    let (targets, dsv) = host::targets(&ps.dxil)?;
+    Ok(Job { label: label.to_owned(), root, pso, compute: false, stages, views, targets, dsv, call: Call::Mesh(groups), ticks: Vec::new() })
+}
+
+fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, uav: bool) -> Result<ID3D12Resource, String> {
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: valid descriptions and out pointer.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                    ..Default::default()
+                },
+                state,
+                None,
+                &mut r,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    r.ok_or_else(|| "no buffer".into())
+}
+
+fn target(device: &ID3D12Device, size: u32, format: DXGI_FORMAT, depth: bool) -> Result<ID3D12Resource, String> {
+    let mut r: Option<ID3D12Resource> = None;
+    let clear = D3D12_CLEAR_VALUE {
+        Format: format,
+        Anonymous: if depth {
+            D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 1.0, Stencil: 0 } }
+        } else {
+            D3D12_CLEAR_VALUE_0 { Color: [0.0; 4] }
+        },
+    };
+    // SAFETY: valid descriptions and out pointer.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size),
+                    Height: size,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET },
+                    ..Default::default()
+                },
+                if depth { D3D12_RESOURCE_STATE_DEPTH_WRITE } else { D3D12_RESOURCE_STATE_RENDER_TARGET },
+                Some(&clear),
+                &mut r,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    r.ok_or_else(|| "no target".into())
+}
+
+
+/// The views' buffer content with `LARP_OCC_FILL=pattern`: dword `i` from a hash of `i`,
+/// half of them floats of magnitude 0.5 to 1 (positions and factors that land on the
+/// target), half three packed 10-bit indices below 128 (a mesh lane's corner indices).
+pub(super) fn pattern(i: u32) -> u32 {
+    pattern_seeded(i, 0)
+}
+
+/// [`pattern`] from another seed (0: [`pattern`] itself): the equivalence check tries seeds
+/// until a mesh program's off form writes values (`LARP_OCC_SEEDS`).
+pub(super) fn pattern_seeded(i: u32, seed: u32) -> u32 {
+    let mut h = i.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B ^ seed.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    if h & 1 == 1 {
+        let sign = (h >> 1 & 1) << 31;
+        sign | 0x3F00_0000 | (h >> 9 & 0x7F_FFFF)
+    } else {
+        (h >> 2) % 128 | ((h >> 11) % 128) << 10 | ((h >> 20) % 128) << 20
+    }
+}
+
+/// The device objects every job shares: queue, list, view heap (every slot a raw view of
+/// the input buffer), sampler heap, the input buffer and a UAV buffer.
+struct Bench {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    alloc: ID3D12CommandAllocator,
+    cl: ID3D12GraphicsCommandList6,
+    heap: ID3D12DescriptorHeap,
+    samplers: ID3D12DescriptorHeap,
+    input: ID3D12Resource,
+    uav: ID3D12Resource,
+    fence: ID3D12Fence,
+    fenced: std::cell::Cell<u64>,
+    /// User data from [`pattern`] (dword `k` of a stage: `pattern(0x4000_0000 + k)`), not zeros.
+    ud_pattern: bool,
+    /// The seed of the views' buffer and the user data ([`pattern_seeded`]; 0: [`pattern`]).
+    seed: u32,
+}
+
+impl Bench {
+    /// SAFETY (all methods): D3D12 calls on live objects with valid descriptions; every
+    /// resource and heap outlives the lists that use them, each of which is waited for.
+    unsafe fn new(host: &Host, fill: bool) -> Bench {
+        unsafe {
+            let device = host.device.clone();
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let cl: ID3D12GraphicsCommandList6 = device
+                .CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .unwrap()
+                .cast()
+                .unwrap();
+            cl.Close().unwrap();
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: HEAP,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let input = buffer(&device, ZEROS, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, false).unwrap();
+            let uav = buffer(&device, ZEROS, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true).unwrap();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: (ZEROS / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            };
+            for slot in 0..HEAP as usize {
+                device.CreateShaderResourceView(&input, Some(&raw), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step });
+            }
+            let samplers: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: SAMPLERS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let sstep = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
+            let scpu = samplers.GetCPUDescriptorHandleForHeapStart();
+            for slot in 0..SAMPLERS as usize {
+                device.CreateSampler(
+                    &D3D12_SAMPLER_DESC {
+                        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        MaxLOD: f32::MAX,
+                        ..Default::default()
+                    },
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: scpu.ptr + slot * sstep },
+                );
+            }
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut b = Bench { device, queue, alloc, cl, heap, samplers, input, uav, fence, fenced: std::cell::Cell::new(0), ud_pattern: false, seed: 0 };
+            if fill {
+                b.fill(0);
+            }
+            b
+        }
+    }
+
+    /// The views' buffer from [`pattern_seeded`] with `seed`, and user data from it too
+    /// when [`Self::ud_pattern`].
+    unsafe fn fill(&mut self, seed: u32) {
+        unsafe {
+            self.seed = seed;
+            let up = buffer(&self.device, ZEROS, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).unwrap();
+            let words = std::slice::from_raw_parts_mut(p.cast::<u32>(), (ZEROS / 4) as usize);
+            // `LARP_OCC_MAGIC=<hex>[,<hex>...]`: from seed MAGIC_FROM on (past the seeds the
+            // other programs were counted on, so their inputs stay as they were), one dword in
+            // four holds one of these values: a program that does its work only when a loaded
+            // dword equals a marker (c89489af: 0x00CDFFFF) never meets it in the pattern.
+            let magic: Vec<u32> = env("LARP_OCC_MAGIC")
+                .map(|v| v.split(',').map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).expect("LARP_OCC_MAGIC hex")).collect())
+                .unwrap_or_default();
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = pattern_seeded(i as u32, seed);
+                if seed >= MAGIC_FROM && !magic.is_empty() {
+                    let h = pattern_seeded(i as u32 ^ 0x5A5A_0000, seed);
+                    if h >> 3 & 3 == 0 {
+                        *w = magic[(h >> 5) as usize % magic.len()];
+                    }
+                }
+            }
+            up.Unmap(0, None);
+            self.begin();
+            self.cl.CopyBufferRegion(&self.input, 0, &up, 0, ZEROS);
+            self.submit();
+            drop(up);
+        }
+    }
+
+    unsafe fn begin(&self) {
+        unsafe {
+            self.alloc.Reset().unwrap();
+            self.cl.Reset(&self.alloc, None).unwrap();
+            self.cl.SetDescriptorHeaps(&[Some(self.heap.clone()), Some(self.samplers.clone())]);
+        }
+    }
+
+    /// Closes, runs and waits for the list; panics on a removed device.
+    unsafe fn submit(&self) {
+        unsafe {
+            self.cl.Close().unwrap();
+            self.queue.ExecuteCommandLists(&[Some(self.cl.cast().unwrap())]);
+            let n = self.fenced.get() + 1;
+            self.fenced.set(n);
+            self.queue.Signal(&self.fence, n).unwrap();
+            while self.fence.GetCompletedValue() < n {
+                if let Err(r) = self.device.GetDeviceRemovedReason() {
+                    panic!("device removed after list {n}: {r:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+    }
+
+    /// The job's pipeline, root data (zero user data, root views of the input buffer and
+    /// the UAV buffer) and, for graphics, its targets and a viewport of `size`.
+    unsafe fn bind(&self, j: &Job, rtvs: &[D3D12_CPU_DESCRIPTOR_HANDLE], dsv: Option<&D3D12_CPU_DESCRIPTOR_HANDLE>, size: u32) {
+        unsafe {
+            let cl = &self.cl;
+            cl.SetPipelineState(&j.pso);
+            if j.compute {
+                cl.SetComputeRootSignature(&j.root);
+            } else {
+                cl.SetGraphicsRootSignature(&j.root);
+            }
+            for (p, &dwords) in j.stages.iter().enumerate() {
+                let ud: Vec<u32> = (0..dwords).map(|k| if self.ud_pattern { pattern_seeded(0x4000_0000 + k, self.seed) } else { 0 }).collect();
+                if j.compute {
+                    cl.SetComputeRoot32BitConstants(p as u32, dwords, ud.as_ptr().cast(), 0);
+                } else {
+                    cl.SetGraphicsRoot32BitConstants(p as u32, dwords, ud.as_ptr().cast(), 0);
+                }
+            }
+            for &(p, _slot, kind) in &j.views {
+                let (z, u) = (self.input.GetGPUVirtualAddress(), self.uav.GetGPUVirtualAddress());
+                match (j.compute, kind) {
+                    (true, 0) => cl.SetComputeRootConstantBufferView(p, z),
+                    (true, 1) => cl.SetComputeRootShaderResourceView(p, z),
+                    (true, _) => cl.SetComputeRootUnorderedAccessView(p, u),
+                    (false, 0) => cl.SetGraphicsRootConstantBufferView(p, z),
+                    (false, 1) => cl.SetGraphicsRootShaderResourceView(p, z),
+                    (false, _) => cl.SetGraphicsRootUnorderedAccessView(p, u),
+                }
+            }
+            if !j.compute {
+                cl.OMSetRenderTargets(rtvs.len() as u32, Some(rtvs.as_ptr()), false, dsv.map(|d| d as *const _));
+                cl.RSSetViewports(&[D3D12_VIEWPORT { Width: size as f32, Height: size as f32, MaxDepth: 1.0, ..Default::default() }]);
+                cl.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: size as i32, bottom: size as i32 }]);
+                cl.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
+        }
+    }
+}
+
+/// The host's widest wave, as a launch sets it (larp-gpu host.rs: `WaveLaneCountMax`): 32
+/// on NVIDIA, which makes console wave64 programs their wave32 forms.
+fn launch_waves(host: &Host) {
+    let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: a feature query into a structure of its size.
+    unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32) }.expect("options1");
+    super::set_host_max_wave(o1.WaveLaneCountMax);
+    eprintln!("host waves {}..{} lanes", o1.WaveLaneCountMin, o1.WaveLaneCountMax);
+}
+
+/// A target's bytes, row by row without the copy's padding.
+unsafe fn read_target(b: &Bench, t: &ID3D12Resource, state: D3D12_RESOURCE_STATES) -> Vec<u8> {
+    unsafe {
+        let desc = t.GetDesc();
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
+        b.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
+        let back = buffer(&b.device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+        b.begin();
+        let to = |s0, s1| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(t.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: s0,
+                    StateAfter: s1,
+                }),
+            },
+            ..Default::default()
+        };
+        b.cl.ResourceBarrier(&[to(state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(back.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(t.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        b.cl.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        b.cl.ResourceBarrier(&[to(D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+        b.submit();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let mut out = Vec::with_capacity((rows as u64 * row_bytes) as usize);
+        for r in 0..rows as usize {
+            let row = std::slice::from_raw_parts(p.cast::<u8>().add(r * fp.Footprint.RowPitch as usize), row_bytes as usize);
+            out.extend_from_slice(row);
+        }
+        back.Unmap(0, None);
+        out
+    }
+}
+
+/// `LARP_MESH_LOOP` on the device (LARP-SHADER-2): each `ms` job of `LARP_OCC_JOBS` drawn
+/// on the pattern ([`pattern`]) with its mesh program translated off, on (the loop) and in
+/// the planted wrong form (the loop skips the first wave); every output value each thread
+/// writes ([`super::xcost::TAP`]), the drawing statistics, every target and the depth
+/// compared with off's. A job counts only where off wrote an output value: nothing
+/// written proves nothing. Passes where every counted
+/// job's on form is the same as off and the planted form differs from off in every one.
+#[test]
+#[ignore = "a title's mesh programs named by LARP_OCC_JOBS: run by hand on the device"]
+fn occ_mesh_equivalence() {
+    use super::xcost::{MESH_LOOP, MESH_OFF, MESH_PLANTED, MeshOverride};
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(256, |s| s.parse().expect("groups"));
+    let size: u32 = env("LARP_OCC_SIZE").map_or(512, |s| s.parse().expect("size"));
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    // Every vertex output and primitive the mesh programs write also goes to this slot
+    // (`Lower::tap`), a record of 64 dwords a thread: the values compared.
+    const TAP_SLOT: u32 = HEAP - 10;
+    let tap_before = super::xcost::TAP.replace(Some(TAP_SLOT));
+    let (mut counted, mut same, mut planted_caught, mut blank, mut skipped) = (0, 0, 0, 0, 0);
+    let (mut seeded, mut values_total) = (0u32, 0usize);
+    let mut bad = Vec::new();
+    // SAFETY: see `Bench`.
+    unsafe {
+        let mut b = Bench::new(&host, true);
+        b.ud_pattern = true;
+        let rtv_heap: ID3D12DescriptorHeap =
+            b.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }).unwrap();
+        let dsv_heap: ID3D12DescriptorHeap =
+            b.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() }).unwrap();
+        let rstep = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+        let stats_heap: ID3D12QueryHeap = {
+            let mut q: Option<ID3D12QueryHeap> = None;
+            b.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: 1, NodeMask: 0 }, &mut q).unwrap();
+            q.unwrap()
+        };
+        let stats_back = buffer(&b.device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+        // The tap starts as SENTINEL in every dword, so a value written as zero counts as
+        // written; a job is tried on seeds 0.. (`LARP_OCC_SEEDS`, default 1) until its off
+        // form writes a value other than zero.
+        let seeds: u32 = env("LARP_OCC_SEEDS").map_or(1, |s| s.parse().expect("seeds"));
+        let tap_bytes = u64::from(groups) * 128 * 256;
+        let sentinel_up = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+        {
+            let mut p = std::ptr::null_mut();
+            sentinel_up.Map(0, None, Some(&mut p)).unwrap();
+            std::slice::from_raw_parts_mut(p.cast::<u32>(), (tap_bytes / 4) as usize).fill(SENTINEL);
+            sentinel_up.Unmap(0, None);
+        }
+        for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') || line.split_whitespace().nth(1) != Some("ms") {
+                continue;
+            }
+            let label = line.split_whitespace().next().unwrap_or_default().to_owned();
+            let (looped_before, _) = super::xcost::mesh_counts();
+            let made: Result<Vec<Job>, String> = [MESH_OFF, MESH_LOOP, MESH_PLANTED]
+                .into_iter()
+                .map(|form| {
+                    let _o = MeshOverride::set(form);
+                    let m = line.split_whitespace().nth(2).unwrap_or_default();
+                    mesh_probe_job(&host, &label, m, groups)
+                })
+                .collect();
+            let (looped_after, _) = super::xcost::mesh_counts();
+            let jobs = match made {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("{label}: NOT RUN: {e}");
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if looped_after < looped_before + 2 {
+                eprintln!("{label}: the mesh program was not looped (left as it was): not compared");
+                skipped += 1;
+                continue;
+            }
+            let mut pictures: Vec<Vec<Vec<u8>>> = Vec::new();
+            let mut stats = Vec::new();
+            let mut taps: Vec<Vec<u32>> = Vec::new();
+            let mut seed_used = 0;
+            for seed in 0..seeds {
+            if b.seed != seed {
+                b.fill(seed);
+            }
+            pictures.clear();
+            stats.clear();
+            taps.clear();
+            seed_used = seed;
+            for j in &jobs {
+                let mut keep = Vec::new();
+                let mut rtvs = vec![D3D12_CPU_DESCRIPTOR_HANDLE::default(); j.targets.iter().map(|t| t.0 as usize + 1).max().unwrap_or(0)];
+                for &(row, format) in &j.targets {
+                    let t = target(&b.device, size, format, false).unwrap();
+                    let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + row as usize * rstep };
+                    b.device.CreateRenderTargetView(&t, None, h);
+                    rtvs[row as usize] = h;
+                    keep.push((t, false));
+                }
+                for row in 0..rtvs.len() {
+                    if rtvs[row].ptr == 0 {
+                        let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + row * rstep };
+                        let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+                        b.device.CreateRenderTargetView(None, Some(&desc), h);
+                        rtvs[row] = h;
+                    }
+                }
+                let dsv = (j.dsv != DXGI_FORMAT_UNKNOWN).then(|| {
+                    let t = target(&b.device, size, j.dsv, true).unwrap();
+                    let h = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+                    b.device.CreateDepthStencilView(&t, None, h);
+                    keep.push((t, true));
+                    h
+                });
+                let tap = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, true).unwrap();
+                let step = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (tap_bytes / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                    },
+                };
+                b.device.CreateUnorderedAccessView(&tap, None, Some(&uav_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: b.heap.GetCPUDescriptorHandleForHeapStart().ptr + TAP_SLOT as usize * step });
+                b.begin();
+                b.cl.CopyBufferRegion(&tap, 0, &sentinel_up, 0, tap_bytes);
+                b.cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(tap.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        }),
+                    },
+                    ..Default::default()
+                }]);
+                for (k, h) in rtvs.iter().enumerate() {
+                    if j.targets.iter().any(|t| t.0 as usize == k) {
+                        b.cl.ClearRenderTargetView(*h, &[0.0; 4], None);
+                    }
+                }
+                if let Some(d) = &dsv {
+                    b.cl.ClearDepthStencilView(*d, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0, 0, None);
+                }
+                b.bind(j, &rtvs, dsv.as_ref(), size);
+                let Call::Mesh(g) = j.call else { unreachable!() };
+                b.cl.BeginQuery(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+                b.cl.DispatchMesh(g, 1, 1);
+                b.cl.EndQuery(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+                b.cl.ResolveQueryData(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, 1, &stats_back, 0);
+                b.submit();
+                let mut p = std::ptr::null_mut();
+                stats_back.Map(0, None, Some(&mut p)).unwrap();
+                let st = *p.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>();
+                stats_back.Unmap(0, None);
+                stats.push((st.MSInvocations, st.MSPrimitives, st.CInvocations, st.CPrimitives, st.PSInvocations));
+                let back = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+                b.begin();
+                b.cl.CopyBufferRegion(&back, 0, &tap, 0, tap_bytes);
+                b.submit();
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).unwrap();
+                taps.push(std::slice::from_raw_parts(p.cast::<u32>(), (tap_bytes / 4) as usize).to_vec());
+                back.Unmap(0, None);
+                let mut pic = Vec::new();
+                for (t, depth) in &keep {
+                    let state = if *depth { D3D12_RESOURCE_STATE_DEPTH_WRITE } else { D3D12_RESOURCE_STATE_RENDER_TARGET };
+                    pic.push(read_target(&b, t, state));
+                }
+                pictures.push(pic);
+            }
+            if taps[0].iter().any(|&x| x != SENTINEL && x != 0) {
+                break;
+            }
+            }
+            let cleared = |pic: &Vec<Vec<u8>>, j: &Job| {
+                let colours = j.targets.len();
+                pic.iter().enumerate().all(|(k, bytes)| {
+                    if k < colours {
+                        bytes.iter().all(|&x| x == 0)
+                    } else {
+                        // depth cleared to 1.0 (any format): every texel alike
+                        bytes.chunks(4).all(|c| c == &bytes[..4])
+                    }
+                })
+            };
+            let differs = |a: &Vec<Vec<u8>>, z: &Vec<Vec<u8>>| -> usize {
+                a.iter().zip(z).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).sum()
+            };
+            eprintln!("{label}: (mesh lanes, mesh primitives, clipper in, clipper out, pixels) off {:?} on {:?} planted {:?}", stats[0], stats[1], stats[2]);
+            // Mesh lanes differ by design (one wave a group on): primitives, clipping and pixels must not.
+            let drawn = |t: &(u64, u64, u64, u64, u64)| (t.1, t.2, t.3, t.4);
+            if drawn(&stats[0]) != drawn(&stats[1]) {
+                bad.push(format!("{label}: pipeline statistics differ: off {:?} on {:?}", stats[0], stats[1]));
+            }
+            let written = taps[0].iter().filter(|&&x| x != SENTINEL).count();
+            let values = taps[0].iter().filter(|&&x| x != SENTINEL && x != 0).count();
+            let tap_diff = |k: usize| taps[0].iter().zip(&taps[k]).filter(|(a, z)| a != z).count();
+            if values == 0 {
+                eprintln!("{label}: off wrote {written} output dwords, none other than zero, on {seeds} seed(s): NOT COUNTED");
+                blank += 1;
+                continue;
+            }
+            counted += 1;
+            values_total += values;
+            if seed_used > 0 {
+                seeded += 1;
+            }
+            let drew = !cleared(&pictures[0], &jobs[0]);
+            let (d_on, d_planted) = (
+                differs(&pictures[0], &pictures[1]) + tap_diff(1),
+                differs(&pictures[0], &pictures[2]) + tap_diff(2),
+            );
+            eprintln!("{label}: seed {seed_used}, output dwords written {written} ({values} not zero), picture {}; differing from off (target bytes + output dwords): on {d_on}, planted {d_planted}", if drew { "drawn" } else { "blank" });
+            if d_on == 0 {
+                same += 1;
+            } else {
+                bad.push(format!("{label}: on differs from off in {d_on} bytes"));
+            }
+            // the planted form shows in the values or in what it drew (its first wave's
+            // outputs left unwritten)
+            if d_planted > 0 || drawn(&stats[0]) != drawn(&stats[2]) {
+                planted_caught += 1;
+            }
+        }
+    }
+    super::xcost::TAP.set(tap_before);
+    println!("mesh loop equivalence: {counted} counted ({seeded} on a seed past 0; {values_total} output dwords other than zero compared), {same} same as off, planted caught in {planted_caught}, {blank} blank (not counted), {skipped} not run or not looped");
+    assert!(counted > 0, "no job wrote an output value: the check proves nothing");
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(planted_caught == counted, "the planted wrong form was caught in {planted_caught} of {counted}: the comparison cannot fail there");
+}
+
+#[test]
+#[ignore = "a title's programs named by LARP_OCC_JOBS: run by hand on the device (under a profiler)"]
+fn occ_programs() {
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    let secs: f64 = env("LARP_OCC_SECS").map_or(6.0, |s| s.parse().expect("secs"));
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(2048, |s| s.parse().expect("groups"));
+    let size: u32 = env("LARP_OCC_SIZE").map_or(1024, |s| s.parse().expect("size"));
+    let reps: u32 = env("LARP_OCC_REPS").map_or(1, |s| s.parse().expect("reps"));
+    let host = Host::new().expect("device");
+    let device = host.device.clone();
+    launch_waves(&host);
+    // `LARP_OCC_DUMP`: write each listed container's translation there as
+    // `<hash>.<Cs|Ms|Ps|Vs>.dxil` (the DXIL a launch makes, which the driver figures are
+    // read from); with `LARP_OCC_SECS=0` nothing runs.
+    if let Some(dir) = env("LARP_OCC_DUMP") {
+        std::fs::create_dir_all(&dir).expect("dump dir");
+        let text = std::fs::read_to_string(&jobs_file).expect("jobs");
+        for path in text.lines().filter(|l| !l.trim_start().starts_with('#')).flat_map(|l| l.split_whitespace().skip(2)) {
+            if path == "-" {
+                continue;
+            }
+            let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let mut parts = name.split('.');
+            let (hash, stage) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+            let letter = match stage {
+                "compute" => "Cs",
+                "mesh" => "Ms",
+                "pixel" => "Ps",
+                "vertex" => "Vs",
+                other => panic!("stage {other:?} of {path}"),
+            };
+            match translate_as_launched(path) {
+                Ok(t) => std::fs::write(format!("{dir}/{hash}.{letter}.dxil"), &t.dxil).expect("write"),
+                Err(e) => eprintln!("{path}: NOT TRANSLATED: {e}"),
+            }
+        }
+        if secs == 0.0 {
+            return;
+        }
+    }
+    // `LARP_OCC_AB=mesh`: each mesh job twice in every round, translated with
+    // `LARP_MESH_LOOP` off (`<label>`) and on (`<label>~loop`), side by side, so both
+    // arms meet the same clocks and neighbours; and a barrier before each call's first
+    // timestamp, so a call's time is its own.
+    //
+    // `LARP_OCC_AB=f16=1|f16=2|prove|loads=wide|loads=dom|loads=all`: the same for one of
+    // LARP-SHADER-1's switches, over EVERY job: `<label>` translated with all three off,
+    // `<label>~sw` with the one switch on when that changes some stage's DXIL, and
+    // `<label>~same` when it changes none (the control: its driver figures must equal the
+    // off form's, or the per-marker method is reading neighbours).
+    let ab_mode = env("LARP_OCC_AB");
+    let ab = ab_mode.is_some();
+    let sw: Option<(u8, bool, u32)> = match ab_mode.as_deref() {
+        None | Some("mesh") => None,
+        Some("f16=1") => Some((super::xcost::F16_NATIVE, false, 0)),
+        Some("f16=2") => Some((super::xcost::F16_ADD, false, 0)),
+        Some("prove") => Some((super::xcost::F16_BITS, true, 0)),
+        Some("loads=wide") => Some((super::xcost::F16_BITS, false, super::xcost::LOADS_WIDE)),
+        Some("loads=dom") => Some((super::xcost::F16_BITS, false, super::xcost::LOADS_DOM)),
+        Some("loads=all") => Some((super::xcost::F16_BITS, false, super::xcost::LOADS_ALL)),
+        Some(other) => panic!("LARP_OCC_AB={other}: not a known form"),
+    };
+    let off = (super::xcost::F16_BITS, false, 0);
+    let (mut reached, mut same) = (0u32, 0u32);
+    let mut jobs = Vec::new();
+    for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(on) = sw {
+            // Does the switch reach any stage of this job? Compare each stage's DXIL.
+            let changes = line.split_whitespace().skip(2).filter(|p| *p != "-").any(|p| {
+                let a = { let _o = super::xcost::Override::set(off.0, off.1, off.2); translate_as_launched(p).map(|t| t.dxil) };
+                let b = { let _o = super::xcost::Override::set(on.0, on.1, on.2); translate_as_launched(p).map(|t| t.dxil) };
+                matches!((a, b), (Ok(a), Ok(b)) if a != b)
+            });
+            if changes { reached += 1 } else { same += 1 }
+            for (form, suffix) in [(off, ""), (on, if changes { "~sw" } else { "~same" })] {
+                let _o = super::xcost::Override::set(form.0, form.1, form.2);
+                match job(&host, line, groups) {
+                    Ok(mut j) => {
+                        j.label.push_str(suffix);
+                        jobs.push(j);
+                    }
+                    Err(e) => eprintln!("job {line:?}{suffix}: NOT RUN: {e}"),
+                }
+            }
+            continue;
+        }
+        if ab && line.split_whitespace().nth(1) == Some("ms") {
+            for (form, suffix) in [(super::xcost::MESH_OFF, ""), (super::xcost::MESH_LOOP, "~loop")] {
+                let _o = super::xcost::MeshOverride::set(form);
+                match job(&host, line, groups) {
+                    Ok(mut j) => {
+                        j.label.push_str(suffix);
+                        jobs.push(j);
+                    }
+                    Err(e) => eprintln!("job {line:?}{suffix}: NOT RUN: {e}"),
+                }
+            }
+            continue;
+        }
+        match job(&host, line, groups) {
+            Ok(j) => jobs.push(j),
+            Err(e) => eprintln!("job {line:?}: NOT RUN: {e}"),
+        }
+    }
+    assert!(!jobs.is_empty(), "no job could be made");
+    if sw.is_some() {
+        eprintln!("ab {}: jobs the switch reaches {reached}, jobs it leaves byte-identical {same}", ab_mode.as_deref().unwrap_or(""));
+    }
+    let fill = env("LARP_OCC_FILL").is_some_and(|v| v == "pattern");
+    eprintln!("inputs: {}", if fill { "pattern" } else { "zeros" });
+    // SAFETY: D3D12 calls on live objects with valid descriptions; every resource and
+    // heap outlives the lists that use them, each of which is waited for (`Bench`).
+    unsafe {
+        let mut bench = Bench::new(&host, fill);
+        bench.ud_pattern = env("LARP_OCC_UD").is_some_and(|v| v == "pattern");
+        eprintln!("user data: {}", if bench.ud_pattern { "pattern" } else { "zeros" });
+        let (queue, alloc, cl) = (bench.queue.clone(), bench.alloc.clone(), bench.cl.clone());
+        let (heap, samplers, zeros, zero_uav) = (bench.heap.clone(), bench.samplers.clone(), bench.input.clone(), bench.uav.clone());
+        // Targets: one set per job (formats differ); a full-target triangle's vertices.
+        let rtv_heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8 * jobs.len() as u32, ..Default::default() })
+            .unwrap();
+        let dsv_heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: jobs.len() as u32, ..Default::default() })
+            .unwrap();
+        let rstep = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+        let dstep = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+        let mut keep = Vec::new();
+        let mut binds: Vec<(Vec<D3D12_CPU_DESCRIPTOR_HANDLE>, Option<D3D12_CPU_DESCRIPTOR_HANDLE>)> = Vec::new();
+        for (k, j) in jobs.iter().enumerate() {
+            let mut rtvs = vec![D3D12_CPU_DESCRIPTOR_HANDLE::default(); j.targets.iter().map(|t| t.0 as usize + 1).max().unwrap_or(0)];
+            for &(row, format) in &j.targets {
+                let t = target(&device, size, format, false).unwrap();
+                let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + (8 * k + row as usize) * rstep };
+                device.CreateRenderTargetView(&t, None, h);
+                rtvs[row as usize] = h;
+                keep.push(t);
+            }
+            // Rows the pixel program does not write (the pipeline has no format there): null views.
+            for row in 0..rtvs.len() {
+                if rtvs[row].ptr == 0 {
+                    let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + (8 * k + row) * rstep };
+                    let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+                    device.CreateRenderTargetView(None, Some(&desc), h);
+                    rtvs[row] = h;
+                }
+            }
+            let dsv = (j.dsv != DXGI_FORMAT_UNKNOWN).then(|| {
+                let t = target(&device, size, j.dsv, true).unwrap();
+                let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv_heap.GetCPUDescriptorHandleForHeapStart().ptr + k * dstep };
+                device.CreateDepthStencilView(&t, None, h);
+                keep.push(t);
+                h
+            });
+            binds.push((rtvs, dsv));
+        }
+        let max_stride = jobs.iter().map(|j| if let Call::Draw { stride, .. } = j.call { stride } else { 0 }).max().unwrap_or(16).max(16);
+        let triangle: [f32; 12] = [-1.0, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0];
+        let vbytes = u64::from(max_stride) * u64::from(3 * groups).max(3);
+        let vb = buffer(&device, vbytes.max(48), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+        {
+            let mut p = std::ptr::null_mut();
+            vb.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p.cast::<u8>(), 0, vbytes.max(48) as usize);
+            std::ptr::copy_nonoverlapping(triangle.as_ptr().cast::<u8>(), p.cast::<u8>(), 48);
+            vb.Unmap(0, None);
+        }
+        let n = jobs.len() as u32;
+        let stamps: ID3D12QueryHeap = {
+            let mut q: Option<ID3D12QueryHeap> = None;
+            device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2 * n, NodeMask: 0 }, &mut q).unwrap();
+            q.unwrap()
+        };
+        let back = buffer(&device, 16 * u64::from(n), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let hz = queue.GetTimestampFrequency().unwrap() as f64;
+        let start = std::time::Instant::now();
+        let mut rounds = 0u64;
+        while start.elapsed().as_secs_f64() < secs {
+            alloc.Reset().unwrap();
+            cl.Reset(&alloc, None).unwrap();
+            cl.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+            for (k, j) in jobs.iter().enumerate() {
+                cl.SetPipelineState(&j.pso);
+                if j.compute {
+                    cl.SetComputeRootSignature(&j.root);
+                } else {
+                    cl.SetGraphicsRootSignature(&j.root);
+                }
+                for (p, &dwords) in j.stages.iter().enumerate() {
+                    let ud: Vec<u32> = (0..dwords).map(|k| if bench.ud_pattern { pattern(0x4000_0000 + k) } else { 0 }).collect();
+                    if j.compute {
+                        cl.SetComputeRoot32BitConstants(p as u32, dwords, ud.as_ptr().cast(), 0);
+                    } else {
+                        cl.SetGraphicsRoot32BitConstants(p as u32, dwords, ud.as_ptr().cast(), 0);
+                    }
+                }
+                for &(p, _slot, kind) in &j.views {
+                    let (z, u) = (zeros.GetGPUVirtualAddress(), zero_uav.GetGPUVirtualAddress());
+                    match (j.compute, kind) {
+                        (true, 0) => cl.SetComputeRootConstantBufferView(p, z),
+                        (true, 1) => cl.SetComputeRootShaderResourceView(p, z),
+                        (true, _) => cl.SetComputeRootUnorderedAccessView(p, u),
+                        (false, 0) => cl.SetGraphicsRootConstantBufferView(p, z),
+                        (false, 1) => cl.SetGraphicsRootShaderResourceView(p, z),
+                        (false, _) => cl.SetGraphicsRootUnorderedAccessView(p, u),
+                    }
+                }
+                if !j.compute {
+                    let (rtvs, dsv) = &binds[k];
+                    cl.OMSetRenderTargets(rtvs.len() as u32, Some(rtvs.as_ptr()), false, dsv.as_ref().map(|d| d as *const _));
+                    cl.RSSetViewports(&[D3D12_VIEWPORT { Width: size as f32, Height: size as f32, MaxDepth: 1.0, ..Default::default() }]);
+                    cl.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: size as i32, bottom: size as i32 }]);
+                    cl.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                }
+                // A marker a job (metadata 0: a UTF-16 string): the profiler's ranges by program.
+                let name: Vec<u16> = j.label.encode_utf16().chain(std::iter::once(0)).collect();
+                cl.BeginEvent(0, Some(name.as_ptr().cast()), 2 * name.len() as u32);
+                if ab {
+                    cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                }
+                cl.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2 * k as u32);
+                for _ in 0..reps.max(1) {
+                    match j.call {
+                        Call::Dispatch(g) => cl.Dispatch(g, 1, 1),
+                        Call::Mesh(g) => cl.DispatchMesh(g, 1, 1),
+                        Call::Draw { vertices, stride } => {
+                            if stride > 0 {
+                                cl.IASetVertexBuffers(0, Some(&[D3D12_VERTEX_BUFFER_VIEW { BufferLocation: vb.GetGPUVirtualAddress(), SizeInBytes: vbytes.max(48) as u32, StrideInBytes: stride }]));
+                            }
+                            cl.DrawInstanced(vertices, 1, 0, 0);
+                        }
+                    }
+                }
+                cl.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2 * k as u32 + 1);
+                cl.EndEvent();
+            }
+            cl.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2 * n, &back, 0);
+            cl.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl.cast().unwrap())]);
+            rounds += 1;
+            queue.Signal(&fence, rounds).unwrap();
+            while fence.GetCompletedValue() < rounds {
+                if let Err(r) = device.GetDeviceRemovedReason() {
+                    panic!("device removed after {rounds} rounds: {r:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            let t = std::slice::from_raw_parts(p.cast::<u64>(), 2 * n as usize);
+            for (k, j) in jobs.iter_mut().enumerate() {
+                j.ticks.push(t[2 * k + 1].saturating_sub(t[2 * k]));
+            }
+            back.Unmap(0, None);
+        }
+        drop(keep);
+        eprintln!("{rounds} rounds in {:.1} s, {groups} groups / triangles a call, targets {size}x{size}", start.elapsed().as_secs_f64());
+        println!("label\tcall\tus_median\tus_min\trounds");
+        for j in &mut jobs {
+            j.ticks.sort_unstable();
+            let med = j.ticks[j.ticks.len() / 2] as f64 * 1e6 / hz / f64::from(reps.max(1));
+            let min = j.ticks[0] as f64 * 1e6 / hz / f64::from(reps.max(1));
+            let call = match j.call {
+                Call::Dispatch(_) => "dispatch",
+                Call::Mesh(_) => "mesh",
+                Call::Draw { .. } => "draw",
+            };
+            println!("{}\t{call}\t{med:.2}\t{min:.2}\t{}", j.label, j.ticks.len());
+        }
+    }
+}

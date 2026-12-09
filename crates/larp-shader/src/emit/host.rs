@@ -529,6 +529,68 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
     Ok(stub(false, outputs))
 }
 
+/// A vertex shader that feeds `ps`'s inputs (zeros) and takes its position from
+/// the input element `POSITION` (four floats, the vertex buffer's only element):
+/// a full-target triangle drawn with it runs `ps` on every pixel (the occupancy
+/// harness, `occ_tests.rs`).
+pub fn stub_vs_positioned(ps: &HostShader) -> Result<HostShader, String> {
+    let inputs = sig(&ps.dxil, FourCC::ISG1)?;
+    let mut outputs: Vec<SigElement> = inputs
+        .into_iter()
+        .filter(|e| matches!(e.kind, 0 | 3 | 6 | 7))
+        .collect();
+    if !outputs.iter().any(|e| e.kind == 3) {
+        let row = outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+        outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        });
+    }
+    let position = SigElement {
+        name: "POSITION".into(),
+        index: 0,
+        kind: 0,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0b1111,
+        half: false,
+    };
+    Ok(stub_with(false, outputs, Some(position)))
+}
+
+/// The targets a pipeline with pixel shader `ps` renders to, as
+/// [`Host::pipeline_with`] declares them: (target row, format) and the
+/// depth-stencil format (`DXGI_FORMAT_UNKNOWN`: none).
+pub fn targets(ps: &[u8]) -> Result<(Vec<(u32, DXGI_FORMAT)>, DXGI_FORMAT), String> {
+    let outputs = sig(ps, FourCC::OSG1)?;
+    let colour = outputs.iter().filter(|o| o.kind == 16).map(|o| (o.row.unwrap_or(0), target_format(o))).collect();
+    let mut dsv = DXGI_FORMAT_UNKNOWN;
+    if outputs.iter().any(|o| matches!(o.kind, 17..=19)) {
+        dsv = DXGI_FORMAT_D32_FLOAT;
+    }
+    if outputs.iter().any(|o| o.kind == 20) {
+        dsv = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    }
+    Ok((colour, dsv))
+}
+
+/// Bytes a vertex of `vs`'s input layout takes ([`Host::pipeline_with`]: the
+/// signature's input elements packed in register order, four bytes a column).
+pub fn vertex_stride(vs: &[u8]) -> Result<u32, String> {
+    Ok(sig(vs, FourCC::ISG1)?.iter().filter(|e| e.kind == 0).map(|e| 4 * u32::from(e.cols.clamp(1, 4))).sum())
+}
+
 /// A pixel shader that reads nothing and writes target 0.
 pub fn stub_ps() -> HostShader {
     let target = SigElement {
@@ -546,13 +608,88 @@ pub fn stub_ps() -> HostShader {
     stub(true, vec![target])
 }
 
+/// A pixel program that shows what a mesh program made (LARP-SHADER-2, the mesh loop's
+/// equivalence check): its inputs are the mesh program's output elements as declared,
+/// and target `k` holds element `k`'s value as the pixel reads it (the position first
+/// where it is element 0), raw: floats in a float target, integers in an unsigned one.
+/// Up to eight elements.
+pub fn probe_ps(ms: &[u8]) -> Result<HostShader, String> {
+    use super::bitcode::{Attr, Term};
+    let inputs = sig(ms, FourCC::OSG1)?;
+    let mut s = super::shader::Shader::new(true);
+    let b = s.entry;
+    let mut outputs = Vec::new();
+    for (id, e) in inputs.iter().enumerate().filter(|(_, e)| e.row.is_some()).take(8) {
+        let n = outputs.len() as u32;
+        let float = e.comp == 9;
+        for col in 0..e.cols {
+            let (sfx, ty) = if float { (".f32", s.t.f32) } else { (".i32", s.t.i32) };
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let v = s.op(b, &format!("loadInput{sfx}"), Attr::ReadNone, ty, 4, &args);
+            let args = [s.m.i32(n), s.m.i32(0), s.m.i8(col), v];
+            s.op(b, &format!("storeOutput{sfx}"), Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: n,
+            kind: 16,
+            comp: if float { 9 } else { 5 },
+            interp: 0,
+            row: Some(n),
+            col: 0,
+            cols: e.cols,
+            usage: (1 << e.cols) - 1,
+            half: false,
+        });
+    }
+    if outputs.is_empty() {
+        return Err("the mesh program outputs nothing a pixel can read".into());
+    }
+    s.inputs = inputs
+        .into_iter()
+        .map(|mut e| {
+            e.usage = (1 << e.cols) - 1;
+            e
+        })
+        .collect();
+    s.outputs = outputs;
+    s.m.terminate(b, Term::Ret);
+    Ok(HostShader {
+        stage: crate::native::HwStage::Ps,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    })
+}
+
 fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
+    stub_with(pixel, outputs, None)
+}
+
+/// [`stub`]; with `position`, the shader's only input element, whose four
+/// floats the `SV_Position` output takes.
+fn stub_with(pixel: bool, outputs: Vec<SigElement>, position: Option<SigElement>) -> HostShader {
     use super::bitcode::{Attr, Term};
     let mut s = super::shader::Shader::new(pixel);
     let b = s.entry;
+    let from_input = position.is_some();
+    s.inputs.extend(position);
     for (id, e) in outputs.iter().enumerate() {
         for col in 0..e.cols {
-            let (suffix, zero) = if e.comp == 9 {
+            let (suffix, zero) = if from_input && e.kind == 3 {
+                let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+                (".f32", s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args))
+            } else if e.comp == 9 {
                 (".f32", s.m.f32(0))
             } else {
                 (".i32", s.m.i32(0))

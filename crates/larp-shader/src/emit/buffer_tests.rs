@@ -1370,6 +1370,112 @@ mod gpu {
         handles
     }
 
+    /// The console mesh program of [`mesh_handles_of`] in a group of `threads` lanes with
+    /// `lds_bytes` of shared memory, `body` before the store, translated with
+    /// `LARP_MESH_LOOP` as `form` (`None`: no override, as a launch with it unset).
+    fn mesh_with(body: &[u32], threads: u32, lds_bytes: u32, form: Option<u8>) -> HostShader {
+        let _o = form.map(super::super::xcost::MeshOverride::set);
+        let mut words = vec![s_mov_b32(9, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(12, 8));
+        words.extend([0xD765_0000, 193 | 128 << 9]);
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 12, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads,
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+                lds_bytes,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit")
+    }
+
+    /// The group width a container declares (`PSV0` runtime info, version 2 on).
+    fn mesh_threads(dxil: &[u8]) -> u32 {
+        let c = crate::dxbc::Container::parse(dxil).expect("container");
+        let psv = c.part(crate::dxbc::FourCC::PSV0).expect("PSV0").data;
+        assert!(crate::dxbc::u32_at(psv, 0).expect("size") >= 48, "no thread count in PSV0");
+        crate::dxbc::u32_at(psv, 4 + 36).expect("threads")
+    }
+
+    /// `LARP_MESH_LOOP` unset and `0` give the same bytes (off is the old translation); on,
+    /// a group of four waves becomes one wave that loops: it declares 32 threads, reads the
+    /// flat index once, has the pass counter, and validates. A group of one wave is left
+    /// as it was (the positive and the negative control of the site).
+    #[test]
+    fn mesh_loop_off_is_byte_identical_and_on_loops_four_waves() {
+        let plain = mesh_with(&[], 128, 0, None);
+        let off = mesh_with(&[], 128, 0, Some(super::super::xcost::MESH_OFF));
+        assert_eq!(plain.dxil, off.dxil, "LARP_MESH_LOOP=0 changed the translation");
+        let (looped_before, _) = super::super::xcost::mesh_counts();
+        let on = mesh_with(&[], 128, 0, Some(super::super::xcost::MESH_LOOP));
+        let (looped_after, _) = super::super::xcost::mesh_counts();
+        assert!(looped_after > looped_before, "the loop was not made (site not reached)");
+        assert_ne!(on.dxil, off.dxil, "LARP_MESH_LOOP=1 did not change a group of four waves");
+        let (t_off, t_on) = (mesh_threads(&off.dxil), mesh_threads(&on.dxil));
+        eprintln!("declared threads: off {t_off}, on {t_on}; DXIL bytes off {}, on {}", off.dxil.len(), on.dxil.len());
+        assert_eq!(t_off, 128, "off does not declare 128 threads");
+        assert_eq!(t_on, 32, "on does not declare 32 threads");
+        let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) else {
+            panic!("no DXIL validator: the looped form is not checked");
+        };
+        for (name, s) in [("off", &off), ("on", &on)] {
+            let mut copy = s.dxil.clone();
+            v.validate(&mut copy).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let one_wave = mesh_with(&[], 32, 0, Some(super::super::xcost::MESH_OFF));
+        let one_wave_on = mesh_with(&[], 32, 0, Some(super::super::xcost::MESH_LOOP));
+        assert_eq!(one_wave.dxil, one_wave_on.dxil, "a group of one wave was changed");
+    }
+
+    /// A group whose waves meet at a barrier over shared memory is left as it was (a pass
+    /// would run ahead of the others' writes): the must-fail case of the refusal.
+    #[test]
+    fn mesh_loop_leaves_a_group_with_a_barrier_over_shared_memory() {
+        let body = [S_BARRIER];
+        let off = mesh_with(&body, 128, 256, Some(super::super::xcost::MESH_OFF));
+        assert_eq!(mesh_threads(&off.dxil), 128);
+        let (_, left_before) = super::super::xcost::mesh_counts();
+        let on = mesh_with(&body, 128, 256, Some(super::super::xcost::MESH_LOOP));
+        let (_, left_after) = super::super::xcost::mesh_counts();
+        assert_eq!(on.dxil, off.dxil, "a group with a barrier was looped");
+        assert!(left_after > left_before, "the refusal was not counted");
+        let why = super::super::xcost::LAST_MESH.get();
+        assert_eq!(why, Some(Err("a thread id other than the flat index, or a barrier")), "left for another reason");
+    }
+
     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
     /// region from the table at `s[8:9]`): only compute programs take a skip wave-wide, so each
     /// lane keeps its own descriptor (non-uniform) and the mesh program still translates.

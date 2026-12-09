@@ -3913,6 +3913,24 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // `LARP_MESH_LOOP`: a mesh group of several host waves as one wave looping over
+        // them (`bitcode::Module::mesh_loop`); off, nothing here runs.
+        if self.s.mesh.is_some() && super::xcost::mesh_loop() != super::xcost::MESH_OFF {
+            let threads = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+            #[cfg(test)]
+            let planted = super::xcost::mesh_loop() == super::xcost::MESH_PLANTED;
+            #[cfg(not(test))]
+            let planted = false;
+            let result = if threads > 32 && threads % 32 == 0 {
+                self.s.m.mesh_loop(threads / 32, planted)
+            } else {
+                Err("not a group of whole host waves past one")
+            };
+            if result.is_ok() {
+                self.s.threads = Some([32, 1, 1]);
+            }
+            super::xcost::count_mesh_loop(result);
+        }
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
@@ -5284,6 +5302,15 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        // `LARP_F16_NATIVE` (off: the bits, below).
+        if !rtz {
+            super::xcost::count_f16_site();
+            match super::xcost::f16_native() {
+                super::xcost::F16_NATIVE => return self.f16_native_half(f),
+                super::xcost::F16_ADD => return self.f16_by_add(f),
+                _ => {}
+            }
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5353,6 +5380,93 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// The quieted NaN [`Self::f16_bits`] gives for `x`'s bits where `x` is a NaN
+    /// (the top ten bits of its payload, bit 9 set, its sign), and whether it is one.
+    fn f16_nan(&mut self, x: V) -> (V, V) {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+        (is_nan, nan)
+    }
+
+    /// [`Self::f16_bits`] to nearest even by the host's own narrowing
+    /// (`LARP_F16_NATIVE=1`): `fptrunc` to a 16-bit float, its bits widened to
+    /// the low half of a dword. A NaN gives the bit form's NaN ([`Self::f16_nan`]);
+    /// every other input the host's result, which is the bit form's where the host
+    /// rounds to nearest even (D3D does not require it of every conversion: the
+    /// device sweep `f16_tests::gpu` decides it per host). The module declares
+    /// native 16-bit types for it (`shader.rs`, `Module::uses_half`).
+    fn f16_native_half(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let fl = self.as_float(f);
+        let half = self.s.m.half();
+        let h = self.s.m.cast(c, Cast::FpTrunc, fl, half);
+        let i16t = self.s.m.int(16);
+        let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let r = self.s.m.cast(c, Cast::ZExt, h, self.s.t.i32);
+        let (is_nan, nan) = self.f16_nan(x);
+        self.s.m.select(c, is_nan, nan, r)
+    }
+
+    /// [`Self::f16_bits`] to nearest even by one f32 addition (`LARP_F16_NATIVE=2`):
+    /// adding `m = 2^(e + 13)` to `|f|` (`e` its exponent; at least 2^-1, the
+    /// denormal halves' place) leaves the sum's last place at the half's last place
+    /// for `e`, so the host's addition, to nearest even as D3D's `fadd` is, does the
+    /// rounding (ties go to the even sum, whose last bit is the half's); the sum's
+    /// mantissa bits above `m`'s are then the half's count of last places, and the
+    /// half is that count plus `m`'s exponent rebased. f32 denormals read as zero
+    /// whether the host flushes them or not (they are below half the least half
+    /// denormal); from 65520 on the result is infinity (the halfway point between
+    /// the largest half and 2^16 rounds to the even one, 2^16); a NaN as the bit
+    /// form. Same bits as [`Self::f16_bits`] for every f32: `f16_tests`.
+    fn f16_by_add(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let k16 = k(self, 16);
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let m = k(self, 0x7F80_0000);
+        let place = self.s.m.bin(c, Bin::And, a, m);
+        let up13 = k(self, 13 << 23);
+        let place = self.s.m.bin(c, Bin::Add, place, up13);
+        let least = k(self, 0x3F00_0000);
+        let i32t = self.s.t.i32;
+        let place = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[place, least]);
+        let (fa, fp) = (self.as_float(a), self.as_float(place));
+        let sum = self.s.m.bin(c, Bin::Add, fa, fp);
+        let sum = self.as_int(sum);
+        let count = self.s.m.bin(c, Bin::Sub, sum, place);
+        let k13 = k(self, 13);
+        let exp = self.s.m.bin(c, Bin::LShr, place, k13);
+        let r = self.s.m.bin(c, Bin::Add, count, exp);
+        let rebase = k(self, 126 << 10);
+        let r = self.s.m.bin(c, Bin::Sub, r, rebase);
+        let big = k(self, 0x477F_F000);
+        let over = self.s.m.cmp(c, pred::IUGE, a, big);
+        let inf = k(self, 0x7C00);
+        let r = self.s.m.select(c, over, inf, r);
+        let r = self.s.m.bin(c, Bin::Or, r, sign);
+        let (is_nan, nan) = self.f16_nan(x);
+        self.s.m.select(c, is_nan, nan, r)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -14832,9 +14946,42 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+            #[cfg(test)]
+            if mesh && !primitive && id < 15 {
+                let bits = if suffix == ".f32" { self.as_int(x) } else { x };
+                self.tap(id as u32 * 4 + u32::from(col), bits);
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// Tests only ([`super::xcost::TAP`]): stores `v` as dword `dword` of this mesh thread's
+    /// record, `(group * threads + thread) * 64 + dword`, through the tap's heap slot.
+    #[cfg(test)]
+    fn tap(&mut self, dword: u32, v: V) {
+        let Some(slot) = super::xcost::TAP.get() else { return };
+        let (c, i32t) = (self.cur, self.s.t.i32);
+        let threads = self.s.threads.map_or(1, |t| t[0]);
+        let flat = self.mesh_thread();
+        let zero = self.s.m.i32(0);
+        let g = self.s.op(c, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        let k = self.s.m.i32(threads);
+        let t = self.s.m.bin(c, Bin::Mul, g, k);
+        let t = self.s.m.bin(c, Bin::Add, t, flat);
+        let k64 = self.s.m.i32(64 * 4);
+        let at = self.s.m.bin(c, Bin::Mul, t, k64);
+        let off = self.s.m.i32(dword * 4);
+        let at = self.s.m.bin(c, Bin::Add, at, off);
+        let slot = self.s.m.i32(slot);
+        let (f, n) = (self.s.m.bool(false), self.s.m.bool(false));
+        let h = self.s.op(c, "createHandleFromHeap", Attr::ReadNone, self.s.t.handle, 218, &[slot, f, n]);
+        let h = self.s.annotate(c, h, 11 | 0x1000, 0);
+        self.s.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        let undef = self.s.m.undef(i32t);
+        let (one, four) = (self.s.m.i8(1), self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, v, v, v, v, one, four]);
     }
 
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
@@ -14888,6 +15035,10 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        #[cfg(test)]
+        for (k, &a) in args.iter().enumerate() {
+            self.tap(60 + k as u32, a);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }

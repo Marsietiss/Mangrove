@@ -117,6 +117,13 @@ mod shader;
 mod threading;
 pub mod validator;
 mod wave;
+pub mod xcost;
+#[cfg(test)]
+mod xcost_tests;
+#[cfg(all(test, windows))]
+mod equiv_tests;
+#[cfg(all(test, windows))]
+mod occ_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
