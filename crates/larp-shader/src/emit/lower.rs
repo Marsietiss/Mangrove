@@ -3921,10 +3921,11 @@ impl<'a> Lower<'a> {
             let planted = super::xcost::mesh_loop() == super::xcost::MESH_PLANTED;
             #[cfg(not(test))]
             let planted = false;
-            let result = if threads > 32 && threads % 32 == 0 {
-                self.s.m.mesh_loop(threads / 32, planted)
-            } else {
-                Err("not a group of whole host waves past one")
+            // The admission the shader cache's per-program key takes too
+            // (`xcost::mesh_loop_may_change`, LARP-CACHE-KEY-1).
+            let result = match super::xcost::mesh_loop_passes(threads) {
+                Some(passes) => self.s.m.mesh_loop(passes, planted),
+                None => Err("not a group of whole host waves past one"),
             };
             if result.is_ok() {
                 self.s.threads = Some([32, 1, 1]);

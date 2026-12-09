@@ -1686,6 +1686,11 @@ fn progress() {
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    // LARP_CACHE_KEY_PER_SHADER (LARP-CACHE-KEY-1): the per-program
+                    // key's tally; nothing with the key as before.
+                    if let Some(report) = crate::shader_cache::key_report() {
+                        tracing::info!("shader cache per-program key: {report}");
+                    }
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),

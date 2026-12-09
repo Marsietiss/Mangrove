@@ -86,6 +86,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/wave.rs"),
         include_str!("emit/xcost.rs"),
         include_str!("emit/xcost_tests.rs"),
+        include_str!("emit/cache_key_tests.rs"),
         include_str!("emit/equiv_tests.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),

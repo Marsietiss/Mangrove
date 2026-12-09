@@ -1374,14 +1374,18 @@ mod gpu {
     /// `lds_bytes` of shared memory, `body` before the store, translated with
     /// `LARP_MESH_LOOP` as `form` (`None`: no override, as a launch with it unset).
     fn mesh_with(body: &[u32], threads: u32, lds_bytes: u32, form: Option<u8>) -> HostShader {
-        let _o = form.map(super::super::xcost::MeshOverride::set);
+        mesh_translated(&mesh_native(body, threads, lds_bytes), form).expect("emit")
+    }
+
+    /// [`mesh_with`]'s console program, untranslated.
+    fn mesh_native(body: &[u32], threads: u32, lds_bytes: u32) -> NativeProgram {
         let mut words = vec![s_mov_b32(9, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(12, 8));
         words.extend([0xD765_0000, 193 | 128 << 9]);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 12, 0));
         words.push(S_ENDPGM);
-        let native = NativeProgram {
+        NativeProgram {
             stage: HwStage::Ms,
             wave64: false,
             vgprs: 8,
@@ -1413,13 +1417,67 @@ mod gpu {
                 lds_bytes,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
+        }
+    }
+
+    /// `native` translated with `LARP_MESH_LOOP` as `form` (`None`: no override).
+    fn mesh_translated(native: &NativeProgram, form: Option<u8>) -> Result<HostShader, String> {
+        let _o = form.map(super::super::xcost::MeshOverride::set);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
-        let io = io::raise(&p, &native).expect("io::raise");
+        let io = io::raise(&p, native).expect("io::raise");
         let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
-        super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit")
+        super::super::emit(&c, native, &p, &st, &io, &res).map_err(|e| e.to_string())
+    }
+
+    /// LARP-CACHE-KEY-1 (a): `LARP_MESH_LOOP`'s admission (`xcost::mesh_loop_may_change`,
+    /// the test the lowering makes) against the translator: every mesh program it says the
+    /// switch cannot change translates to the same bytes off and on, over group sizes on
+    /// both sides of the test; and it says "can change" of the one that does change (a
+    /// positive control: the comparison sees a difference where there is one).
+    #[test]
+    fn cache_key_mesh_loop_admission_holds_for_every_group_size() {
+        use super::super::xcost::{MESH_LOOP, MESH_OFF, mesh_loop_may_change};
+        let (mut left_out, mut changed, mut untranslated) = (0, 0, 0);
+        for threads in [1, 16, 31, 32, 33, 48, 63, 64, 96, 100, 128] {
+            let native = mesh_native(&[], threads, 0);
+            let off = mesh_translated(&native, Some(MESH_OFF));
+            let on = mesh_translated(&native, Some(MESH_LOOP));
+            if off.is_err() && on.is_err() {
+                untranslated += 1;
+                continue;
+            }
+            if !mesh_loop_may_change(&native) {
+                assert_eq!(off, on, "{threads} lanes: the admission leaves it out of the key, but the switch changed it");
+                left_out += 1;
+            } else if off != on {
+                changed += 1;
+            }
+        }
+        eprintln!("cache key mesh admission: {left_out} group sizes left out of the key, all the same off and on; {changed} admitted and changed; {untranslated} not translated either way");
+        assert!(left_out >= 2, "too few group sizes left out: the negative side is not exercised");
+        assert!(changed >= 2, "no admitted program changed: the comparison was never shown to see a difference");
+        // A compute program is never a candidate.
+        let cs = NativeProgram { stage: HwStage::Cs, io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [128, 1, 1] }), ..mesh_native(&[], 128, 0) };
+        assert!(!mesh_loop_may_change(&cs), "a compute program admitted to LARP_MESH_LOOP");
+    }
+
+    /// LARP-CACHE-KEY-1 (b), must fail: a planted admission that leaves `LARP_MESH_LOOP` out
+    /// of the key of a program it changes (a group of four waves) is caught by the same
+    /// comparison (a), and the true admission keeps it in.
+    #[test]
+    fn cache_key_planted_admission_is_caught() {
+        use super::super::xcost::{MESH_LOOP, MESH_OFF, mesh_loop_may_change};
+        let native = mesh_native(&[], 128, 0);
+        let planted = |_: &NativeProgram| false;
+        let violations = |admits: &dyn Fn(&NativeProgram) -> bool| -> usize {
+            let off = mesh_translated(&native, Some(MESH_OFF)).expect("off");
+            let on = mesh_translated(&native, Some(MESH_LOOP)).expect("on");
+            usize::from(!admits(&native) && off != on)
+        };
+        assert_eq!(violations(&planted), 1, "the planted admission was not caught");
+        assert_eq!(violations(&mesh_loop_may_change), 0, "the true admission left a changed program out of the key");
     }
 
     /// The group width a container declares (`PSV0` runtime info, version 2 on).

@@ -9,6 +9,21 @@
 //! `larp-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
+//! `LARP_CACHE_KEY_PER_SHADER` (LARP-CACHE-KEY-1, [`key_mode`]): unset, empty, `0` or
+//! `off`, the key as before (one identity for every program, every switch of
+//! `larp_shader::SWITCHES` in it). `1` or `on`: a switch decided per program
+//! (`larp_shader::emit::xcost::PER_PROGRAM`, today `LARP_MESH_LOOP`) leaves the identity and
+//! enters a program's key only where its own admission
+//! (`larp_shader::emit::per_program_admissions`, the code the pass runs) says it can change
+//! that program, or cannot tell; the other switches stay in every key. So a run with
+//! `LARP_MESH_LOOP=1` translates again the mesh programs of whole waves past one and takes
+//! every other translation from the runs without it. These entries are of another
+//! converter version (3) and identity: never read as the old key's, nor the other way.
+//! `check`: as `1`, and every entry found is translated again and compared byte for byte
+//! with what the cache holds ([`check_counts`]; a mismatch is said, counted and the fresh
+//! translation used; the first comparison is made once more against the entry with a byte
+//! changed, a positive control that must count as a mismatch of its own).
+//!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
@@ -26,6 +41,65 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_CACHE_KEY_PER_SHADER`'s modes ([`key_mode`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyMode {
+    /// One identity for every program, every switch in it (as before).
+    Global,
+    /// A switch of `PER_PROGRAM` in a program's key only where its admission says it can
+    /// change it.
+    PerProgram,
+    /// [`KeyMode::PerProgram`], every entry found translated again and compared.
+    Check,
+}
+
+/// What `LARP_CACHE_KEY_PER_SHADER`'s value `v` asks for; `None`: a value it does not take.
+fn parse_key_mode(v: Option<&str>) -> Option<KeyMode> {
+    match v.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => Some(KeyMode::Global),
+        Some("1" | "on" | "true" | "yes") => Some(KeyMode::PerProgram),
+        Some("check" | "verify") => Some(KeyMode::Check),
+        Some(_) => None,
+    }
+}
+
+/// `LARP_CACHE_KEY_PER_SHADER`'s mode; a value it does not take warns and is
+/// [`KeyMode::Global`] (the key as before).
+pub(crate) fn key_mode() -> KeyMode {
+    static MODE: OnceLock<KeyMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LARP_CACHE_KEY_PER_SHADER").ok();
+        let mode = parse_key_mode(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(value = value.as_deref().unwrap_or(""), "LARP_CACHE_KEY_PER_SHADER: not a value it takes (0, 1, check): the key as before");
+            KeyMode::Global
+        });
+        if mode != KeyMode::Global {
+            tracing::info!(
+                ?mode,
+                per_program = ?larp_shader::emit::xcost::PER_PROGRAM,
+                "shader cache: switches decided per program enter a program's key only where they can change it (LARP_CACHE_KEY_PER_SHADER)"
+            );
+        }
+        mode
+    })
+}
+
+/// Per-program keys made, by switch of `PER_PROGRAM`: the switch in the key (its admission
+/// says it can change the program), left out (it cannot), and undecided (the container's
+/// program not found: in the key). Lookups counts the keys made; each switch's three add
+/// up to it.
+static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+static KEYED_IN: [AtomicU64; larp_shader::emit::xcost::PER_PROGRAM.len()] = [const { AtomicU64::new(0) }; larp_shader::emit::xcost::PER_PROGRAM.len()];
+static KEPT_OUT: [AtomicU64; larp_shader::emit::xcost::PER_PROGRAM.len()] = [const { AtomicU64::new(0) }; larp_shader::emit::xcost::PER_PROGRAM.len()];
+static UNDECIDED: [AtomicU64; larp_shader::emit::xcost::PER_PROGRAM.len()] = [const { AtomicU64::new(0) }; larp_shader::emit::xcost::PER_PROGRAM.len()];
+
+/// `check`: entries found and translated again, those whose bytes differed, and the
+/// positive control's mismatches (1 once a comparison was made: it ran and fired).
+static CHECKED: AtomicU64 = AtomicU64::new(0);
+static MISMATCHED: AtomicU64 = AtomicU64::new(0);
+static CONTROL_RAN: AtomicBool = AtomicBool::new(false);
+static CONTROL_FIRED: AtomicU64 = AtomicU64::new(0);
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
@@ -41,6 +115,41 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// The per-program key's tally for the end-of-load line (`pipeline::make`): one line per
+/// switch of `PER_PROGRAM` and the check's counts; `None` with the key as before.
+pub(crate) fn key_report() -> Option<String> {
+    let mode = key_mode();
+    if mode == KeyMode::Global {
+        return None;
+    }
+    let lookups = LOOKUPS.load(Ordering::Relaxed);
+    let mut out = format!("mode={mode:?} keys={lookups}");
+    for (i, name) in larp_shader::emit::xcost::PER_PROGRAM.iter().enumerate() {
+        let (inn, out_, und) = (
+            KEYED_IN[i].load(Ordering::Relaxed),
+            KEPT_OUT[i].load(Ordering::Relaxed),
+            UNDECIDED[i].load(Ordering::Relaxed),
+        );
+        let unaccounted = lookups as i64 - (inn + out_ + und) as i64;
+        out += &format!("; {name}: in the key {inn} (admitted), left out {out_} (admission: cannot change), undecided {und} (in the key), unaccounted {unaccounted}");
+    }
+    if mode == KeyMode::Check {
+        let (checked, mismatched, control) = check_counts();
+        out += &format!("; check: {checked} entries found translated again, {mismatched} differed, positive control fired {control}");
+    }
+    Some(out)
+}
+
+/// `check`: (entries found and translated again, those that differed, positive control
+/// mismatches: 1 once any entry was compared).
+pub(crate) fn check_counts() -> (u64, u64, u64) {
+    (
+        CHECKED.load(Ordering::Relaxed),
+        MISMATCHED.load(Ordering::Relaxed),
+        CONTROL_FIRED.load(Ordering::Relaxed),
+    )
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
@@ -49,7 +158,24 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
+    BUILD.get_or_init(|| build_hash(false))
+}
+
+/// [`build`] of the per-program key: the switches of `PER_PROGRAM` are not in it (each
+/// program's key takes them as its admission says, [`program_switches`]), and it ends with
+/// [`PER_PROGRAM_TAG`], so no identity of the key as before is one of these.
+fn build_per_program() -> &'static [u8; 32] {
+    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+    BUILD.get_or_init(|| build_hash(true))
+}
+
+/// The per-program key's tag: in its identity and in each program's switch digest.
+const PER_PROGRAM_TAG: &[u8] = b"LARP-CACHE-KEY-1 per-program key v1";
+
+/// [`build`]'s hash; `per_program`: [`build_per_program`]'s. Without it, the bytes hashed
+/// are those of the key before LARP-CACHE-KEY-1, in the same order.
+fn build_hash(per_program: bool) -> [u8; 32] {
+    {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -81,6 +207,9 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
+            if per_program && larp_shader::emit::xcost::PER_PROGRAM.contains(name) {
+                continue;
+            }
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {
@@ -90,8 +219,57 @@ fn build() -> &'static [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        if per_program {
+            hash.update(PER_PROGRAM_TAG);
+        }
         *hash.finalize().as_bytes()
-    })
+    }
+}
+
+/// A program's digest of the switches decided per program: for each of `PER_PROGRAM`, its
+/// name, whether it is in the key (`admitted`: the admission says it can change the program,
+/// `None`: undecided, in), and then its value (`value`, as the identity takes a switch's).
+fn program_switches(
+    admitted: Option<&[bool]>,
+    value: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(PER_PROGRAM_TAG);
+    for (i, name) in larp_shader::emit::xcost::PER_PROGRAM.iter().enumerate() {
+        let keyed = admitted.is_none_or(|a| a.get(i).copied().unwrap_or(true));
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(&[u8::from(keyed)]);
+        if keyed {
+            match value(name) {
+                Some(v) => {
+                    let v = v.as_encoded_bytes();
+                    hash.update(&[1]);
+                    hash.update(&(v.len() as u64).to_le_bytes());
+                    hash.update(v);
+                }
+                None => {
+                    hash.update(&[0]);
+                }
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// [`program_switches`] of `container` with this run's switches, counted by switch.
+fn program_key(container: &[u8]) -> [u8; 32] {
+    let admitted = larp_shader::emit::per_program_admissions(container);
+    LOOKUPS.fetch_add(1, Ordering::Relaxed);
+    for i in 0..larp_shader::emit::xcost::PER_PROGRAM.len() {
+        match admitted.as_ref().map(|a| a[i]) {
+            Some(true) => &KEYED_IN[i],
+            Some(false) => &KEPT_OUT[i],
+            None => &UNDECIDED[i],
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+    program_switches(admitted.as_ref().map(|a| &a[..]), |name| std::env::var_os(name))
 }
 
 /// The translation of a console shader container, from the cache when
@@ -114,19 +292,34 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
-        Some(cache) => cached(
+    let Some(cache) = CACHE.get() else { return translate(container) };
+    let mode = key_mode();
+    if mode == KeyMode::Global {
+        return cached(
             cache,
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
             &larp_shader::emit::rules_for(container),
+            None,
+            false,
             container,
             translate,
-        ),
-        None => translate(container),
+        );
     }
+    cached(
+        cache,
+        id,
+        build_per_program(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &larp_shader::emit::rules_for(container),
+        Some(&program_key(container)),
+        mode == KeyMode::Check,
+        container,
+        translate,
+    )
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
@@ -137,19 +330,29 @@ struct Translate<F> {
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+    /// The key's bytes before the container: [`KEYED`], and 32 more with a per-program key.
+    keyed: usize,
+    /// The converter's version: [`VERSION`], or [`VERSION_PER_PROGRAM`].
+    version: u32,
 }
+
+/// The converter's version of the key as before (version 1 did not distinguish
+/// translations made for 32-lane hosts).
+const VERSION: u32 = 2;
+/// The converter's version of the per-program key (LARP-CACHE-KEY-1): its input holds the
+/// program's switch digest before the container. Never the same entry as [`VERSION`]'s.
+const VERSION_PER_PROGRAM: u32 = 3;
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        self.version
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(&input[self.keyed..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
     }
@@ -164,7 +367,11 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
-/// container's program (`larp_shader::emit::rules_for`).
+/// container's program (`larp_shader::emit::rules_for`). `program`: the
+/// per-program key's switch digest ([`program_switches`], with
+/// [`build_per_program`] as `build`), `None` for the key as before. `check`: an
+/// entry found is translated again and compared ([`checked_entry`]).
+#[allow(clippy::too_many_arguments)]
 fn cached(
     cache: &Cache,
     id: &'static str,
@@ -172,32 +379,48 @@ fn cached(
     wave32: bool,
     diagnostics: bool,
     rules: &[u8; 32],
+    program: Option<&[u8; 32]>,
+    check: bool,
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    let program: &[u8] = program.map_or(&[], |p| &p[..]);
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], program, container].concat();
+    let keyed = KEYED + program.len();
+    debug_assert_eq!(input.len(), keyed + container.len());
     let converter = Translate {
         id,
         translate,
         ran: AtomicBool::new(false),
+        keyed,
+        version: if program.is_empty() { VERSION } else { VERSION_PER_PROGRAM },
     };
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        let read = {
+        let (bytes, read) = {
             let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+            let bytes = std::fs::read(&path).ok();
+            let read = bytes.as_deref().and_then(decode);
+            (bytes, read)
         };
         if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+            let ran = converter.ran.load(Ordering::Relaxed);
+            let (counter, what) = if ran {
                 (&MISSES, "translated and cached")
             } else {
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
+            if check && !ran {
+                let fresh = (converter.translate)(container)?;
+                let cached_bytes = bytes.unwrap_or_default();
+                if !checked_entry(&encode(&fresh), &cached_bytes, &path) {
+                    return Ok(fresh);
+                }
+            }
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
@@ -205,6 +428,41 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// `check`: whether `fresh` (this run's translation of an entry found, encoded) is the
+/// entry's `cached` bytes; a mismatch is counted and said. The first comparison of the
+/// process is also made against the entry with its last byte changed, which must count as
+/// a mismatch ([`CONTROL_FIRED`]): the comparison is shown to run and to see a difference.
+fn checked_entry(fresh: &[u8], cached: &[u8], path: &std::path::Path) -> bool {
+    if !CONTROL_RAN.swap(true, Ordering::Relaxed) {
+        let mut planted = cached.to_vec();
+        match planted.last_mut() {
+            Some(b) => *b ^= 0x01,
+            None => planted.push(0),
+        }
+        if !same_bytes(fresh, &planted) {
+            CONTROL_FIRED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    CHECKED.fetch_add(1, Ordering::Relaxed);
+    if same_bytes(fresh, cached) {
+        return true;
+    }
+    let n = MISMATCHED.fetch_add(1, Ordering::Relaxed);
+    if n < 16 {
+        tracing::warn!(
+            path = %path.display(),
+            fresh = fresh.len(),
+            cached = cached.len(),
+            "shader cache check: an entry found differs from this run's translation (LARP_CACHE_KEY_PER_SHADER=check), the translation is used"
+        );
+    }
+    false
+}
+
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a == b
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -447,6 +705,8 @@ fn page_boundary_shader_cache_replays_dispatch() {
             emit::host_uses_wave32(),
             emit::differs_by_diagnostics(container),
             &emit::rules_for(container),
+            None,
+            false,
             container,
             translate,
         )
@@ -511,7 +771,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         let misses = AtomicUsize::new(0);
         for (i, &c) in containers.iter().enumerate() {
             let tag = i as u8;
-            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], None, false, c, |_| {
                 misses.fetch_add(1, Ordering::Relaxed);
                 Ok(stub(tag))
             })
@@ -538,4 +798,151 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+/// LARP-CACHE-KEY-1: the per-program key, its versioning and its check, on a cache in a
+/// temporary folder with translations made up by the test (no device, no title).
+#[cfg(test)]
+mod key_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn shader(dxil: Vec<u8>) -> HostShader {
+        HostShader {
+            stage: HwStage::Ms,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn temp_cache(tag: &str) -> (Cache, PathBuf) {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-cache-key-{tag}-{}-{unique}", std::process::id()));
+        (Cache::open(&dir).expect("temporary cache"), dir)
+    }
+
+    const BUILD: [u8; 32] = [7; 32];
+    const RULES: [u8; 32] = [9; 32];
+
+    #[test]
+    fn key_mode_parses() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some(" no ")] {
+            assert_eq!(parse_key_mode(v), Some(KeyMode::Global), "{v:?}");
+        }
+        for v in [Some("1"), Some("on"), Some("TRUE")] {
+            assert_eq!(parse_key_mode(v), Some(KeyMode::PerProgram), "{v:?}");
+        }
+        assert_eq!(parse_key_mode(Some("check")), Some(KeyMode::Check));
+        assert_eq!(parse_key_mode(Some("2")), None);
+    }
+
+    /// A switch the admission leaves out does not change a program's digest, whatever its
+    /// value; one it keeps in (or cannot decide) does.
+    #[test]
+    fn program_digest_takes_a_switch_only_where_admitted() {
+        let unset = |_: &str| None;
+        let set = |_: &str| Some(std::ffi::OsString::from("1"));
+        let zero = |_: &str| Some(std::ffi::OsString::from("0"));
+        let out = [false; larp_shader::emit::xcost::PER_PROGRAM.len()];
+        let inn = [true; larp_shader::emit::xcost::PER_PROGRAM.len()];
+        assert_eq!(program_switches(Some(&out), unset), program_switches(Some(&out), set));
+        assert_ne!(program_switches(Some(&inn), unset), program_switches(Some(&inn), set));
+        assert_ne!(program_switches(Some(&inn), zero), program_switches(Some(&inn), set));
+        assert_ne!(program_switches(None, unset), program_switches(None, set), "undecided must stay in the key");
+        assert_eq!(program_switches(None, set), program_switches(Some(&inn), set));
+        assert_ne!(program_switches(Some(&out), set), program_switches(Some(&inn), set));
+    }
+
+    /// (d) An entry of the key as before is never read as a per-program one, nor the other
+    /// way: same build, rules and container, each key translates once of its own.
+    #[test]
+    fn per_program_entries_are_apart_from_the_old_keys() {
+        let (cache, dir) = temp_cache("version");
+        let made = AtomicUsize::new(0);
+        let translate = |c: &[u8]| {
+            made.fetch_add(1, Ordering::Relaxed);
+            Ok(shader(c.to_vec()))
+        };
+        let container = b"container".as_slice();
+        let digest = program_switches(Some(&[false; larp_shader::emit::xcost::PER_PROGRAM.len()]), |_| None);
+        let old = |c: &Cache| cached(c, "shader.dxil", &BUILD, true, false, &RULES, None, false, container, translate).unwrap();
+        let new = |c: &Cache| cached(c, "shader.dxil", &BUILD, true, false, &RULES, Some(&digest), false, container, translate).unwrap();
+        assert_eq!(old(&cache).dxil, container);
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        assert_eq!(new(&cache).dxil, container, "the per-program key read the container as part of its key");
+        assert_eq!(made.load(Ordering::Relaxed), 2, "a per-program key was served an entry of the old key");
+        old(&cache);
+        new(&cache);
+        assert_eq!(made.load(Ordering::Relaxed), 2, "an entry was not found again under its own key");
+        let v2 = larp_pipeline::CacheKey::new(&Translate { id: "shader.dxil", translate, ran: AtomicBool::new(false), keyed: KEYED, version: VERSION }, b"x");
+        let v3 = larp_pipeline::CacheKey::new(&Translate { id: "shader.dxil", translate, ran: AtomicBool::new(false), keyed: KEYED + 32, version: VERSION_PER_PROGRAM }, b"x");
+        assert_ne!(v2, v3, "the versions share entries");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (b) must fail, and (c): a switch that changes a program but is planted out of its key
+    /// serves the stale entry, and `check` catches it (a mismatch counted, the fresh
+    /// translation returned); its positive control fires; the true admission keeps the
+    /// switch in the key and translates afresh instead; a correct entry checks clean.
+    #[test]
+    fn planted_key_is_caught_by_the_check_and_the_true_key_misses() {
+        let (cache, dir) = temp_cache("planted");
+        let on = AtomicBool::new(false);
+        let made = AtomicUsize::new(0);
+        // The switch changes this program: its first byte says whether it was on.
+        let translate = |c: &[u8]| {
+            made.fetch_add(1, Ordering::Relaxed);
+            let mut dxil = vec![u8::from(on.load(Ordering::Relaxed))];
+            dxil.extend_from_slice(c);
+            Ok(shader(dxil))
+        };
+        let value = |_: &str| on.load(Ordering::Relaxed).then(|| std::ffi::OsString::from("1"));
+        let n = larp_shader::emit::xcost::PER_PROGRAM.len();
+        let container = b"mesh of four waves".as_slice();
+        let lookup = |admitted: &[bool], check: bool| {
+            let digest = program_switches(Some(admitted), value);
+            cached(&cache, "shader.dxil", &BUILD, true, false, &RULES, Some(&digest), check, container, translate).unwrap()
+        };
+        let planted = vec![false; n];
+        let truth = vec![true; n];
+
+        // Planted: cached off, then on without the check: the stale entry is served.
+        on.store(false, Ordering::Relaxed);
+        assert_eq!(lookup(&planted, false).dxil[0], 0);
+        on.store(true, Ordering::Relaxed);
+        assert_eq!(lookup(&planted, false).dxil[0], 0, "planted: expected the stale entry (the must-fail case)");
+        // With the check, the same lookup is caught.
+        let (checked, mismatched, _) = check_counts();
+        let fresh = lookup(&planted, true);
+        let (checked2, mismatched2, control) = check_counts();
+        assert_eq!(fresh.dxil[0], 1, "check: the fresh translation was not used");
+        assert!(checked2 > checked, "check: the entry was not compared");
+        assert!(mismatched2 > mismatched, "check: the planted stale entry was not caught");
+        assert!(control >= 1, "check: the positive control did not fire");
+
+        // The true admission: off and on are different keys, each translated.
+        let before = made.load(Ordering::Relaxed);
+        on.store(false, Ordering::Relaxed);
+        assert_eq!(lookup(&truth, false).dxil[0], 0);
+        on.store(true, Ordering::Relaxed);
+        assert_eq!(lookup(&truth, false).dxil[0], 1, "true key served a stale entry");
+        assert_eq!(made.load(Ordering::Relaxed), before + 2, "true key: off and on not both translated");
+        // A correct entry checks clean.
+        let (_, mismatched3, _) = check_counts();
+        assert_eq!(lookup(&truth, true).dxil[0], 1);
+        assert_eq!(check_counts().1, mismatched3, "a correct entry counted as a mismatch");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

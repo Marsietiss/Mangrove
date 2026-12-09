@@ -98,6 +98,41 @@ pub fn mesh_counts() -> (u64, u64) {
     (MESH_LOOPED.load(Relaxed), MESH_LEFT.load(Relaxed))
 }
 
+/// The switches whose effect on a program its admission decides before the program is
+/// translated (LARP-CACHE-KEY-1): under `LARP_CACHE_KEY_PER_SHADER` (`larp-gpu`'s shader
+/// cache) each enters a program's key only where [`may_change`] says it can change that
+/// program's translation. The other switches of `crate::SWITCHES` act on what the lowering
+/// or the clean-up meets in the program (an f16 narrowing, a legacy multiply's guard, raw
+/// reads), known only once it is translated, and so stay in every program's key.
+pub const PER_PROGRAM: &[&str] = &["LARP_MESH_LOOP"];
+
+/// `LARP_MESH_LOOP`'s admission by a mesh group's lane count: the waves of 32 it loops
+/// over, `None` where it leaves the program whatever it is set to (a group of one wave or
+/// less, or not of whole waves). The lowering's own test (`lower.rs`, where the loop is
+/// made) and [`may_change`]'s.
+pub fn mesh_loop_passes(threads: u32) -> Option<u32> {
+    (threads > 32 && threads % 32 == 0).then_some(threads / 32)
+}
+
+/// Whether `LARP_MESH_LOOP` can change the translation of `native`: a mesh program (the
+/// lowering's `Shader::mesh` is set for them alone) whose group [`mesh_loop_passes`]
+/// takes. `false` is a proof that the translation is the same with the switch on or off:
+/// the switch is read at one place, behind exactly this test. `true` does not say the
+/// program is looped (the pass may still leave it, `bitcode::Module::mesh_loop`): the
+/// switch then stays in its key.
+pub fn mesh_loop_may_change(native: &crate::native::NativeProgram) -> bool {
+    match &native.io {
+        crate::native::StageIo::Ms(ms) => mesh_loop_passes(ms.threads).is_some(),
+        _ => false,
+    }
+}
+
+/// For each of [`PER_PROGRAM`], in order, whether it can change the translation of the
+/// program `native` (`super::per_program_admissions` for a container).
+pub fn may_change(native: &crate::native::NativeProgram) -> [bool; PER_PROGRAM.len()] {
+    [mesh_loop_may_change(native)]
+}
+
 /// `LARP_XLATE_LOADS` bits.
 pub const LOADS_WIDE: u32 = 1;
 pub const LOADS_DOM: u32 = 2;
@@ -246,6 +281,27 @@ mod tests {
         assert_eq!(parse_loads(Some("all")), LOADS_ALL);
         assert_eq!(parse_loads(Some("2")), LOADS_DOM);
         assert_eq!(parse_loads(Some("255")), LOADS_ALL);
+    }
+
+    /// The switches decided per program are switches of the cache key, and the three whose
+    /// effect is known only after translation are not among them (they stay in every
+    /// program's key).
+    #[test]
+    fn per_program_switches_are_cache_switches_and_only_mesh_loop() {
+        for name in PER_PROGRAM {
+            assert!(crate::SWITCHES.contains(name), "{name} is not in larp_shader::SWITCHES");
+        }
+        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS"] {
+            assert!(!PER_PROGRAM.contains(&name), "{name} is decided only after translation");
+        }
+    }
+
+    /// `LARP_MESH_LOOP`'s admission by lane count: whole waves past one.
+    #[test]
+    fn mesh_loop_passes_takes_whole_waves_past_one() {
+        for (threads, passes) in [(0, None), (16, None), (32, None), (33, None), (48, None), (64, Some(2)), (96, Some(3)), (128, Some(4)), (130, None)] {
+            assert_eq!(mesh_loop_passes(threads), passes, "{threads} lanes");
+        }
     }
 
     /// Every switch is part of what a kept translation was made with.

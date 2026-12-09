@@ -120,6 +120,8 @@ mod wave;
 pub mod xcost;
 #[cfg(test)]
 mod xcost_tests;
+#[cfg(test)]
+mod cache_key_tests;
 #[cfg(all(test, windows))]
 mod equiv_tests;
 #[cfg(all(test, windows))]
@@ -419,6 +421,19 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })
+}
+
+/// For each switch decided per program (`xcost::PER_PROGRAM`), in order, whether it can
+/// change the translation of the container's program ([`translate`]'s and
+/// [`translate_quad_masked`]'s alike: both translate [`translated_program`]), by the
+/// switch's own admission (`xcost::may_change`), before the program is translated. A
+/// container whose program is not found gives `None`: undecided, every switch stays in its
+/// key. LARP-CACHE-KEY-1: `larp-gpu`'s shader cache keys a program by a switch only where
+/// this says `true` or nothing (under `LARP_CACHE_KEY_PER_SHADER`).
+pub fn per_program_admissions(container: &[u8]) -> Option<[bool; xcost::PER_PROGRAM.len()]> {
+    let c = Container::parse(container).ok()?;
+    let native = translated_program(&c).ok()?;
+    Some(xcost::may_change(&native))
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
