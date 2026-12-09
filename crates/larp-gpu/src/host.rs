@@ -332,6 +332,9 @@ impl ActiveGuard {
             (number, ready_retired, ready_release)
         };
         stamp_ready_retirements(number, ready_retired, ready_release);
+        // `LARP_FEED_DIRECT`: a direct write into the fed heap that found no submission
+        // running is out before this one's lists are sent (`crate::heapfeed`).
+        crate::heapfeed::direct_fence();
         number
     }
 }
@@ -18322,13 +18325,44 @@ impl Host {
     /// The heap is counted in `pool` (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        self.uav_buffer_in_heap_of(pool, size, lead, D3D12_HEAP_TYPE_DEFAULT)
+    }
+
+    /// Whether the host has GPU upload heaps (`GPUUploadHeapSupported`), asked once.
+    pub(crate) fn gpu_upload_heaps(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
+    }
+
+    /// [`Host::uav_buffer_in_heap`] over a heap of type `kind`: `DEFAULT`, or
+    /// `GPU_UPLOAD` (card memory the CPU may map, write-combined; only where
+    /// [`Host::gpu_upload_heaps`]).
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_heap_of(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+        kind: D3D12_HEAP_TYPE,
+    ) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
+                Type: kind,
                 ..Default::default()
             },
             Alignment: 0,

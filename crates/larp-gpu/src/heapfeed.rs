@@ -56,7 +56,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use crate::heapmirror::{Gap, Mirror, Route, Why};
 use crate::host::{CopyClass, CopyRef};
+use crate::memcard::FeedDirect;
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -222,6 +224,16 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// `LARP_FEED_DIRECT` / `LARP_HEAP_COALESCE` (`crate::memcard`): the
+    /// heap's bytes as last announced, with what is known of the card
+    /// buffer per page (`crate::heapmirror`). `None` with both off.
+    mirror: Option<Mirror>,
+    /// `LARP_FEED_DIRECT`: the card buffer's mapping (address, bytes), where
+    /// it lies in card memory the CPU maps ([`fill`]).
+    direct: Option<(usize, usize)>,
+    /// `LARP_FEED_DIRECT`: an announced piece's bytes, read before they
+    /// are held against the mirror.
+    scratch: Vec<u8>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -240,6 +252,9 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    mirror: None,
+    direct: None,
+    scratch: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -400,11 +415,247 @@ impl Feed {
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
+        if let Some(mirror) = &mut self.mirror {
+            let at = from - start;
+            let beside = mirror.slice_mut(at, to - from);
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
+            // apart from the mirror.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+            mirror.covered(at, to - from);
+            mirror.queued(at, to - from);
+            self.push_queued(buffer, offset, arena, at as u64, len);
+            return Ok(());
+        }
         take(from, data, to - from);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// `LARP_FEED_DIRECT`: title bytes `[from, to)` of the heap held against
+    /// the mirror and routed (`crate::heapmirror::route`): nothing where the
+    /// card buffer holds or will hold them, written straight where that is
+    /// ordered, else their differing span copied as before. `Err`: the copy
+    /// needs upload memory not yet made; nothing was changed (the caller
+    /// comes back to this range with it).
+    fn announce(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        let len = to - from;
+        let at = from - start;
+        let mut bytes = std::mem::take(&mut self.scratch);
+        bytes.clear();
+        bytes.resize(len, 0);
+        take(from, bytes.as_mut_ptr(), len);
+        let routed = self.route_piece(at, &bytes, made);
+        self.scratch = bytes;
+        routed
+    }
+
+    fn route_piece(&mut self, at: usize, bytes: &[u8], made: &mut Option<Made>) -> Result<(), Want> {
+        let Some(mirror) = &self.mirror else { unreachable!("announce runs with the mirror") };
+        let len = bytes.len();
+        let Some((a, b)) = mirror.changed(at, bytes) else {
+            direct_count(D_SAME, 1, len as u64);
+            return Ok(());
+        };
+        let span = &bytes[a - at..b - at];
+        let finished = crate::host::finished();
+        let idle = finished >= crate::host::started();
+        let clear = mirror.copies_clear(a, b - a, finished);
+        match crate::heapmirror::route(crate::memcard::feed_direct(), true, idle, clear, self.direct.is_some()) {
+            Route::Direct => {
+                let (map, map_len) = self.direct.expect("routed straight only with a mapping");
+                assert!(b <= map_len, "a direct write past the card buffer's mapping");
+                // SAFETY: `[a, b)` lies in the mapping of the card buffer (checked); written
+                // only under the feed's lock; nothing reads it on the CPU.
+                unsafe { std::ptr::copy_nonoverlapping(span.as_ptr(), (map as *mut u8).add(a), span.len()) };
+                self.mirror.as_mut().unwrap().store(a, span);
+                direct_count(D_DIRECT, 1, len as u64);
+                direct_count(D_DIRECT_WRITTEN, 0, span.len() as u64);
+                if !idle {
+                    direct_count(D_UNORDERED, 1, span.len() as u64);
+                }
+                DIRECT_WROTE.with(|w| w.set(true));
+            }
+            Route::Copy(why) => {
+                let Piece { buffer, offset, data, arena } = self.staging.cut_from(span.len() as u64, made)?;
+                // SAFETY: `data` is mapped upload memory of `span.len()` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(span.as_ptr(), data, span.len()) };
+                let mirror = self.mirror.as_mut().unwrap();
+                mirror.store(a, span);
+                mirror.queued(a, span.len());
+                self.push_queued(buffer, offset, arena, a as u64, span.len() as u64);
+                let i = match why {
+                    Why::Busy => D_BUSY,
+                    Why::CopyPending => D_PENDING,
+                    Why::NoMapping => D_NO_MAPPING,
+                };
+                direct_count(i, 1, len as u64);
+                direct_count(D_COPIED, 0, span.len() as u64);
+            }
+            Route::Same => unreachable!("a changed piece"),
+        }
+        Ok(())
+    }
+
+    /// `LARP_HEAP_COALESCE`: `queued` (the copies of one send, taken by
+    /// submission `number`) sorted and joined across small gaps
+    /// (`crate::heapmirror::join`); a block of more than one copy is one
+    /// copy of the mirror's bytes, which are the bytes the copies in order
+    /// leave and, in its gaps, the bytes the card buffer holds or gets
+    /// ahead of it. A block whose upload memory is not at hand keeps its
+    /// copies. Returns the copies to send.
+    fn join_queued(&mut self, queued: Vec<Queued>, number: u64) -> Vec<Queued> {
+        let started = std::time::Instant::now();
+        let (Some(heap), Some(mirror)) = (&self.heap, &self.mirror) else { return queued };
+        let start = heap.start;
+        let raw = queued.len() as u64;
+        let copies: Vec<(usize, usize)> = queued.iter().map(|q| (q.at as usize, q.len as usize)).collect();
+        let own = &self.cards_own;
+        let (blocks, refused) = crate::heapmirror::join(&copies, |from, to| {
+            if !crate::heapmirror::disjoint(start + from, start + to, own) {
+                Gap::CardsOwn
+            } else if !mirror.known(from, to) {
+                Gap::Unknown
+            } else {
+                Gap::Fill
+            }
+        });
+        // The copies by block, each block's in their queued order.
+        let mut by_block: Vec<Vec<Queued>> = (0..blocks.len()).map(|_| Vec::new()).collect();
+        let mut out = Vec::with_capacity(blocks.len());
+        for q in queued {
+            let i = blocks.partition_point(|b| b.at + b.len <= q.at as usize);
+            if i < blocks.len() && blocks[i].at <= q.at as usize {
+                by_block[i].push(q);
+            } else {
+                // An empty copy (in no block): sent as it is.
+                out.push(q);
+            }
+        }
+        let (mut rebuilt, mut kept_no_memory, mut gap_bytes) = (0u64, 0u64, 0u64);
+        for (block, parts) in blocks.iter().zip(by_block) {
+            if parts.len() < 2 {
+                out.extend(parts);
+                continue;
+            }
+            let Ok(Piece { buffer, offset, data, arena }) = self.staging.cut(block.len as u64) else {
+                kept_no_memory += 1;
+                out.extend(parts);
+                continue;
+            };
+            let bytes = self.mirror.as_ref().unwrap().slice(block.at, block.len);
+            // SAFETY: `data` is mapped upload memory of `block.len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, block.len) };
+            self.staging.taken(arena, number);
+            for q in parts {
+                // Its piece was taken by `number` with the rest; a buffer of its own goes once
+                // that submission has finished.
+                if q.arena.is_none() {
+                    crate::host::retire(q.buffer);
+                }
+            }
+            rebuilt += block.len as u64;
+            gap_bytes += block.gap_bytes as u64;
+            out.push(Queued { buffer, offset, arena, at: block.at as u64, len: block.len as u64, pieces: 1 });
+        }
+        let sent = out.len() as u64;
+        for (i, n) in [
+            1,
+            raw,
+            sent,
+            gap_bytes,
+            refused.wide,
+            refused.cards_own,
+            refused.unknown,
+            refused.long,
+            kept_no_memory,
+            rebuilt,
+            started.elapsed().as_micros() as u64,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            JOINED[i].fetch_add(n, Ordering::Relaxed);
+        }
+        out
+    }
+
+    /// What goes with submission `number` of the copies queued: joined with
+    /// `LARP_HEAP_COALESCE`, and with `LARP_FEED_DIRECT` their pages marked
+    /// as sent with it (no direct write over them before it has finished).
+    fn take_queued(&mut self, number: u64) -> Vec<Queued> {
+        let queued = std::mem::take(&mut self.queued);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| self.staging.taken(arena, number));
+        let queued = if crate::memcard::heap_coalesce() && self.mirror.is_some() {
+            self.join_queued(queued, number)
+        } else {
+            queued
+        };
+        if let Some(mirror) = &mut self.mirror {
+            for q in &queued {
+                mirror.sent(q.at as usize, q.len as usize, number);
+            }
+        }
+        queued
+    }
 }
+
+// `LARP_FEED_DIRECT`: this thread wrote straight into the card buffer in
+// this section of the feed's lock (a store fence is owed before it goes).
+thread_local! {
+    static DIRECT_WROTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `LARP_FEED_DIRECT` is in force: the card buffer is mapped ([`fill`]).
+static DIRECT_ON: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_FEED_DIRECT`, called by the host where a submission's number was
+/// taken and before any of its lists goes out: a direct write that found no
+/// submission running is done (its bytes and store fence out) before this
+/// submission's lists are sent; any direct write after it sees this one
+/// running. Nothing with the switch off.
+pub(crate) fn direct_fence() {
+    if DIRECT_ON.load(Ordering::Acquire) {
+        drop(feed());
+    }
+}
+
+/// `LARP_FEED_DIRECT` counts since the last line, per route: pieces and the
+/// bytes the old path would have copied; then bytes written straight, bytes
+/// copied, and the straight writes that landed with host submissions
+/// unfinished and their bytes.
+/// Each count takes two slots (`direct_count`: pieces at `at`, bytes at `at + 1`).
+/// (LARP-RC3-STACK-1: at 2d5da90 D_COPIED was 11 and D_UNORDERED 12, so the bytes copied
+/// (`D_COPIED + 1` = 12) were added to D_UNORDERED's pieces: the nonzero "written straight
+/// with submissions running 22173890.9 (0.000 MB)" of run b1910-memcard was ~22 MB a frame
+/// of bytes copied, not straight writes.)
+static DIRECT: [AtomicU64; DIRECT_SLOTS] = [const { AtomicU64::new(0) }; DIRECT_SLOTS];
+const D_SAME: usize = 0;
+const D_DIRECT: usize = 2;
+const D_BUSY: usize = 4;
+const D_PENDING: usize = 6;
+const D_NO_MAPPING: usize = 8;
+const D_DIRECT_WRITTEN: usize = 10;
+const D_COPIED: usize = 12;
+const D_UNORDERED: usize = 14;
+/// Pieces announced with the mirror on (the candidates) and their bytes.
+const D_PIECES: usize = 16;
+const DIRECT_SLOTS: usize = 18;
+
+fn direct_count(at: usize, n: u64, bytes: u64) {
+    if n > 0 {
+        DIRECT[at].fetch_add(n, Ordering::Relaxed);
+    }
+    if bytes > 0 {
+        DIRECT[at + 1].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// `LARP_HEAP_COALESCE` counts since the last line: sends joined, copies
+/// queued, copies sent, gap bytes covered, gaps refused (wide, the card's
+/// own, unknown page, block too long), blocks kept as copies for want of
+/// upload memory, bytes rebuilt from the mirror, microseconds joining.
+static JOINED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// No upload memory could be made for a range of the heap: it did not go
 /// up (said once).
@@ -421,7 +672,7 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<(usize, usize)>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -431,6 +682,38 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             drop(feed);
             drop(made);
             return false;
+        }
+        if mirror_wanted() && feed.mirror.is_none() {
+            feed.mirror = Some(Mirror::new(end - start));
+        }
+        // `LARP_FEED_DIRECT` with the card buffer mapped: the first fill is written
+        // straight into it. No list can read the buffer yet (it is published below,
+        // after the fill), so nothing reads its old bytes.
+        if let (Some((map, map_len)), Some(mirror)) = (mapped, feed.mirror.as_mut())
+            && map_len >= end - start
+        {
+            let bytes = mirror.slice_mut(0, end - start);
+            take(start, bytes.as_mut_ptr(), end - start);
+            // SAFETY: the mapping holds `map_len >= end - start` bytes; nothing else
+            // writes it yet.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), map as *mut u8, end - start) };
+            std::sync::atomic::fence(Ordering::SeqCst);
+            mirror.covered(0, end - start);
+            feed.direct = Some((map, map_len));
+            DIRECT_ON.store(true, Ordering::Release);
+            feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+            let _ = FED.set(shadow.clone());
+            RANGE[0].store(start as u64, Ordering::Release);
+            RANGE[1].store(end as u64, Ordering::Release);
+            drop(feed);
+            drop(made);
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in card memory the CPU maps (GPU_UPLOAD), \
+                 filled straight; announcements written straight where ordered, else through the copy queue \
+                 (LARP_FEED_DIRECT={})",
+                crate::memcard::feed_direct() as u8
+            );
+            return true;
         }
         #[cfg(feature = "diagnostics")]
         if check_on() {
@@ -472,6 +755,13 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
         );
+        if crate::memcard::feed_direct() != FeedDirect::Off {
+            tracing::warn!(
+                mapped = mapped.is_some(),
+                "the fed graphics heap (LARP_FEED_DIRECT): its card buffer is not mapped card memory; fed through the \
+                 copy queue (every changed piece counted as 'no mapping')"
+            );
+        }
         return true;
     }
 }
@@ -663,8 +953,14 @@ pub fn written(address: usize, len: usize, event: Event) {
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
+            let routed = crate::memcard::feed_direct() != FeedDirect::Off && feed.mirror.is_some();
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                let done = if routed { feed.announce(start, a, b, &mut made) } else { feed.queue(start, a, b, &mut made) };
+                // A piece that wants upload memory comes back with it, and is counted then.
+                if routed && done.is_ok() {
+                    direct_count(D_PIECES, 1, (b - a) as u64);
+                }
+                match done {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -690,6 +986,11 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
                 count(REFUSED + 1, (passed - kept) as u64);
             }
+        }
+        if DIRECT_WROTE.with(|w| w.replace(false)) {
+            // Write-combined stores are weakly ordered: all out before the lock goes, so the
+            // next submission (which takes the lock first, `direct_fence`) reads them whole.
+            std::sync::atomic::fence(Ordering::SeqCst);
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
@@ -733,7 +1034,30 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    if let Some(start) = feed.heap.as_ref().map(|h| h.start)
+        && feed.mirror.is_some()
+    {
+        // The card may write what is its own now or was until now: those pages are not
+        // known until an announcement covers them whole.
+        let old = std::mem::take(&mut feed.cards_own);
+        let mirror = feed.mirror.as_mut().unwrap();
+        for &(a, b) in old.iter().chain(&joined) {
+            mirror.forget(a.saturating_sub(start), b.saturating_sub(start));
+        }
+    }
+    feed.cards_own = joined;
+}
+
+/// Whether the feed keeps a mirror (`LARP_FEED_DIRECT` or
+/// `LARP_HEAP_COALESCE`); never with the diagnostics' heap check, whose model
+/// stands for the bytes queued.
+fn mirror_wanted() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    crate::memcard::feed_direct() != FeedDirect::Off || crate::memcard::heap_coalesce()
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1677,6 +2001,74 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    direct_line(frames);
+    join_line(frames);
+}
+
+/// `LARP_FEED_DIRECT`'s line, per frame (with the switch on): pieces
+/// announced = written straight + same as the card's + copied (no submission
+/// may run under it / a copy over it unlanded / not mapped), with the
+/// unaccounted rest, which is 0.
+fn direct_line(frames: f64) {
+    let c: [u64; DIRECT_SLOTS] = std::array::from_fn(|i| DIRECT[i].swap(0, Ordering::Relaxed));
+    if crate::memcard::feed_direct() == FeedDirect::Off {
+        return;
+    }
+    let n = |i: usize| c[i] as f64 / frames;
+    let mb = |i: usize| c[i] as f64 / 1e6 / frames;
+    let routed = c[D_DIRECT] + c[D_SAME] + c[D_BUSY] + c[D_PENDING] + c[D_NO_MAPPING];
+    tracing::info!(
+        "the fed graphics heap written straight (LARP_FEED_DIRECT={}, mapped {}), per frame: pieces announced {:.1} \
+         ({:.2} MB) = written straight {:.1} ({:.2} MB of them, {:.2} MB written) + same as the card's, nothing done \
+         {:.1} ({:.2} MB) + copied as before {:.1} ({:.2} MB of them, {:.2} MB copied: a submission running {:.1}, \
+         a copy over it unlanded {:.1}, not mapped {:.1}); copies skipped {:.1}; unaccounted {}; written straight with \
+         submissions running {:.1} ({:.3} MB)",
+        crate::memcard::feed_direct() as u8,
+        DIRECT_ON.load(Ordering::Relaxed),
+        n(D_PIECES),
+        mb(D_PIECES + 1),
+        n(D_DIRECT),
+        mb(D_DIRECT + 1),
+        mb(D_DIRECT_WRITTEN + 1),
+        n(D_SAME),
+        mb(D_SAME + 1),
+        n(D_BUSY) + n(D_PENDING) + n(D_NO_MAPPING),
+        mb(D_BUSY + 1) + mb(D_PENDING + 1) + mb(D_NO_MAPPING + 1),
+        mb(D_COPIED + 1),
+        n(D_BUSY),
+        n(D_PENDING),
+        n(D_NO_MAPPING),
+        n(D_DIRECT) + n(D_SAME),
+        c[D_PIECES] as i64 - routed as i64,
+        n(D_UNORDERED),
+        mb(D_UNORDERED + 1),
+    );
+}
+
+/// `LARP_HEAP_COALESCE`'s line, per frame (with the switch on).
+fn join_line(frames: f64) {
+    let c: [u64; 11] = std::array::from_fn(|i| JOINED[i].swap(0, Ordering::Relaxed));
+    if !crate::memcard::heap_coalesce() {
+        return;
+    }
+    let n = |i: usize| c[i] as f64 / frames;
+    tracing::info!(
+        "the fed graphics heap's copies joined (LARP_HEAP_COALESCE), per frame: {:.1} sends; raw copies {:.1} -> \
+         blocks after joining {:.1}; gap bytes covered {:.1} KB; gaps not covered: over 4 KiB {:.1}, the card's own \
+         {:.1}, page not known {:.1}, block over 4 MiB {:.1}; blocks kept as their copies (no arena piece for the \
+         block: over 4 MiB or no arena room) {:.2}; rebuilt from the mirror {:.2} MB in {:.0} microseconds",
+        n(0),
+        n(1),
+        n(2),
+        n(3) / 1e3,
+        n(4),
+        n(5),
+        n(6),
+        n(7),
+        n(8),
+        n(9) / 1e6,
+        n(10),
+    );
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1776,8 +2168,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         if feed.queued.is_empty() {
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let queued = feed.take_queued(number);
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1798,8 +2189,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if feed.queued.is_empty() {
             return;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let queued = feed.take_queued(number);
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
@@ -1832,6 +2222,54 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LARP_FEED_DIRECT`'s counts take two slots each and no two overlap. Must fail: the
+    /// layout of 2d5da90 (D_COPIED 11, D_UNORDERED 12), where the bytes copied were counted
+    /// as straight writes with submissions running.
+    #[test]
+    fn direct_counts_take_slots_of_their_own() {
+        fn disjoint(starts: &[usize], slots: usize) -> bool {
+            let mut used = vec![false; slots];
+            starts.iter().all(|&at| at + 1 < slots && !std::mem::replace(&mut used[at], true) && !std::mem::replace(&mut used[at + 1], true))
+        }
+        let now = [D_SAME, D_DIRECT, D_BUSY, D_PENDING, D_NO_MAPPING, D_DIRECT_WRITTEN, D_COPIED, D_UNORDERED, D_PIECES];
+        assert!(disjoint(&now, DIRECT_SLOTS));
+        assert!(!disjoint(&[0, 2, 4, 6, 8, 10, 11, 12, 14], 16), "the 2d5da90 layout must be caught");
+    }
+
+    /// `LARP_FEED_DIRECT`: a piece routed to a copy that needs upload memory
+    /// not yet made changes nothing (mirror, queue), so the announcement's
+    /// retry with that memory routes it again. Must fail: storing the bytes
+    /// in the mirror first would make the retry see them as the card's and
+    /// drop the piece (a lost version); the check below catches that.
+    #[cfg(not(feature = "diagnostics"))]
+    #[test]
+    fn a_copy_that_wants_upload_memory_changes_nothing() {
+        let mut mirror = Mirror::new(2 * crate::heapmirror::PAGE);
+        mirror.covered(0, 2 * crate::heapmirror::PAGE);
+        let mut feed = Feed {
+            heap: None,
+            queued: Vec::new(),
+            staging: Staging::new("test", |_, _| {}),
+            cards_own: Vec::new(),
+            mirror: Some(mirror),
+            direct: None,
+            scratch: Vec::new(),
+        };
+        let bytes = [5u8; 32];
+        let mut made = None;
+        // No mapping: a changed piece goes to a copy; no arena exists, so it wants memory.
+        assert!(feed.route_piece(64, &bytes, &mut made).is_err());
+        assert!(feed.queued.is_empty());
+        let mirror = feed.mirror.as_ref().unwrap();
+        assert_eq!(mirror.changed(64, &bytes), Some((64, 96)), "the retry must still see the piece as changed");
+        // The bug this guards against: the bytes stored before the cut. The retry then finds
+        // them the same as the card's and the piece is lost.
+        let mut careless = Mirror::new(2 * crate::heapmirror::PAGE);
+        careless.covered(0, 2 * crate::heapmirror::PAGE);
+        careless.store(64, &bytes);
+        assert_eq!(careless.changed(64, &bytes), None, "a careless order loses the piece");
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();

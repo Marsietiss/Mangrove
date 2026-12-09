@@ -2089,9 +2089,27 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    ///
+    /// `LARP_FEED_DIRECT` (`crate::memcard`): the host heap is a GPU upload
+    /// heap (card memory the CPU maps) and the buffer is mapped once, for the
+    /// feed alone (written, never read on the CPU): its address and bytes
+    /// come back beside the copy. Where either cannot be had, as without it.
+    fn fed_copy(start: u64, len: u64) -> Option<(Shadow, Option<(usize, usize)>)> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let pool = crate::hostmem::Pool::FedHeap;
+        let direct = if crate::memcard::feed_direct() != crate::memcard::FeedDirect::Off {
+            fed_mapped(host, pool, size)
+        } else {
+            None
+        };
+        let (buffer, heap, mapped) = match direct {
+            Some((buffer, heap, mapped)) => (buffer, heap, Some(mapped)),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(pool, size, LEAD)?;
+                (buffer, heap, None)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2100,7 +2118,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
-        Some(shadow)
+        Some((shadow, mapped))
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -4660,9 +4678,12 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
+    let (fed, mapped) = match Shadow::fed_copy(from, to - from) {
+        Some((fed, mapped)) => (Some(Arc::new(fed)), mapped),
+        None => (None, None),
+    };
     if let Some(fed) = &fed
-        && crate::heapfeed::fill(fed)
+        && crate::heapfeed::fill(fed, mapped)
     {
         return Some(fed.clone());
     }
@@ -4714,6 +4735,35 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     shadow.card = card;
     Some(shadow)
+}
+
+/// `LARP_FEED_DIRECT`: the fed heap's card buffer over a GPU upload heap,
+/// mapped (an empty read range: the CPU reads none of it); the mapping is
+/// kept for the run, as the buffer is. `None`, said, where the host has no
+/// GPU upload heaps or the heap or mapping cannot be made.
+fn fed_mapped(
+    host: &crate::host::Host,
+    pool: crate::hostmem::Pool,
+    size: u64,
+) -> Option<(ID3D12Resource, windows::Win32::Graphics::Direct3D12::ID3D12Heap, (usize, usize))> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE};
+    if !host.gpu_upload_heaps() {
+        tracing::warn!("the fed graphics heap (LARP_FEED_DIRECT): the host has no GPU upload heaps; fed through copies");
+        return None;
+    }
+    let Some((buffer, heap)) = host.uav_buffer_in_heap_of(pool, size, LEAD, D3D12_HEAP_TYPE_GPU_UPLOAD) else {
+        tracing::warn!("the fed graphics heap (LARP_FEED_DIRECT): no GPU upload heap of its size; fed through copies");
+        return None;
+    };
+    let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a live buffer of a CPU-mappable heap; an empty read range.
+    let mapped = unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at)) };
+    if mapped.is_err() || at.is_null() {
+        tracing::warn!("the fed graphics heap (LARP_FEED_DIRECT): its GPU upload buffer could not be mapped; fed through copies");
+        return None;
+    }
+    tracing::info!(mb = size >> 20, "the fed graphics heap (LARP_FEED_DIRECT): card buffer in a GPU upload heap, mapped");
+    Some((buffer, heap, (at as usize, size as usize)))
 }
 
 /// An ask that no registered title buffer holds (`map`, the table as the
