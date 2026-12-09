@@ -85,8 +85,10 @@ const SAVE_GRACE_MINUTES: i64 = 10;
 /// Asks for a season the title did not take, before that chapter is left.
 const MOST_ASKS: u32 = 8;
 
-/// `CWeather::UpdateDynamic`: push rsi ; sub rsp, 0x50.
-const WEATHER_UPDATE: usize = 0x237_0f50;
+/// `CWeather::UpdateDynamic`: push rsi ; sub rsp, 0x50. Public so the
+/// combo base's weather progression fixes (`apps/larp` `weather.rs`,
+/// `LARP_WEATHER_PROGRESSION`) can leave this site to the hook here.
+pub const WEATHER_UPDATE: usize = 0x237_0f50;
 const WEATHER_UPDATE_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x50];
 /// `hold_expired(clock: *const Clock) -> bool`: push rsi ; sub rsp, 0x40 ;
 /// vmovups ymm0, [rcx]. True when a hold is set and its end is before the
@@ -179,6 +181,12 @@ pub fn set(on: Option<bool>) {
 
 pub fn on() -> bool {
     ON.load(Relaxed)
+}
+
+/// The site the hook holds ([`WEATHER_UPDATE`]) once it is placed, `None`
+/// before [`install`] or where it placed nothing.
+pub fn hooked_site() -> Option<usize> {
+    (PLACED.load(Relaxed) == PLACED_YES).then_some(WEATHER_UPDATE)
 }
 
 /// The option's line in the menu.

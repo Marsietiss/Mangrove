@@ -271,6 +271,10 @@ pub fn run(
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The weather progression fixes of the combo base (LARP_WEATHER_PROGRESSION=1, sov87's,
+    // 19353fc), after the stuck-weather hook above: where that hook is placed it keeps the
+    // weather update's entry, and these leave that one site to it.
+    crate::weather::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
