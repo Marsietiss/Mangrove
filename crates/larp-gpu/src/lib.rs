@@ -108,6 +108,7 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod omm;
 mod rt;
 mod sampler;
 mod sessionwatch;

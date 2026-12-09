@@ -2568,6 +2568,9 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            // Before any pipeline is made: pipelines that can hold a ray query are made with
+            // the flag that lets them meet opacity micromaps, or without it, for the whole run.
+            crate::omm::decide(raytracing_tier(&host.device).unwrap_or(0), crate::shader_replace::omm_bake_available());
             Some(host)
         }
         Err(e) => {
@@ -11692,6 +11695,14 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        // (with `LARP_RT_OMM` on: the micromap path's batches in the air, so that the faulting
+        // address and the allocation named above are told against its arrays and twins)
+        let mut text = self.removal_data_dred(runs);
+        text.push_str(&crate::omm::link::removal_state());
+        text
+    }
+
+    fn removal_data_dred(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };

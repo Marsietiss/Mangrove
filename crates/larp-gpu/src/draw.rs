@@ -4267,11 +4267,61 @@ impl State {
         stores
     }
 
+    /// Opacity micromaps (`crate::omm::link`), in a dispatch of the bound compute program `p`, by
+    /// whichever `path` it came by (`dispatch`, `execute_indirect`: every path a title program is
+    /// recorded through has this call): when `p` holds the bake and bottom levels wait for it, the
+    /// bake is recorded first, in this dispatch's own bindings, and the compute state is set
+    /// again as the dispatch had it (the root arguments of an indirect dispatch are in the
+    /// title's buffer, which the bake never touches). False if the pipeline could not be bound
+    /// again (the dispatch is not recorded).
+    fn omm_bake(&mut self, list: &HostList, p: &crate::pipeline::host::HostPipeline, path: crate::omm::link::Path) -> bool {
+        if !crate::omm::on() {
+            return true;
+        }
+        crate::omm::link::tick();
+        // (`dispatched` counts the dispatch by path: the observer of the admission breakdown)
+        if !crate::omm::link::dispatched(crate::omm::vet::bakes(p), path) {
+            return true;
+        }
+        let serviced = crate::omm::link::service(list, &mut |groups| {
+            // (the passes of the bake changed the compute state: this program's again)
+            self.host_compute_lost();
+            if !self.bind(list, p, true) {
+                return false;
+            }
+            // (the bake's own kind of the card's time, not the tracer's: `LARP_CARD_TIMES`)
+            crate::cardzones::own(list, crate::omm::link::BAKE_ZONE);
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(groups, 1, 1) };
+            true
+        });
+        if serviced {
+            self.host_compute_lost();
+            if !self.bind(list, p, true) {
+                crate::omm::link::dispatch_not_recorded();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A dispatch of the program that holds the bake that is not recorded before the hook
+    /// ([`Self::omm_bake`]) is reached: counted.
+    fn omm_unrecorded(&self) {
+        if crate::omm::on()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && crate::omm::vet::bakes(p)
+        {
+            crate::omm::link::dispatch_not_recorded();
+        }
+    }
+
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            self.omm_unrecorded();
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
@@ -4307,6 +4357,15 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
+            if crate::omm::on() && crate::omm::vet::bakes(p) {
+                crate::omm::link::dispatch_not_recorded();
+            }
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Opacity micromaps (`crate::omm::link`): the program that holds the card's bake runs it
+        // first, in this dispatch's own bindings, when bottom levels wait for it.
+        if !self.omm_bake(list, p, crate::omm::link::Path::Direct) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -6891,6 +6950,9 @@ impl State {
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            if kind == 2 {
+                self.omm_unrecorded();
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -7037,8 +7099,21 @@ impl State {
             _ => false,
         };
         if !ran {
+            if kind == DISPATCH && crate::omm::on() && crate::omm::vet::bakes(p) {
+                crate::omm::link::dispatch_not_recorded();
+            }
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH {
+            // Opacity micromaps (`crate::omm::link`): a bake program dispatched indirectly (the
+            // tracer is: the 12-09 12:35 run saw 0 dispatches by `dispatch`, and 0.9 ms a frame of
+            // the program) records its bake here, with the arguments the title's own
+            // (`bounded`, `at`: not touched) and the state set again as the dispatch has it.
+            if !self.omm_bake(list, p, crate::omm::link::Path::Indirect) {
+                why("opacity micromaps: the pipeline could not be bound again after the bake");
+                return false;
+            }
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

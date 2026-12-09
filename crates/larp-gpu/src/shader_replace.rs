@@ -342,6 +342,12 @@ pub(super) fn missing_wide_variants() -> usize {
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
 /// first that exists of [`candidates`].
+/// Whether the folder in use holds the micromap bake's variant of the program (`apps/larp/build.rs`
+/// writes `omm-bake.marker` beside it; `LARP_SHADER_REPLACE` names it).
+pub(crate) fn omm_bake_available() -> bool {
+    folder().is_ok_and(|dir| dir.join("omm-bake.marker").is_file())
+}
+
 fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
         return Ok(dir);

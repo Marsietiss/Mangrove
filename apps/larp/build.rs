@@ -86,6 +86,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
+    omm_variant();
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -343,4 +344,74 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// The folder `target/shader-replace-omm/` (LARP_RT_OMM): everything of `target/shader-replace/`,
+/// with the one program `6d7fe7745ab9c6d8.compute` replaced by a copy of its source that also holds
+/// the card's bake of opacity micromaps (`shaders/omm/bake.hlsl`, which says what and how). The
+/// shader the layer loads without the switch is the unchanged one in `target/shader-replace/`.
+fn omm_variant() {
+    const NAME: &str = "6d7fe7745ab9c6d8.compute";
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let shaders = repo.join("shaders");
+    let bake = shaders.join("omm").join("bake.hlsl");
+    println!("cargo:rerun-if-changed={}", bake.display());
+    let original = shaders.join("replace").join(format!("{NAME}.hlsl"));
+    let plain = repo.join("target").join("shader-replace");
+    let out = repo.join("target").join("shader-replace-omm");
+    let generated = repo.join("target").join("shader-replace-omm-src");
+    let Ok(source) = std::fs::read_to_string(&original) else { return };
+    let Ok(bake_text) = std::fs::read_to_string(&bake) else { return };
+    let source = source.replace("\r\n", "\n");
+    let bake_text = bake_text.replace("\r\n", "\n");
+    let head = "\nvoid comp_main()\n{\n";
+    assert_eq!(source.matches(head).count(), 1, "{}: no single `comp_main` to start the bake from", original.display());
+    let call = "    if (rt_counts.Load(OMM_AT_BYTES) == OMM_MAGIC)\n    {\n        omm_bake(gl_WorkGroupID.x * 32u + gl_LocalInvocationIndex);\n        return;\n    }\n";
+    let text = source.replacen(head, &format!("\n{bake_text}\n{head}{call}"), 1);
+    std::fs::create_dir_all(&generated).unwrap_or_else(|e| panic!("{}: {e}", generated.display()));
+    let from = generated.join(format!("{NAME}.hlsl"));
+    if std::fs::read_to_string(&from).ok().as_deref() != Some(text.as_str()) {
+        std::fs::write(&from, &text).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
+    }
+    // (the include of the heap layout is looked for beside the source)
+    let layout = shaders.join("replace").join("view_heap_layout.hlsli");
+    let _ = std::fs::copy(&layout, generated.join("view_heap_layout.hlsli"));
+    let made = out.join(format!("{NAME}.dxil"));
+    let newest_in = [modified(&from), modified(&plain.join(format!("{NAME}.dxil")))].into_iter().flatten().max();
+    if modified(&made).is_some() && modified(&made) >= newest_in {
+        return;
+    }
+    // Everything the plain folder holds, copied (the other programs are the same files).
+    copy_tree(&plain, &out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let compiler = dxc();
+    let mut failed = Vec::new();
+    for (dir, size) in [(out.clone(), 1_000_000u32), (out.join("heap-2097152"), 2_097_152u32)] {
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| compile(&compiler, &from, &dir.join(format!("{NAME}.dxil")), "cs_6_6", Some(size), "-O3"))
+        {
+            failed.push(e);
+        }
+    }
+    if failed.is_empty() {
+        // (what the layer looks for to know this folder holds the bake)
+        let _ = std::fs::write(out.join("omm-bake.marker"), format!("{NAME}
+"));
+    }
+    assert!(failed.is_empty(), "replacement shader with the micromap bake:\n{}", failed.join("\n"));
+}
+
+/// `from` copied into `to`, files newer or missing only.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if modified(&target) < modified(&entry.path()) {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }

@@ -168,7 +168,7 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
+    /// The counts buffer's mapping (read; written by the card).
     counts_data: usize,
     copies: Copies,
 }
@@ -185,9 +185,12 @@ struct Copies {
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
     instances: Pass,
+    /// With micromaps on: [`INSTANCES`] with the twins' redirect ([`instances_omm_source`]).
+    instances_omm: Option<Pass>,
 }
 
-// SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
+// SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping, read, and
+// written only by [`counts_clear`] in slots the card no longer writes.
 unsafe impl Send for Ready {}
 // SAFETY: as above.
 unsafe impl Sync for Ready {}
@@ -256,6 +259,8 @@ fn make_ready() -> Option<Ready> {
     if route == CountsRoute::CardMapped {
         // Write-combined: the zeros out before any list adds to them.
         std::sync::atomic::fence(Ordering::SeqCst);
+        // (and [`counts_clear`], the micromap path's writer, fences its zeros the same way)
+        COUNTS_IN_CARD.store(true, Ordering::Relaxed);
     }
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
@@ -269,7 +274,6 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -281,7 +285,9 @@ fn make_ready() -> Option<Ready> {
 /// with it in card memory, the atomics no longer crossing the bus to system memory. Every
 /// route is a buffer the CPU maps, so the CPU readers of the counts (the diagnostics'
 /// report and the samples of the ray tracing sites, both `diagnostics` builds only:
-/// `Ready::counts_data`) read it as before. (Upstream #2335 puts it in a default heap with
+/// `Ready::counts_data`; and, with `LARP_RT_OMM`, the micromap path's [`counts_dword`],
+/// [`counts_clear`] and mailbox at [`OMM_AT_BYTES`]) read and write it as before; on the
+/// card route [`counts_clear`] fences its write-combined zeros ([`COUNTS_IN_CARD`]). (Upstream #2335 puts it in a default heap with
 /// no mapping, which leaves those readers without the card's counts.) `LARP_RT_COUNTS_VRAM=0`
 /// gives the system-memory route; a host with no card memory the CPU maps falls back to it
 /// too, and the route is logged.
@@ -333,6 +339,15 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let instances_omm = if crate::omm::on() {
+        let made = pass(device, "instances with their copies and twins", &instances_omm_source(), &INSTANCES_OMM_ROOT);
+        if made.is_none() {
+            crate::omm::turn_off(crate::omm::stats::OffReason::NoPass, "the instance pass with twins does not compile");
+        }
+        made
+    } else {
+        None
+    };
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
@@ -349,7 +364,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, triangles, copy, instances, instances_omm })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -367,7 +382,24 @@ const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
-const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS + OMM_DWORDS;
+
+/// The dwords of the micromap path (`crate::omm`): from the byte [`OMM_AT_BYTES`], the bake's
+/// mailbox (8 dwords), the instance pass's counters (dwords 16 to 18: instances of a structure
+/// with a twin, of them using it, of them with another contribution) and the bake's results (from
+/// byte 128 of the region, 16 bytes an item: a marker, then opaque, transparent, unknown
+/// micro-triangles). `shaders/omm/bake.hlsl` holds the same byte offset.
+/// The results are [`OMM_RESULT_SLOTS`] slots of 16 bytes; a batch of the bake takes a run of
+/// them (the mailbox says where it starts: dword 7), so that batches do not wait for each
+/// other's results to be read.
+pub(crate) const OMM_RESULT_SLOTS: u32 = 256;
+/// Where the results start in the region (bytes).
+pub(crate) const OMM_RESULTS_AT: u64 = 128;
+pub(crate) const OMM_DWORDS: u32 = (OMM_RESULTS_AT as u32) / 4 + 4 * OMM_RESULT_SLOTS;
+pub(crate) const OMM_AT_BYTES: u64 = (POSITION_COUNTS_AT as u64 + POSITION_COUNTS as u64) * 4;
+/// The card's time of the instance passes of a host top-level build, by kind under
+/// `LARP_CARD_TIMES` (the micromap path's asks are marked apart from it).
+pub(crate) const INSTANCES_ZONE: &str = "layer: ray-tracing instance passes";
 
 // ---- the pool ----
 
@@ -386,8 +418,8 @@ const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
 /// array: one dword an instance, in the top level's instance order: the pool offset of the
 /// copy of the bottom level the instance names, or [`NONE`].
 pub(crate) struct Range {
-    at: u64,
-    len: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
     /// A copy's triangles; 0 for an array.
     triangles: u64,
     array: bool,
@@ -514,7 +546,7 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// A range of `len` bytes (on 16), or `None` when the pool has no room. In a reserved pool the
 /// range takes the span of its bytes now (memory for its chunks that have none): where no heap
 /// memory can be had it is refused as with no room.
-fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
+pub(crate) fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
     let (taken, sparse) = {
         let mut p = ranges();
@@ -535,7 +567,7 @@ fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
 }
 
 /// The triangles of a geometry as the host builds it (D3D12's primitive indices run below it).
-fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
+pub(crate) fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
     // SAFETY: triangle descriptions (`geometry` makes only those).
     let t = unsafe { d.Anonymous.Triangles };
     if t.VertexCount == 0 || t.VertexBuffer.StartAddress == 0 {
@@ -613,7 +645,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
 #[track_caller]
-fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+pub(crate) fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
@@ -958,6 +990,34 @@ unsafe impl Send for Structure {}
 /// named in it ([`released`]); a block released, the structures in it ([`freed`]).
 static MAP: std::sync::RwLock<Option<BTreeMap<u64, Structure>>> = std::sync::RwLock::new(None);
 
+/// A top level built from the title's own bottom levels beside a title top level whose
+/// instances may name micromap twins (`LARP_RT_OMM` on, [`crate::omm::vet`]): what the programs
+/// that were not read against the micromap bake trace, so that they never meet a micromap. One
+/// per title top level, by its name; built again with every build of that top level, in full
+/// (no update, no compaction), and given back where the title's top level goes
+/// ([`gone`]). It lies in a buffer of its own, only grown, so that the address a list was
+/// recorded with stays the one the next build writes.
+struct Shadow {
+    resource: ID3D12Resource,
+    gpu: u64,
+    size: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Shadow {}
+
+/// The plain top levels by the title top level's name. Taken after [`MAP`] where both are.
+static SHADOWS: Mutex<BTreeMap<u64, Shadow>> = Mutex::new(BTreeMap::new());
+
+fn shadows() -> std::sync::MutexGuard<'static, BTreeMap<u64, Shadow>> {
+    SHADOWS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The byte of the counts buffer the plain top level's instance pass counts its instance
+/// misses into (the title's pass counts them already; the plain one repeats the same
+/// instances, so its counter is a scratch dword of the micromap path's region).
+const OMM_PLAIN_MISSES_AT: u64 = OMM_AT_BYTES + 96;
+
 /// The last answer of each post-build slot of the title's staging buffer (its
 /// address): the layer buffer holding the compacted size and where in its mapping. The title
 /// numbers the slots from 0 in every build call, so at most its per-call limit of them exist.
@@ -996,6 +1056,61 @@ fn map_read() -> std::sync::RwLockReadGuard<'static, Option<BTreeMap<u64, Struct
 /// table again only after one.
 static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 
+/// Sets `dwords` dwords of the counts buffer from byte `at` to zero (the micromap path's result
+/// slots, once read; nothing of the card writes them then).
+pub(crate) fn counts_clear(at: u64, dwords: u64) {
+    let Some(r) = made() else { return };
+    // SAFETY: the mapping of the counts buffer, COUNTS_DWORDS dwords, for the process's life.
+    unsafe { clear_mapped(r.counts_data as *mut u8, u64::from(COUNTS_DWORDS) * 4, at, dwords, COUNTS_IN_CARD.load(Ordering::Relaxed)) }
+}
+
+/// [`counts_clear`] on a mapping of `len` bytes at `base`: nothing out of range is written;
+/// `in_card` (write-combined card memory, `LARP_RT_COUNTS_VRAM`): the zeros are fenced out
+/// before the next list that adds to them.
+///
+/// # Safety
+/// `base` is a live mapping of at least `len` bytes.
+unsafe fn clear_mapped(base: *mut u8, len: u64, at: u64, dwords: u64, in_card: bool) {
+    if at.checked_add(dwords * 4).is_none_or(|end| end > len) {
+        return;
+    }
+    for i in 0..dwords {
+        // SAFETY: in range as checked.
+        unsafe { std::ptr::write_volatile(base.add((at + 4 * i) as usize).cast::<u32>(), 0) };
+    }
+    if in_card {
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
+/// [`counts_dword`] on a mapping of `len` bytes at `base`; `None` out of range.
+///
+/// # Safety
+/// `base` is a live mapping of at least `len` bytes.
+unsafe fn dword_mapped(base: *const u8, len: u64, at: u64) -> Option<u32> {
+    if at.checked_add(4).is_none_or(|end| end > len) {
+        return None;
+    }
+    // SAFETY: in range as checked.
+    Some(unsafe { std::ptr::read_volatile(base.add(at as usize).cast::<u32>()) })
+}
+
+/// The counts buffer is card memory the CPU maps ([`CountsRoute::CardMapped`]).
+static COUNTS_IN_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The bottom levels' twins changed (`crate::omm::link`): [`live`] makes its table again.
+pub(crate) fn bottoms_changed() {
+    BOTTOMS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The counts buffer's dword at byte `at` of it (the card writes it; `None` without host ray
+/// tracing).
+pub(crate) fn counts_dword(at: u64) -> Option<u32> {
+    let r = made()?;
+    // SAFETY: the mapping of the counts buffer, of COUNTS_DWORDS dwords; the card writes it whole.
+    unsafe { dword_mapped(r.counts_data as *const u8, u64::from(COUNTS_DWORDS) * 4, at) }
+}
+
 /// What the instance pass reads of a bottom level, with the chunks of its span (what a top
 /// level built over it holds of its memory); `None` for a top level.
 #[allow(clippy::type_complexity)]
@@ -1027,6 +1142,12 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        crate::omm::link::ended(at);
+    }
+    if old.as_ref().is_some_and(|s| s.top)
+        && let Some(sh) = shadows().remove(&at)
+    {
+        crate::omm::stats::plain_top_bytes(-(sh.size as i64));
     }
     old
 }
@@ -1089,6 +1210,9 @@ where
 struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
+    /// With micromaps on, four dwords an entry: the twin's address (low, high), the contribution
+    /// it was baked for, 1 (0 0 0 0: no twin). Empty with them off.
+    twins: Vec<u32>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
 }
@@ -1107,7 +1231,7 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, mut buffers, leases, spans, ranges) = {
+    let (at, table, offsets, mut buffers, leases, spans, ranges, twins, twin_holds) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1135,8 +1259,29 @@ fn live() -> Arc<Live> {
                     s.range.as_ref(),
                 )
             });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
-        (at, table, offsets, buffers, leases, spans, ranges)
+        let (table, offsets, mut buffers, leases, spans, ranges) = live_parts(items, count);
+        // The twins of the micromap path, in the table's order; their buffers are held with the
+        // others by a top level built from this table.
+        let mut twins = Vec::new();
+        // (the twins themselves, not only their buffers: what a twin links, the micromap arrays
+        // and the kit it was built from, is held as long as a top level that names it stands)
+        let mut twin_holds = Vec::new();
+        if crate::omm::on() {
+            for (&address, s) in m.iter().flat_map(|m| m.iter()) {
+                if s.top {
+                    continue;
+                }
+                match crate::omm::link::twin_of(address) {
+                    Some(t) if t.resource.is_some() => {
+                        twins.extend_from_slice(&[t.gpu as u32, (t.gpu >> 32) as u32, t.contribution, 1]);
+                        buffers.extend(t.resource.clone());
+                        twin_holds.push(t);
+                    }
+                    _ => twins.extend_from_slice(&[0, 0, 0, 0]),
+                }
+            }
+        }
+        (at, table, offsets, buffers, leases, spans, ranges, twins, twin_holds)
     };
     // (in the order of the title addresses: the map's)
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
@@ -1144,8 +1289,9 @@ fn live() -> Arc<Live> {
     let live = Arc::new(Live {
         table,
         offsets,
+        twins,
         ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        holds: Arc::new(Holds { buffers, leases, spans, twins: twin_holds }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
@@ -1166,6 +1312,13 @@ struct Holds {
     leases: Vec<Arc<Lease>>,
     #[allow(dead_code)]
     spans: Vec<Arc<Span>>,
+    /// The micromap twins the instance pass may name (`LARP_RT_OMM`): each holds, besides its
+    /// own buffer (also in `buffers`), the micromap arrays it links. A twin traces through its
+    /// arrays; they are not to be released (nor their heap pieces handed to the next structure)
+    /// while a top level built over the twin stands or a list that built or used it is not reset,
+    /// even when the bottom level the twin belongs to was built again or freed meanwhile.
+    #[allow(dead_code)]
+    twins: Vec<Arc<crate::omm::link::Twin>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -1266,8 +1419,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = view;
     let ready = made();
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
@@ -1284,7 +1435,32 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
-        list.keep(&s.resource);
+        // Opacity micromaps: the top level this program (this structure view of it) traces. The
+        // title's top level may name micromap twins; a program that was not read against the
+        // micromap bake is given the plain one beside it, built from the title's own bottom
+        // levels, or nothing (its dispatch is dropped, counted): never the one with micromaps.
+        let mut gpu = s.gpu;
+        let mut resource = &s.resource;
+        let held;
+        if crate::omm::on() {
+            let route = crate::omm::vet::route(hash, view);
+            if route == crate::omm::vet::Route::Plain {
+                match shadows().get(&title).map(|sh| (sh.resource.clone(), sh.gpu)) {
+                    Some((r, g)) => {
+                        held = r;
+                        resource = &held;
+                        gpu = g;
+                    }
+                    None => {
+                        crate::omm::stats::bind_without_plain();
+                        count(hash, P_DROPPED);
+                        return None;
+                    }
+                }
+            }
+            crate::omm::vet::chosen(hash, view, route);
+        }
+        list.keep(resource);
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
             keep_holds(list, holds);
@@ -1300,7 +1476,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             None => pool,
         };
         count(hash, P_BOUND_HOST);
-        return Some((s.gpu, array));
+        return Some((gpu, array));
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
@@ -2054,7 +2230,7 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 // ---- the hooks ----
 
 /// Reads a `T` of title memory.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
+pub(crate) fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
@@ -2084,8 +2260,12 @@ struct Job {
     /// `rt_bvh_record_copy`), before it hands the record to the call, in memory of the
     /// coherent heap no object holds; nothing on the GPU but the builder reads it.
     transforms: Vec<(usize, u64, [u32; 12])>,
-    /// Top level: the title's instance array (host address, its bias from 16 bytes).
+    /// Top level: the title's instance array as the host's copy of it (the GPU address of the
+    /// shadow copy, its bias from 16 bytes): NOT readable from the CPU.
     instances: Option<(u64, u32)>,
+    /// Top level: the instance array's address in the title's own memory (readable from the CPU,
+    /// as the title wrote it): what `crate::omm::link::seen_top` reads the contributions from.
+    instances_title: u64,
     /// Top level: its instance array's range ([`instance_array`]).
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
@@ -2457,6 +2637,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
+        instances_title: 0,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
@@ -2482,6 +2663,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             return refuse(Refusal::Alignment);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
+        job.instances_title = at;
         #[cfg(feature = "diagnostics")]
         {
             let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
@@ -2565,7 +2747,7 @@ fn component(format: u32) -> Option<u64> {
 }
 
 /// The bytes of one vertex of a format [`component`] takes.
-fn vertex_bytes(format: u32) -> u64 {
+pub(crate) fn vertex_bytes(format: u32) -> u64 {
     match format {
         6 => 12,
         16 | 10 | 13 | 11 => 8,
@@ -3074,6 +3256,7 @@ mod indexed_table_tests {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
+    crate::omm::link::tick();
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
@@ -3149,6 +3332,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // With micromaps on: each top level's plain instances (job index, buffer).
+    let mut plains: Vec<(usize, ID3D12Resource)> = Vec::new();
+    crate::cardzones::own(l, INSTANCES_ZONE);
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3175,7 +3361,23 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
+        // With micromaps on, the pass that also names a bottom level's twin (its table beside the
+        // others'); else the pass as before.
+        let omm_pass = ready.copies.instances_omm.as_ref().filter(|_| crate::omm::on() && live.twins.len() == table.len() * 2);
+        let twins_gpu = match omm_pass {
+            Some(_) => {
+                let bytes = (live.twins.len() as u64 * 4).max(16);
+                let Some((gpu, data)) = l.scratch(bytes) else { continue };
+                // SAFETY: `bytes` of upload memory the list holds; the twins fit.
+                unsafe { std::ptr::copy_nonoverlapping(live.twins.as_ptr().cast::<u8>(), data, live.twins.len() * 4) };
+                Some(gpu)
+            }
+            None => None,
+        };
+        match omm_pass {
+            Some(p) => p.bind(l),
+            None => ready.copies.instances.bind(l),
+        }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
@@ -3187,16 +3389,59 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            // (the twins' table, a root view of its own, moves the unordered views up by one)
+            let u = if let Some(twins_gpu) = twins_gpu {
+                l.list.SetComputeRootShaderResourceView(4, twins_gpu);
+                5
+            } else {
+                4
+            };
+            l.list.SetComputeRootUnorderedAccessView(u, out.GetGPUVirtualAddress());
             l.list.SetComputeRootUnorderedAccessView(
-                5,
+                u + 1,
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
-            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            l.list.SetComputeRootUnorderedAccessView(u + 2, array_gpu);
+            if twins_gpu.is_some() {
+                l.list.SetComputeRootUnorderedAccessView(u + 3, ready.counts_gpu + OMM_AT_BYTES + 64);
+            }
             // The array may be written again in place: after any dispatch on this list that
             // read it.
             l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+        }
+        // Opacity micromaps: the instances again with the title's own bottom levels, for the
+        // plain top level beside this one ([`crate::omm::vet`]). The same pass as with the
+        // switch off; its array is the one just written (the same dwords), its instance-miss
+        // counter a dword of the micromap region (the misses were counted once, above).
+        if crate::omm::on()
+            && let Some(plain) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing plain instances")
+        {
+            ready.copies.instances.bind(l);
+            // SAFETY: an open list, live buffers the list holds; the same arguments as the
+            // pass above without the twins.
+            unsafe {
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
+                l.list.SetComputeRootShaderResourceView(2, table_gpu);
+                l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
+                l.list.SetComputeRootUnorderedAccessView(4, plain.GetGPUVirtualAddress());
+                l.list.SetComputeRootUnorderedAccessView(5, ready.counts_gpu + OMM_PLAIN_MISSES_AT);
+                l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+                l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+            }
+            plains.push((k, plain.clone()));
+            written.push(plain);
+        }
+        // Opacity micromaps: the (bottom level, contribution) pairs of this top level's instances
+        // ([`crate::omm::link::seen_top`]): from title memory where nothing of the GPU's owns the
+        // array, else read on the card here, from the bytes the instance pass above reads (the
+        // title's own are not what the GPU holds there).
+        // (a pass of ours it recorded is counted in `passes` below, as the instance pass's is)
+        if crate::omm::on() {
+            crate::omm::link::seen_top(l, job.dest, job.instances_title, job.count, (source, bias));
         }
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
@@ -3219,6 +3464,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The builds.
     let mut descs = Vec::new();
+    // With micromaps on: the plain top levels' builds (beside the title's top levels'), and
+    // each one's range of the layer's scratch.
+    let mut plain_descs: Vec<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC> = Vec::new();
+    let mut plain_scratch: Vec<u64> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
@@ -3414,6 +3663,52 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 k,
                 at,
             ));
+            // Opacity micromaps: beside a top level built with the twins' redirect, the same top
+            // level built from the title's own bottom levels ([`Shadow`], [`crate::omm::vet`]).
+            // Made under the map's lock held here, with the structure it stands beside: a
+            // trace that finds the top level finds this.
+            if job.top
+                && crate::omm::on()
+                && let Some((_, plain)) = plains.iter().find(|p| p.0 == k)
+            {
+                let need = info.ResultDataMaxSizeInBytes;
+                let kept = shadows().get(&job.dest).filter(|sh| sh.size >= need).map(|sh| (sh.resource.clone(), sh.gpu));
+                let made = kept.or_else(|| {
+                    let (resource, _) = structure_buffer(need, "ray tracing plain top level", false)?;
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                    let mut sh = shadows();
+                    let before = sh.get(&job.dest).map_or(0, |o| o.size);
+                    sh.insert(job.dest, Shadow { resource: resource.clone(), gpu, size: need });
+                    crate::omm::stats::plain_top_bytes(need as i64 - before as i64);
+                    Some((resource, gpu))
+                });
+                match made {
+                    Some((resource, gpu)) => {
+                        l.keep(&resource);
+                        plain_scratch.push(scratch_len);
+                        scratch_len += info.ScratchDataSizeInBytes.max(1).next_multiple_of(256);
+                        // (a full build with no update and no compaction: the plain top level
+                        // is built again with every build of the title's)
+                        // SAFETY: a live buffer.
+                        let instances = unsafe { plain.GetGPUVirtualAddress() };
+                        plain_descs.push(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                            DestAccelerationStructureData: gpu,
+                            Inputs: host_inputs(true, job.flags & !0x23, job.count, &job.geometries, instances),
+                            SourceAccelerationStructureData: 0,
+                            ScratchAccelerationStructureData: 0,
+                        });
+                        crate::omm::stats::plain_top_built(need);
+                    }
+                    None => {
+                        // No memory: no plain top level; a program that is to trace one is not
+                        // given the micromap one in its place ([`structure`]).
+                        if let Some(old) = shadows().remove(&job.dest) {
+                            crate::omm::stats::plain_top_bytes(-(old.size as i64));
+                        }
+                    }
+                }
+            }
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
                 (_, true, _) => C_TOPS,
@@ -3458,6 +3753,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     })
                     .collect();
                 with(&MADE, |m| m.insert(job.dest, Made { how: how.to_owned(), geometries }));
+            }
+        }
+    }
+    // Opacity micromaps (`crate::omm::link`): the bottom levels built here are offered, then the
+    // instances of the top levels built here say which contribution each is seen with.
+    if crate::omm::on() {
+        for (desc, k, _) in &descs {
+            let job = &jobs[*k];
+            if !job.top && crate::omm::link::offer(l, job.dest, job.flags, desc.SourceAccelerationStructureData != 0, &job.geometries) {
+                passes = true;
             }
         }
     }
@@ -3513,9 +3818,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        // The plain top levels (micromaps on), each with a range of the scratch of its own.
+        for (desc, at) in plain_descs.iter_mut().zip(&plain_scratch) {
+            desc.ScratchAccelerationStructureData = base + at;
+            l4.BuildRaytracingAccelerationStructure(desc, None);
+        }
         l4.ResourceBarrier(&[uav_barrier()]);
     }
     for (dest, resource, gpu, span, holds) in &tops {
+        // Opacity micromaps: the view heap's structure slots are read by programs that pick
+        // their structure by an index (`.views` `heap`), none of them on the micromap list
+        // ([`crate::omm::vet`]): they show the plain top level (and none while it is not
+        // made).
+        if crate::omm::on() {
+            let plain = shadows().get(dest).map(|sh| (sh.resource.clone(), sh.gpu));
+            if let Some((resource, gpu)) = plain {
+                shown_built(l, *dest, &resource, gpu, span, holds);
+            }
+            continue;
+        }
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
@@ -3784,7 +4105,7 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     }
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -3794,7 +4115,7 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -3810,13 +4131,13 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 // ---- our passes ----
 
 /// A compute pass of ours.
-struct Pass {
+pub(crate) struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
 }
 
 impl Pass {
-    fn bind(&self, l: &HostList) {
+    pub(crate) fn bind(&self, l: &HostList) {
         // SAFETY: an open list; the objects live as long as the process.
         unsafe {
             l.list.SetComputeRootSignature(&self.root);
@@ -3826,20 +4147,22 @@ impl Pass {
 }
 
 /// Root parameters: `constants` constants at b0, then root SRVs and UAVs from register 0 each.
-struct RootShape {
-    constants: u32,
-    srvs: u32,
-    uavs: u32,
+pub(crate) struct RootShape {
+    pub(crate) constants: u32,
+    pub(crate) srvs: u32,
+    pub(crate) uavs: u32,
 }
 
 const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+/// [`instances_omm_source`]: the twins beside the table (t3), the micromap path's counters (u3).
+const INSTANCES_OMM_ROOT: RootShape = RootShape { constants: 4, srvs: 4, uavs: 4 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+pub(crate) fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -3993,7 +4316,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
-const INSTANCES: &str = r"
+pub(crate) const INSTANCES: &str = r"
 cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
@@ -4044,6 +4367,38 @@ void main(uint3 id : SV_DispatchThreadID) {
     arrayb.Store(4u * i, copy);
 }
 ";
+
+/// [`INSTANCES`] for micromaps on: an instance whose bottom level has a twin (t3, four dwords an
+/// entry beside the table) and whose contribution is the one the twin was baked for names the
+/// twin; one with another contribution keeps the title's bottom level (counted: no micromaps
+/// for a record they were not baked from), and so does one whose InstanceID has bit 23 clear
+/// (the title's body commits every candidate of it without an alpha test at sites 1, 2 and 5,
+/// so a skipped transparent micro-triangle would change its hits). The counters (u3): dword 0
+/// instances of a structure with a twin, 1 of them given it, 2 with another contribution,
+/// 3 with bit 23 clear.
+pub(crate) fn instances_omm_source() -> String {
+    let with_buffers = INSTANCES.replace(
+        "RWByteAddressBuffer arrayb : register(u2);",
+        "RWByteAddressBuffer arrayb : register(u2);\nByteAddressBuffer twins : register(t3);\nRWByteAddressBuffer ommc : register(u3);",
+    );
+    with_buffers.replace(
+        "            d3.zw = table.Load2(16u * lo + 8u);\n",
+        "            d3.zw = table.Load2(16u * lo + 8u);\n\
+         \x20           uint4 tw = twins.Load4(16u * lo);\n\
+         \x20           if (tw.w != 0u) {\n\
+         \x20               uint was2;\n\
+         \x20               ommc.InterlockedAdd(0, 1u, was2);\n\
+         \x20               if ((d3.y & 0x00FFFFFFu) != tw.z) {\n\
+         \x20                   ommc.InterlockedAdd(8, 1u, was2);\n\
+         \x20               } else if ((d3.x & 0x00800000u) == 0u) {\n\
+         \x20                   ommc.InterlockedAdd(12, 1u, was2);\n\
+         \x20               } else {\n\
+         \x20                   d3.zw = tw.xy;\n\
+         \x20                   ommc.InterlockedAdd(4, 1u, was2);\n\
+         \x20               }\n\
+         \x20           }\n",
+    )
+}
 
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI
@@ -5413,5 +5768,40 @@ mod counts_route_tests {
         let first = run();
         let second = run();
         counts_fresh(cleared, first, second, 64 * 64).unwrap();
+        // The micromap path's reader and writer (`LARP_RT_OMM`: `counts_clear`, `counts_dword`)
+        // on the same card route: a clear through the write-combined mapping, then one pass.
+        // SAFETY: the mapping, 256 bytes.
+        unsafe { clear_mapped(data.cast(), 256, 4, 1, true) };
+        let after_clear = unsafe { dword_mapped(data.cast(), 256, 4) };
+        let third = run();
+        let read = unsafe { dword_mapped(data.cast(), 256, 4) };
+        assert_eq!((after_clear, third, read), (Some(0), 64 * 64, Some(64 * 64)), "counts_clear / counts_dword on card memory");
+    }
+
+    /// `LARP_RT_OMM`'s writer and reader of the counts mapping: in range they clear and read,
+    /// out of range (or overflowing) they touch nothing. Must fail: a write past the end.
+    #[test]
+    fn omm_clear_and_read_stay_in_range() {
+        let mut words = [7u32; 8];
+        let base = words.as_mut_ptr().cast::<u8>();
+        for in_card in [false, true] {
+            // SAFETY: 32 bytes.
+            unsafe { clear_mapped(base, 32, 8, 2, in_card) };
+        }
+        assert_eq!(words, [7, 7, 0, 0, 7, 7, 7, 7]);
+        // SAFETY: as above.
+        unsafe {
+            clear_mapped(base, 32, 28, 2, true);
+            clear_mapped(base, 32, u64::MAX - 3, 1, false);
+        }
+        assert_eq!(words, [7, 7, 0, 0, 7, 7, 7, 7], "an out-of-range clear wrote");
+        let base = words.as_ptr().cast::<u8>();
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(dword_mapped(base, 32, 8), Some(0));
+            assert_eq!(dword_mapped(base, 32, 28), Some(7));
+            assert_eq!(dword_mapped(base, 32, 29), None);
+            assert_eq!(dword_mapped(base, 32, u64::MAX - 1), None);
+        }
     }
 }

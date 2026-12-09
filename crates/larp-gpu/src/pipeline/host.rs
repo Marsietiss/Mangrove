@@ -859,9 +859,10 @@ impl HostPipeline {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 CS: code(0),
+                Flags: D3D12_PIPELINE_STATE_FLAGS(crate::omm::pipeline_flags()),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
+            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], crate::omm::pipeline_tag());
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -923,6 +924,7 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let state = format!("{state}{}", crate::omm::pipeline_tag());
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
@@ -1002,6 +1004,7 @@ impl HostPipeline {
             RTVFormats: g.targets.RTFormats,
             DSVFormat: g.depth_format,
             SampleDesc: g.samples,
+            Flags: D3D12_PIPELINE_STATE_FLAGS(crate::omm::pipeline_flags()),
             ..Default::default()
         };
         // A pipeline with the geometry stage has a name of its own on
@@ -1167,6 +1170,12 @@ fn stream_pipeline<S>(
             &cast
         }
     };
+    // With opacity micromaps on, every pipeline that can hold a ray query is made with the
+    // flag that lets it meet them (`crate::omm`); with them off, none of this runs.
+    let omm = crate::omm::pipeline_flags();
+    if omm != 0 {
+        return omm_stream_pipeline(device, stream, name, kind, omm);
+    }
     super::blobs::pipeline(
         name,
         kind,
@@ -1189,6 +1198,54 @@ fn stream_pipeline<S>(
             }
         },
     )
+}
+
+/// [`stream_pipeline`] with a pipeline-flags subobject after the stream's (opacity micromaps
+/// on: `flags` is `crate::omm::pipeline_flags()`), and the cached blob after that.
+fn omm_stream_pipeline<S>(
+    device: &ID3D12Device2,
+    stream: &mut S,
+    name: &str,
+    kind: &str,
+    flags: i32,
+) -> windows::core::Result<ID3D12PipelineState> {
+    #[repr(C)]
+    struct Flagged<S> {
+        stream: std::mem::ManuallyDrop<S>,
+        flags: Sub<D3D12_PIPELINE_STATE_FLAGS>,
+    }
+    #[repr(C)]
+    struct FlaggedCached<S> {
+        stream: std::mem::ManuallyDrop<S>,
+        flags: Sub<D3D12_PIPELINE_STATE_FLAGS>,
+        cached: Sub<D3D12_CACHED_PIPELINE_STATE>,
+    }
+    let name = format!("{name}+omm");
+    super::blobs::pipeline(&name, kind, |cached| {
+        // SAFETY (both arms): subobjects of plain data and borrowed pointers, copied bit for bit
+        // and never dropped; the cached blob outlives the call.
+        let copy = || std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) });
+        let flags = Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, D3D12_PIPELINE_STATE_FLAGS(flags));
+        match cached {
+            None => {
+                let mut with = Flagged { stream: copy(), flags };
+                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: size_of::<Flagged<S>>(),
+                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
+                };
+                unsafe { device.CreatePipelineState(&desc) }
+            }
+            Some(_) => {
+                let mut with =
+                    FlaggedCached { stream: copy(), flags, cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)) };
+                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: size_of::<FlaggedCached<S>>(),
+                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
+                };
+                unsafe { device.CreatePipelineState(&desc) }
+            }
+        }
+    })
 }
 
 /// The host device's `ID3D12Device2`, asked of it once rather than at each
