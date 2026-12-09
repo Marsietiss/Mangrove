@@ -243,10 +243,20 @@ fn make_ready() -> Option<Ready> {
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let bytes = u64::from(dwords) * 4;
+    let ((counts, data), route) = counts_buffer(
+        crate::memcard::rt_counts_vram(),
+        || host.card_mapped_buffer_as(crate::hostmem::Pool::RayTracing, bytes, true),
+        || host.shared_buffer(crate::hostmem::Pool::RayTracing, bytes),
+    )?;
+    tracing::info!(route = route.words(), bytes, "host ray tracing counts buffer (LARP_RT_COUNTS_VRAM)");
     crate::host::name(&counts, || "host ray tracing counts".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
+    if route == CountsRoute::CardMapped {
+        // Write-combined: the zeros out before any list adds to them.
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -263,6 +273,54 @@ fn make_ready() -> Option<Ready> {
         counts_data: data as usize,
         copies,
     })
+}
+
+/// Where the counts buffer lies (`LARP_RT_COUNTS_VRAM`, `crate::memcard`). ON by default:
+/// MEASURED on an RTX 5080 (run b1910-memcard, Balanced, `LARP_CARD_TIMES`), the compute
+/// program 6d7fe774 that adds to the buffer went from 1.50 to 0.147 ms a frame (-1.35 ms)
+/// with it in card memory, the atomics no longer crossing the bus to system memory. Every
+/// route is a buffer the CPU maps, so the CPU readers of the counts (the diagnostics'
+/// report and the samples of the ray tracing sites, both `diagnostics` builds only:
+/// `Ready::counts_data`) read it as before. (Upstream #2335 puts it in a default heap with
+/// no mapping, which leaves those readers without the card's counts.) `LARP_RT_COUNTS_VRAM=0`
+/// gives the system-memory route; a host with no card memory the CPU maps falls back to it
+/// too, and the route is logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CountsRoute {
+    /// Switch set to 0: system memory (CUSTOM, write-back, L0), as before.
+    System,
+    /// Switch on: card memory the CPU maps (GPU_UPLOAD, or NVAPI CVV where that is how
+    /// the host gives it), with unordered access: the shaders' atomics stay on the card.
+    CardMapped,
+    /// Switch on (the default), but the host has no card memory the CPU maps (no ReBAR / GPU
+    /// upload heaps): system memory, as before.
+    SystemFallback,
+}
+
+impl CountsRoute {
+    pub(crate) fn words(self) -> &'static str {
+        match self {
+            CountsRoute::System => "system memory (switch set to 0)",
+            CountsRoute::CardMapped => "card memory the CPU maps (GPU_UPLOAD), unordered access",
+            CountsRoute::SystemFallback => "system memory (switch on, but no card memory the CPU maps: fell back)",
+        }
+    }
+}
+
+/// The counts buffer by its route: `card` is asked only with the switch on; `system`
+/// where the switch is off or `card` gave nothing.
+fn counts_buffer<T>(
+    wanted: bool,
+    card: impl FnOnce() -> Option<T>,
+    system: impl FnOnce() -> Option<T>,
+) -> Option<(T, CountsRoute)> {
+    if wanted {
+        if let Some(made) = card() {
+            return Some((made, CountsRoute::CardMapped));
+        }
+        return system().map(|m| (m, CountsRoute::SystemFallback));
+    }
+    system().map(|m| (m, CountsRoute::System))
 }
 
 /// The pool (in unordered access for good: it is written on some lists and read on others,
@@ -5232,5 +5290,128 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+}
+
+/// `LARP_RT_COUNTS_VRAM` (LARP-MEM-CARD-2): the counts buffer's route, and the CPU's reads
+/// of the card's counts through it.
+#[cfg(test)]
+mod counts_route_tests {
+    use super::*;
+
+    #[test]
+    fn switch_off_never_asks_for_card_memory() {
+        let made = counts_buffer(false, || -> Option<u8> { panic!("card memory asked with the switch off") }, || Some(1));
+        assert_eq!(made, Some((1, CountsRoute::System)));
+    }
+
+    #[test]
+    fn switch_on_takes_card_memory_and_falls_back_to_system_memory() {
+        let made = counts_buffer(true, || Some(2u8), || -> Option<u8> { panic!("system memory asked with card memory") });
+        assert_eq!(made, Some((2, CountsRoute::CardMapped)));
+        assert_eq!(counts_buffer(true, || None, || Some(3u8)), Some((3, CountsRoute::SystemFallback)));
+        assert_eq!(counts_buffer::<u8>(true, || None, || None), None);
+    }
+
+    /// Whether what the CPU read of a counter is fresh: after a clear it reads 0, after
+    /// `adds` atomics of the card it reads `adds`, and after as many again `2 * adds`.
+    pub(super) fn counts_fresh(cleared: u32, first: u32, second: u32, adds: u32) -> Result<(), String> {
+        if cleared != 0 {
+            return Err(format!("the clear did not reach the counter: read {cleared}"));
+        }
+        if first != adds {
+            return Err(format!("after one dispatch read {first}, want {adds} (stale or lost adds)"));
+        }
+        if second != 2 * adds {
+            return Err(format!("after two dispatches read {second}, want {} (stale or lost adds)", 2 * adds));
+        }
+        Ok(())
+    }
+
+    /// Must fail: a counter that still shows the bytes from before the clear, or the
+    /// value of the first dispatch after the second (a stale read), is caught.
+    #[test]
+    fn stale_counts_are_caught() {
+        assert!(counts_fresh(0, 4096, 8192, 4096).is_ok());
+        assert!(counts_fresh(0xdead, 4096, 8192, 4096).is_err(), "a clear that never landed");
+        assert!(counts_fresh(0, 0, 8192, 4096).is_err(), "a read before the card's adds");
+        assert!(counts_fresh(0, 4096, 4096, 4096).is_err(), "a stale read after the second dispatch");
+        assert!(counts_fresh(0, 4095, 8191, 4096).is_err(), "a lost add");
+    }
+
+    const ADD: &str = "RWByteAddressBuffer counts : register(u0);\n\
+        [numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { counts.InterlockedAdd(4, 1); }\n";
+
+    /// On the card: a GPU_UPLOAD buffer with unordered access, cleared by the CPU through
+    /// its write-combined mapping (a clear), added to by 4,096 atomics of a pass twice, and
+    /// read by the CPU through the mapping as the diagnostics' report does.
+    #[test]
+    #[ignore = "requires a D3D12 device with GPU upload heaps"]
+    fn card_mapped_counts_read_fresh_on_the_card() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("a device");
+        let device = device.expect("a device");
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut options).cast(), size_of_val(&options) as u32)
+        };
+        assert!(asked.is_ok() && options.GPUUploadHeapSupported.as_bool(), "no GPU upload heaps on this host");
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                .expect("a GPU upload buffer");
+            buffer.as_ref().unwrap().Map(0, None, Some(&mut data)).expect("mapped");
+        }
+        let buffer = buffer.unwrap();
+        let word = (data as *mut u8).wrapping_add(4).cast::<u32>();
+        // Bytes before the clear, then the clear.
+        // SAFETY: the mapping, 256 bytes.
+        unsafe { std::ptr::write_volatile(word, 0xdead) };
+        unsafe { std::ptr::write_volatile(word, 0) };
+        std::sync::atomic::fence(Ordering::SeqCst);
+        // SAFETY: as above.
+        let cleared = unsafe { std::ptr::read_volatile(word) };
+        let pass = pass(&device, "test adds", ADD, &RootShape { constants: 1, srvs: 0, uavs: 1 }).expect("the pass compiles");
+        // SAFETY: plain queue, list and fence work on objects of this test.
+        let run = || unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pass.pso).unwrap();
+            list.SetComputeRootSignature(&pass.root);
+            list.SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress());
+            list.Dispatch(64, 1, 1);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+            std::ptr::read_volatile(word)
+        };
+        let first = run();
+        let second = run();
+        counts_fresh(cleared, first, second, 64 * 64).unwrap();
     }
 }
