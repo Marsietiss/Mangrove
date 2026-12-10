@@ -1,0 +1,187 @@
+//! VODKA-PORT-1 item2: the four ported VODKA compute replacements (f0c91b4d MaterialMasks,
+//! eae3498e raster classify counts, a25ed0e3 Poisson projection, b1317a69 radix scatter) against
+//! their translations, on the device, through the DC-NATIVE-1/2 native.rs CHECK-mode framework
+//! (`shaders/replace-vodka/<hash>.compute.hlsl` + `shaders/native/native_check.hlsli`).
+//!
+//! This is the differential the production replace-folder path was merged without: the replacement
+//! is compiled -O3 WITHOUT -Gis and is NOT known exact (VODKA-SCOUT-1). Each program is judged here
+//! (replacement vs translation on synthetic inputs, a stated tolerance, a planted wrong version that
+//! MUST fail, the check-mode record, and card time) BEFORE its LARP_VODKA_* switch may be enabled.
+//! The production fused form is unchanged (the NATIVE_CHECK / NATIVE_PLANTED scaffolding is inert
+//! without those defines); this module compiles the variants at test time, as DC-NATIVE-2 does.
+//!
+//! The console containers stay outside the tree: `LARP_NATIVE_DIR=<folder of <hash16>.cdxil>`
+//! (staged in builds/larp-vodka-port/cont/), then
+//! `cargo test -p larp-shader --lib native_vodka -- --ignored --nocapture --test-threads=1`.
+//!
+//! The harness binds what the TRANSLATION binds (its own DXIL via `typed_entries`), reusing
+//! `native_dc2_tests`'s device run, extended for the gaps these programs need: a 3-D texel UAV
+//! (a25ed0e3), a raw byte-address UAV (eae3498e), and a scatter whose atomic order is racy on both
+//! sides (b1317a69, compared as per-bucket multisets, not position-wise).
+
+use std::collections::BTreeMap;
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::native_dc2_tests::{
+    base_case, compare, coverage, dumpbin, native_from, run, set_raw, set_tex3,
+    translate_as_launched, typed_entries, Case, Rng, Ty, SENTINEL, SLOT_SCRATCH,
+};
+use super::host::{Host, GPU_TEST_LOCK};
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env("LARP_NATIVE_DIR").expect("LARP_NATIVE_DIR names the folder of <hash16>.cdxil"))
+}
+
+/// The four programs of this task (hash16, switch, free check dword the translation does not read).
+const VODKA: [(&str, &str, u32); 4] = [
+    ("a25ed0e3d4d521ba", "LARP_VODKA_A25ED0E3", 6),
+    ("eae3498e6553afa8", "LARP_VODKA_EAE3498E", 7),
+    ("b1317a69b11072be", "LARP_VODKA_B1317A69", 7),
+    ("f0c91b4d2578f5bf", "LARP_VODKA_F0C91B4D", 7),
+];
+
+fn container(hash: &str) -> Vec<u8> {
+    std::fs::read(dir().join(format!("{hash}.cdxil"))).unwrap_or_else(|e| panic!("{hash} container: {e}"))
+}
+
+/// Prints each program's translated interface and typed entries (the contract the native code is
+/// written against), and writes its DXIL beside the container. Run first to confirm the free check
+/// dword is unread and the parser recovers the program's views.
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand"]
+fn native_vodka_interfaces() {
+    for (hash, switch, check_dword) in VODKA {
+        let c = container(hash);
+        let t = translate_as_launched(&c);
+        let typed = typed_entries(&dumpbin(&t.dxil));
+        eprintln!(
+            "{hash} ({switch}): dxil {} B; user data {:?}; root cbv {:?} srv {:?} uav {:?}; indexed {}; samplers {:?}; static {:?}; half {:?}",
+            t.dxil.len(),
+            t.user_data.iter().map(|u| (u.index, u.root, u.slot, u.dword)).collect::<Vec<_>>(),
+            t.root_cbvs, t.root_srvs, t.root_uavs, t.root_indexed_views.len(),
+            t.samplers, t.static_samplers, t.half_views,
+        );
+        eprintln!("{hash}: typed entries {typed:?}; constant reads {:?}", t.constant_reads);
+        let reads_check = t.user_data.iter().any(|u| u.index == check_dword);
+        eprintln!("{hash}: free check dword {check_dword} read by translation: {reads_check} (must be false)");
+        std::fs::write(dir().join(format!("{hash}.translated.dxil")), &t.dxil).expect("write");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// a25ed0e3d4d521ba: CS_ProjectionIteration, the 3-D fluid/volumetric Poisson Jacobi step.
+// ---------------------------------------------------------------------------------------------
+
+const REL_A25: f32 = 0.0078125; // 2^-7
+const ABS_A25: f32 = 0.0078125;
+
+/// A Poisson case: a `g`-group-per-axis grid of 4x4x4 voxel blocks over a (g*4+2)^3 texture (the
+/// +1 halo each side). `mode` 0 base, 1 solid voxels (NaN centres skipped), 2 zero divergence.
+/// src (tab1+64) carries pressure (.x) + divergence (.y); dst (tab1+32) is the output (.y read back
+/// and preserved); the raw param buffer (tab1+0) carries the grid spacing h at +168.
+fn case_a25(typed: &BTreeMap<(u32, u32), Ty>, g: u32, seed: u64, mode: u32) -> Case {
+    let d = g * 4 + 2;
+    let mut c = base_case("a25", typed, &[(1, 0)], d, d, seed, &mut |rng, _k, _ty| {
+        [rng.f(-1.0, 1.0).to_bits(), rng.f(-0.5, 0.5).to_bits(), 0, 0]
+    });
+    c.groups = (g, g, g);
+    let n = (d * d * d) as usize;
+    let mut rng = Rng::new(seed ^ 0xa25e);
+    // src: pressure + divergence; a solid (NaN) centre where mode 1 and the voxel is interior-ish.
+    let src: Vec<[u32; 4]> = (0..n).map(|i| {
+        let solid = mode == 1 && (i % 7 == 3);
+        let p = if solid { f32::NAN.to_bits() } else { rng.f(-1.0, 1.0).to_bits() };
+        let div = if mode == 2 { 0.0 } else { rng.f(-0.5, 0.5) };
+        [p, div.to_bits(), 0, 0]
+    }).collect();
+    set_tex3(&mut c, (1, 2), d, d, d, src);
+    // dst: sentinel output, .y a real value the step reads and preserves.
+    let dst: Vec<[u32; 4]> = (0..n).map(|_| [SENTINEL, rng.f(-1.0, 1.0).to_bits(), SENTINEL, SENTINEL]).collect();
+    set_tex3(&mut c, (1, 1), d, d, d, dst);
+    // param buffer: grid spacing h at byte +168 (dword 42).
+    let mut param = vec![0u32; 1024];
+    param[42] = 1.0f32.to_bits();
+    set_raw(&mut c, (1, 0), param);
+    c
+}
+
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand"]
+fn native_vodka_a25ed0e3_on_the_device() {
+    let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hash = "a25ed0e3d4d521ba";
+    let t = translate_as_launched(&container(hash));
+    let typed = typed_entries(&dumpbin(&t.dxil));
+    // The parser must recover the two 3-D UAV views (dst tab1+32 -> (1,1), src tab1+64 -> (1,2));
+    // a missing one would make the inputs vacuous, so refuse rather than guess.
+    assert_eq!(typed.get(&(1, 1)), Some(&Ty::RwTex3F), "{hash}: dst 3-D view not recovered: {typed:?}");
+    assert_eq!(typed.get(&(1, 2)), Some(&Ty::RwTex3F), "{hash}: src 3-D view not recovered: {typed:?}");
+    let host = Host::new().expect("device");
+    let (root, t_pso) = host.compute_pipeline(&t).expect("the translation's pipeline");
+    let pso = |defs: &[&str]| host.compute_pipeline_with(&root, &native_from("replace-vodka", hash, defs)).expect("a native pipeline");
+    let fused = pso(&[]);
+    let exact = pso(&["NATIVE_EXACT"]);
+    let planted1 = pso(&["NATIVE_PLANTED=1"]);
+    let planted2 = pso(&["NATIVE_PLANTED=2"]);
+    let check = pso(&["NATIVE_CHECK"]);
+    let check_p1 = pso(&["NATIVE_CHECK", "NATIVE_PLANTED=1"]);
+    let check_p2 = pso(&["NATIVE_CHECK", "NATIVE_PLANTED=2"]);
+    let (mut p1_caught, mut p2_caught, mut ck1_caught, mut ck2_caught) = (false, false, false, false);
+    for mode in 0..3u32 {
+        let case = case_a25(&typed, 4, 100 + u64::from(mode), mode);
+        let tr = run(&host, &root, &t, &[&t_pso], &case, 1, None);
+        let (all, wrote, finite, distinct) = coverage(&tr);
+        eprintln!("{hash} case {mode}: {all} values, {wrote} written, {finite} finite, {distinct} distinct");
+        assert!(wrote > 0, "{hash} case {mode}: the translation wrote nothing (inputs do not reach its stores)");
+        let fu = run(&host, &root, &t, &[&fused], &case, 1, None);
+        let cf = compare(&tr, &fu, REL_A25, ABS_A25);
+        eprintln!("{hash} case {mode}: fused vs translation: {} equal, {} within, {} beyond, {} classes, max rel {:e}", cf.equal, cf.within, cf.beyond, cf.classes, cf.max_rel);
+        assert!(cf.beyond == 0 && cf.classes == 0, "{hash} case {mode}: fused beyond tolerance or class change");
+        let ex = run(&host, &root, &t, &[&exact], &case, 1, None);
+        let ce = compare(&tr, &ex, REL_A25, ABS_A25);
+        assert!(ce.beyond == 0 && ce.classes == 0, "{hash} case {mode}: exact beyond tolerance");
+        let p1 = run(&host, &root, &t, &[&planted1], &case, 1, None);
+        let c1 = compare(&tr, &p1, REL_A25, ABS_A25);
+        eprintln!("{hash} case {mode}: planted 1 (halved pressure): {} beyond, {} classes", c1.beyond, c1.classes);
+        p1_caught |= c1.beyond > 0 || c1.classes > 0;
+        let p2 = run(&host, &root, &t, &[&planted2], &case, 1, None);
+        let c2 = compare(&tr, &p2, REL_A25, ABS_A25);
+        eprintln!("{hash} case {mode}: planted 2 (1.5x pressure): {} beyond, {} classes", c2.beyond, c2.classes);
+        p2_caught |= c2.beyond > 0 || c2.classes > 0;
+        // Check mode as the layer runs it: translation first, then the check variant; the title's
+        // texels restored, the record's counts the comparison's.
+        let word = SLOT_SCRATCH | 5u32 << 21;
+        let ck = run(&host, &root, &t, &[&t_pso, &check], &case, 1, Some((6, word)));
+        let cr = compare(&ck, &tr, REL_A25, ABS_A25);
+        assert!(cr.beyond == 0 && cr.classes == 0, "{hash} case {mode}: check mode changed the translation's texels");
+        eprintln!("{hash} case {mode}: check record {:?}", &ck.record[..10]);
+        assert_eq!(ck.record[0], 6, "{hash} case {mode}: record number");
+        assert_eq!(ck.record[1], case.groups.0 * case.groups.1 * case.groups.2, "{hash} case {mode}: groups counted");
+        assert!(ck.record[2] > 0, "{hash} case {mode}: no values compared (vacuous observer)");
+        assert_eq!(ck.record[5], 0, "{hash} case {mode}: check beyond tolerance");
+        assert_eq!(ck.record[6], 0, "{hash} case {mode}: check class changes");
+        let kp1 = run(&host, &root, &t, &[&t_pso, &check_p1], &case, 1, Some((6, word)));
+        ck1_caught |= kp1.record[5] > 0;
+        let kp2 = run(&host, &root, &t, &[&t_pso, &check_p2], &case, 1, Some((6, word)));
+        ck2_caught |= kp2.record[5] > 0;
+    }
+    assert!(p1_caught, "{hash}: planted 1 never caught");
+    assert!(p2_caught, "{hash}: planted 2 never caught");
+    assert!(ck1_caught, "{hash}: check observer never saw planted 1 (vacuous)");
+    assert!(ck2_caught, "{hash}: check observer never saw planted 2 (vacuous)");
+    // Card time on a larger grid (the title's fluid grid is larger still: the run decides).
+    let big = case_a25(&typed, 16, 900, 0);
+    let reps: u32 = env("LARP_NATIVE_REPS").map_or(16, |r| r.parse().expect("reps"));
+    let med = |p: &ID3D12PipelineState| {
+        let mut v: Vec<f64> = (0..5).map(|_| run(&host, &root, &t, &[p], &big, reps, None).us).collect();
+        v.sort_by(f64::total_cmp);
+        v[2]
+    };
+    let (tt, te, tf) = (med(&t_pso), med(&exact), med(&fused));
+    eprintln!("{hash} card time (16^3 groups = 64^3 voxels), median of 5 x {reps}: translation {tt:.2} us, exact {te:.2} us ({:.2}x), fused {tf:.2} us ({:.2}x)", tt / te, tt / tf);
+}

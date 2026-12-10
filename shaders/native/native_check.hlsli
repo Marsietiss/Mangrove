@@ -65,6 +65,14 @@ void chk4(float4 h, float4 n)
     [unroll] for (uint c = 0u; c < 4u; c++) chk_value(h[c], n[c]);
 }
 
+// VODKA-PORT-1: an integer value (a raw uint store, a packed flag/class word). Integer outputs
+// carry no float tolerance: equal bits or beyond. No class change (both are integers).
+void chk_uint(uint h, uint n)
+{
+    chk_values += 1u;
+    if (h == n) chk_equal += 1u; else chk_beyond += 1u;
+}
+
 // The native code's store of v at texel p of t, in check mode.
 void check_texel(RWTexture2D<float4> t, uint2 p, float4 v)
 {
@@ -81,6 +89,24 @@ void check_element(RWBuffer<float4> b, uint i, float4 v)
     float4 n = b[i];
     b[i] = h;
     chk4(h, n);
+}
+// VODKA-PORT-1: a 3-D texel store (a25ed0e3 Poisson dst), same in-place compare/restore.
+void check_texel3(RWTexture3D<float4> t, uint3 p, float4 v)
+{
+    float4 h = t[p];
+    t[p] = v;
+    float4 n = t[p];
+    t[p] = h;
+    chk4(h, n);
+}
+// VODKA-PORT-1: a raw byte-address dword store (eae3498e classification counts), integer compare.
+void check_raw(RWByteAddressBuffer b, uint byte_addr, uint v)
+{
+    uint h = b.Load(byte_addr);
+    b.Store(byte_addr, v);
+    uint n = b.Load(byte_addr);
+    b.Store(byte_addr, h);
+    chk_uint(h, n);
 }
 
 // At the end of main (every thread reaches it): the wave's sums into the record.
@@ -110,9 +136,13 @@ void check_finish(uint group_index)
 }
 #define NSTORE(T, P, V) check_texel(T, P, V)
 #define NSTORE_BUF(B, I, V) check_element(B, I, V)
+#define NSTORE3(T, P, V) check_texel3(T, P, V)
+#define NSTORE_RAW(B, A, V) check_raw(B, A, V)
 #define NFINISH(GI) check_finish(GI)
 #else
 #define NSTORE(T, P, V) T[P] = (V)
 #define NSTORE_BUF(B, I, V) B[I] = (V)
+#define NSTORE3(T, P, V) T[P] = (V)
+#define NSTORE_RAW(B, A, V) B.Store(A, V)
 #define NFINISH(GI)
 #endif

@@ -133,6 +133,9 @@ mod native_f8425d3c_tests;
 /// DC-NATIVE-2: native GI gathers, probe resolve and tiled cascaded shadows against their translations.
 #[cfg(all(test, windows))]
 mod native_dc2_tests;
+/// VODKA-PORT-1: the four ported VODKA compute replacements against their translations (check mode).
+#[cfg(all(test, windows))]
+mod native_vodka_tests;
 #[cfg(all(test, windows))]
 mod occ_tests;
 

@@ -26,6 +26,19 @@ static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
+// VODKA-PORT-1 differential scaffolding (inert in the production fused build: NSTORE3 expands to
+// the direct store, NFINISH to nothing). NATIVE_CHECK compares each stored texel against the
+// translation's in place; NATIVE_PLANTED (device test only) scales newP and MUST fail.
+#ifndef NATIVE_PLANTED
+#define NATIVE_PLANTED 0
+#endif
+#ifndef NULL_SLOT
+#define NULL_SLOT NULL_VIEW_SLOT
+#endif
+// The check word lives in user-data dword 6 (ud[1].z), which the translation does not read.
+#define NATIVE_CHECK_DWORD 6
+#include "../native/native_check.hlsli"
+
 uint table_word(uint table_base, uint byte_off)
 {
     return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
@@ -51,7 +64,7 @@ groupshared float g_tile[216];
 
 [WaveSize(32)]
 [numthreads(4, 4, 4)]
-void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
     const uint tab1 = ud[1].y;
 
@@ -84,36 +97,41 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // Single Wave32-safe group sync after all disjoint interior + halo stores.
     GroupMemoryBarrierWithGroupSync();
 
-    // Skip solid/boundary voxels marked with NaN.
-    if (isnan(centerP))
+    // Skip solid/boundary voxels marked with NaN. No early return: every thread reaches NFINISH
+    // (the check variant counts the group); a NaN centre stores nothing, as the translation does.
+    if (!isnan(centerP))
     {
-        return;
+        // Issue dstTex + paramBuf loads early so texture/buffer latency overlaps with LDS stencil math.
+        RWTexture3D<float4> dstTex = ResourceDescriptorHeap[min(table_word(tab1, 32u), NULL_VIEW_SLOT)];
+        float dstY = dstTex[p].y;
+
+        uint paramBase;
+        ByteAddressBuffer paramBuf = open_raw(tab1, 0u, paramBase);
+        float h = asfloat(paramBuf.Load(raw_off(paramBase, 168u)));
+
+        float nXm = g_tile[centerIdx - 36u];
+        float nXp = g_tile[centerIdx + 36u];
+        float nYm = g_tile[centerIdx - 6u];
+        float nYp = g_tile[centerIdx + 6u];
+        float nZm = g_tile[centerIdx - 1u];
+        float nZp = g_tile[centerIdx + 1u];
+
+        float sum =
+            (isnan(nXm) ? centerP : nXm) +
+            (isnan(nXp) ? centerP : nXp) +
+            (isnan(nYm) ? centerP : nYm) +
+            (isnan(nYp) ? centerP : nYp) +
+            (isnan(nZm) ? centerP : nZm) +
+            (isnan(nZp) ? centerP : nZp);
+
+        float newP = mad(-(h * h), centerVal.y, sum) * 0.166666672f;
+
+#if NATIVE_PLANTED == 1
+        newP *= 0.5f;   // halved pressure: MUST fail the differential
+#elif NATIVE_PLANTED == 2
+        newP *= 1.5f;   // 1.5x pressure: MUST fail
+#endif
+        NSTORE3(dstTex, uint3(p), float4(newP, dstY, newP, newP));
     }
-
-    // Issue dstTex + paramBuf loads early so texture/buffer latency overlaps with LDS stencil math.
-    RWTexture3D<float4> dstTex = ResourceDescriptorHeap[min(table_word(tab1, 32u), NULL_VIEW_SLOT)];
-    float dstY = dstTex[p].y;
-
-    uint paramBase;
-    ByteAddressBuffer paramBuf = open_raw(tab1, 0u, paramBase);
-    float h = asfloat(paramBuf.Load(raw_off(paramBase, 168u)));
-
-    float nXm = g_tile[centerIdx - 36u];
-    float nXp = g_tile[centerIdx + 36u];
-    float nYm = g_tile[centerIdx - 6u];
-    float nYp = g_tile[centerIdx + 6u];
-    float nZm = g_tile[centerIdx - 1u];
-    float nZp = g_tile[centerIdx + 1u];
-
-    float sum =
-        (isnan(nXm) ? centerP : nXm) +
-        (isnan(nXp) ? centerP : nXp) +
-        (isnan(nYm) ? centerP : nYm) +
-        (isnan(nYp) ? centerP : nYp) +
-        (isnan(nZm) ? centerP : nZm) +
-        (isnan(nZp) ? centerP : nZp);
-
-    float newP = mad(-(h * h), centerVal.y, sum) * 0.166666672f;
-
-    dstTex[p] = float4(newP, dstY, newP, newP);
+    NFINISH(gi);
 }

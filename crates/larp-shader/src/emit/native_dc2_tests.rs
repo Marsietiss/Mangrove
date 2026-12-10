@@ -59,7 +59,7 @@ fn dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env("LARP_NATIVE_DIR").expect("LARP_NATIVE_DIR names the folder of <hash>.cdxil"))
 }
 
-fn dxc_path() -> std::path::PathBuf {
+pub(super) fn dxc_path() -> std::path::PathBuf {
     if let Some(d) = env("DXC") {
         return d.into();
     }
@@ -75,12 +75,12 @@ fn dxc_path() -> std::path::PathBuf {
     found.pop().unwrap_or_else(|| "dxc".into())
 }
 
-fn tmp(name: &str) -> std::path::PathBuf {
+pub(super) fn tmp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("dc-native-2-{}-{name}", std::process::id()))
 }
 
 /// `dxil` as `dxc -dumpbin` lists it.
-fn dumpbin(dxil: &[u8]) -> String {
+pub(super) fn dumpbin(dxil: &[u8]) -> String {
     let p = tmp("dump.dxil");
     std::fs::write(&p, dxil).expect("write");
     let run = std::process::Command::new(dxc_path()).arg("-dumpbin").arg(&p).output().expect("dxc");
@@ -91,7 +91,13 @@ fn dumpbin(dxil: &[u8]) -> String {
 
 /// The native source of `hash` compiled as `crates/larp-gpu/build.rs` compiles it, with `defines`.
 pub(super) fn native(hash: &str, defines: &[&str]) -> Vec<u8> {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../shaders/native/{hash}.compute.hlsl"));
+    native_from("native", hash, defines)
+}
+
+/// VODKA-PORT-1: the same compile, from `shaders/<folder>/` (the vodka replacements live in
+/// `shaders/replace-vodka/`; their fused form is what the production replace-folder build ships).
+pub(super) fn native_from(folder: &str, hash: &str, defines: &[&str]) -> Vec<u8> {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../shaders/{folder}/{hash}.compute.hlsl"));
     let text = std::fs::read_to_string(&src).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
     let out = tmp(&format!("{hash}-{}.dxil", defines.join("_").replace(['-', '=', ' '], "")));
     let mut cmd = std::process::Command::new(dxc_path());
@@ -122,11 +128,15 @@ pub(super) enum Ty {
     RwBufF,
     /// A raw view (ByteAddressBuffer): constants and raw buffers.
     Raw,
+    /// VODKA-PORT-1: a 3-D float4 texture UAV (a25ed0e3 Poisson src/dst).
+    RwTex3F,
+    /// VODKA-PORT-1: a raw byte-address UAV (eae3498e classification counts).
+    RwRaw,
 }
 
 impl Ty {
     fn written(self) -> bool {
-        matches!(self, Ty::RwTexF | Ty::RwBufF)
+        matches!(self, Ty::RwTexF | Ty::RwBufF | Ty::RwTex3F | Ty::RwRaw)
     }
     fn of(name: &str) -> Option<Ty> {
         Some(match name {
@@ -137,6 +147,8 @@ impl Ty {
             "RWTexture2D<4xF32>" => Ty::RwTexF,
             "RWTypedBuffer<4xF32>" => Ty::RwBufF,
             "ByteAddressBuffer" => Ty::Raw,
+            "RWTexture3D<4xF32>" => Ty::RwTex3F,
+            "RWByteAddressBuffer" => Ty::RwRaw,
             _ => return None,
         })
     }
@@ -284,6 +296,10 @@ fn native_dc2_interfaces() {
 #[derive(Clone)]
 pub(super) struct Rng(u64);
 impl Rng {
+    /// VODKA-PORT-1: a seeded generator (the field is private to this module).
+    pub(super) fn new(seed: u64) -> Self {
+        Rng(seed)
+    }
     pub(super) fn u(&mut self) -> u32 {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (self.0 >> 33) as u32
@@ -302,6 +318,8 @@ pub(super) enum Data {
     Buf(Vec<[u32; 4]>),
     /// Raw bytes (as dwords).
     Raw(Vec<u32>),
+    /// VODKA-PORT-1: a 3-D texture, w x h x d, four 32-bit channels a texel (z-major slabs).
+    Tex3D { w: u32, h: u32, d: u32, texels: Vec<[u32; 4]> },
 }
 
 /// The inputs of one case: per list entry (table, entry) its type and data, the dispatch, and
@@ -345,6 +363,10 @@ pub(super) fn base_case(
             Ty::BufF => Data::Buf((0..4096).map(|_| texel(&mut rng, k, ty)).collect()),
             Ty::RwBufF => Data::Buf(vec![[SENTINEL; 4]; 65536]),
             Ty::Raw => Data::Raw((0..1024).map(|_| rng.f(0.25, 2.0).to_bits()).collect()),
+            // VODKA-PORT-1: 3-D UAV output starts as a sentinel slab (depth set by the case fill);
+            // raw UAV output starts as sentinel dwords (the program's uint stores overwrite them).
+            Ty::RwTex3F => Data::Tex3D { w, h, d: 8, texels: vec![[SENTINEL; 4]; (w * h * 8) as usize] },
+            Ty::RwRaw => Data::Raw(vec![SENTINEL; 4096]),
         };
         views.insert(k, (ty, data));
     }
@@ -430,6 +452,14 @@ fn dwords(v: &[[u32; 4]]) -> Vec<u8> {
     v.iter().flat_map(|t| t.iter().flat_map(|x| x.to_le_bytes())).collect()
 }
 
+/// VODKA-PORT-1: the shape of a written view, for its readback (2-D texels, 3-D slabs, or bytes).
+#[derive(Clone, Copy)]
+enum WShape {
+    Tex2D(u32, u32),
+    Tex3D(u32, u32, u32),
+    Buf,
+}
+
 /// Runs `programs` in order (UAV barrier between) `reps` times on fresh resources made from
 /// `case`. `check` binds the scratch at its slot and sets user-data dword `check.0` to the check
 /// word (slot | number << 21) the native check and compare variants read.
@@ -443,7 +473,27 @@ pub(super) fn run(
     check: Option<(u32, u32)>,
 ) -> Out {
     let device = &host.device;
-    let e = |e: windows::core::Error| e.to_string();
+    let e = |err: windows::core::Error| {
+        let mut text = err.to_string();
+        if let Ok(queue) = windows::core::Interface::cast::<ID3D12InfoQueue>(device) {
+            unsafe {
+                for i in 0..queue.GetNumStoredMessages() {
+                    let mut len = 0usize;
+                    let _ = queue.GetMessage(i, None, &mut len);
+                    let mut buffer = vec![0u64; len.div_ceil(8)];
+                    let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if queue.GetMessage(i, Some(message), &mut len).is_ok() {
+                        let m = &*message;
+                        let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
+                        text.push_str(" | ");
+                        text.push_str(&String::from_utf8_lossy(bytes));
+                    }
+                }
+                queue.ClearStoredMessages();
+            }
+        }
+        text
+    };
     let go = || -> Result<Out, String> {
         // SAFETY: D3D12 calls on live objects with valid descriptions; every resource outlives
         // the list's execution, which is waited for.
@@ -492,7 +542,7 @@ pub(super) fn run(
             let consts = upload(device, &const_data);
             device.CreateShaderResourceView(&consts, Some(&raw_srv((const_bytes / 4) as u32)), at(HEAP_VIEW_SLOT));
             let mut keep: Vec<ID3D12Resource> = vec![zeros, consts];
-            let mut written: Vec<((u32, u32), ID3D12Resource, u64, Option<(u32, u32)>)> = Vec::new();
+            let mut written: Vec<((u32, u32), ID3D12Resource, u64, WShape)> = Vec::new();
             for (&(tb, en), (ty, data)) in &case.views {
                 let slot = slot_of(tb, en);
                 match (ty, data) {
@@ -550,7 +600,7 @@ pub(super) fn run(
                                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
                             };
                             device.CreateUnorderedAccessView(&r, None, Some(&u), at(slot));
-                            written.push(((tb, en), r.clone(), u64::from(*w) * u64::from(*h) * 16, Some((*w, *h))));
+                            written.push(((tb, en), r.clone(), u64::from(*w) * u64::from(*h) * 16, WShape::Tex2D(*w, *h)));
                         } else {
                             cl.ResourceBarrier(&[transition(&r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
                             let s = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -586,7 +636,7 @@ pub(super) fn run(
                                 },
                             };
                             device.CreateUnorderedAccessView(&r, None, Some(&u), at(slot));
-                            written.push(((tb, en), r.clone(), bytes.len() as u64, None));
+                            written.push(((tb, en), r.clone(), bytes.len() as u64, WShape::Buf));
                         } else {
                             cl.ResourceBarrier(&[transition(&r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
                             let s = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -599,6 +649,85 @@ pub(super) fn run(
                             };
                             device.CreateShaderResourceView(&r, Some(&s), at(slot));
                         }
+                        keep.push(up);
+                        keep.push(r);
+                    }
+                    // VODKA-PORT-1: a 3-D float4 texture UAV (a25ed0e3). Upload z-major slabs,
+                    // bind a TEXTURE3D UAV, read every slab back (the written bytes are z*h*w texels).
+                    (Ty::RwTex3F, Data::Tex3D { w, h, d, texels }) => {
+                        let fmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                            Width: u64::from(*w),
+                            Height: *h,
+                            DepthOrArraySize: *d as u16,
+                            MipLevels: 1,
+                            Format: fmt,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        };
+                        let mut r: Option<ID3D12Resource> = None;
+                        device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut r).map_err(|x| format!("3d CreateCommittedResource w{w} h{h} d{d}: {x}"))?;
+                        let r = r.ok_or("texture3d")?;
+                        let pitch = u64::from(*w) * 16;
+                        let aligned = pitch.next_multiple_of(256);
+                        let mut bytes = vec![0u8; (aligned * u64::from(*h) * u64::from(*d)) as usize];
+                        for z in 0..*d {
+                            for y in 0..*h {
+                                let row = &texels[((z * h + y) * w) as usize..((z * h + y + 1) * w) as usize];
+                                let o = ((u64::from(z) * u64::from(*h) + u64::from(y)) * aligned) as usize;
+                                bytes[o..o + pitch as usize].copy_from_slice(&dwords(row));
+                            }
+                        }
+                        let up = upload(device, &bytes);
+                        // A 3-D texture has ONE subresource per mip (the whole volume): copy it in
+                        // one placed-footprint region of Depth d (z-major slabs of RowPitch*Height).
+                        let src = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&up),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                    Offset: 0,
+                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: *w, Height: *h, Depth: *d, RowPitch: aligned as u32 },
+                                },
+                            },
+                        };
+                        let dst = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&r),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        cl.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                        cl.ResourceBarrier(&[transition(&r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        let u = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: fmt,
+                            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: *d } },
+                        };
+                        device.CreateUnorderedAccessView(&r, None, Some(&u), at(slot));
+                        written.push(((tb, en), r.clone(), u64::from(*w) * u64::from(*h) * u64::from(*d) * 16, WShape::Tex3D(*w, *h, *d)));
+                        keep.push(up);
+                        keep.push(r);
+                    }
+                    // VODKA-PORT-1: a raw byte-address UAV (eae3498e counts). Upload the sentinel
+                    // dwords, bind a RAW buffer UAV, read the bytes back.
+                    (Ty::RwRaw, Data::Raw(v)) => {
+                        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        let r = buffer(device, bytes.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, true);
+                        let up = upload(device, &bytes);
+                        cl.CopyBufferRegion(&r, 0, &up, 0, bytes.len() as u64);
+                        cl.ResourceBarrier(&[transition(&r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        let u = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (bytes.len() / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                            },
+                        };
+                        device.CreateUnorderedAccessView(&r, None, Some(&u), at(slot));
+                        written.push(((tb, en), r.clone(), bytes.len() as u64, WShape::Buf));
                         keep.push(up);
                         keep.push(r);
                     }
@@ -691,7 +820,7 @@ pub(super) fn run(
             for (_, r, bytes, tex) in &written {
                 cl.ResourceBarrier(&[transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 match tex {
-                    Some((w, h)) => {
+                    WShape::Tex2D(w, h) => {
                         let pitch = (u64::from(*w) * 16).next_multiple_of(256);
                         let dst = D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&back),
@@ -718,7 +847,37 @@ pub(super) fn run(
                         offs.push((o, pitch, *w, *h));
                         o += (pitch * u64::from(*h)).next_multiple_of(512);
                     }
-                    None => {
+                    // VODKA-PORT-1: read the whole volume back in one region (Depth d), z-major
+                    // (h*d rows of w texels at RowPitch); a 3-D texture has one subresource per mip.
+                    WShape::Tex3D(w, h, d) => {
+                        let pitch = (u64::from(*w) * 16).next_multiple_of(256);
+                        let slab = (pitch * u64::from(*h) * u64::from(*d)).next_multiple_of(512);
+                        let dst = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&back),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                    Offset: o,
+                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                        Width: *w,
+                                        Height: *h,
+                                        Depth: *d,
+                                        RowPitch: pitch as u32,
+                                    },
+                                },
+                            },
+                        };
+                        let src = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(r),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        cl.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                        offs.push((o, pitch, *w, *h * *d));
+                        o += slab;
+                    }
+                    WShape::Buf => {
                         cl.CopyBufferRegion(&back, o, r, 0, *bytes);
                         offs.push((o, *bytes, (*bytes / 16) as u32, 1));
                         o += bytes.next_multiple_of(512);
@@ -853,7 +1012,7 @@ const RAW_34FB: [(u32, u32); 3] = [(1, 0), (0, 23), (0, 38)];
 const REL_34FB: f32 = 0.0078125;
 const ABS_34FB: f32 = 0.0078125;
 
-fn set_tex(c: &mut Case, k: (u32, u32), w: u32, h: u32, texels: Vec<[u32; 4]>) {
+pub(super) fn set_tex(c: &mut Case, k: (u32, u32), w: u32, h: u32, texels: Vec<[u32; 4]>) {
     if let Some((_, Data::Tex { w: tw, h: th, texels: t, .. })) = c.views.get_mut(&k) {
         *tw = w;
         *th = h;
@@ -861,9 +1020,19 @@ fn set_tex(c: &mut Case, k: (u32, u32), w: u32, h: u32, texels: Vec<[u32; 4]>) {
     }
 }
 
-fn set_raw(c: &mut Case, k: (u32, u32), dwords: Vec<u32>) {
+pub(super) fn set_raw(c: &mut Case, k: (u32, u32), dwords: Vec<u32>) {
     if let Some((_, Data::Raw(v))) = c.views.get_mut(&k) {
         *v = dwords;
+    }
+}
+
+/// VODKA-PORT-1: replace a 3-D texture entry's contents (z-major slabs).
+pub(super) fn set_tex3(c: &mut Case, k: (u32, u32), w: u32, h: u32, d: u32, texels: Vec<[u32; 4]>) {
+    if let Some((_, Data::Tex3D { w: tw, h: th, d: td, texels: t })) = c.views.get_mut(&k) {
+        *tw = w;
+        *th = h;
+        *td = d;
+        *t = texels;
     }
 }
 
