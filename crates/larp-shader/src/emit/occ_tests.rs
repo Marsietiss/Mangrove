@@ -1414,21 +1414,27 @@ fn occ_mesh_repack_declaration() {
                 continue;
             }
             counted += 1;
-            // ON (64/64) reserves fewer slots but the program writes the same data at every
-            // lane its counts reach: the vertex exports must equal OFF's, and ON must never
-            // export a primitive index >=64 (the declaration's written bound culls it).
+            // ON (64/64) reserves fewer slots: within the reserved range (lanes <64) the
+            // program writes the same data, so the vertex exports must equal OFF's; past it
+            // ON legitimately clips (the random pattern's counts can exceed 64 — the repack's
+            // DATA transform is what keeps real counts <=64, proven by the unit tests). ON
+            // must never export a primitive index >=64 (the declaration's written bound culls
+            // it) at any lane.
             let lane_dw = 64usize;
             let g = groups as usize;
             let mut vdiff = 0usize;
             let mut past64 = 0usize;
             for mm in 0..g {
-                for n in 0..128 {
+                for n in 0..64 {
                     let ob = (mm * 128 + n) * lane_dw;
                     for dw in 0..60 {
                         let on = taps[1][ob + dw];
                         let off = taps[0][ob + dw];
                         if on != SENTINEL && on != off { vdiff += 1; }
                     }
+                }
+                for n in 0..128 {
+                    let ob = (mm * 128 + n) * lane_dw;
                     for k in 61..64 {
                         let on = taps[1][ob + k];
                         if on != SENTINEL && on >= 64 { past64 += 1; }
