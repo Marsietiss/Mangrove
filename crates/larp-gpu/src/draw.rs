@@ -8608,6 +8608,8 @@ impl State {
     }
 }
 // }dl
+
+#[cfg(test)]
 mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
