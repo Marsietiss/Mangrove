@@ -3041,7 +3041,7 @@ impl<'a> Lower<'a> {
             if super::xcost::split_groups()
                 && super::mesh_split::admits(ms.threads, decl.max_vertices, decl.max_primitives, ms.topology)
             {
-                decl.max_primitives = super::mesh_split::SPLIT_PRIMS;
+                decl.max_primitives = super::mesh_split::per_group(decl.max_primitives);
                 #[cfg(test)]
                 if super::xcost::split_plant() {
                     decl.max_primitives = 1;

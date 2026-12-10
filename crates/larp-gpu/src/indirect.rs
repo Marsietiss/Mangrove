@@ -167,6 +167,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
+        // LARP_MESH_SPLIT_GROUPS: one meshlet -> two mesh groups, so the dispatch
+        // runs twice the groups (the split shader reads meshlet groupId>>1).
+        if ((has_count & 16u) != 0) {
+            g.x = min(g.x * 2u, 65535u);
+        }
         g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
@@ -473,6 +478,22 @@ const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+/// `LARP_MESH_SPLIT_GROUPS`: double a mesh dispatch's group count (one meshlet -> two
+/// mesh groups; the split shader reads meshlet `groupId>>1`).
+const MESH_DOUBLE: u32 = 16;
+
+/// The doubled mesh-dispatch records for `LARP_MESH_SPLIT_GROUPS`: a clamp pass that
+/// copies each mesh record with twice its group count into scratch, for the execution to
+/// read. `records` mesh dispatch arguments of 12 bytes at `src`. The split shader emits
+/// half the primitives a group, so twice the groups draw the same geometry.
+pub(crate) fn mesh_double(list: &HostList, src: (&ID3D12Resource, u64), records: u32) -> Option<(ID3D12Resource, u64)> {
+    let spec = (10, 12, records);
+    validate_layout(spec, src.1, None)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let bytes = u64::from(records) * 12;
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, MESH_DOUBLE).then_some((dst, at))
+}
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
