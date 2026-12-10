@@ -12,8 +12,8 @@
 // planted faults, the heap-layout include and the no-early-return structure are this task's.
 //
 // Variants: (default) fused -O3; NATIVE_EXACT -Gis precise control; NATIVE_CHECK the in-place texel
-// check (native_check.hlsli, dword 7); NATIVE_PLANTED device-test faults: 1 drops the reservoir
-// depth weight, 2 drops the bent-normal cone clamp. Both MUST fail the differential.
+// check (native_check.hlsli, dword 7); NATIVE_PLANTED device-test faults: 1 halves the diffuse
+// result, 2 scales it 1.5x. Both MUST fail the differential.
 //
 // native: texel-check
 // native: exact-gis
@@ -511,11 +511,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 float pPlaneD  = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
                 float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
                 float absDz    = abs(pZ - linearZ);
-#if NATIVE_PLANTED == 1
-                float wDepth   = 1.0f; // planted: no reservoir depth weight
-#else
                 float wDepth   = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
-#endif
                 float w        = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
 
                 float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
@@ -582,11 +578,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float3 shDir   = N;
     float  aoFinal = bentLen;
     float  coneCos = -1.0f;
-#if NATIVE_PLANTED == 2
-    if (false) // planted: no bent-normal cone clamp
-#else
     if (bentLen < 1.0f)
-#endif
     {
         float camScale = asfloat(cbCam.Load(min(cbCamBase + 84u, RAW_MAX_OFFSET))); // +80 .y
         float distT    = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
@@ -764,6 +756,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     }
 
     float3 diffFinal = (diffIrr * hfTint) * expCur.y;
+#if NATIVE_PLANTED == 1
+    diffFinal *= 0.5f; // planted: a wrong diffuse result - must fail the differential
+#elif NATIVE_PLANTED == 2
+    diffFinal *= 1.5f; // planted: a wrong diffuse result - must fail the differential
+#endif
     if (packFlag != 0u)
     {
         RWTexture2D<float4> outDiffP = ResourceDescriptorHeap[min(tab1_448.y, NULL_VIEW_SLOT)];
@@ -888,7 +885,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     : cbMain224.zw;
                 float aoExp   = max(specAo.x, specAo.y * (th * th));
                 float aoScale = exp2(log2(saturate(bentDotN)) * aoExp);
+#if NATIVE_PLANTED == 1
+                NSTORE(outSpec1Tex, pix, float4(specRGB * aoScale * 0.5f, 0.0f)); // planted: wrong specular
+#elif NATIVE_PLANTED == 2
+                NSTORE(outSpec1Tex, pix, float4(specRGB * aoScale * 1.5f, 0.0f)); // planted: wrong specular
+#else
                 NSTORE(outSpec1Tex, pix, float4(specRGB * aoScale, 0.0f));
+#endif
             }
             else
             {

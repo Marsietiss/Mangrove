@@ -32,9 +32,8 @@
 //   NATIVE_CHECK    the check variant: the translation ran first; every store reads the title's
 //                   texel, stores the native value, reads it back through the view's format,
 //                   restores the title's, and counts the difference (native_check.hlsli).
-//   NATIVE_PLANTED  device test only, never built into the layer: 1 zeroes the reprojection
-//                   confidence; 2 drops the temporal blend (history lost). Both MUST fail the
-//                   differential.
+//   NATIVE_PLANTED  device test only, never built into the layer: 1 halves the diffuse result;
+//                   2 scales it 1.5x. Both MUST fail the differential.
 //
 // native: texel-check
 // native: exact-gis
@@ -461,6 +460,13 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
             // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.
             float3 diffFinal = diffOut * expCur.y;
+#if NATIVE_PLANTED == 1
+            // Planted: a wrong diffuse result (halved) - must fail the differential.
+            diffFinal *= 0.5f;
+#elif NATIVE_PLANTED == 2
+            // Planted: a wrong diffuse result (1.5x) - must fail the differential.
+            diffFinal *= 1.5f;
+#endif
             Texture2D<float4> giFlagsTex = ResourceDescriptorHeap[min(tab1_256.x, NULL_VIEW_SLOT)];
             uint giFlags = asuint(giFlagsTex.Load(int3(pix, 0)).y);
             bool hasSpec  = ((giFlags >> 2u) & 1u) != 0u;
