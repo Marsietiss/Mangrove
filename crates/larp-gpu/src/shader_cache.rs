@@ -367,6 +367,46 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// The specialization variant of a program's translation
+/// (`larp_shader::emit::translate_spec`, DC-SPEC-1): an entry of its own beside
+/// the program's translation, keyed by the folded facts' digest. `facts` are
+/// the `(index, value)` user-data dwords proved invariant for the pipeline and
+/// binding; two invariant sets of one container are two entries, and neither
+/// is the general translation's entry (a different converter `id` and a
+/// different key). The general translation's key is untouched, so a run with
+/// `LARP_SPEC` set keeps every general translation it cached without it.
+pub(crate) fn host_shader_spec(container: &[u8], facts: &[(u32, u32)]) -> Result<HostShader, String> {
+    let digest = spec_facts_digest(facts);
+    let translate = |c: &[u8]| larp_shader::emit::translate_spec(c, facts).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else { return translate(container) };
+    cached(
+        cache,
+        "shader-spec.dxil",
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &larp_shader::emit::rules_for(container),
+        Some(&digest),
+        false,
+        container,
+        translate,
+    )
+}
+
+/// The digest of a specialization variant's folded facts: a tag, the count,
+/// then each `(index, value)` in order, so two invariant sets of one container
+/// never share an entry and an empty set is its own (the general translation).
+pub(crate) fn spec_facts_digest(facts: &[(u32, u32)]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"LARP-SPEC-1 facts v1");
+    h.update(&(facts.len() as u64).to_le_bytes());
+    for &(i, v) in facts {
+        h.update(&i.to_le_bytes());
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,

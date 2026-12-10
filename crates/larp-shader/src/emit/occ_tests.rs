@@ -742,6 +742,168 @@ fn occ_mesh_equivalence() {
     assert!(planted_caught == counted, "the planted wrong form was caught in {planted_caught} of {counted}: the comparison cannot fail there");
 }
 
+/// The UAV buffer's dwords, read back (DC-SPEC-1's differential test compares
+/// the output every thread wrote, exactly).
+unsafe fn read_uav(b: &Bench) -> Vec<u32> {
+    unsafe {
+        let back = buffer(&b.device, ZEROS, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+        b.begin();
+        b.cl.CopyBufferRegion(&back, 0, &b.uav, 0, ZEROS);
+        b.submit();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let words = std::slice::from_raw_parts(p.cast::<u32>(), (ZEROS / 4) as usize);
+        let out = words.to_vec();
+        back.Unmap(0, None);
+        out
+    }
+}
+
+/// DC-SPEC-1 native differential test: each `cs` job of `LARP_OCC_JOBS` run with
+/// its program translated three ways — general, specialized with its Constants
+/// user-data dwords folded to the values the harness binds
+/// (`pattern_seeded(0x4000_0000 + index, 0)`, `ud_pattern`), and specialized with
+/// a PLANTED wrong value (the first dword inverted). The root UAV is compared
+/// dword for dword: the correct specialization must equal the general program
+/// EXACTLY (tolerance 0), and the planted one must differ (the wrong invariant
+/// is caught). A job counts only where the general program wrote a non-zero
+/// output: nothing written proves nothing. Run by hand on the device:
+/// `cargo test -p larp-shader --lib occ_spec_equivalence -- --ignored --nocapture`
+/// with `LARP_OCC_JOBS` naming `<label> cs <container>` lines (the hot computes).
+#[test]
+#[ignore = "a title's compute programs named by LARP_OCC_JOBS: run by hand on the device"]
+fn occ_spec_equivalence() {
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(256, |s| s.parse().expect("groups"));
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    // SAFETY: see `Bench`.
+    let mut b = unsafe { Bench::new(&host, true) };
+    b.ud_pattern = true;
+    unsafe { b.fill(0) };
+    let zeros = unsafe { buffer(&b.device, ZEROS, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap() };
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        zeros.Map(0, None, Some(&mut p)).unwrap();
+        std::ptr::write_bytes(p.cast::<u8>(), 0, ZEROS as usize);
+        zeros.Unmap(0, None);
+    }
+    let (mut counted, mut same, mut caught, mut blank) = (0u32, 0u32, 0u32, 0u32);
+    let mut bad: Vec<String> = Vec::new();
+    for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 3 || f[1] != "cs" {
+            continue;
+        }
+        let (label, c) = (f[0], f[2]);
+        let bytes = match std::fs::read(c) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let general = match translate_as_launched(c) {
+            Ok(g) => g,
+            Err(_) => continue,
+        };
+        if general.root_srvs.contains(&super::sites::SLOT_RTAS) {
+            continue;
+        }
+        let facts: Vec<(u32, u32)> = general
+            .user_data
+            .iter()
+            .filter(|u| u.root == crate::RootType::Constants)
+            .map(|u| (u.index, pattern_seeded(0x4000_0000 + u.index, 0)))
+            .collect();
+        if facts.is_empty() {
+            blank += 1;
+            continue;
+        }
+        let mut planted_facts = facts.clone();
+        planted_facts[0].1 ^= 0xFFFF_FFFF;
+        let spec = match super::translate_spec(&bytes, &facts) {
+            Ok(s) => s,
+            Err(e) => {
+                bad.push(format!("{label}: spec translate {e}"));
+                continue;
+            }
+        };
+        let planted = match super::translate_spec(&bytes, &planted_facts) {
+            Ok(s) => s,
+            Err(e) => {
+                bad.push(format!("{label}: planted translate {e}"));
+                continue;
+            }
+        };
+        let mk = |cs: &HostShader| -> Result<Job, String> {
+            let (root, pso) = host.compute_pipeline(cs)?;
+            let views = root_views(&[cs]);
+            Ok(Job {
+                label: label.to_owned(),
+                root,
+                pso,
+                compute: true,
+                stages: vec![cs.user_data_dwords().max(1)],
+                views,
+                targets: Vec::new(),
+                dsv: DXGI_FORMAT_UNKNOWN,
+                call: Call::Dispatch(groups),
+                ticks: Vec::new(),
+            })
+        };
+        let arms = [mk(&general), mk(&spec), mk(&planted)];
+        let mut outs: [Vec<u32>; 3] = Default::default();
+        let mut ok = true;
+        for (k, arm) in arms.iter().enumerate() {
+            let j = match arm {
+                Ok(j) => j,
+                Err(e) => {
+                    bad.push(format!("{label}: arm {k} {e}"));
+                    ok = false;
+                    break;
+                }
+            };
+            unsafe {
+                b.begin();
+                b.cl.CopyBufferRegion(&b.uav, 0, &zeros, 0, ZEROS);
+                b.submit();
+                b.begin();
+                b.bind(j, &[], None, 0);
+                if let Call::Dispatch(g) = j.call {
+                    b.cl.Dispatch(g, 1, 1);
+                }
+                b.submit();
+                outs[k] = read_uav(&b);
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let written = outs[0].iter().filter(|&&v| v != 0).count();
+        if written == 0 {
+            blank += 1;
+            continue;
+        }
+        counted += 1;
+        let d_spec = outs[0].iter().zip(&outs[1]).filter(|(a, b)| a != b).count();
+        let d_planted = outs[0].iter().zip(&outs[2]).filter(|(a, b)| a != b).count();
+        eprintln!("{label}: general wrote {written} non-zero dwords; spec differs {d_spec}, planted differs {d_planted}");
+        if d_spec == 0 {
+            same += 1;
+        } else {
+            bad.push(format!("{label}: spec differs from general in {d_spec} dwords"));
+        }
+        if d_planted > 0 {
+            caught += 1;
+        } else {
+            bad.push(format!("{label}: planted wrong invariant NOT caught"));
+        }
+    }
+    println!("spec equivalence: {counted} counted, {same} same as general, planted caught in {caught}, {blank} blank (not counted)");
+    assert!(counted > 0, "no job wrote an output value: the check proves nothing");
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(caught == counted, "the planted wrong invariant was caught in {caught} of {counted}: the comparison cannot fail there");
+}
+
 #[test]
 #[ignore = "a title's programs named by LARP_OCC_JOBS: run by hand on the device (under a profiler)"]
 fn occ_programs() {

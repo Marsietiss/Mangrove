@@ -130,6 +130,25 @@ impl Pending {
         }
     }
 
+    /// The specialization variant of `base`'s host pipeline (DC-SPEC-1): the
+    /// same shaders and graphics state, with stage `stage_idx`'s program
+    /// replaced by `spec` (its translation the folded one, `super::spec_shader`,
+    /// hash `-spec`). A normal pending (no quad base): the make worker builds it
+    /// with `HostPipeline::new(.., false)`, binding the folded translation in
+    /// that stage and every other stage as before. Its key is its own (the
+    /// `-spec` hash enters `key_of_described`), so its blob and disk entry never
+    /// collide with the general pipeline's. Queued on first use; the general
+    /// pipeline is used until it is made (`super::spec::select`).
+    pub(crate) fn spec_of(base: &Arc<Pending>, stage_idx: usize, spec: Arc<Shader>) -> Pending {
+        let shaders = base
+            .shaders
+            .iter()
+            .enumerate()
+            .map(|(i, s)| if i == stage_idx { spec.clone() } else { s.clone() })
+            .collect();
+        Pending::new(shaders, base.graphics.clone())
+    }
+
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key

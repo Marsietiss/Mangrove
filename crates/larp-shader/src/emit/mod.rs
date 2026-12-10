@@ -362,6 +362,18 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] of a program's container as a specialization variant: the
+/// user-data dwords in `facts` (`(index, value)`, each proved invariant for the
+/// pipeline and binding by `larp_gpu::spec`'s census and guarded every draw)
+/// are folded to constants where the program reads them, and the clean-up
+/// passes propagate them (`lower::with_spec_facts`). With no facts the result
+/// is byte-identical to [`translate`]. The dwords stay in the user-data list,
+/// so the variant binds exactly as the general program; a guard on the bound
+/// values falls back to the general program when an input changes.
+pub fn translate_spec(container: &[u8], facts: &[(u32, u32)]) -> Result<HostShader, ShaderError> {
+    lower::with_spec_facts(facts, || translate(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels

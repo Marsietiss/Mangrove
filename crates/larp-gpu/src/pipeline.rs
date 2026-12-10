@@ -425,6 +425,69 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     Ok(native_half(host, programs))
 }
 
+/// The specialization variant of `container`'s translation (DC-SPEC-1): the
+/// user-data dwords in `facts` folded to constants (`translate_spec`), the
+/// console resources and stores flags as [`translate`] gives them.
+fn translate_spec(container: &[u8], facts: &[(u32, u32)]) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = crate::shader_cache::host_shader_spec(container, facts)?;
+    Ok(native_half(host, programs))
+}
+
+/// Spec variant shaders made, by (container hash, facts digest): the shared
+/// `Shader` whose translation is the folded one, so every pipeline with the
+/// same program and the same invariant values reuses it and its disk entry.
+/// `None` cached: the program does not translate with the facts (the general
+/// program is used, and the failure is not retried every draw).
+static SPEC_SHADERS: Mutex<Option<HashMap<([u8; 32], [u8; 32]), Option<Arc<Shader>>>>> = Mutex::new(None);
+
+/// The `Shader` a specialization variant binds in place of `base`: the same
+/// container and stage, its translation the folded one ([`translate_spec`]), a
+/// hash of its own (`-spec`) so logs and card times name it apart from the
+/// general program. Its user-data list is the general program's (the folded
+/// dwords stay bound), so it is a drop-in for the same root signature. `None`
+/// for a replacement's code (no translation to fold) or one that does not
+/// translate with the facts.
+pub(crate) fn spec_shader(base: &Arc<Shader>, facts: &[(u32, u32)]) -> Option<Arc<Shader>> {
+    if base.translated()?.replaced {
+        return None;
+    }
+    let key = (
+        *blake3::hash(&base.container).as_bytes(),
+        crate::shader_cache::spec_facts_digest(facts),
+    );
+    let mut made = SPEC_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let made = made.get_or_insert_with(HashMap::new);
+    if let Some(hit) = made.get(&key) {
+        return hit.clone();
+    }
+    let out = match translate_spec(&base.container, facts) {
+        Ok(t) => {
+            KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            Some(Arc::new(Shader {
+                stage: base.stage,
+                hash: format!("{}-spec", base.hash),
+                container: base.container.clone(),
+                translated: OnceLock::from(Some(t)),
+                quad: OnceLock::new(),
+            }))
+        }
+        Err(e) => {
+            tracing::warn!(hash = %base.hash, error = %e, "spec: program does not translate with its facts, the general program is used");
+            None
+        }
+    };
+    made.insert(key, out.clone());
+    out
+}
+
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
@@ -653,6 +716,16 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// The base pending of a title pipeline by its address (DC-SPEC-1: the spec
+/// variant is built from it, `make::Pending::spec_of`). `None` for a null
+/// address. The pending is kept for the process lifetime (`Pipeline.host`).
+pub(crate) fn pending(this: usize) -> Option<Arc<make::Pending>> {
+    if this == 0 {
+        return None;
+    }
+    Some(pipeline(this as This).host.clone())
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -1045,7 +1118,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod known;
-mod make;
+pub(crate) mod make;
 mod manifest;
 pub(crate) mod samplers;
 
