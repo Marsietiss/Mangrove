@@ -643,6 +643,10 @@ pub(crate) struct Read {
     /// (`LARP_SCHED_NARROW`, [`name_buffer`]), in the title's order. Empty
     /// when the narrowing is off: every kept buffer entry is a global barrier.
     buffers: Vec<Buffer>,
+    /// Census (`LARP_SCHED_CENSUS`): the title-address range each buffer entry
+    /// names, for the per-resource dependency reconstruction
+    /// (`crate::sched::classify_buffer_barriers`). Empty when the census is off.
+    dep_buffers: Vec<(u64, u64)>,
     /// Census tally (`LARP_SCHED_CENSUS`): buffer and texture entries read,
     /// and entries made [`FULL`] (an unknown group or value).
     buffer_entries: u32,
@@ -713,6 +717,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.twins.clear();
     read.refused = 0;
     read.buffers.clear();
+    read.dep_buffers.clear();
     read.buffer_entries = 0;
     read.texture_entries = 0;
     read.full = 0;
@@ -763,6 +768,21 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                         }
                         if crate::sched::census_on() {
                             crate::sched::note_pair(r.sync, r.access);
+                            // The title-address range this entry names, for the
+                            // per-resource dependency reconstruction (the same
+                            // `buffer_bytes` base `crate::draw` census keys use).
+                            let title = r.resource as crate::object::This;
+                            if !title.is_null()
+                                && let Some((data, size)) = crate::resource::buffer_bytes(title)
+                            {
+                                let data = data as u64;
+                                let eff = if r.size == 0 { size.saturating_sub(r.offset) } else { r.size };
+                                let start = data.saturating_add(r.offset);
+                                let end = start.saturating_add(eff);
+                                if end > start {
+                                    read.dep_buffers.push((start, end));
+                                }
+                            }
                         }
                         // The narrowing: a kept entry whose buffer the fed heap's
                         // one card resource holds becomes a resource barrier with the
@@ -1199,6 +1219,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 u64::from(read.refused),
             );
             crate::sched::narrow(read.buffers.len() as u64, u64::from(read.buffer_entries));
+            crate::sched::classify_buffer_barriers(list.id(), &read.dep_buffers);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1244,6 +1265,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.copies.clear();
         read.twins.clear();
         read.buffers.clear();
+        read.dep_buffers.clear();
         read.orders_indirect
     })
 }
@@ -1275,6 +1297,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     if crate::sched::census_on() {
         crate::sched::title_sync(false);
         crate::sched::barrier_in(list.id());
+        crate::sched::classify_flush(list.id());
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
