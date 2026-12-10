@@ -262,6 +262,9 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if let Some(p) = &made {
+                crate::slowdown::pipeline_born(windows::core::Interface::as_raw(&p.pso) as usize);
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);

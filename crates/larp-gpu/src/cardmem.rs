@@ -242,7 +242,9 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let may = f.used + grown + bytes <= f.target();
+    crate::slowdown::grow(may, bytes);
+    may
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -251,13 +253,72 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+///
+/// `LARP_PLACE_GATE=target` ([`Gate::Target`]) moves the bound up to the
+/// target less the streamed textures' reserve once that is above the four
+/// fifths: the fifth is the world's textures' as it loads, but after a
+/// heavy scene the use stays above four fifths for the rest of the run
+/// (12.4-12.8 GB of a 14.7 GB budget, the 6-h log of 12-09), so with the
+/// four-fifths gate no copy made after it is ever on the card again.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let would = f.used + PLACED_SINCE.load(Relaxed) + bytes;
+    let may = would <= place_bound(&f, gate());
+    if crate::slowdown::on() {
+        crate::slowdown::gate(may, would <= place_bound(&f, Gate::Target), bytes);
+    }
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// The bound of [`may_place`] (`LARP_PLACE_GATE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gate {
+    /// Four fifths of the budget (the default, as before).
+    FourFifths,
+    /// The target less the streamed textures' reserve, never under four
+    /// fifths (`LARP_PLACE_GATE=target`).
+    Target,
+}
+
+/// The switch's value as a gate: `target` (or `1`) is [`Gate::Target`],
+/// anything else the default.
+pub(crate) fn gate_of(v: Option<&str>) -> Gate {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("target" | "1") => Gate::Target,
+        _ => Gate::FourFifths,
+    }
+}
+
+/// The run's gate, read once.
+fn gate() -> Gate {
+    static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
+    *GATE.get_or_init(|| {
+        let g = gate_of(std::env::var("LARP_PLACE_GATE").ok().as_deref());
+        if g == Gate::Target {
+            tracing::info!("card memory: copies of title memory go to the card up to the target less the reserve (LARP_PLACE_GATE=target)");
+        }
+        g
+    })
+}
+
+/// The gate's name for the slowdown watch's line.
+pub(crate) fn gate_name() -> &'static str {
+    match gate() {
+        Gate::FourFifths => "four fifths",
+        Gate::Target => "target",
+    }
+}
+
+/// The use, in bytes, a copy may bring the card to under `gate`.
+pub(crate) fn place_bound(f: &Figures, gate: Gate) -> u64 {
+    let fifths = f.budget / 10 * 8;
+    match gate {
+        Gate::FourFifths => fifths,
+        Gate::Target => f.target().saturating_sub(f.reserve()).max(fifths),
+    }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -363,4 +424,70 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    fn at(used_mb: u64, budget_mb: u64) -> Figures {
+        Figures { budget: budget_mb * MB, system: budget_mb * MB, used: used_mb * MB }
+    }
+
+    /// Whether a copy of 16 MiB may go to the card at `used_mb` under `gate`.
+    fn may(used_mb: u64, budget_mb: u64, gate: Gate) -> bool {
+        let f = at(used_mb, budget_mb);
+        f.used + 16 * MB <= place_bound(&f, gate)
+    }
+
+    #[test]
+    fn the_default_gate_is_the_four_fifths_as_before() {
+        for v in [None, Some(""), Some("0"), Some("fifths"), Some("off")] {
+            assert_eq!(gate_of(v), Gate::FourFifths, "{v:?}");
+        }
+        assert_eq!(gate_of(Some("target")), Gate::Target);
+        assert_eq!(gate_of(Some(" 1 ")), Gate::Target);
+        for budget in [7_100, 9_000, 14_744, 15_209] {
+            let f = at(0, budget);
+            assert_eq!(place_bound(&f, Gate::FourFifths), f.budget / 10 * 8);
+        }
+    }
+
+    /// The 6-h log of 12-09 (budget 14,744 MB): 10.3 GB before the heavy
+    /// scenes, 13.2 GB at their peak, 12.4-12.8 GB for the rest of the run.
+    /// The four-fifths gate (11,795 MB) refuses every copy after the heavy
+    /// scene, quiet or not; the target gate gives the card back to them once
+    /// the heavy scene is over, and still refuses during it.
+    #[test]
+    fn heavy_then_quiet_copies_go_back_to_the_card_with_the_target_gate() {
+        let budget = 14_744;
+        // Before the heavy scene: both allow.
+        assert!(may(10_300, budget, Gate::FourFifths));
+        assert!(may(10_300, budget, Gate::Target));
+        // At its peak: both refuse.
+        assert!(!may(13_200, budget, Gate::FourFifths));
+        assert!(!may(13_200, budget, Gate::Target));
+        // The quiet spot after it: the case that fails without the fix.
+        assert!(!may(12_500, budget, Gate::FourFifths), "the four fifths stay shut after the heavy scene");
+        assert!(may(12_500, budget, Gate::Target), "the target gate must place a copy at the quiet spot after it");
+        // The bound leaves the reserve and the margin to the budget.
+        let f = at(0, budget);
+        assert_eq!(place_bound(&f, Gate::Target), f.target() - f.reserve());
+        assert!(place_bound(&f, Gate::Target) + f.reserve() + (f.budget / 16) <= f.budget);
+    }
+
+    /// A small card's budget (7.1 GB, as a Series S): the target gate is
+    /// never under the four fifths, and never past the target less the
+    /// reserve.
+    #[test]
+    fn the_target_gate_is_never_under_the_four_fifths() {
+        for budget in [3_000, 7_100, 9_000, 14_744, 24_000] {
+            let f = at(0, budget);
+            let (fifths, target) = (place_bound(&f, Gate::FourFifths), place_bound(&f, Gate::Target));
+            assert!(target >= fifths, "{budget}");
+            assert!(target <= f.target().max(fifths), "{budget}");
+        }
+    }
 }

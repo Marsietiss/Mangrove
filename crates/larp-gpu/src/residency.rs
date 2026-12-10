@@ -164,6 +164,27 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     }
 }
 
+/// Whether the heaps of host copies of memory the GPU owns
+/// (`crate::ownedslab`) get [`Priority::Elevated`]
+/// (`LARP_RESIDENCY_OWNEDSLAB=1`, default off; needs
+/// `LARP_RESIDENCY_PRIORITY` on). Off, they stay at the system's `NORMAL`,
+/// the priority of cold streamed textures: under the adapter's pressure
+/// (other programs on the card too) the system may move them to the PC's
+/// memory while the process is under its own budget (larpcity/larp
+/// #3789's trace; #4684 tags them), and the card then reads them over the
+/// bus (LARP-SLOWDOWN-1).
+pub(crate) fn ownedslab() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled()
+            && std::env::var("LARP_RESIDENCY_OWNEDSLAB").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("residency: the heaps of host copies of memory the GPU owns at the elevated priority (LARP_RESIDENCY_OWNEDSLAB=1)");
+        }
+        on
+    })
+}
+
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
 /// placed inside it).
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {

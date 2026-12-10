@@ -639,6 +639,13 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// The slowdown watch's count of pipelines alive (`crate::slowdown`).
+impl Drop for HostPipeline {
+    fn drop(&mut self) {
+        crate::slowdown::pipeline_gone(windows::core::Interface::as_raw(&self.pso) as usize);
+    }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask

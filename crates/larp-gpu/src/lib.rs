@@ -117,6 +117,7 @@ mod omm;
 mod rt;
 mod sampler;
 mod sessionwatch;
+mod slowdown;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
