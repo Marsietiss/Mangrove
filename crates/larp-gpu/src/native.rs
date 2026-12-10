@@ -160,6 +160,35 @@ pub(crate) static NATIVES: &[Native] = &[
             check: CheckKind::Texel { dword: 6, tol_rel: 0.0078125, tol_abs: 0.0078125 },
         },
     },
+    // DC-NATIVE-2: the GI final gathers (tile-list driven, INDIRECT, in parts of 65,535 groups).
+    // Their translation reads dwords 4/5 (tables) and 6 (the group base, Other(USER_GROUP_BASE));
+    // dword 7 carries the check word. The native code adds the group base to SV_GroupID.x.
+    Native {
+        hash: "940c2635dc1312f4",
+        switch: "LARP_NATIVE_940C2635",
+        contract: Contract {
+            user_data: &[(4, RootType::Table, 0, 0), (5, RootType::Table, 1, 0), (6, RootType::Other(larp_shader::emit::USER_GROUP_BASE), 0, 0)],
+            root_srvs: &[larp_shader::emit::SLOT_TABLES, larp_shader::emit::SLOT_SHIFTS],
+            half_places: &[],
+            threads: [8, 4, 1],
+            samplers: &[[146, 12582912, 340787200, 0], [438, 12582912, 407896064, 0]],
+            tables: &[0, 1],
+            check: CheckKind::Texel { dword: 7, tol_rel: 0.0078125, tol_abs: 0.0078125 },
+        },
+    },
+    Native {
+        hash: "2dc364df5d3278b8",
+        switch: "LARP_NATIVE_2DC364DF",
+        contract: Contract {
+            user_data: &[(4, RootType::Table, 0, 0), (5, RootType::Table, 1, 0), (6, RootType::Other(larp_shader::emit::USER_GROUP_BASE), 0, 0)],
+            root_srvs: &[larp_shader::emit::SLOT_TABLES, larp_shader::emit::SLOT_SHIFTS],
+            half_places: &[],
+            threads: [8, 4, 1],
+            samplers: &[[146, 12582912, 340787200, 0], [438, 12582912, 407896064, 0]],
+            tables: &[0, 1],
+            check: CheckKind::Texel { dword: 7, tol_rel: 0.0078125, tol_abs: 0.0078125 },
+        },
+    },
 ];
 
 /// Why a dispatch of a native candidate ran the translation.
