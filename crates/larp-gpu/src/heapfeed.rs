@@ -189,6 +189,10 @@ pub struct Region {
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
 pub(crate) struct Queued {
+    /// Its place among all copies queued, whichever shard queued it
+    /// ([`SEQ`]): copies go to the card in this order (larpcity/larp#3859,
+    /// ported from skuza-oss/vodka bcda79b, GPL-3.0-or-later).
+    pub(crate) seq: u64,
     pub(crate) buffer: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
@@ -569,12 +573,17 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now),
+    let mut released = match FEED.try_lock() {
+        Ok(mut feed) => feed.staging.trim(finished, now).len(),
         Err(_) => return,
     };
-    if !released.is_empty() {
-        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+    for shard in shards() {
+        if let Ok(mut shard) = shard.try_lock() {
+            released += shard.staging.trim(finished, now).len();
+        }
+    }
+    if released != 0 {
+        tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
     }
 }
 
@@ -784,17 +793,24 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
-        if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
-            && let Some(merged_len) =
-                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
-        {
-            prev.len = merged_len;
-            prev.pieces += 1;
+        let seq = next_seq();
+        let merged = merge_if_next(&mut self.queued, seq, |q| q.seq, |prev| {
+            if prev.buffer == buffer
+                && let Some(merged_len) =
+                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+            {
+                prev.len = merged_len;
+                prev.pieces += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if merged {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { seq, buffer, offset, arena, at, len, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1010,7 +1026,7 @@ impl Feed {
             }
             rebuilt += block.len as u64;
             gap_bytes += block.gap_bytes as u64;
-            out.push(Queued { buffer, offset, arena, at: block.at as u64, len: block.len as u64, pieces: 1 });
+            out.push(Queued { seq: next_seq(), buffer, offset, arena, at: block.at as u64, len: block.len as u64, pieces: 1 });
         }
         let sent = out.len() as u64;
         for (i, n) in [
@@ -1052,6 +1068,342 @@ impl Feed {
         }
         queued
     }
+}
+
+// ---------------------------------------------------------------------------
+// Shards (larpcity/larp#3859, ported from skuza-oss/vodka bcda79b,
+// GPL-3.0-or-later; credit the PR author and the port). Each title thread
+// announces through one shard of its own choosing (round robin at its first
+// announcement): a lock, upload memory and a queue of its own, so title job
+// threads announcing thousands of ranges a frame do not all contend on one
+// global lock, and copies happen outside the shard lock. A global SEQ keeps
+// cross-shard copy order; merge_if_next merges adjacent spans only when no
+// copy was numbered between. `LARP_HEAP_SHARDS=<N>` (DEFAULT 1 = off, the
+// single-lock feed as before). The shard route is the PLAIN feed: it stands
+// down under the mirror routes (LARP_FEED_DIRECT / LARP_HEAP_COALESCE) and
+// the diagnostics' heap check, which keep the feed's way.
+// ---------------------------------------------------------------------------
+
+/// The order of every copy queued, across the feed and its shards.
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_seq() -> u64 {
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Merges a copy numbered `seq` into `queue`'s last copy (`merge`, which
+/// changes it only when it returns true) when `seq` directly follows that
+/// copy's number: a merged copy keeps the earlier number, so it may merge only
+/// when no copy anywhere was numbered between the two.
+fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge: impl FnOnce(&mut T) -> bool) -> bool {
+    match queue.last_mut() {
+        Some(prev) if seq_of(prev) + 1 == seq => merge(prev),
+        _ => false,
+    }
+}
+
+const MAX_SHARDS: usize = 32;
+
+/// `LARP_HEAP_SHARDS`: the number of announcement shards. DEFAULT 1 (off =
+/// the single-lock feed, byte-identical); 2..=32 sharded.
+fn heap_shards() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_HEAP_SHARDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_SHARDS)
+    })
+}
+
+/// Whether announcements use the sharded unlocked-copy path.
+fn shards_on() -> bool {
+    heap_shards() > 1
+}
+
+struct Shard {
+    staging: Staging,
+    queued: Vec<Queued>,
+    /// [`COUNTS`] of this shard's announcements, counted under its lock
+    /// and folded into the frame line ([`line`]).
+    counts: [u64; 2 * EVENTS + 6],
+}
+
+/// Writers of a shard still taking bytes, by the parity of their generation.
+#[repr(align(128))]
+struct ShardWriting([std::sync::atomic::AtomicUsize; 2]);
+
+static SHARD_WRITING: [ShardWriting; MAX_SHARDS] =
+    [const { ShardWriting([const { std::sync::atomic::AtomicUsize::new(0) }; 2]) }; MAX_SHARDS];
+
+/// Whether [`CARDS_OWN`] holds any range: when not, an announcement skips it.
+static CARDS_OWN_ANY: AtomicBool = AtomicBool::new(false);
+
+fn shards() -> &'static [Mutex<Shard>] {
+    static SHARDS: OnceLock<Box<[Mutex<Shard>]>> = OnceLock::new();
+    SHARDS.get_or_init(|| {
+        if !shards_on() {
+            return Box::new([]);
+        }
+        let n = heap_shards();
+        tracing::info!(shards = n, "the fed graphics heap: announcements through shards of their own (LARP_HEAP_SHARDS)");
+        (0..n)
+            .map(|_| {
+                Mutex::new(Shard {
+                    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+                    queued: Vec::new(),
+                    counts: [0; 2 * EVENTS + 6],
+                })
+            })
+            .collect()
+    })
+}
+
+/// This thread's shard, and its index.
+fn my_shard(shards: &'static [Mutex<Shard>]) -> (usize, &'static Mutex<Shard>) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    let i = MINE.with(|m| {
+        if m.get() == usize::MAX {
+            m.set(NEXT.fetch_add(1, Ordering::Relaxed));
+        }
+        m.get()
+    });
+    let i = i % shards.len();
+    (i, &shards[i])
+}
+
+/// The card's own ranges as last told ([`cards_own`]), read without the feed's lock.
+static CARDS_OWN: std::sync::RwLock<Option<Arc<Vec<(usize, usize)>>>> = std::sync::RwLock::new(None);
+
+/// Moved each time [`CARDS_OWN`] changes (after it is written).
+static CARDS_OWN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `f` given [`CARDS_OWN`] as this thread last took it, refreshed when
+/// [`CARDS_OWN_GEN`] has moved.
+fn cards_own_mine<R>(f: impl FnOnce(Option<&[(usize, usize)]>) -> R) -> R {
+    thread_local! {
+        static MINE: std::cell::RefCell<(u64, Option<Arc<Vec<(usize, usize)>>>)> = const { std::cell::RefCell::new((0, None)) };
+    }
+    let generation = CARDS_OWN_GEN.load(Ordering::Acquire);
+    MINE.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.0 != generation {
+            m.1 = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
+            m.0 = generation;
+        }
+        f(m.1.as_deref().map(Vec::as_slice))
+    })
+}
+
+/// [`written`] through this thread's shard, the heap made: false when the
+/// shards are off or the mirror/check routes hold (the caller goes the feed's way).
+fn written_sharded(address: usize, end: usize, event: Event) -> bool {
+    if !shards_on() {
+        return false;
+    }
+    // The plain feed only: the mirror routes and the check keep the feed's way.
+    if crate::memcard::feed_direct() != FeedDirect::Off || crate::memcard::heap_coalesce() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    let shards = shards();
+    if shards.is_empty() {
+        return false;
+    }
+    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    if stop == 0 {
+        return false;
+    }
+    let (from, to) = (address.max(start), end.min(stop));
+    if from >= to {
+        return true;
+    }
+    // The usual case, no card's own range met: one piece, nothing allocated.
+    let split = if CARDS_OWN_ANY.load(Ordering::Acquire) {
+        cards_own_mine(|own| {
+            let own = own?;
+            let i = own.partition_point(|&(_, b)| b <= from);
+            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, own).into_iter().collect::<Vec<_>>())
+        })
+    } else {
+        None
+    };
+    let single = [(from, to)];
+    let pieces: &[(usize, usize)] = split.as_deref().unwrap_or(&single);
+    let kept: usize = pieces.iter().map(|&(a, b)| b - a).sum();
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+    let (index, shard) = my_shard(shards);
+    let writing = &SHARD_WRITING[index].0;
+    let mut made: Option<Made> = None;
+    let mut pending: [Option<Pending>; 4] = [const { None }; 4];
+    let mut i = 0;
+    while i < pieces.len() {
+        let mut want = None;
+        let mut n = 0;
+        {
+            let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+            while i < pieces.len() && n < pending.len() {
+                let (a, b) = pieces[i];
+                match s.staging.cut_from((b - a) as u64, &mut made) {
+                    Ok(Piece { buffer, offset, data, arena }) => {
+                        let generation = GENERATION.load(Ordering::Relaxed) & 1;
+                        writing[generation].fetch_add(1, Ordering::AcqRel);
+                        let (at, len) = ((a - start) as u64, (b - a) as u64);
+                        let seq = next_seq();
+                        let merged = merge_if_next(&mut s.queued, seq, |q| q.seq, |prev| {
+                            if prev.buffer == buffer
+                                && let Some(merged) = can_coalesce_span(
+                                    prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len,
+                                )
+                            {
+                                prev.len = merged;
+                                prev.pieces += 1;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if !merged {
+                            s.queued.push(Queued { seq, buffer, offset, arena, at, len, pieces: 1 });
+                        }
+                        pending[n] = Some(Pending { src: a, dst: data, len: b - a, writer: &writing[generation] });
+                        n += 1;
+                        i += 1;
+                        s.counts[2 * event as usize] += 1;
+                        s.counts[2 * event as usize + 1] += (b - a) as u64;
+                    }
+                    Err(w) => {
+                        want = Some(w);
+                        break;
+                    }
+                }
+            }
+            if !QUEUED.load(Ordering::Relaxed) {
+                QUEUED.store(true, Ordering::Release);
+            }
+        }
+        for p in pending.iter_mut().take(n) {
+            if let Some(p) = p.take() {
+                p.take();
+            }
+        }
+        drop(made.take());
+        if let Some(w) = want {
+            match w.make() {
+                Some(m) => made = Some(m),
+                None => {
+                    no_upload_memory();
+                    return true;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Every shard's queue, taken for submission `number` with all shards held,
+/// the generation moved on under the same holds; with the feed's queue
+/// (`feed_queued`) merged in, in [`SEQ`] order. Returns the generation taken.
+fn take_all(number: u64, feed_queued: &mut Vec<Queued>) -> usize {
+    let shards = shards();
+    let mut held: Vec<std::sync::MutexGuard<'static, Shard>> =
+        shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
+    let generation = next_generation();
+    let mut queues = Vec::with_capacity(held.len());
+    for s in held.iter_mut() {
+        let q = std::mem::take(&mut s.queued);
+        take_queued_pieces(&q, |x| (x.arena, x.pieces), |arena| s.staging.taken(arena, number));
+        queues.push(q);
+    }
+    drop(held);
+    merge_in_seq(feed_queued, queues, |q| q.seq);
+    generation
+}
+
+/// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`] order.
+fn merge_in_seq<T>(into: &mut Vec<T>, queues: impl IntoIterator<Item = Vec<T>>, seq: impl Fn(&T) -> u64) {
+    let mut any = false;
+    for q in queues {
+        any |= !q.is_empty();
+        into.extend(q);
+    }
+    if any {
+        into.sort_unstable_by_key(|x| seq(x));
+    }
+}
+
+/// A range queued under a shard's lock whose bytes are copied with the lock released.
+struct Pending {
+    src: usize,
+    dst: *mut u8,
+    len: usize,
+    writer: &'static std::sync::atomic::AtomicUsize,
+}
+
+impl Pending {
+    fn take(self) {
+        take(self.src, self.dst, self.len);
+        self.writer.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The queue's generation: moved on by each submission that takes the queue.
+static GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Writers still taking bytes, by the parity of their generation.
+static WRITING: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+fn next_generation() -> usize {
+    GENERATION.fetch_add(1, Ordering::Relaxed) & 1
+}
+
+/// With the locks released: waits until every writer of `generation` has
+/// finished copying its bytes into upload memory.
+fn writers_done(generation: usize) {
+    let mut spins = 0u32;
+    let busy = || {
+        WRITING[generation].load(Ordering::Acquire) != 0
+            || SHARD_WRITING.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
+    };
+    let mut since = None;
+    while busy() {
+        spins += 1;
+        if spins < 64 {
+            std::hint::spin_loop();
+        } else {
+            since.get_or_insert_with(std::time::Instant::now);
+            std::thread::yield_now();
+        }
+    }
+    if let Some(since) = since {
+        waited_long(since.elapsed());
+    }
+}
+
+const LONG_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
+fn waited_long(waited: std::time::Duration) {
+    if waited < LONG_WAIT {
+        return;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            waited_ms = waited.as_secs_f64() * 1e3,
+            "the fed graphics heap: a submission waited for title threads still copying (said once; \
+             LARP_HEAP_SHARDS=1 takes the bytes under the lock instead, with no wait)"
+        );
+    });
 }
 
 // `LARP_FEED_DIRECT`: this thread wrote straight into the card buffer in
@@ -1385,6 +1737,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // The sharded unlocked-copy path (LARP_HEAP_SHARDS), when it holds.
+    if written_sharded(address, end, event) {
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1487,6 +1843,17 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => joined.push((a, b)),
         }
+    }
+    // The shards read the card's own ranges without the feed's lock
+    // (LARP_HEAP_SHARDS): a generation-cached snapshot, told at each flip.
+    if shards_on() {
+        let mut shared = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
+        if shared.as_deref() != Some(&joined) {
+            *shared = Some(Arc::new(joined.clone()));
+            CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
+        }
+        drop(shared);
+        CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
     }
     let mut feed = feed();
     if let Some(start) = feed.heap.as_ref().map(|h| h.start)
@@ -2402,7 +2769,13 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    for shard in shards() {
+        let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for (sum, n) in c.iter_mut().zip(std::mem::replace(&mut s.counts, [0; 2 * EVENTS + 6])) {
+            *sum += n;
+        }
+    }
     if !made() {
         return;
     }
@@ -2645,18 +3018,24 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         break (guard, held);
     };
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
-    let out = if guard.queued.is_empty() {
+    // Ours: take_queued also joins the queued copies under LARP_HEAP_COALESCE=1
+    // (the mirror route, default off); upstream's small-write coalescer is
+    // LARP_HEAP_COALESCE_SMALL here (see coalesce_on).
+    let mut queued = if guard.queued.is_empty() { Vec::new() } else { guard.take_queued(number) };
+    // The shards' queues, merged in SEQ order (LARP_HEAP_SHARDS); the
+    // generation taken under all shard locks, waited for with the locks gone.
+    let generation = if shards_on() { Some(take_all(number, &mut queued)) } else { None };
+    let out = if queued.is_empty() {
         None
     } else {
-        // Ours: take_queued also joins the queued copies under LARP_HEAP_COALESCE=1
-        // (the mirror route, default off); upstream's small-write coalescer is
-        // LARP_HEAP_COALESCE_SMALL here (see coalesce_on).
-        let queued = guard.take_queued(number);
         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
     };
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
     drop(made);
+    if let Some(generation) = generation {
+        writers_done(generation);
+    }
     out
 }
 
@@ -3491,5 +3870,226 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+}
+
+/// The 8-shard feed's ordering and writer-completion tests (ported from
+/// skuza-oss/vodka bcda79b, larpcity/larp#3859). The copy order is the
+/// correctness core: a merge or drain that reorders copies puts stale bytes
+/// on the card (flicker / wrong constants).
+#[cfg(test)]
+mod shard_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    struct Card {
+        seq: u64,
+        at: usize,
+        len: usize,
+        value: u8,
+    }
+
+    fn apply(card: &mut [u8], copies: &[Card]) {
+        for c in copies {
+            card[c.at..c.at + c.len].fill(c.value);
+        }
+    }
+
+    #[test]
+    fn copies_from_separate_shards_reach_the_card_in_the_order_they_were_numbered() {
+        let steps: [(usize, usize, usize); 12] = [
+            (1, 0, 32), (2, 8, 16), (0, 4, 8), (3, 0, 4), (1, 12, 8), (2, 0, 64),
+            (3, 30, 10), (0, 16, 16), (1, 31, 1), (3, 2, 4), (2, 40, 8), (1, 44, 20),
+        ];
+        let mut queues: [Vec<Card>; 4] = Default::default();
+        let mut in_order = Vec::new();
+        for (step, &(queue, at, len)) in steps.iter().enumerate() {
+            let c = Card { seq: next_seq(), at, len, value: step as u8 + 1 };
+            queues[queue].push(c);
+            in_order.push(c);
+        }
+
+        let mut expected = [0u8; 64];
+        apply(&mut expected, &in_order);
+
+        let [feed, a, b, c] = queues;
+        let mut unmerged = feed.clone();
+        unmerged.extend(a.iter().chain(&b).chain(&c).copied());
+        let mut naive = [0u8; 64];
+        apply(&mut naive, &unmerged);
+        assert_ne!(naive, expected, "the steps must overlap so that the order shows");
+
+        let mut drained = feed;
+        merge_in_seq(&mut drained, [a, b, c], |c| c.seq);
+        assert_eq!(drained.len(), steps.len());
+        assert!(drained.windows(2).all(|w| w[0].seq < w[1].seq));
+        let values: Vec<u8> = drained.iter().map(|c| c.value).collect();
+        assert_eq!(values, (1..=steps.len() as u8).collect::<Vec<_>>());
+        let mut card = [0u8; 64];
+        apply(&mut card, &drained);
+        assert_eq!(card, expected);
+    }
+
+    #[derive(Clone, Debug)]
+    struct Run {
+        seq: u64,
+        at: usize,
+        bytes: Vec<u8>,
+    }
+
+    fn queue_run(queue: &mut Vec<Run>, seq: u64, at: usize, bytes: &[u8]) -> bool {
+        let merged = merge_if_next(queue, seq, |r| r.seq, |prev| {
+            if prev.at + prev.bytes.len() == at {
+                prev.bytes.extend_from_slice(bytes);
+                true
+            } else {
+                false
+            }
+        });
+        if !merged {
+            queue.push(Run { seq, at, bytes: bytes.to_vec() });
+        }
+        merged
+    }
+
+    /// MUST-FAIL case: a merge never puts a copy ahead of one numbered before
+    /// it. If merge_if_next merged across a gap in SEQ, the later copy would
+    /// win the wrong bytes and this fails.
+    #[test]
+    fn a_merge_never_puts_a_copy_ahead_of_one_numbered_before_it() {
+        for c_first in [true, false] {
+            let mut one = Vec::new();
+            let mut two = Vec::new();
+            let a = 0;
+            assert!(!queue_run(&mut one, a, 0, &[1; 8]));
+            let (c, b) = if c_first { (1, 2) } else { (2, 1) };
+            assert!(!queue_run(&mut two, b, 8, &[2; 8]));
+            assert_eq!(queue_run(&mut one, c, 8, &[3; 8]), c_first, "C merges into A only when numbered next after it");
+
+            let mut drained = one;
+            merge_in_seq(&mut drained, [two], |r| r.seq);
+            assert!(drained.windows(2).all(|w| w[0].seq < w[1].seq));
+            let mut card = [0u8; 16];
+            for r in &drained {
+                card[r.at..r.at + r.bytes.len()].copy_from_slice(&r.bytes);
+            }
+            let last = if c_first { 2 } else { 3 };
+            assert_eq!(card[..8], [1; 8]);
+            assert_eq!(card[8..], [last; 8], "c_first {c_first}: the copy numbered last must win");
+        }
+    }
+
+    #[test]
+    fn copies_numbered_under_shard_locks_on_many_threads_merge_into_one_order() {
+        const THREADS: usize = 8;
+        const EACH: usize = 2_000;
+        let shards: Vec<Mutex<Vec<(Card, usize, usize)>>> = (0..THREADS / 2).map(|_| Mutex::new(Vec::new())).collect();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let shard = &shards[t % shards.len()];
+                s.spawn(move || {
+                    for i in 0..EACH {
+                        let mut q = shard.lock().unwrap();
+                        let c = Card { seq: next_seq(), at: (i % 7) * 2, len: 8, value: (t * 31 + i) as u8 };
+                        q.push((c, t, i));
+                    }
+                });
+            }
+        });
+        let mut queues: Vec<Vec<(Card, usize, usize)>> = shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        let mut drained = queues.remove(0);
+        merge_in_seq(&mut drained, queues, |x| x.0.seq);
+
+        assert_eq!(drained.len(), THREADS * EACH);
+        assert!(drained.windows(2).all(|w| w[0].0.seq < w[1].0.seq));
+        let mut next = [0usize; THREADS];
+        for &(_, t, i) in &drained {
+            assert_eq!(i, next[t], "thread {t}'s copies out of its own order");
+            next[t] += 1;
+        }
+        let copies: Vec<Card> = drained.iter().map(|x| x.0).collect();
+        let mut card = [0u8; 24];
+        apply(&mut card, &copies);
+        for (byte, &got) in card.iter().enumerate() {
+            let last = copies.iter().filter(|c| (c.at..c.at + c.len).contains(&byte)).max_by_key(|c| c.seq);
+            assert_eq!(got, last.map_or(0, |c| c.value), "byte {byte}");
+        }
+    }
+
+    #[test]
+    fn every_copy_taken_has_its_bytes_once_writers_done_returns() {
+        const WRITERS: usize = 6;
+        const EACH: usize = 400;
+        const LEN: usize = 16 * 1024;
+        struct Taken {
+            dst: usize,
+            value: u8,
+        }
+        let sources: Vec<Vec<u8>> = (0..WRITERS).map(|t| vec![t as u8 + 1; LEN]).collect();
+        let mut uploads: Vec<Vec<u8>> = (0..WRITERS * EACH).map(|_| vec![0u8; LEN]).collect();
+        let dsts: Vec<usize> = uploads.iter_mut().map(|u| u.as_mut_ptr() as usize).collect();
+        let shards: Vec<Mutex<Vec<Taken>>> = (0..WRITERS).map(|_| Mutex::new(Vec::new())).collect();
+        let stop = AtomicBool::new(false);
+        let mut checked = 0usize;
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|t| {
+                    let (shards, sources, dsts) = (&shards, &sources, &dsts);
+                    s.spawn(move || {
+                        let writing = &SHARD_WRITING[t].0;
+                        for i in 0..EACH {
+                            let dst = dsts[t * EACH + i];
+                            let pending = {
+                                let mut q = shards[t].lock().unwrap();
+                                let generation = GENERATION.load(Ordering::Relaxed) & 1;
+                                writing[generation].fetch_add(1, Ordering::AcqRel);
+                                q.push(Taken { dst, value: t as u8 + 1 });
+                                Pending { src: sources[t].as_ptr() as usize, dst: dst as *mut u8, len: LEN, writer: &writing[generation] }
+                            };
+                            pending.take();
+                        }
+                    })
+                })
+                .collect();
+            let submitter = s.spawn(|| {
+                let mut seen = 0usize;
+                while !stop.load(Ordering::Acquire) || seen < WRITERS * EACH {
+                    let (taken, generation) = {
+                        let mut held: Vec<_> = shards.iter().map(|m| m.lock().unwrap()).collect();
+                        let generation = next_generation();
+                        let taken: Vec<Taken> = held.iter_mut().flat_map(|q| std::mem::take(&mut **q)).collect();
+                        (taken, generation)
+                    };
+                    writers_done(generation);
+                    for c in &taken {
+                        // SAFETY: an upload of `LEN` bytes, kept for the test.
+                        let bytes = unsafe { std::slice::from_raw_parts(c.dst as *const u8, LEN) };
+                        assert!(bytes.iter().all(|&b| b == c.value), "a copy taken before its bytes were all written");
+                    }
+                    seen += taken.len();
+                    std::thread::yield_now();
+                }
+                seen
+            });
+            for w in writers {
+                w.join().unwrap();
+            }
+            stop.store(true, Ordering::Release);
+            checked = submitter.join().unwrap();
+        });
+        assert_eq!(checked, WRITERS * EACH);
+        drop(uploads);
+    }
+
+    /// MUST-FAIL case for the off path: the default is one shard (off), so
+    /// the single-lock feed is byte-identical. With the switch unset the
+    /// shard route stands down.
+    #[test]
+    fn the_default_is_the_single_lock_feed() {
+        if std::env::var_os("LARP_HEAP_SHARDS").is_none() {
+            assert_eq!(heap_shards(), 1);
+            assert!(!shards_on());
+            assert!(shards().is_empty());
+        }
     }
 }

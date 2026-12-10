@@ -72,6 +72,20 @@ debug = "line-tables-only"
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# VODKA-PORT-1 item 5 (skuza-oss/vodka scripts/build-release.ps1:148-156,
+# GPL-3.0-or-later): their release arm is fat LTO, one codegen unit and
+# x86-64-v3; their measured delta over thin LTO (+PGO) was +4.10 fps median /
+# -0.50 ms prep on a 7600+3070. A SEPARATE profile: the default release
+# above is unchanged. `target-cpu` is not a profile key, so the v3 arm is
+# built with the env flag (it applies to every crate of that build only):
+#   RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --profile release-v3 -p larp --features defer-lists
+# x86-64-v3 (AVX2) is safe on this rig's Zen 5. Fat LTO + cgu=1 builds slow;
+# the exe is a build variant (byte-different), ledgered as its own exe.
+[profile.release-v3]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
