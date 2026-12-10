@@ -79,6 +79,12 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+// MESH-ALLOC-2: the repack pass + census infrastructure. Its in-game callers (the meshlet
+// buffer repack at piece creation + the dispatch expansion) are wired once the per-program
+// meshlet layout is recovered (the census run, U_Lim); until then the declaration is gated
+// inert in release, so this is exercised by its unit tests and the shader device test.
+#[allow(dead_code)]
+mod mesh_repack;
 mod memcard;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;

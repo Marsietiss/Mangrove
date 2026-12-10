@@ -3058,11 +3058,31 @@ impl<'a> Lower<'a> {
                     Err(why) => super::xcost::count_decl_bounds(Err(why)),
                 }
             }
+            // `LARP_MESH_REPACK` (MESH-ALLOC-2): the meshlet data is repacked into
+            // sub-meshlets of <=64 vertices / <=64 primitives (indices remapped, shared
+            // vertices duplicated) and BOTH declaration terms drop to 64 — the VERTEX
+            // term is the dominant reservation the split cannot reach. The data repack
+            // and the dispatch expansion are the runtime's; here the declaration drives
+            // the per-group allocation. Off: nothing here runs (byte-identical).
+            let repack_lowers = super::xcost::repack_lowers()
+                && super::mesh_repack::admits(ms.threads, decl.max_vertices, decl.max_primitives, ms.topology)
+                && (cfg!(test) || super::mesh_repack::layout_recovered());
+            if super::xcost::repack_on() {
+                if repack_lowers {
+                    decl.max_vertices = super::mesh_repack::REPACK_MAX;
+                    decl.max_primitives = super::mesh_repack::REPACK_MAX;
+                    super::xcost::count_repack(Ok(()));
+                } else {
+                    super::xcost::count_repack(Err("not a single-pass triangle group within the console ceiling"));
+                }
+            }
             // `LARP_MESH_SPLIT_GROUPS` (DC-ARCH-1): one meshlet -> two mesh groups,
             // each declaring half the primitives (the reservation lever). The
             // group-id and primitive-export remap below + the doubled dispatch keep
-            // every console primitive; off, nothing here runs.
-            if super::xcost::split_groups()
+            // every console primitive; off, nothing here runs. Skipped when the repack
+            // lowers: the repack already halves both terms, the split would halve again.
+            if !repack_lowers
+                && super::xcost::split_groups()
                 && super::mesh_split::admits(ms.threads, decl.max_vertices, decl.max_primitives, ms.topology)
             {
                 decl.max_primitives = super::mesh_split::per_group(decl.max_primitives);
@@ -15083,7 +15103,17 @@ impl<'a> Lower<'a> {
             return false;
         }
         match &self.x.native.io {
-            StageIo::Ms(ms) => super::mesh_split::admits(ms.threads, ms.max_vertices, ms.max_primitives, ms.topology),
+            StageIo::Ms(ms) => {
+                // The repack lowers both terms itself (the data carries <=64v/<=64p a
+                // group, indices already local); the split must not remap on top of it.
+                if super::xcost::repack_lowers()
+                    && (cfg!(test) || super::mesh_repack::layout_recovered())
+                    && super::mesh_repack::admits(ms.threads, ms.max_vertices, ms.max_primitives, ms.topology)
+                {
+                    return false;
+                }
+                super::mesh_split::admits(ms.threads, ms.max_vertices, ms.max_primitives, ms.topology)
+            }
             _ => false,
         }
     }

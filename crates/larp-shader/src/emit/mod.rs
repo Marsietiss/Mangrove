@@ -111,6 +111,7 @@ pub mod host;
 mod lower;
 mod made;
 mod mesh_bounds;
+pub mod mesh_repack;
 mod mesh_split;
 mod own_bits;
 mod rect;

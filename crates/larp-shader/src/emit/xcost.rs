@@ -109,7 +109,7 @@ pub fn mesh_counts() -> (u64, u64) {
 /// program's translation. The other switches of `crate::SWITCHES` act on what the lowering
 /// or the clean-up meets in the program (an f16 narrowing, a legacy multiply's guard, raw
 /// reads), known only once it is translated, and so stay in every program's key.
-pub const PER_PROGRAM: &[&str] = &["LARP_MESH_LOOP", "LARP_MESH_DECL_BOUNDS", "LARP_MESH_SPLIT_GROUPS"];
+pub const PER_PROGRAM: &[&str] = &["LARP_MESH_LOOP", "LARP_MESH_DECL_BOUNDS", "LARP_MESH_SPLIT_GROUPS", "LARP_MESH_REPACK"];
 
 /// `LARP_MESH_LOOP`'s admission by a mesh group's lane count: the waves of 32 it loops
 /// over, `None` where it leaves the program whatever it is set to (a group of one wave or
@@ -279,10 +279,92 @@ impl Drop for SplitOverride {
     }
 }
 
+/// `LARP_MESH_REPACK`'s forms (MESH-ALLOC-2): off, on (repack the meshlet data and lower
+/// the declaration to 64/64), and census (the connectivity census only, no declaration
+/// change — the per-meshlet numbers the repack is driven by).
+pub const REPACK_OFF: u8 = 0;
+pub const REPACK_ON: u8 = 1;
+pub const REPACK_CENSUS: u8 = 2;
+
+/// Mesh programs `LARP_MESH_REPACK` lowered to 64/64, and kept at their declaration
+/// (counted by [`count_repack`]).
+static REPACK_LOWERED: AtomicU64 = AtomicU64::new(0);
+static REPACK_KEPT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn count_repack(result: Result<(), &'static str>) {
+    match result {
+        Ok(()) => REPACK_LOWERED.fetch_add(1, Relaxed),
+        Err(_) => REPACK_KEPT.fetch_add(1, Relaxed),
+    };
+}
+
+/// `(lowered, kept)` over the translations this process made.
+pub fn repack_counts() -> (u64, u64) {
+    (REPACK_LOWERED.load(Relaxed), REPACK_KEPT.load(Relaxed))
+}
+
+thread_local! {
+    /// The last `LARP_MESH_REPACK` outcome on this thread (`Err`: why the declaration stayed).
+    pub(crate) static LAST_REPACK: std::cell::Cell<Option<Result<(), &'static str>>> = const { std::cell::Cell::new(None) };
+    static REPACK_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, `LARP_MESH_REPACK` reads as given on this thread.
+#[cfg(test)]
+pub(crate) struct RepackOverride(Option<u8>);
+
+#[cfg(test)]
+impl RepackOverride {
+    pub(crate) fn set(form: u8) -> Self {
+        Self(REPACK_OVERRIDE.replace(Some(form)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for RepackOverride {
+    fn drop(&mut self) {
+        REPACK_OVERRIDE.set(self.0);
+    }
+}
+
+pub(crate) fn parse_repack(v: Option<&str>) -> u8 {
+    match v.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1") | Some("on") | Some("repack") => REPACK_ON,
+        Some("census") | Some("2") => REPACK_CENSUS,
+        _ => REPACK_OFF,
+    }
+}
+
+/// `LARP_MESH_REPACK`'s form ([`REPACK_OFF`], [`REPACK_ON`], [`REPACK_CENSUS`]).
+pub fn repack() -> u8 {
+    #[cfg(test)]
+    if let Some(form) = REPACK_OVERRIDE.get() {
+        return form;
+    }
+    static FORM: OnceLock<u8> = OnceLock::new();
+    *FORM.get_or_init(|| parse_repack(std::env::var("LARP_MESH_REPACK").ok().as_deref()))
+}
+
+/// Whether the repack lowers the declaration (on; census observes only).
+pub fn repack_lowers() -> bool {
+    repack() == REPACK_ON
+}
+
+/// Whether `LARP_MESH_REPACK`'s code runs at all (`crate::switched_sources`): on or census.
+pub fn repack_on() -> bool {
+    repack() != REPACK_OFF
+}
+
+/// Whether the repack can change `native`: a mesh program (the declaration it lowers and
+/// the data it repacks are a mesh program's alone).
+pub fn repack_may_change(native: &crate::native::NativeProgram) -> bool {
+    matches!(native.io, crate::native::StageIo::Ms(_))
+}
+
 /// For each of [`PER_PROGRAM`], in order, whether it can change the translation of the
 /// program `native` (`super::per_program_admissions` for a container).
 pub fn may_change(native: &crate::native::NativeProgram) -> [bool; PER_PROGRAM.len()] {
-    [mesh_loop_may_change(native), decl_bounds_may_change(native), split_groups_may_change(native)]
+    [mesh_loop_may_change(native), decl_bounds_may_change(native), split_groups_may_change(native), repack_may_change(native)]
 }
 
 /// `LARP_XLATE_LOADS` bits.
