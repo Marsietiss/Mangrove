@@ -286,6 +286,66 @@ fn wait32_mask_on_guest_queues() {
     );
 }
 
+fn submit2(queue: &GuestObject, lists: &[&GuestObject]) {
+    let ptrs: Vec<This> = lists
+        .iter()
+        .map(|l| {
+            assert_eq!(close(l.0), S_OK);
+            l.0
+        })
+        .collect();
+    let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
+    execute(queue.0, ptrs.len() as u32, ptrs.as_ptr());
+}
+
+/// LARP_SENDPREP (#3326) on a real device: a heavy two-list submission is
+/// split into two closed groups when on, and sent as one when off; both
+/// lists' bottom-of-pipe writes land either way. Fails if the gate, the
+/// planner or the group send breaks.
+#[test]
+fn sendprep_splits_a_heavy_submission_and_off_does_not() {
+    let host = host().expect("a D3D12 device");
+    assert!(late(), "test requires deferred submissions");
+    static READ_TARGET: u64 = 0;
+    let at = std::ptr::from_ref(&READ_TARGET) as usize;
+    let q = queue(DIRECT);
+
+    // ON: weight 51 per list (50 read steps + 1), total 102 >= MIN_WEIGHT 96,
+    // no writes -> a safe cut at the 50% boundary -> two groups.
+    larp_core::switch::set_override("LARP_SENDPREP", Some("1"));
+    let before = crate::host::sendprep::split_count();
+    static W0: GuestWords = GuestWords::new(0);
+    static W1: GuestWords = GuestWords::new(0);
+    let l0 = list(DIRECT, false);
+    let l1 = list(DIRECT, false);
+    crate::list::host_list(l0.0).unwrap().push_test_reads(50, at);
+    crate::list::host_list(l1.0).unwrap().push_test_reads(50, at);
+    W0.increment_after(&l0);
+    W1.increment_after(&l1);
+    submit2(&q, &[&l0, &l1]);
+    assert_eq!(crate::host::sendprep::split_count(), before + 1, "on: the submission was split");
+    check_runs_once(host, &W0, "sendprep group 0 landed");
+    check_runs_once(host, &W1, "sendprep group 1 landed");
+    larp_core::switch::set_override("LARP_SENDPREP", None);
+
+    // OFF: today's single execute_late, no split, both writes still land.
+    larp_core::switch::set_override("LARP_SENDPREP", Some("0"));
+    let before = crate::host::sendprep::split_count();
+    static W2: GuestWords = GuestWords::new(0);
+    static W3: GuestWords = GuestWords::new(0);
+    let l2 = list(DIRECT, false);
+    let l3 = list(DIRECT, false);
+    crate::list::host_list(l2.0).unwrap().push_test_reads(50, at);
+    crate::list::host_list(l3.0).unwrap().push_test_reads(50, at);
+    W2.increment_after(&l2);
+    W3.increment_after(&l3);
+    submit2(&q, &[&l2, &l3]);
+    assert_eq!(crate::host::sendprep::split_count(), before, "off: no split");
+    check_runs_once(host, &W2, "off group 0 landed");
+    check_runs_once(host, &W3, "off group 1 landed");
+    larp_core::switch::set_override("LARP_SENDPREP", None);
+}
+
 #[test]
 fn masks_the_observed_word_only() {
     let word = 0x0000_0002_ABCD_0001_u64;
