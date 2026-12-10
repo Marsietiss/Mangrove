@@ -238,6 +238,18 @@ fn replacements() {
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
         )
     });
+    // VODKA-PORT-1 item 2: the ported skuza-oss/vodka compute replacements
+    // (shaders/replace-vodka, GPL-3.0-or-later), compiled beside the rest into
+    // the same output folder. shader_replace loads each only when its own
+    // switch is on (default off = the translation), so the default build's
+    // active replacement set is unchanged.
+    let vodka = shaders.join("replace-vodka");
+    if vodka.is_dir() {
+        match source_files(&vodka) {
+            Ok(mut more) => files.append(&mut more),
+            Err(e) => panic!("{e}; shaders/replace-vodka exists but cannot be read"),
+        }
+    }
     // `source_files` lists one directory: a subdirectory under it would be
     // skipped without a word, so refuse it instead of building a smaller set.
     for path in &files {

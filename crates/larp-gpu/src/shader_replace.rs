@@ -204,6 +204,17 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
         }
     }
+    // VODKA-PORT-1: the per-program vodka switches gate which of the folder's
+    // files are ACTIVE, not the folder's bytes, so the folder identity alone
+    // would serve a stale pipeline blob across a toggle. Key the switches too.
+    for (_, switch) in VODKA_SWITCHES {
+        hash.update(switch.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = std::env::var_os(switch) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -256,6 +267,30 @@ struct Interface {
     group_base: Option<u32>,
     strides: bool,
     samplers: Vec<([u32; 4], bool)>,
+}
+
+/// VODKA-PORT-1 item 2: the ported skuza-oss/vodka compute replacements
+/// (GPL-3.0-or-later; credit skuza-oss / Antigravity and the sprint authors),
+/// each behind its own switch, DEFAULT off = the translation. b1317a69 is
+/// high-risk (VODKA #23: an AMD device removal at its dispatch; the pass is
+/// load-bearing — removing it renders black — so it is never simply dropped,
+/// only switched, and judged carefully on NVIDIA). The three others target
+/// the 1 MiB-slot view heap layout (null slot 606782); on the wide heap they
+/// have no variant and are refused (the translation is used).
+const VODKA_SWITCHES: [(&str, &str); 4] = [
+    ("f0c91b4d2578f5bf", "LARP_VODKA_F0C91B4D"),
+    ("eae3498e6553afa8", "LARP_VODKA_EAE3498E"),
+    ("a25ed0e3d4d521ba", "LARP_VODKA_A25ED0E3"),
+    ("b1317a69b11072be", "LARP_VODKA_B1317A69"),
+];
+
+/// Whether a replacement hash is kept: a vodka hash only when its switch is
+/// on; every other hash always (the normal replacement set, unchanged).
+fn vodka_kept(hash: &str) -> bool {
+    match VODKA_SWITCHES.iter().find(|(h, _)| *h == hash) {
+        None => true,
+        Some((_, switch)) => larp_core::switch::on(switch),
+    }
 }
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
@@ -441,7 +476,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
-                files.insert(key, file);
+                if vodka_kept(&key.0) {
+                    files.insert(key, file);
+                } else {
+                    tracing::debug!(hash = %key.0, "vodka replacement off (its switch is unset); the translation is used");
+                }
             }
             Err(why) => {
                 refused += 1;
