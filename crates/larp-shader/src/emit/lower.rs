@@ -3012,11 +3012,29 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
-            s.mesh = Some(super::shader::Mesh {
+            let mut decl = super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
-            });
+            };
+            // `LARP_MESH_DECL_BOUNDS` (DC-ARCH-1): the declared maxima down to a
+            // proven bound on the request's counts, where the analysis proves one
+            // below the declaration; off, nothing here runs.
+            if super::xcost::decl_bounds() != super::xcost::DECL_BOUNDS_OFF {
+                #[cfg(test)]
+                let planted = super::xcost::decl_bounds() == super::xcost::DECL_BOUNDS_PLANTED;
+                #[cfg(not(test))]
+                let planted = false;
+                match super::mesh_bounds::prove(p, decl.max_vertices, decl.max_primitives, planted) {
+                    Ok(b) => {
+                        decl.max_vertices = b.vertices;
+                        decl.max_primitives = b.primitives;
+                        super::xcost::count_decl_bounds(Ok(()));
+                    }
+                    Err(why) => super::xcost::count_decl_bounds(Err(why)),
+                }
+            }
+            s.mesh = Some(decl);
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
