@@ -87,6 +87,21 @@ impl Mode {
 /// HLSL's `NATIVE_TOL`, `build.rs`): the rejection bound DC-NATIVE-1 states before any run.
 pub(crate) const FUSED_TOL_ULP: u32 = 8;
 
+/// How a program's check mode compares (DC-NATIVE-2 adds the texel form).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CheckKind {
+    /// The pilot's form: the native code writes its results into the scratch, the translation runs,
+    /// then a compare program counts the differences; tolerance in last places of an output half.
+    Half { tol_ulp: u32 },
+    /// The texel programs (GI gathers, probe resolve, tiled shadows): the translation runs FIRST
+    /// (its result is the one the title keeps), then the native check variant recomputes and, for
+    /// every value it would store, reads the translation's texel, stores its own, reads that back
+    /// through the view's format, restores the translation's, and counts the difference
+    /// (`shaders/native/native_check.hlsli`). `dword`: the user-data dword no translation of the
+    /// program reads, carrying the check word (scratch heap slot | number << 21).
+    Texel { dword: u32, tol_rel: f32, tol_abs: f32 },
+}
+
 /// The static interface a native program was written against: what the translation of its
 /// console program must declare.
 pub(crate) struct Contract {
@@ -99,6 +114,12 @@ pub(crate) struct Contract {
     pub(crate) half_places: &'static [(u8, u32)],
     /// The console group size.
     pub(crate) threads: [u32; 3],
+    /// The immediate samplers it declares (the four words of each `s<n>`).
+    pub(crate) samplers: &'static [[u32; 4]],
+    /// The root parameter slots that must hold a bound, indexed table at the dispatch.
+    pub(crate) tables: &'static [u8],
+    /// How its check mode compares.
+    pub(crate) check: CheckKind,
 }
 
 /// A native program.
@@ -109,16 +130,37 @@ pub(crate) struct Native {
 }
 
 /// The programs this layer has native code for.
-pub(crate) static NATIVES: [Native; 1] = [Native {
-    hash: "f8425d3c03df62a0",
-    switch: "LARP_NATIVE_F8425D3C",
-    contract: Contract {
-        user_data: &[(4, RootType::Table, 0, 0)],
-        root_srvs: &[larp_shader::emit::SLOT_TABLES],
-        half_places: &[(0, 0), (0, 8), (0, 16)],
-        threads: [16, 16, 1],
+pub(crate) static NATIVES: &[Native] = &[
+    Native {
+        hash: "f8425d3c03df62a0",
+        switch: "LARP_NATIVE_F8425D3C",
+        contract: Contract {
+            user_data: &[(4, RootType::Table, 0, 0)],
+            root_srvs: &[larp_shader::emit::SLOT_TABLES],
+            half_places: &[(0, 0), (0, 8), (0, 16)],
+            threads: [16, 16, 1],
+            samplers: &[],
+            tables: &[0],
+            check: CheckKind::Half { tol_ulp: FUSED_TOL_ULP },
+        },
     },
-}];
+    // DC-NATIVE-2: the screen-probe temporal resolve (CS_ScreenProbes_TemporalResolve_ReflectiveCaustics).
+    // Its translation reads user-data dwords 4 and 5 alone (the two tables); dword 6 carries the check
+    // word. Direct dispatch, 8x4 console groups, two immediate samplers (point clamp, linear clamp).
+    Native {
+        hash: "34fb51b8a0312e82",
+        switch: "LARP_NATIVE_34FB51B8",
+        contract: Contract {
+            user_data: &[(4, RootType::Table, 0, 0), (5, RootType::Table, 1, 0)],
+            root_srvs: &[larp_shader::emit::SLOT_TABLES, larp_shader::emit::SLOT_SHIFTS],
+            half_places: &[],
+            threads: [8, 4, 1],
+            samplers: &[[146, 12582912, 335544320, 0], [146, 12582912, 340787200, 0]],
+            tables: &[0, 1],
+            check: CheckKind::Texel { dword: 6, tol_rel: 0.0078125, tol_abs: 0.0078125 },
+        },
+    },
+];
 
 /// Why a dispatch of a native candidate ran the translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,14 +199,14 @@ struct Counts {
     refused: [AtomicU64; REFUSALS],
 }
 
-static COUNTS: [Counts; 1] = [const {
+static COUNTS: [Counts; NATIVES.len()] = [const {
     Counts {
         candidates: AtomicU64::new(0),
         native: AtomicU64::new(0),
         checked: AtomicU64::new(0),
         refused: [const { AtomicU64::new(0) }; REFUSALS],
     }
-}];
+}; NATIVES.len()];
 
 fn index_of(hash: &str) -> Option<usize> {
     NATIVES.iter().position(|n| n.hash == hash)
@@ -207,7 +249,7 @@ pub(crate) fn interface_holds(c: &Contract, t: &larp_shader::emit::HostShader) -
         && t.root_uavs.is_empty()
         && t.root_indexed_views.is_empty()
         && half == want_half
-        && t.samplers.is_empty()
+        && t.samplers == c.samplers
 }
 
 /// A dispatch's candidate program: its index, when its switch is on and the pipeline is a
@@ -334,6 +376,20 @@ pub(crate) fn compare_variant(i: usize) -> Option<&'static str> {
     mode(i).compare()
 }
 
+/// What the indirect path does with a native candidate (DC-NATIVE-2): the title's records, parts
+/// and group base stay as they are; only the bound pipeline changes. The dispatch's shape is the
+/// record's, on the card, unknown here: the native code covers any group count (it derives its
+/// outputs from the group id and the group base, as the console program does).
+pub(crate) enum Indirect {
+    /// Not a candidate, or a counted refusal: the translation runs as ever.
+    No,
+    /// Bind this PSO before the execution (switch `1` / `exact`).
+    Run { i: usize, pso: ID3D12PipelineState },
+    /// The translation's execution first (the title keeps its result), then this check variant's,
+    /// the check word in the user-data dword `dword` of root parameter `param`.
+    Check { i: usize, pso: ID3D12PipelineState, param: u32, dword: u32, word: u32, number: u32, scratch: ID3D12Resource },
+}
+
 pub(crate) fn variant(i: usize) -> &'static str {
     mode(i).variant()
 }
@@ -384,7 +440,9 @@ struct Pending {
     at: u64,
 }
 
-/// What the checks read since the last line.
+/// What the checks read since the last line. `payloads` is the half form's NaN-payload count and
+/// the texel form's both-NaN count (record word 9); `max_ulp` the half form's, `max_rel` the texel
+/// form's largest relative difference (record word 7, float bits).
 #[derive(Default, Clone, Copy)]
 struct Seen {
     read: u64,
@@ -397,6 +455,7 @@ struct Seen {
     classes: u64,
     payloads: u64,
     max_ulp: u32,
+    max_rel: f32,
     max_abs: f32,
 }
 
@@ -408,19 +467,28 @@ struct CheckState {
 }
 
 static CHECKS: Mutex<CheckState> =
-    Mutex::new(CheckState { next: 0, pending: std::collections::VecDeque::new(), seen: Seen { read: 0, unlanded: 0, incomplete: 0, elements: 0, equal: 0, within: 0, beyond: 0, classes: 0, payloads: 0, max_ulp: 0, max_abs: 0.0 }, total: Seen { read: 0, unlanded: 0, incomplete: 0, elements: 0, equal: 0, within: 0, beyond: 0, classes: 0, payloads: 0, max_ulp: 0, max_abs: 0.0 } });
+    Mutex::new(CheckState { next: 0, pending: std::collections::VecDeque::new(), seen: Seen { read: 0, unlanded: 0, incomplete: 0, elements: 0, equal: 0, within: 0, beyond: 0, classes: 0, payloads: 0, max_ulp: 0, max_rel: 0.0, max_abs: 0.0 }, total: Seen { read: 0, unlanded: 0, incomplete: 0, elements: 0, equal: 0, within: 0, beyond: 0, classes: 0, payloads: 0, max_ulp: 0, max_rel: 0.0, max_abs: 0.0 } });
 
 /// Presents after which a check's record is read: the card has run the list by then (the layer
 /// never runs that many frames ahead); a record whose number is not the check's is counted as
 /// not landed, never as clean.
 const READ_AFTER: u64 = 8;
 
-/// A new check's number (the record it writes is `number % 1024`).
+/// A new check's number (the record it writes is `number % 1024`). The record is cleared here:
+/// the texel check variant accumulates into it with atomics (`native_check.hlsli`). A record
+/// rewritten 1024 checks later while its old check is still pending is read as not landed, never
+/// as clean (the number does not match).
 pub(crate) fn check_number(i: usize) -> u32 {
     let mut c = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
     let n = c.next;
     c.next = c.next.wrapping_add(1);
     let _ = i;
+    if let Some(Some(s)) = SCRATCH.get() {
+        let at = (u64::from(n) % RECORDS * RECORD_BYTES) as usize;
+        // SAFETY: inside the mapping's records; the card finished the check that wrote this slot
+        // 1024 checks ago (READ_AFTER presents, a few checks a frame) or its number will not match.
+        unsafe { std::ptr::write_bytes((s.data + at) as *mut u8, 0, RECORD_BYTES as usize) };
+    }
     n
 }
 
@@ -451,7 +519,9 @@ fn read_records(c: &mut CheckState, now: u64) {
             c.seen.unlanded += 1;
             continue;
         }
-        if r[1] != p.groups {
+        // groups 0: an indirect dispatch, its count on the card, unknown here; at least one group
+        // must have run (a record of zero groups is not an observation).
+        if (p.groups != 0 && r[1] != p.groups) || (p.groups == 0 && r[1] == 0) {
             c.seen.incomplete += 1;
             continue;
         }
@@ -462,7 +532,10 @@ fn read_records(c: &mut CheckState, now: u64) {
         seen.within += u64::from(r[4]);
         seen.beyond += u64::from(r[5]);
         seen.classes += u64::from(r[6]);
-        seen.max_ulp = seen.max_ulp.max(r[7]);
+        match NATIVES[p.program].contract.check {
+            CheckKind::Half { .. } => seen.max_ulp = seen.max_ulp.max(r[7]),
+            CheckKind::Texel { .. } => seen.max_rel = seen.max_rel.max(f32::from_bits(r[7])),
+        }
         seen.max_abs = seen.max_abs.max(f32::from_bits(r[8]));
         seen.payloads += u64::from(r[9]);
     }
@@ -493,6 +566,7 @@ fn report(force: bool) {
     t.classes += s.classes;
     t.payloads += s.payloads;
     t.max_ulp = t.max_ulp.max(s.max_ulp);
+    t.max_rel = t.max_rel.max(s.max_rel);
     t.max_abs = t.max_abs.max(s.max_abs);
     let t = *t;
     drop(c);
@@ -511,26 +585,23 @@ fn report(force: bool) {
         let reasons: Vec<String> =
             refused.iter().zip(REFUSAL_NAMES).filter(|(r, _)| **r > 0).map(|(r, w)| format!("{w} {r}")).collect();
         let check = if m.checks() {
-            format!(
-                "; check frame {now}: records read {} (not landed {}, incomplete {}), halves {} equal {} within {} beyond {} \
-                 (class changes {}, NaN payloads {}), max ulp {} max abs {:e}; run: records {} halves {} beyond {} max ulp {} (tolerance {})",
-                s.read,
-                s.unlanded,
-                s.incomplete,
-                s.elements,
-                s.equal,
-                s.within,
-                s.beyond,
-                s.classes,
-                s.payloads,
-                s.max_ulp,
-                s.max_abs,
-                t.read,
-                t.elements,
-                t.beyond,
-                t.max_ulp,
-                if m == Mode::CheckExact { 0 } else { FUSED_TOL_ULP }
-            )
+            match n.contract.check {
+                CheckKind::Half { tol_ulp } => format!(
+                    "; check frame {now}: records read {} (not landed {}, incomplete {}), halves {} equal {} within {} beyond {} \
+                     (class changes {}, NaN payloads {}), max ulp {} max abs {:e}; run: records {} halves {} beyond {} max ulp {} (tolerance {})",
+                    s.read, s.unlanded, s.incomplete, s.elements, s.equal, s.within, s.beyond, s.classes, s.payloads,
+                    s.max_ulp, s.max_abs, t.read, t.elements, t.beyond, t.max_ulp,
+                    if m == Mode::CheckExact { 0 } else { tol_ulp }
+                ),
+                CheckKind::Texel { tol_rel, tol_abs, .. } => format!(
+                    "; check frame {now}: records read {} (not landed {}, incomplete {}), values {} equal {} within {} beyond {} \
+                     (class changes {}, both NaN {}), max rel {:e} max abs {:e}; run: records {} values {} beyond {} max rel {:e} (tolerance rel {:e} abs {:e})",
+                    s.read, s.unlanded, s.incomplete, s.elements, s.equal, s.within, s.beyond, s.classes, s.payloads,
+                    s.max_rel, s.max_abs, t.read, t.elements, t.beyond, t.max_rel,
+                    if m == Mode::CheckExact { 0.0 } else { tol_rel },
+                    if m == Mode::CheckExact { 0.0 } else { tol_abs }
+                ),
+            }
         } else {
             String::new()
         };
@@ -561,12 +632,17 @@ mod tests {
     }
 
     /// Every variant the dispatch path asks for is in the build's table, for both heap sizes.
+    /// The texel programs have no compare variant: their check variant compares in place.
     #[test]
     fn every_variant_is_built() {
-        for n in &NATIVES {
-            for v in ["fused", "exact", "check", "check-exact", "compare", "compare-exact"] {
+        for n in NATIVES {
+            let variants: &[&str] = match n.contract.check {
+                CheckKind::Half { .. } => &["fused", "exact", "check", "check-exact", "compare", "compare-exact"],
+                CheckKind::Texel { .. } => &["fused", "exact", "check", "check-exact"],
+            };
+            for v in variants {
                 for heap in [1_000_000u32, 2_097_152] {
-                    let d = PROGRAMS.iter().find(|(h, w, s, _)| *h == n.hash && *w == v && *s == heap);
+                    let d = PROGRAMS.iter().find(|(h, w, s, _)| *h == n.hash && *w == *v && *s == heap);
                     let d = d.unwrap_or_else(|| panic!("{} {v} {heap}: not built", n.hash));
                     assert_eq!(&d.3[..4], b"DXBC", "{} {v} {heap}: not a container", n.hash);
                 }
@@ -604,6 +680,44 @@ mod tests {
         t.user_data[0].index = 4;
         t.root_uavs.push(3);
         assert!(!interface_holds(c, &t), "a root UAV");
+    }
+
+    /// The texel contract (34fb51b8, the probe resolve): two tables at dwords 4/5, two immediate
+    /// samplers, no half places; the check dword (6) is one its translation does not read. A changed
+    /// sampler word, a moved table or an extra user-data dword is refused, not guessed.
+    #[test]
+    fn texel_contract_refuses_another_layout() {
+        let c = &NATIVES[1].contract;
+        let mut t = larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![
+                larp_shader::emit::UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+                larp_shader::emit::UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+            ],
+            samplers: vec![[146, 12582912, 335544320, 0], [146, 12582912, 340787200, 0]],
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![larp_shader::emit::SLOT_TABLES, larp_shader::emit::SLOT_SHIFTS],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        assert!(interface_holds(c, &t));
+        let CheckKind::Texel { dword, .. } = c.check else { panic!("34fb51b8 checks texels") };
+        assert!(!t.user_data.iter().any(|u| u.index == dword), "the check dword is read by the translation");
+        t.samplers[0][2] = 0;
+        assert!(!interface_holds(c, &t), "another sampler word");
+        t.samplers[0][2] = 335544320;
+        t.user_data[1].index = 6;
+        assert!(!interface_holds(c, &t), "the second table at another dword");
+        t.user_data[1].index = 5;
+        t.root_srvs.pop();
+        assert!(!interface_holds(c, &t), "the shifts root SRV missing");
     }
 
     /// The breakdown accounts for every candidate: native + checked + refusals = candidates.

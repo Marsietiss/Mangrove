@@ -127,6 +127,9 @@ mod equiv_tests;
 /// DC-NATIVE-1: the native f8425d3c03df62a0 against the translation and the console's arithmetic.
 #[cfg(all(test, windows))]
 mod native_f8425d3c_tests;
+/// DC-NATIVE-2: native GI gathers, probe resolve and tiled cascaded shadows against their translations.
+#[cfg(all(test, windows))]
+mod native_dc2_tests;
 #[cfg(all(test, windows))]
 mod occ_tests;
 

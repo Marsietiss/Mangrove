@@ -125,6 +125,14 @@ fn natives(root: &Path) {
         ("compare", &["NATIVE_COMPARE", "NATIVE_TOL=8u"]),
         ("compare-exact", &["NATIVE_COMPARE", "NATIVE_TOL=0u"]),
     ];
+    // DC-NATIVE-2 texel programs (`// native: texel-check`): their check variant compares against
+    // the translation's texels in place (native_check.hlsli), so there is no compare variant.
+    const TEXEL_VARIANTS: [(&str, &[&str]); 4] = [
+        ("fused", &[]),
+        ("exact", &["NATIVE_EXACT"]),
+        ("check", &["NATIVE_CHECK"]),
+        ("check-exact", &["NATIVE_CHECK", "NATIVE_EXACT"]),
+    ];
     const HEAPS: [u32; 2] = [1_000_000, 2_097_152];
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let table = out.join("native_programs.rs");
@@ -148,11 +156,20 @@ fn natives(root: &Path) {
         let stem = path.file_stem().and_then(|s| s.to_str()).expect("a native source's name");
         let (hash, stage) = stem.split_once('.').expect("<hash>.compute.hlsl");
         assert!(stage == "compute" && hash.len() == 16, "{}: native programs are <16 hex>.compute.hlsl", path.display());
-        for (variant, defines) in VARIANTS {
+        let src_text = std::fs::read_to_string(path).unwrap_or_default();
+        let variants: &[(&str, &[&str])] = if src_text.contains("// native: texel-check") { &TEXEL_VARIANTS } else { &VARIANTS };
+        // `// native: exact-gis`: the exact variants compile with every operation precise (-Gis),
+        // the zero-optimization control; the fused variants keep -O3 (the 915ed81e lesson: precise
+        // marks stop fusion and cost speed).
+        let exact_gis = src_text.contains("// native: exact-gis");
+        for &(variant, defines) in variants {
             for heap in HEAPS {
                 let to = dir.join(format!("{hash}-{variant}-{heap}.dxil"));
                 let mut command = std::process::Command::new(&dxc);
                 command.args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-enable-16bit-types", "-O3", "-Qstrip_reflect", "-Qstrip_debug"]);
+                if exact_gis && defines.contains(&"NATIVE_EXACT") {
+                    command.arg("-Gis");
+                }
                 command.arg(format!("-DLARP_VIEW_HEAP_SIZE={heap}u"));
                 for d in defines {
                     command.arg(format!("-D{d}"));
