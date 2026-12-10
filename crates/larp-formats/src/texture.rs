@@ -31,6 +31,7 @@
 //! EXPRESS OR IMPLIED.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -979,7 +980,9 @@ impl Layout {
         let tile_rows = (m.height as usize).div_ceil(bh);
         let tile_cols = (m.width as usize).div_ceil(bw);
 
-        for z in 0..depth {
+        // One row of macro-tiles (`by`) of slice `z`, into or out of `dst`,
+        // whose first byte is linear offset `dst_at` (0: all of it).
+        let tile_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z: u32, by: usize| {
             let (s, inner) = self.split(first + z);
             let base = if self.thick {
                 m.offset + u64::from(s) * slab
@@ -988,32 +991,149 @@ impl Layout {
             } as usize;
             let z_off = table.axes[2][inner as usize] as usize;
             let linear_z = z as usize * depth_pitch;
+            let y0 = by * bh;
+            let tile_h = (m.height as usize - y0).min(bh);
+            let tile_row_base = base + ((by * blocks_per_row) << block_log2);
+            for bx in 0..tile_cols {
+                let x0 = bx * bw;
+                let tile_w = (m.width as usize - x0).min(bw);
+                let block_start = tile_row_base + (bx << block_log2);
+                let lin_base = linear_z + y0 * row_pitch + x0 * n - dst_at;
+                let block = BlockCopy {
+                    block_start,
+                    block_bytes,
+                    lin_base,
+                    row_pitch,
+                    elem_bytes: n,
+                    z_off,
+                    table,
+                };
+                copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
+            }
+        };
 
-            for by in 0..tile_rows {
-                let y0 = by * bh;
-                let tile_h = (m.height as usize - y0).min(bh);
-                let tile_row_base = base + ((by * blocks_per_row) << block_log2);
-
-                for bx in 0..tile_cols {
-                    let x0 = bx * bw;
-                    let tile_w = (m.width as usize - x0).min(bw);
-                    let block_start = tile_row_base + (bx << block_log2);
-                    let lin_base = linear_z + y0 * row_pitch + x0 * n;
-
-                    let block = BlockCopy {
-                        block_start,
-                        block_bytes,
-                        lin_base,
-                        row_pitch,
-                        elem_bytes: n,
-                        z_off,
-                        table,
-                    };
-                    copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
+        // Multi-threaded row-band detile of large (>= 16 MiB) mips
+        // (larpcity/larp#3635, ported from skuza-oss/vodka bcda79b,
+        // GPL-3.0-or-later; credit the PR author and the port).
+        // `LARP_DETILE_THREADS=<N>` (DEFAULT 1 = off, the scalar walk as
+        // before): at most N workers, bounded by the process-wide helper
+        // budget, the core count, the size and the row count. The bytes are
+        // identical in every arm (a layout transform; the roundtrip tests
+        // compare against the offset walk and the scalar path).
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
+        let units = depth as usize * tile_rows;
+        let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
+        let total = depth as usize * m.height as usize * bytes;
+        let ordered = depth == 1 || depth_pitch >= slice_len;
+        let wanted = detile_workers(DETILE, ordered, units, total, detile_threads());
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
+        if workers <= 1 {
+            for u in 0..units {
+                tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
+            }
+            return Ok(());
+        }
+        let per_band = units.div_ceil(workers);
+        let end = need;
+        let tile_row = &tile_row;
+        std::thread::scope(|scope| {
+            let mut rest = &mut dst[..end];
+            let mut at = 0usize;
+            let mut u0 = 0usize;
+            while u0 < units {
+                let u1 = (u0 + per_band).min(units);
+                let band_end = if u1 < units { unit_at(u1) } else { end };
+                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                rest = tail;
+                let band_start = at;
+                at = band_end;
+                let mut run = move || {
+                    for u in u0..u1 {
+                        tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
+                    }
+                };
+                if u1 < units {
+                    scope.spawn(run);
+                } else {
+                    run();
                 }
+                u0 = u1;
+            }
+        });
+        drop(helpers);
+        Ok(())
+    }
+}
+
+/// `LARP_DETILE_THREADS`: the most workers a large detile may take.
+/// DEFAULT 1 (off = the scalar walk, byte-identical).
+fn detile_threads() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_DETILE_THREADS.get() {
+        return n;
+    }
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("LARP_DETILE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 64)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DETILE_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The worker count of a walk, pure so it is testable: only a detile of an
+/// ordered layout with enough rows and bytes parallelizes, under the
+/// switch's cap, the core count, one worker per 2 MiB and the row count.
+fn detile_workers(detile: bool, ordered: bool, units: usize, total: usize, cap: usize) -> usize {
+    const PARALLEL_MIN_BYTES: usize = 16 << 20;
+    if detile && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(cap)
+            .min(total / (2 << 20))
+            .min(units)
+    } else {
+        1
+    }
+}
+
+/// Process-wide budget of helper threads across concurrent large detiles.
+const DETILE_HELPERS: usize = 3;
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
             }
         }
-        Ok(())
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1542,6 +1662,235 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- MT row-band detile tests (LARP_DETILE_THREADS, ported from
+    // skuza-oss/vodka bcda79b; the roundtrip compares against the offset
+    // walk, independent of the copy path). ---
+
+    use std::sync::Mutex;
+
+    static MT_SERIAL: Mutex<()> = Mutex::new(());
+
+    struct Workers(Option<usize>);
+    impl Workers {
+        fn set(n: usize) -> Self {
+            let old = TEST_DETILE_THREADS.get();
+            TEST_DETILE_THREADS.set(Some(n));
+            Workers(old)
+        }
+    }
+    impl Drop for Workers {
+        fn drop(&mut self) {
+            TEST_DETILE_THREADS.set(self.0);
+        }
+    }
+
+    fn verify_roundtrip(desc: Desc, mip: u32, slice: u32, extra_pitch: usize) {
+        verify_roundtrip_after(desc, mip, slice, extra_pitch, &|| {});
+    }
+
+    fn verify_roundtrip_after(
+        desc: Desc,
+        mip: u32,
+        slice: u32,
+        extra_pitch: usize,
+        ready: &dyn Fn(),
+    ) {
+        let layout = Layout::new(&desc).expect("valid layout");
+        let m = &layout.mips[mip as usize];
+        let n = desc.element_bytes as usize;
+        let row_bytes = m.width as usize * n;
+        let row_pitch = row_bytes + extra_pitch;
+        let depth_pitch = row_pitch * m.height as usize;
+
+        let mut tiled = vec![0u8; layout.size as usize];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+        }
+        let mut linear = vec![0xAAu8; depth_pitch * m.depth as usize];
+        ready();
+        layout
+            .detile(&tiled, mip, slice, &mut linear, row_pitch, depth_pitch)
+            .expect("detile");
+
+        let step_x = (m.width / 17).max(1);
+        let step_y = (m.height / 17).max(1);
+        for z in 0..m.depth {
+            let z_coord = if desc.dimension == Dimension::Tex3d { z } else { slice };
+            for y in (0..m.height).step_by(step_y as usize) {
+                for x in (0..m.width).step_by(step_x as usize) {
+                    let off = layout.offset(mip, x, y, z_coord).unwrap() as usize;
+                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * n;
+                    assert_eq!(&linear[lin..lin + n], &tiled[off..off + n]);
+                }
+            }
+        }
+
+        let mut retiled = vec![0u8; layout.size as usize];
+        layout
+            .tile(&mut retiled, mip, slice, &linear, row_pitch, depth_pitch)
+            .expect("tile");
+        let mut redetiled = vec![0x55u8; depth_pitch * m.depth as usize];
+        layout
+            .detile(&retiled, mip, slice, &mut redetiled, row_pitch, depth_pitch)
+            .expect("re-detile");
+        for z in 0..m.depth as usize {
+            for y in 0..m.height as usize {
+                let off = z * depth_pitch + y * row_pitch;
+                assert_eq!(
+                    &redetiled[off..off + row_bytes],
+                    &linear[off..off + row_bytes]
+                );
+            }
+        }
+    }
+
+    fn big_2d() -> Desc {
+        desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, 1, Swizzle::SW_64KB_S)
+    }
+
+    #[test]
+    fn detile_of_a_large_mip_bands_its_tile_rows() {
+        let _w = Workers::set(4);
+        for extra_pitch in [0, 64] {
+            verify_roundtrip(big_2d(), 0, 0, extra_pitch);
+        }
+    }
+
+    #[test]
+    fn detile_of_a_3d_mip_bands_rows_across_its_slices() {
+        let _w = Workers::set(4);
+        for extra_pitch in [0, 64] {
+            verify_roundtrip(
+                desc(Dimension::Tex3d, [256, 256, 64], 1, 4, 1, Swizzle::SW_64KB_S),
+                0,
+                0,
+                extra_pitch,
+            );
+        }
+    }
+
+    /// The worker decision: DEFAULT 1 (off) keeps the scalar walk whatever
+    /// the size; only a detile of an ordered, large, many-row layout takes
+    /// workers, under the cap. MUST-FAIL case for the off path: with cap 1
+    /// a 16 MiB detile must still take 1 worker.
+    #[test]
+    fn the_default_detile_is_the_scalar_walk() {
+        let mib16 = 16 << 20;
+        assert_eq!(detile_workers(true, true, 32, mib16, 1), 1, "cap 1 = off");
+        assert_eq!(detile_workers(false, true, 32, mib16, 4), 1, "tile stays scalar");
+        assert_eq!(detile_workers(true, false, 32, mib16, 4), 1, "unordered stays scalar");
+        assert_eq!(detile_workers(true, true, 4, mib16, 4), 1, "too few rows");
+        assert_eq!(detile_workers(true, true, 32, mib16 - 1, 4), 1, "too small");
+        let n = detile_workers(true, true, 32, mib16, 4);
+        assert!((2..=4).contains(&n), "a large ordered detile bands: {n}");
+        if std::env::var_os("LARP_DETILE_THREADS").is_none() {
+            assert_eq!(detile_threads(), 1, "the switch's default is off");
+        }
+    }
+
+    /// MUST-FAIL differential: the banded detile's bytes equal the scalar
+    /// walk's, whole. A band offset or order bug differs here.
+    #[test]
+    fn mt_and_scalar_detile_are_byte_identical() {
+        let _serial = MT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = Layout::new(&big_2d()).expect("valid layout");
+        let m = &layout.mips[0];
+        let n = 4usize;
+        let row_pitch = m.width as usize * n + 64;
+        let depth_pitch = row_pitch * m.height as usize;
+        let mut tiled = vec![0u8; layout.size as usize];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+        }
+        // Same fill: the detile writes only the row bytes, leaving the pitch
+        // padding at the fill, so both arms must start alike to compare whole.
+        let mut scalar = vec![0xAAu8; depth_pitch];
+        let mut banded = vec![0xAAu8; depth_pitch];
+        {
+            let _w = Workers::set(1);
+            layout.detile(&tiled, 0, 0, &mut scalar, row_pitch, depth_pitch).expect("scalar");
+        }
+        {
+            let _w = Workers::set(4);
+            layout.detile(&tiled, 0, 0, &mut banded, row_pitch, depth_pitch).expect("banded");
+        }
+        assert_eq!(scalar, banded, "the banded detile must be byte-identical to the scalar walk");
+    }
+
+    /// Positive control: the roundtrip's comparison detects a single
+    /// planted wrong byte (the observer is not blind).
+    #[test]
+    fn a_planted_wrong_byte_is_caught_by_the_roundtrip() {
+        let _serial = MT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _w = Workers::set(4);
+        let layout = Layout::new(&big_2d()).expect("valid layout");
+        let m = &layout.mips[0];
+        let n = 4usize;
+        let row_pitch = m.width as usize * n;
+        let depth_pitch = row_pitch * m.height as usize;
+        let mut tiled = vec![0u8; layout.size as usize];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+        }
+        let mut linear = vec![0xAAu8; depth_pitch];
+        // A sample the roundtrip checks: (x, y) = (0, 0); its true bytes.
+        let off = layout.offset(0, 0, 0, 0).unwrap() as usize;
+        let expected: Vec<u8> = tiled[off..off + n].to_vec();
+        layout.detile(&tiled, 0, 0, &mut linear, row_pitch, depth_pitch).expect("detile");
+        assert_eq!(&linear[0..n], &expected[..]);
+        // Plant one wrong byte in the tiled source; the detile of it must
+        // differ from the true bytes (the comparison sees the plant).
+        tiled[off] ^= 0xFF;
+        layout.detile(&tiled, 0, 0, &mut linear, row_pitch, depth_pitch).expect("detile 2");
+        assert_ne!(&linear[0..n], &expected[..], "the comparison must catch a planted byte");
+    }
+
+    #[test]
+    fn detile_helpers_are_bounded_across_callers() {
+        let busy = AtomicUsize::new(0);
+        let a = Helpers::take(&busy, 3);
+        assert_eq!(a.0, 3);
+        let b = Helpers::take(&busy, 3);
+        assert_eq!(b.0, 0);
+        drop(a);
+        let c = Helpers::take(&busy, 2);
+        let d = Helpers::take(&busy, 3);
+        assert_eq!((c.0, d.0), (2, 1));
+        drop((b, c, d));
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        let h = Helpers::take(&busy, 3);
+                        peak.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+                        drop(h);
+                    }
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn large_detiles_at_once_share_the_helpers() {
+        let _w = Workers::set(4);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for extra_pitch in [0, 64, 0, 64] {
+                let start = &start;
+                s.spawn(move || {
+                    verify_roundtrip_after(big_2d(), 0, 0, extra_pitch, &|| {
+                        start.wait();
+                    });
+                });
+            }
+        });
+    }
 
     #[test]
     fn volume_depth_pitch_must_cover_the_last_active_row() {
