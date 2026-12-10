@@ -417,7 +417,12 @@ fn bound_inst(
         }
         "s_bfe_u32" | "v_bfe_u32" => match y.k {
             Some(k) => {
-                let width = (k >> 8) & 0x1F;
+                // src1: offset in bits 0-4, width in bits 16-22 (the same decode
+                // the device-verified translation uses, lower.rs `s_bfe_u32`).
+                // Reading width from bits 8-12 gave width 0 for e.g. 0x00070007
+                // (width 7, offset 7), collapsing the count to 1 and clipping
+                // real primitives -- the device differential caught it.
+                let width = (k >> 16) & 0x7F;
                 let offset = k & 0x1F;
                 let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
                 let b = (x.b >> offset).min(mask);
@@ -599,11 +604,11 @@ mod tests {
         let p = ir::build(&mesh_native(&body, 128).code, false, 8).expect("ir");
         let b = super::prove(&p, 128, 128, false).expect("prove");
         assert_eq!((b.vertices, b.primitives), (64, 31));
-        // bfe of the vertex field to 6 bits (width 6, offset 0 = 1536 in a
-        // register): 63.
+        // bfe of the vertex field to 6 bits (width 6 in bits 16-22, offset 0 =
+        // 6<<16 in a register): 63.
         let body2 = [
             0xBE80_0000 | 2 << 16 | 0x03 << 8 | 255,
-            6 << 8,
+            6 << 16,
             sop2(S_BFE_U32, 3, 2, 0),
             sop2(S_OR, M0, inline(0), 3),
             S_CMP_S0_0,

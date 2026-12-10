@@ -935,15 +935,39 @@ fn occ_mesh_decl_bounds_equivalence() {
                 a.iter().zip(z).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).sum()
             };
             eprintln!("{label}: (mesh lanes, mesh primitives, clipper in, clipper out, pixels) off {:?} on {:?} planted {:?}", stats[0], stats[1], stats[2]);
-            // The DRAWN statistics: clipper in/out and pixels. MSPrimitives is
-            // the declared count (it falls by design); MSInvocations the lanes.
-            let drawn = |t: &(u64, u64, u64, u64, u64)| (t.2, t.3, t.4);
-            if drawn(&stats[0]) != drawn(&stats[1]) {
-                bad.push(format!("{label}: drawn statistics differ: off {:?} on {:?}", stats[0], stats[1]));
-            }
+            // Lowering the declaration reserves fewer slots. The clipper processes
+            // the reserved (mostly culled, zero-area) primitives, so clipper in/out
+            // fall BY DESIGN exactly as MSPrimitives does; only the pixel count is a
+            // picture invariant. The tap is 64 dwords a lane: 0..59 the vertex
+            // exports, 60..63 the primitive export (lane id, i0, i1, i2). A REAL
+            // primitive is one OFF exported with non-zero indices; a CULLED one has
+            // indices (0,0,0) (zero area, no pixel). The EQUIVALENCE is: the rendered
+            // picture, every vertex export, and every REAL primitive OFF exported
+            // are identical in ON -- ON may remove only CULLED slots (the reserved
+            // slots the program never fills), never drop or change a real primitive
+            // or a vertex. An unsound bound that clips a real primitive fails this.
+            let pixels = |t: &(u64, u64, u64, u64, u64)| t.4;
+            let lane_dw = 64usize;
+            let lanes = taps[0].len() / lane_dw;
+            let vertex_tap_diff = |k: usize| taps[0].iter().zip(&taps[k]).enumerate()
+                .filter(|(i, (a, z))| i % lane_dw < 60 && a != z).count();
+            // A lane's OFF primitive is REAL when it exported (not SENTINEL) with
+            // non-zero indices. real_drop(k): OFF real but ON's 4 dwords differ
+            // (dropped to SENTINEL, culled to 0, or changed) -- an equivalence break.
+            let off_real = |lane: usize| {
+                let b = lane * lane_dw;
+                taps[0][b + 60] != SENTINEL
+                    && !(taps[0][b + 61] == 0 && taps[0][b + 62] == 0 && taps[0][b + 63] == 0)
+            };
+            let real_drop = |k: usize| (0..lanes).filter(|&lane| {
+                if !off_real(lane) { return false; }
+                let b = lane * lane_dw;
+                taps[0][b + 60..b + 64] != taps[k][b + 60..b + 64]
+            }).count();
+            let off_real_count = (0..lanes).filter(|&lane| off_real(lane)).count();
+            let full_tap_diff = |k: usize| taps[0].iter().zip(&taps[k]).filter(|(a, z)| a != z).count();
             let written = taps[0].iter().filter(|&&x| x != SENTINEL).count();
             let values = taps[0].iter().filter(|&&x| x != SENTINEL && x != 0).count();
-            let tap_diff = |k: usize| taps[0].iter().zip(&taps[k]).filter(|(a, z)| a != z).count();
             if values == 0 {
                 eprintln!("{label}: off wrote {written} output dwords, none other than zero, on {seeds} seed(s): NOT COUNTED");
                 blank += 1;
@@ -954,33 +978,37 @@ fn occ_mesh_decl_bounds_equivalence() {
             if seed_used > 0 {
                 seeded += 1;
             }
-            let (d_on, d_planted) = (
-                differs(&pictures[0], &pictures[1]) + tap_diff(1),
-                differs(&pictures[0], &pictures[2]) + tap_diff(2),
-            );
-            eprintln!("{label}: seed {seed_used}, output dwords written {written} ({values} not zero), differing from off (target bytes + output dwords): on {d_on}, planted {d_planted}");
-            if d_on == 0 {
+            let pic_on = differs(&pictures[0], &pictures[1]);
+            let pic_planted = differs(&pictures[0], &pictures[2]);
+            let (v_on, rd_on, ft_on) = (vertex_tap_diff(1), real_drop(1), full_tap_diff(1));
+            let (rd_planted, ft_planted) = (real_drop(2), full_tap_diff(2));
+            eprintln!("{label}: seed {seed_used}, output dwords written {written} ({values} not zero), OFF real primitives {off_real_count}; picture diff on {pic_on} planted {pic_planted}; vertex-tap diff on {v_on}; REAL-primitive drop on {rd_on} planted {rd_planted}; full-tap diff on {ft_on} planted {ft_planted}");
+            if pic_on == 0 && v_on == 0 && rd_on == 0 && pixels(&stats[0]) == pixels(&stats[1]) {
                 same += 1;
             } else {
-                bad.push(format!("{label}: on differs from off in {d_on} bytes"));
+                bad.push(format!("{label}: on breaks equivalence: picture {pic_on}, vertex-tap {v_on}, real-primitive drop {rd_on}, pixels {:?} vs {:?}", pixels(&stats[0]), pixels(&stats[1])));
             }
-            // The planted minimum clips any group drawing more than one
-            // primitive; a single-primitive draw cannot show it (counted apart).
-            if stats[0].2 <= 1 {
+            // The planted minimum (1/1) must clip a REAL primitive (or change the
+            // picture). A job whose OFF draw has no real primitive cannot show the
+            // plant -- counted apart as unplantable, never a silent pass.
+            if off_real_count == 0 {
                 single += 1;
-                eprintln!("{label}: off drew {} primitive(s): the plant cannot clip it", stats[0].2);
-            } else if d_planted > 0 || drawn(&stats[0]) != drawn(&stats[2]) {
+                eprintln!("{label}: off exported no real primitive (all culled): the plant cannot clip it");
+            } else if rd_planted > 0 || pic_planted > 0 {
                 planted_caught += 1;
             } else {
-                bad.push(format!("{label}: the planted too-low declaration was NOT caught (planted differs in {d_planted} bytes, drawn {:?} vs {:?})", drawn(&stats[0]), drawn(&stats[2])));
+                bad.push(format!("{label}: the planted too-low declaration was NOT caught (real-primitive drop {rd_planted}, picture {pic_planted}, full-tap {ft_planted})"));
             }
         }
     }
     super::xcost::TAP.set(tap_before);
-    println!("mesh decl-bounds equivalence: {counted} counted ({seeded} on a seed past 0; {values_total} output dwords other than zero compared), {same} same as off, planted caught in {planted_caught}, {single} single-primitive (plant cannot clip), {blank} blank (not counted), {kept} kept at the declaration, {skipped} not run");
+    println!("mesh decl-bounds equivalence: {counted} counted ({seeded} on a seed past 0; {values_total} output dwords other than zero compared), {same} same as off, planted caught in {planted_caught}, {single} unplantable (no real primitive), {blank} blank (not counted), {kept} kept at the declaration, {skipped} not run");
     assert!(counted > 0, "no lowered job wrote an output value: the check proves nothing");
     assert!(bad.is_empty(), "{bad:#?}");
     assert!(planted_caught + single == counted, "the planted wrong form was caught in {planted_caught} of {} plantable: the comparison cannot fail there", counted - single);
+    // Non-vacuity: the plant must actually clip a real primitive somewhere, or the
+    // differential never exercised a violation (a green run would prove nothing).
+    assert!(planted_caught > 0, "the planted too-low declaration clipped no real primitive in any job: the differential is NOT EXERCISED (vacuous), not a pass");
 }
 
 #[test]
