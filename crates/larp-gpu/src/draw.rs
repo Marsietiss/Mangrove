@@ -4289,35 +4289,55 @@ impl State {
     /// The census's (`LARP_SCHED_CENSUS`) unordered-access view keys of the
     /// bound pipeline, release-available: the same views [`Self::view_keys`]
     /// tells apart in diagnostics, as `(start, end)` ranges or `(texture, 0)`,
-    /// and whether a stage may store. Heap-indexed views (a program picks from
-    /// the heap by index) are not seen, so the fusion count is an upper bound.
-    fn census_uav_keys(&self, compute: bool) -> (Vec<(u64, u64)>, bool) {
+    /// whether a stage may store, and whether the observer saw EVERY view the
+    /// program touches (`complete`). `complete` is false when a stage stores
+    /// through raw addresses (`stores_by_address`), picks a view by an index the
+    /// bind cannot evaluate (`picks_by_memory`, the same signals
+    /// [`Self::amortize_outputs`] uses), a root/table UAV does not resolve to a
+    /// view, or a view is named only in the host-range namespace
+    /// (`descriptor::host::buffer_range`) that the title-address barrier ranges
+    /// cannot meet. A REMOVABLE / mergeable / fusion-candidate verdict is proven
+    /// only when `complete`; otherwise it is an upper bound (proof incomplete).
+    fn census_uav_keys(&self, compute: bool) -> (Vec<(u64, u64)>, bool, bool) {
         let mut keys = Vec::new();
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return (keys, false);
+            return (keys, false, false);
         };
         let roots = self.roots_ref(compute);
         let mut stores = false;
+        let mut complete = true;
         for stage in &p.stages {
             let t = stage.translated();
             stores |= t.stores || t.stores_images;
+            complete &= !t.stores_by_address;
+            complete &= !crate::pipeline::picks_by_memory(&stage.shader);
             for &(slot, _) in &stage.root_uavs {
                 if slot >= larp_shader::emit::sites::SLOT_RTAS {
                     continue;
                 }
-                if let Some(&Root::View(address, size)) = roots.get(usize::from(slot)) {
-                    keys.push((address, address.saturating_add(size.max(4))));
+                match roots.get(usize::from(slot)) {
+                    Some(&Root::View(address, size)) => {
+                        keys.push((address, address.saturating_add(size.max(4))));
+                    }
+                    _ => complete = false,
                 }
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Uav) {
                 let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    complete = false;
                     continue;
                 };
                 let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                    complete = false;
                     continue;
                 };
                 let key = match (crate::descriptor::host::buffer_range(&view), &view) {
-                    (Some((at, len)), _) => (at, at.saturating_add(len.max(1))),
+                    // Host-range namespace: cannot meet a title-address barrier
+                    // range, so the observer is incomplete for hazard matching.
+                    (Some((at, len)), _) => {
+                        complete = false;
+                        (at, at.saturating_add(len.max(1)))
+                    }
                     (None, View::Unordered(r, _, desc)) => match crate::resource::buffer_bytes(*r as This) {
                         Some((base, size)) if desc.is_none() => (base as u64, (base as u64).saturating_add(size.max(1))),
                         _ => (*r as u64, 0),
@@ -4325,12 +4345,15 @@ impl State {
                     (None, View::Placed(true, _, desc)) => {
                         ((u64::from(desc[10]) | u64::from(desc[11]) << 32), 0)
                     }
-                    _ => continue,
+                    _ => {
+                        complete = false;
+                        continue;
+                    }
                 };
                 keys.push(key);
             }
         }
-        (keys, stores)
+        (keys, stores, complete)
     }
 
     /// Opacity micromaps (`crate::omm::link`), in a dispatch of the bound compute program `p`, by
@@ -4592,8 +4615,8 @@ impl State {
                 .and_then(|s| s.translated().threads)
                 .map(|g| u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]))
                 .unwrap_or(0);
-            let (keys, stores) = self.census_uav_keys(true);
-            crate::sched::dispatch(list.id(), groups, group_threads, &keys, stores);
+            let (keys, stores, complete) = self.census_uav_keys(true);
+            crate::sched::dispatch(list.id(), groups, group_threads, &keys, stores, complete);
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
