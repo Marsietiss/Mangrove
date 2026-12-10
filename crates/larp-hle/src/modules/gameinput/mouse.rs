@@ -3107,10 +3107,13 @@ fn apply_driving_overrides(
             if (mb & MB_LEFT) != 0 {
                 *buttons |= RIGHT_SHOULDER;
             }
-            // Lean only with the gameplay camera; in a non-gameplay one the move keys
-            // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
-            *left_y = on(0x10) - on(0x11);
         }
+    }
+    // Lean only with the gameplay camera, the radial wheel open or not; in a
+    // non-gameplay one the move keys keep the left stick (menu up / down) and
+    // Shift / Ctrl their bindings.
+    if !cinematic {
+        *left_y = on(0x10) - on(0x11);
     }
 }
 
@@ -4313,6 +4316,14 @@ mod tests {
             &mut ly,
         );
         assert_eq!((buttons, lt, rt), (0, 0.0, 1.0));
+
+        // The wheel leaves lean as it is without it: Shift leans with the gameplay
+        // camera, and a non-gameplay one keeps the left stick.
+        for (cinematic, lean) in [(false, 1.0), (true, 0.0)] {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, &[ks(0xA0)], 0, true, cinematic, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, lean, "cinematic={cinematic}");
+        }
 
         // Holding W / S while the radial wheel is open must not latch RT / LT
         // (which would otherwise block fresh LMB / RMB clicks or cycle items).
