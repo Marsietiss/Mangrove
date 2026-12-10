@@ -551,20 +551,48 @@ mod runtimes_hint_tests {
     }
 }
 
+/// Which of the title's denoiser patch lists a run applies
+/// (`LARP_TITLE_DENOISERS`), apart from the patching so it is testable.
+///
+/// VODKA 08aa0a4 (their PR #930 A/B) reverted the auto-disable under Ray
+/// Reconstruction: disabling the reflection spatial filters caused
+/// red/salmon car-window artifacts and up to 16-34% reflective-scene GPU
+/// regressions on their rig. This tree keeps the auto rule as the default
+/// (a title-visible default change needs the user's sign-off) and offers
+/// the revert as the switch's `1` arm: `LARP_TITLE_DENOISERS=1` keeps every
+/// title denoiser even under RR, so the combined run can A/B it with a
+/// reflections crop (VODKA-PORT-1 item 3).
+#[derive(Debug, PartialEq, Eq)]
+enum DenoiserChoice {
+    /// Keep every title denoiser (no patch).
+    Keep,
+    /// Patch the spatial filters AND the temporal histories out.
+    Off,
+    /// The auto rule under RR: patch the spatial filters out, keep histories.
+    RrFilters,
+}
+
+/// The switch's decision: `1` keeps all (the VODKA revert arm), `0` patches
+/// both lists out, anything else (incl. unset) leaves the auto rule: under
+/// RR the spatial filters go, else nothing.
+fn denoiser_choice(setting: &str, rr_active: bool) -> DenoiserChoice {
+    match setting.trim() {
+        "1" => DenoiserChoice::Keep,
+        "0" => DenoiserChoice::Off,
+        _ if rr_active => DenoiserChoice::RrFilters,
+        _ => DenoiserChoice::Keep,
+    }
+}
+
 fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     let Some(build) = larp_game::identify(hash) else {
         return;
     };
     let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
-    let setting = setting.trim();
-    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "1" {
-        ("", &[])
-    } else if setting == "0" {
-        ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
-    } else if rr_active {
-        ("Ray Reconstruction", &[build.denoiser_filters])
-    } else {
-        ("", &[])
+    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = match denoiser_choice(&setting, rr_active) {
+        DenoiserChoice::Keep => ("", &[]),
+        DenoiserChoice::Off => ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories]),
+        DenoiserChoice::RrFilters => ("Ray Reconstruction", &[build.denoiser_filters]),
     };
     let mut patched = 0usize;
     for list in lists {
@@ -578,6 +606,40 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     }
     if patched > 0 {
         println!("dlss           {why}: patched {patched} title denoiser filter(s)");
+    }
+}
+
+#[cfg(test)]
+mod denoiser_tests {
+    use super::{DenoiserChoice, denoiser_choice};
+
+    /// The A/B arm (VODKA 08aa0a4's revert): `LARP_TITLE_DENOISERS=1` keeps
+    /// every title denoiser even under RR. MUST-FAIL case: if the `1` arm
+    /// were dropped (the auto-disable made unconditional, as VODKA's
+    /// pre-revert code had it), this fails.
+    #[test]
+    fn one_keeps_the_denoisers_under_rr() {
+        assert_eq!(denoiser_choice("1", true), DenoiserChoice::Keep);
+        assert_eq!(denoiser_choice("1", false), DenoiserChoice::Keep);
+        // cmd keeps the trailing space of `set LARP_TITLE_DENOISERS=1 && ...`.
+        assert_eq!(denoiser_choice(" 1 ", true), DenoiserChoice::Keep);
+    }
+
+    /// The default stays the auto rule: unset under RR patches the spatial
+    /// filters out (the behaviour of the base, byte-identical off path).
+    #[test]
+    fn unset_under_rr_is_the_auto_disable_as_before() {
+        assert_eq!(denoiser_choice("", true), DenoiserChoice::RrFilters);
+        assert_eq!(denoiser_choice("", false), DenoiserChoice::Keep);
+        assert_eq!(denoiser_choice("auto", true), DenoiserChoice::RrFilters);
+    }
+
+    /// `0` patches both lists out, whatever RR does.
+    #[test]
+    fn zero_patches_filters_and_histories_out() {
+        assert_eq!(denoiser_choice("0", true), DenoiserChoice::Off);
+        assert_eq!(denoiser_choice("0", false), DenoiserChoice::Off);
+        assert_eq!(denoiser_choice(" 0 ", false), DenoiserChoice::Off);
     }
 }
 
