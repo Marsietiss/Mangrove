@@ -100,7 +100,16 @@ const FUSION_CANDIDATES: usize = 31;
 const FUSION_CONSUMER: usize = 32;
 const NARROW_BUFFER_BARRIERS: usize = 33;
 const NARROW_KEPT_GLOBAL: usize = 34;
-const COUNTERS: usize = 35;
+// Per-resource dependency reconstruction (DC-SCHED-1 resume): each buffer
+// barrier classified by the hazard it orders.
+const DEP_BARRIERS: usize = 35;
+const DEP_REQUIRED_HAZARD: usize = 36;
+const DEP_REQUIRED_FLUSH: usize = 37;
+const DEP_NARROWABLE: usize = 38;
+const DEP_NO_WRITER: usize = 39;
+const DEP_CONSUMER_READ: usize = 40;
+const DEP_CONSUMER_WRITE: usize = 41;
+const COUNTERS: usize = 42;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -168,6 +177,150 @@ pub(crate) fn list_ended(list: u64) {
     if let Some(map) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(&list);
     }
+}
+
+// ---- per-resource dependency reconstruction ----
+// A write to a title-address range by a host list, at a global sequence number,
+// and whether a barrier has ordered it yet. A barrier naming a range that
+// overlaps an UNORDERED write orders a real read-after-write / write-after-write
+// hazard (REQUIRED); a barrier with no such write orders nothing this observer
+// can see (NARROWABLE). The keys are the title-address ranges `crate::draw`
+// `census_uav_keys` and `crate::barriers` `name_buffer` both derive from
+// `resource::buffer_bytes`, so a dispatch's bound buffer and a barrier naming
+// that buffer meet in the same namespace. Host-range and heap-indexed views are
+// not seen (the same upper-bound caveat as the fusion count): NARROWABLE means
+// "no hazard SEEN by this observer", not "proven safe" — the narrowing change is
+// gated by the fed-heap uniqueness proof, the differential test and MAX's sheet,
+// not by this tally alone. `DEP_NO_WRITER` is the reachability diagnostic: how
+// many barriers had no tracked writer at all (a vacuous tracker would show all).
+struct WriteEv {
+    start: u64,
+    end: u64,
+    list: u64,
+    seq: u64,
+    ordered: bool,
+}
+/// A classified barrier awaiting its next consumer (the reader/writer that
+/// follows it on the same range), for the per-barrier sample lines.
+struct BarrierEv {
+    start: u64,
+    end: u64,
+    list: u64,
+    seq: u64,
+    /// 0 NARROWABLE, 1 REQUIRED (hazard), 2 REQUIRED (console flush).
+    class: u8,
+    writer: Option<(u64, u64)>,
+    consumer: Option<(u64, u64, bool)>,
+}
+static SEQ: AtomicU64 = AtomicU64::new(0);
+static WRITES: Mutex<Option<Vec<WriteEv>>> = Mutex::new(None);
+static BARRIERS: Mutex<Option<Vec<BarrierEv>>> = Mutex::new(None);
+/// Bounded per-period logs (census only); oldest dropped past the cap.
+const DEP_CAP: usize = 8192;
+
+fn ranges_meet(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+/// Record a dispatch's writes and resolve the next consumer of any pending
+/// barrier on the same range. Called from `dispatch_counted` (census on).
+fn note_dispatch_writes(list: u64, keys: &[(u64, u64)], stores: bool) {
+    let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    if stores {
+        let mut w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let v = w.get_or_insert_with(Vec::new);
+        for &(start, end) in keys {
+            if end > start {
+                if v.len() >= DEP_CAP {
+                    v.remove(0);
+                }
+                v.push(WriteEv { start, end, list, seq, ordered: false });
+            }
+        }
+    }
+    // The first dispatch touching a pending barrier's range is its consumer.
+    let mut b = BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = b.as_mut() {
+        for bev in v.iter_mut() {
+            if bev.consumer.is_none()
+                && keys.iter().any(|&k| k.1 > k.0 && ranges_meet((bev.start, bev.end), k))
+            {
+                bev.consumer = Some((list, seq, stores));
+                add(if stores { DEP_CONSUMER_WRITE } else { DEP_CONSUMER_READ }, 1);
+            }
+        }
+    }
+}
+
+/// Classify one buffer barrier naming title-address range `[start, end)`:
+/// REQUIRED if it overlaps an unordered write (a RAW/WAW was seen), else
+/// NARROWABLE (no hazard seen). The core, without the switch gate (the test
+/// exercises it); marks the writes it orders.
+fn classify_buffer_range(list: u64, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    let mut writer: Option<(u64, u64)> = None;
+    let mut hazard = false;
+    {
+        let mut w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = w.as_mut() {
+            for we in v.iter_mut() {
+                if !we.ordered && ranges_meet((start, end), (we.start, we.end)) {
+                    hazard = true;
+                    if writer.map_or(true, |(_, s)| we.seq > s) {
+                        writer = Some((we.list, we.seq));
+                    }
+                    we.ordered = true;
+                }
+            }
+        }
+    }
+    add(DEP_BARRIERS, 1);
+    if hazard {
+        add(DEP_REQUIRED_HAZARD, 1);
+    } else {
+        add(DEP_NARROWABLE, 1);
+        if writer.is_none() {
+            add(DEP_NO_WRITER, 1);
+        }
+    }
+    let mut b = BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+    let v = b.get_or_insert_with(Vec::new);
+    if v.len() >= DEP_CAP {
+        v.remove(0);
+    }
+    v.push(BarrierEv { start, end, list, seq, class: u8::from(hazard), writer, consumer: None });
+}
+
+/// Buffer barriers of a title call, by the title-address ranges they name
+/// (`crate::barriers` `title_groups`). Census only.
+pub(crate) fn classify_buffer_barriers(list: u64, ranges: &[(u64, u64)]) {
+    if !census_on() {
+        return;
+    }
+    for &(start, end) in ranges {
+        classify_buffer_range(list, start, end);
+    }
+}
+
+/// A console flush the title relies on (cache-flush 0x418 / wait 0x420): a
+/// global ordering point, REQUIRED by its KIT rule (GX-A5), orders every
+/// pending write. Census only.
+pub(crate) fn classify_flush(list: u64) {
+    if !census_on() {
+        return;
+    }
+    add(DEP_BARRIERS, 1);
+    add(DEP_REQUIRED_FLUSH, 1);
+    let mut w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = w.as_mut() {
+        for we in v.iter_mut() {
+            we.ordered = true;
+        }
+    }
+    let _ = list;
 }
 
 // ---- hooks (each one relaxed load + branch when the census is off) ----
@@ -322,6 +475,10 @@ fn dispatch_counted(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u6
         l.broken = false;
         l.seen = true;
     });
+
+    // Per-resource dependency reconstruction: log this dispatch's writes and
+    // resolve the next consumer of any pending barrier on the same range.
+    note_dispatch_writes(list, keys, stores);
 }
 
 /// A mesh dispatch (counted apart; its groups are mesh groups, not compute).
@@ -429,6 +586,40 @@ pub(crate) fn report(frames: f64) {
          consumer (UAV overlap), {:.1} fusion candidates (disjoint UAV; upper bound: heap-indexed views not seen)",
         per(FUSION_ADJACENT), per(FUSION_CONSUMER), per(FUSION_CANDIDATES),
     );
+    let barriers = per(DEP_BARRIERS);
+    let no_consumer = (barriers - per(DEP_CONSUMER_READ) - per(DEP_CONSUMER_WRITE)).max(0.0);
+    tracing::info!(
+        "SCHED CENSUS deps (per frame): {:.1} barriers classified: {:.1} REQUIRED (RAW/WAW seen), {:.1} REQUIRED \
+         (console flush GX-A5), {:.1} NARROWABLE (no hazard seen); {:.1} had no tracked writer (observer reachability); \
+         next consumer: {:.1} read, {:.1} write, {:.1} none seen",
+        barriers, per(DEP_REQUIRED_HAZARD), per(DEP_REQUIRED_FLUSH), per(DEP_NARROWABLE),
+        per(DEP_NO_WRITER), per(DEP_CONSUMER_READ), per(DEP_CONSUMER_WRITE), no_consumer,
+    );
+    // A few per-resource edges (range, last writer list@seq, next consumer
+    // list@seq kind, class) so the reconstruction is inspectable, not just counted.
+    {
+        let b = BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = b.as_ref() {
+            let samples: Vec<String> = v
+                .iter()
+                .filter(|e| e.class == 1)
+                .take(6)
+                .map(|e| {
+                    let w = e.writer.map_or("none".to_owned(), |(l, s)| format!("list{l}@{s}"));
+                    let c = e.consumer.map_or("none".to_owned(), |(l, s, wr)| {
+                        format!("list{l}@{s} {}", if wr { "write" } else { "read" })
+                    });
+                    format!("barrier list{}@{} [{:#x},{:#x}) writer {w} -> consumer {c}", e.list, e.seq, e.start, e.end)
+                })
+                .collect();
+            if !samples.is_empty() {
+                tracing::info!("SCHED CENSUS deps sample REQUIRED edges: {}", samples.join("; "));
+            }
+        }
+    }
+    // Per-period logs reset with the counters.
+    WRITES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     if per(NARROW_BUFFER_BARRIERS) + per(NARROW_KEPT_GLOBAL) > 0.0 {
         tracing::info!(
             "SCHED CENSUS narrow (per frame): {:.1} buffer entries named as resource barriers, {:.1} stayed global \
@@ -502,5 +693,38 @@ mod tests {
         if let Some(m) = LAST.lock().unwrap().as_mut() {
             m.remove(&list);
         }
+    }
+
+    #[test]
+    fn planted_raw_is_required_and_no_hazard_is_narrowable() {
+        // Per-resource dependency reconstruction: a planted write->barrier->read
+        // on a unique range must classify the barrier REQUIRED (a RAW was seen)
+        // and record the read as its next consumer; a barrier with no write is
+        // NARROWABLE and counted as having no tracked writer (the reachability
+        // diagnostic that guards against a vacuous tracker). Uses the hazard core
+        // `note_dispatch_writes` directly (NOT `dispatch_counted`) so it never
+        // touches the global fusion counters the fusion test asserts deltas on;
+        // unique range so parallel tests' writes never meet it; counter deltas.
+        let list = 0x00DE_9000u64;
+        let r = (0x9000_0000u64, 0x9000_0100u64);
+        let req0 = COUNT[DEP_REQUIRED_HAZARD].load(Relaxed);
+        let nar0 = COUNT[DEP_NARROWABLE].load(Relaxed);
+        let nw0 = COUNT[DEP_NO_WRITER].load(Relaxed);
+        let bar0 = COUNT[DEP_BARRIERS].load(Relaxed);
+        let cr0 = COUNT[DEP_CONSUMER_READ].load(Relaxed);
+        // Plant a write to r, then a barrier naming r: a RAW was seen -> REQUIRED.
+        note_dispatch_writes(list, &[r], true);
+        classify_buffer_range(list, r.0, r.1);
+        assert_eq!(COUNT[DEP_REQUIRED_HAZARD].load(Relaxed) - req0, 1, "planted RAW must be REQUIRED");
+        assert_eq!(COUNT[DEP_NO_WRITER].load(Relaxed) - nw0, 0, "the tracker saw the planted write (reachability)");
+        // The next reader of r is the barrier's consumer.
+        note_dispatch_writes(list, &[r], false);
+        assert_eq!(COUNT[DEP_CONSUMER_READ].load(Relaxed) - cr0, 1, "the next reader is the consumer");
+        // Negative control: a barrier on a range with no write -> NARROWABLE.
+        let empty = (0x9000_2000u64, 0x9000_2100u64);
+        classify_buffer_range(list, empty.0, empty.1);
+        assert_eq!(COUNT[DEP_NARROWABLE].load(Relaxed) - nar0, 1, "no hazard seen -> NARROWABLE");
+        assert_eq!(COUNT[DEP_NO_WRITER].load(Relaxed) - nw0, 1, "no tracked writer counted");
+        assert_eq!(COUNT[DEP_BARRIERS].load(Relaxed) - bar0, 2);
     }
 }

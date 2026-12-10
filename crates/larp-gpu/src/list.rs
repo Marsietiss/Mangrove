@@ -2107,6 +2107,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
     }
     if crate::sched::census_on() {
         crate::sched::title_sync(true);
+        crate::sched::classify_flush(0);
     }
     let _ = (this, flags, control);
 }
