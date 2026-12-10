@@ -143,30 +143,25 @@ pub fn census(m: &Meshlet, half: u32) -> MeshletCensus {
         primitive_count: m.primitive_count,
         ..Default::default()
     };
-    // Vertices referenced by primitives that touch the low / high half.
-    let mut low: Vec<bool> = vec![false; m.vertex_count as usize];
-    let mut high: Vec<bool> = vec![false; m.vertex_count as usize];
+    // Vertices referenced by a primitive that spans BOTH halves: a 64-vertex re-split must
+    // duplicate these (the primitive cannot live in one vertex-half group). A vertex in
+    // either half counts — what matters is that a cross-half primitive references it.
+    let mut cross: Vec<bool> = vec![false; m.vertex_count as usize];
     for p in 0..m.primitive_count as usize {
         let b = 3 * p;
         let tri = [m.indices[b], m.indices[b + 1], m.indices[b + 2]];
-        let mut has_lo = false;
-        let mut has_hi = false;
-        for &v in &tri {
-            if (v as usize) < low.len() {
-                if v < half {
-                    has_lo = true;
-                    low[v as usize] = true;
-                } else {
-                    has_hi = true;
-                    high[v as usize] = true;
+        let has_lo = tri.iter().any(|&v| v < half);
+        let has_hi = tri.iter().any(|&v| v >= half);
+        if has_lo && has_hi {
+            c.cross_half_primitives += 1;
+            for &v in &tri {
+                if (v as usize) < cross.len() {
+                    cross[v as usize] = true;
                 }
             }
         }
-        if has_lo && has_hi {
-            c.cross_half_primitives += 1;
-        }
     }
-    c.shared_across_halves = low.iter().zip(&high).filter(|(l, h)| **l && **h).count() as u32;
+    c.shared_across_halves = cross.iter().filter(|&&x| x).count() as u32;
     let subs = repack(m, REPACK_MAX, REPACK_MAX);
     c.bins = subs.len() as u32;
     c.repacked_vertices = subs.iter().map(|s| s.vertex_count()).sum();

@@ -1450,6 +1450,7 @@ fn occ_mesh_repack_declaration() {
         }
     }
     super::xcost::TAP.set(tap_before);
+    for b in &bad { eprintln!("BAD: {b}"); }
     println!("mesh repack declaration: {counted} counted, {sound} sound at 64/64, {blank} blank, {skipped} not run");
     assert!(counted > 0, "no job wrote an output value: the check proves nothing");
     assert!(bad.is_empty(), "{bad:#?}");
