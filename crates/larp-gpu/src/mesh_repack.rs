@@ -244,10 +244,11 @@ pub(crate) fn census_line(label: &str, buf: &[u32], base: usize, count: u32, lay
 mod tests {
     use super::*;
 
-    /// A layout with the counts at +0/+1, the unique-vertex list at +2 and the primitive
-    /// indices at +2+128 (a 128-vertex record), stride 256 dwords.
+    /// A layout with the counts at +0/+1, the unique-vertex list at +2 (128 entries: 2..129)
+    /// and the primitive indices at +130 (3*128=384 entries: 130..513), stride 576 dwords
+    /// (large enough to hold both lists in one record for the test).
     fn layout() -> MeshletLayout {
-        MeshletLayout { stride: 256, vert_count: 0, prim_count: 1, vertex_refs: 2, indices: 2 + 128 }
+        MeshletLayout { stride: 576, vert_count: 0, prim_count: 1, vertex_refs: 2, indices: 2 + 128 }
     }
 
     /// Build a buffer of `n` meshlet records, each a fan over its 128 local vertices with
