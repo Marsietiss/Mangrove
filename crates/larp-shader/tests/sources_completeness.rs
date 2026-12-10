@@ -77,6 +77,8 @@ fn registered() -> Vec<&'static str> {
     let mut all = larp_shader::sources().to_vec();
     all.extend_from_slice(larp_shader::scoped_sources());
     all.extend_from_slice(larp_shader::aux_sources());
+    // The switched files (`switched_sources`, keyed only while their switch is on) are registered too.
+    all.extend(larp_shader::switched_sources().iter().map(|(_, _, text)| *text));
     all
 }
 

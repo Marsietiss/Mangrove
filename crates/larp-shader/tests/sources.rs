@@ -170,6 +170,7 @@ const AUX: &[&str] = &[
     "emit/cache_key_tests.rs",
     "emit/equiv_tests.rs",
     "emit/occ_tests.rs",
+    "emit/native_f8425d3c_tests.rs",
     "emit/xcost_tests.rs",
     "emit/host.rs",
     "emit/rect.rs",
@@ -459,7 +460,7 @@ fn switched_code_is_reached_only_under_its_switch() {
         .collect();
     let mut expected: Vec<(String, String)> = [
         ("emit/bitcode.rs", "pub mod legacy;"),
-        ("emit/bitcode/opt.rs", "self.prove_legacy_muls();"),
+        ("emit/bitcode/opt.rs", "if crate::emit::xcost::legacy_mul_prove() && self.prove_legacy_muls().proven > 0 {"),
         ("emit/xcost.rs", "let (seen, proven) = super::bitcode::legacy::counts();"),
     ]
     .iter()
@@ -471,8 +472,10 @@ fn switched_code_is_reached_only_under_its_switch() {
     assert_eq!(found, expected, "a new reach into a switched file: audit the key");
     let opt = &texts.iter().find(|(n, _)| n == "emit/bitcode/opt.rs").unwrap().1;
     let lines: Vec<&str> = opt.lines().map(str::trim).collect();
-    let at = lines.iter().position(|l| *l == "self.prove_legacy_muls();").unwrap();
-    assert_eq!(lines[at - 1], "if crate::emit::xcost::legacy_mul_prove() {", "the pass is not under its switch");
+    // LARP-UPDATE-1 joined the switch and the call into one condition (the dead pass reruns
+    // when a guard is left out); the call still runs only under the switch, first in the `&&`.
+    let at = lines.iter().position(|l| l.contains("self.prove_legacy_muls()")).unwrap();
+    assert!(lines[at].starts_with("if crate::emit::xcost::legacy_mul_prove() && self.prove_legacy_muls()"), "the pass is not under its switch");
     // The switched list is these files, with their switch.
     let switched = larp_shader::switched_sources();
     assert_eq!(switched.len(), SWITCHED.len());
