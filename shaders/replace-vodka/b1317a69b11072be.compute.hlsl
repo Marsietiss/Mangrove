@@ -45,8 +45,31 @@ ByteAddressBuffer table_lists : register(t252, space1);
 
 static const uint MAX_ELEMENT = 134217727u;
 
+// VODKA-PORT-1 differential scaffolding (inert in the production fused build). b1317a69 scatters
+// through group-shared atomics, so the position of an element within its 8-bit MSB bucket is racy
+// on BOTH the translation and the replacement: an in-place element compare (native_check.hlsli's
+// check_element) is INVALID here. The check arm is instead a per-bucket MULTiset observer: it
+// histograms the input (bufIn) and the translation's output (bufOut) by top byte and compares
+// count + xor + sum per bucket (integers, tolerance 0). That is the invariant the scatter preserves
+// (a correct bucket partition of the input); the offline differential compares the replacement's
+// actual scatter multisets against the translation's. NATIVE_PLANTED (device test only) MUST fail.
+#ifndef NATIVE_PLANTED
+#define NATIVE_PLANTED 0
+#endif
+#define NATIVE_CHECK_DWORD 7
+#include "../native/native_check.hlsli"
+
 groupshared uint hist[256];
 groupshared uint block_sum[16];
+
+#ifdef NATIVE_CHECK
+groupshared uint in_cnt[256];
+groupshared uint in_xor[256];
+groupshared uint in_sum[256];
+groupshared uint out_cnt[256];
+groupshared uint out_xor[256];
+groupshared uint out_sum[256];
+#endif
 
 uint table_slot(uint table_base, uint byte_off)
 {
@@ -60,6 +83,51 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     uint count_idx = ud[1].z;
     uint group     = gid.x + ud[2].z;
 
+#ifdef NATIVE_CHECK
+    // The check arm: a per-bucket multiset observer (see the header). No scatter, no early return
+    // (every thread reaches NFINISH). For group != 0 or count == 0 it compares zeroed stats.
+    uint cnt = 0u;
+    Buffer<float4>   bufIn  = ResourceDescriptorHeap[table_slot(table0, 0u)];
+    RWBuffer<float4> bufOut = ResourceDescriptorHeap[table_slot(table0, 32u)];
+    if (group == 0u)
+    {
+        RWBuffer<float4> bufCount = ResourceDescriptorHeap[table_slot(table0, 64u)];
+        cnt = asuint(bufCount[min(count_idx, MAX_ELEMENT)].x);
+    }
+    if (tid < 256u)
+    {
+        in_cnt[tid] = 0u; in_xor[tid] = 0u; in_sum[tid] = 0u;
+        out_cnt[tid] = 0u; out_xor[tid] = 0u; out_sum[tid] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = tid; i < cnt; i += 256u)
+    {
+        uint vin = asuint(bufIn[min(i, MAX_ELEMENT)].x);
+        uint bi = vin >> 24u;
+        uint o;
+        InterlockedAdd(in_cnt[bi], 1u, o);
+        InterlockedXor(in_xor[bi], vin, o);
+        InterlockedAdd(in_sum[bi], vin, o);
+        uint vout = asuint(bufOut[min(i, MAX_ELEMENT)].x);
+        uint bo = vout >> 24u;
+#if NATIVE_PLANTED == 1
+        bo = (bo + 1u) & 255u;   // observer mis-buckets the output: MUST report beyond
+#elif NATIVE_PLANTED == 2
+        vout = vout + 1u;        // observer corrupts the output value: MUST report beyond
+#endif
+        InterlockedAdd(out_cnt[bo], 1u, o);
+        InterlockedXor(out_xor[bo], vout, o);
+        InterlockedAdd(out_sum[bo], vout, o);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < 256u)
+    {
+        chk_uint(in_cnt[tid], out_cnt[tid]);
+        chk_uint(in_xor[tid], out_xor[tid]);
+        chk_uint(in_sum[tid], out_sum[tid]);
+    }
+    NFINISH(tid);
+#else
     // Enforce single-group (`group == 0`) ownership uniformly before any LDS
     // or UAV traffic while keeping `ud[2].z` (`Other(260)` base_group) live.
     if (group != 0u)
@@ -116,10 +184,16 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     {
         float vf = bufIn[min(i, MAX_ELEMENT)].x;
         uint key = asuint(vf) >> 24u;
+#if NATIVE_PLANTED == 1
+        key = (key + 1u) & 255u;   // scatter to the wrong bucket: MUST fail the multiset differential
+#elif NATIVE_PLANTED == 2
+        vf = asfloat(asuint(vf) + 1u);   // corrupt the scattered value: MUST fail
+#endif
         uint pos;
         InterlockedAdd(hist[key], 1u, pos);
         // Matches the translation's single-component .x load and 4-channel broadcast
         // write (all four channels set to vf, write mask 15) on the typed RWBuffer<float4>.
         bufOut[min(pos, MAX_ELEMENT)] = float4(vf, vf, vf, vf);
     }
+#endif
 }

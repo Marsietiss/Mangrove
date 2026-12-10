@@ -24,8 +24,8 @@ use std::collections::BTreeMap;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::native_dc2_tests::{
-    base_case, compare, coverage, dumpbin, native_from, run, set_raw, set_tex3,
-    translate_as_launched, typed_entries, Case, Data, Rng, Ty, SENTINEL, SLOT_SCRATCH,
+    base_case, compare, coverage, dumpbin, native_from, run, set_raw, set_tex, set_tex3,
+    translate_as_launched, typed_entries, Case, Data, Out, Rng, Ty, SENTINEL, SLOT_SCRATCH,
 };
 use super::host::{Host, GPU_TEST_LOCK};
 
@@ -307,4 +307,155 @@ fn native_vodka_eae3498e_on_the_device() {
     };
     let (tt, te, tf) = (med(&t_pso), med(&exact), med(&fused));
     eprintln!("{hash} card time (65536 tiles, 64 groups), median of 5 x {reps}: translation {tt:.2} us, exact {te:.2} us ({:.2}x), fused {tf:.2} us ({:.2}x)", tt / te, tt / tf);
+}
+
+// ---------------------------------------------------------------------------------------------
+// b1317a69b11072be: 256-bucket 8-bit MSB radix histogram + prefix + scatter. HIGH-RISK (VODKA #23:
+// an AMD device removal at this dispatch; the pass is load-bearing). The scatter's within-bucket
+// order is racy on BOTH sides, so the differential compares per-bucket MULTISETS, not positions.
+// ---------------------------------------------------------------------------------------------
+
+/// A radix case: `count` elements (the .x of bufIn), bufCount[0].x = count, bufOut sentinel.
+/// Returns the case and the input value bits (the ground-truth multiset).
+fn case_b13(typed: &BTreeMap<(u32, u32), Ty>, count: u32, seed: u64) -> (Case, Vec<u32>) {
+    let mut c = base_case("b13", typed, &[], 16, 16, seed, &mut |rng, _k, _ty| {
+        [rng.u(), 0, 0, 0]
+    });
+    c.groups = (1, 1, 1);
+    let mut rng = Rng::new(seed ^ 0xb131);
+    // bufIn (tab0+0 -> (1,0)): count random float values, a spread of top bytes (incl. 0 and 255).
+    let vals: Vec<u32> = (0..count).map(|i| {
+        if i % 97 == 0 { 0 }                       // bucket 0
+        else if i % 89 == 0 { 0xff00_0000 | (rng.u() & 0x00ff_ffff) }  // bucket 255
+        else { rng.u() }
+    }).collect();
+    // A typed SRV needs at least one element (a 0-element view is invalid); count 0 reads none.
+    let buf_in: Vec<[u32; 4]> = if vals.is_empty() { vec![[0u32; 4]] } else { vals.iter().map(|v| [*v, 0, 0, 0]).collect() };
+    set_buf(&mut c, (1, 0), buf_in);
+    // bufCount (tab0+64 -> (1,2)): [0].x = count (asuint), rest 0.
+    let mut buf_count = vec![[0u32; 4]; 8];
+    buf_count[0] = [count, 0, 0, 0];
+    set_buf(&mut c, (1, 2), buf_count);
+    // bufOut (tab0+32 -> (1,1)): sentinel, count elements (+ slack).
+    set_buf(&mut c, (1, 1), vec![[SENTINEL; 4]; count as usize + 16]);
+    (c, vals)
+}
+
+/// The per-bucket sorted multiset of a run's bufOut .x values over [0,count).
+fn bucket_multiset(o: &Out, k: (u32, u32), count: usize) -> Vec<Vec<u32>> {
+    let dwords = &o.written[&k];
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); 256];
+    for i in 0..count {
+        let v = dwords[i * 4];
+        buckets[(v >> 24) as usize].push(v);
+    }
+    for b in &mut buckets {
+        b.sort_unstable();
+    }
+    buckets
+}
+
+/// The ground-truth per-bucket multiset of the input values.
+fn input_multiset(vals: &[u32]) -> Vec<Vec<u32>> {
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); 256];
+    for &v in vals {
+        buckets[(v >> 24) as usize].push(v);
+    }
+    for b in &mut buckets {
+        b.sort_unstable();
+    }
+    buckets
+}
+
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand"]
+fn native_vodka_b1317a69_on_the_device() {
+    let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hash = "b1317a69b11072be";
+    let t = translate_as_launched(&container(hash));
+    let parsed = typed_entries(&dumpbin(&t.dxil));
+    assert_eq!(parsed.get(&(1, 1)), Some(&Ty::RwBufF), "{hash}: bufOut not recovered: {parsed:?}");
+    assert_eq!(parsed.get(&(1, 2)), Some(&Ty::RwBufF), "{hash}: bufCount not recovered: {parsed:?}");
+    // bufIn (tab0+0) is a typed float4 SRV the parser's handle chain does not recover; bind it
+    // explicitly (the coverage + multiset asserts below prove the inputs reach the stores).
+    let mut typed = parsed.clone();
+    typed.insert((1, 0), Ty::BufF);
+    let host = Host::new().expect("device");
+    let (root, t_pso) = host.compute_pipeline(&t).expect("the translation's pipeline");
+    let pso = |defs: &[&str]| host.compute_pipeline_with(&root, &native_from("replace-vodka", hash, defs)).expect("a native pipeline");
+    let fused = pso(&[]);
+    let exact = pso(&["NATIVE_EXACT"]);
+    let planted1 = pso(&["NATIVE_PLANTED=1"]);
+    let planted2 = pso(&["NATIVE_PLANTED=2"]);
+    let check = pso(&["NATIVE_CHECK"]);
+    let check_p1 = pso(&["NATIVE_CHECK", "NATIVE_PLANTED=1"]);
+    let check_p2 = pso(&["NATIVE_CHECK", "NATIVE_PLANTED=2"]);
+    let (mut p1_caught, mut p2_caught, mut ck1_caught, mut ck2_caught) = (false, false, false, false);
+    for (mode, count) in [1000u32, 65536, 300000].iter().enumerate() {
+        let (case, vals) = case_b13(&typed, *count, 400 + mode as u64);
+        let want = input_multiset(&vals);
+        let tr = run(&host, &root, &t, &[&t_pso], &case, 1, None);
+        let trm = bucket_multiset(&tr, (1, 1), *count as usize);
+        assert_eq!(trm, want, "{hash} case {mode}: the translation's scatter is not the input's bucket partition");
+        let wrote = tr.written[&(1, 1)].iter().take(*count as usize * 4).filter(|&&x| x != SENTINEL).count();
+        eprintln!("{hash} case {mode} (count {count}): translation wrote {wrote}/{} dwords", count * 4);
+        assert!(wrote > 0, "{hash} case {mode}: the translation wrote nothing");
+        let fu = run(&host, &root, &t, &[&fused], &case, 1, None);
+        let fum = bucket_multiset(&fu, (1, 1), *count as usize);
+        let beyond = trm.iter().zip(&fum).filter(|(a, b)| a != b).count();
+        eprintln!("{hash} case {mode}: fused vs translation: {beyond}/256 buckets differ");
+        assert_eq!(fum, want, "{hash} case {mode}: fused scatter is not the input's bucket partition");
+        let ex = run(&host, &root, &t, &[&exact], &case, 1, None);
+        let exm = bucket_multiset(&ex, (1, 1), *count as usize);
+        assert_eq!(exm, want, "{hash} case {mode}: exact scatter is not the input's bucket partition");
+        let p1 = run(&host, &root, &t, &[&planted1], &case, 1, None);
+        let p1m = bucket_multiset(&p1, (1, 1), *count as usize);
+        let d1 = trm.iter().zip(&p1m).filter(|(a, b)| a != b).count();
+        eprintln!("{hash} case {mode}: planted 1 (wrong bucket): {d1}/256 buckets differ");
+        p1_caught |= d1 > 0;
+        let p2 = run(&host, &root, &t, &[&planted2], &case, 1, None);
+        let p2m = bucket_multiset(&p2, (1, 1), *count as usize);
+        let d2 = trm.iter().zip(&p2m).filter(|(a, b)| a != b).count();
+        eprintln!("{hash} case {mode}: planted 2 (corrupt value): {d2}/256 buckets differ");
+        p2_caught |= d2 > 0;
+        // Check mode: translation first, then the bucket-multiset observer; the title's output kept.
+        let word = SLOT_SCRATCH | 5u32 << 21;
+        let ck = run(&host, &root, &t, &[&t_pso, &check], &case, 1, Some((7, word)));
+        let ckm = bucket_multiset(&ck, (1, 1), *count as usize);
+        assert_eq!(ckm, want, "{hash} case {mode}: check mode changed the translation's scatter");
+        eprintln!("{hash} case {mode}: check record {:?}", &ck.record[..10]);
+        assert_eq!(ck.record[0], 6, "{hash} case {mode}: record number");
+        assert_eq!(ck.record[1], 1, "{hash} case {mode}: groups counted");
+        assert!(ck.record[2] > 0, "{hash} case {mode}: no values compared (vacuous observer)");
+        assert_eq!(ck.record[5], 0, "{hash} case {mode}: check beyond tolerance");
+        let kp1 = run(&host, &root, &t, &[&t_pso, &check_p1], &case, 1, Some((7, word)));
+        ck1_caught |= kp1.record[5] > 0;
+        let kp2 = run(&host, &root, &t, &[&t_pso, &check_p2], &case, 1, Some((7, word)));
+        ck2_caught |= kp2.record[5] > 0;
+    }
+    // count == 0: both sides write nothing (the fused early-exit), the observer compares zero stats.
+    {
+        let (case, _vals) = case_b13(&typed, 0, 999);
+        let tr = run(&host, &root, &t, &[&t_pso], &case, 1, None);
+        let fu = run(&host, &root, &t, &[&fused], &case, 1, None);
+        assert!(tr.written[&(1, 1)].iter().all(|&x| x == SENTINEL), "{hash} count 0: translation wrote");
+        assert!(fu.written[&(1, 1)].iter().all(|&x| x == SENTINEL), "{hash} count 0: fused wrote");
+        let word = SLOT_SCRATCH | 5u32 << 21;
+        let ck = run(&host, &root, &t, &[&t_pso, &check], &case, 1, Some((7, word)));
+        assert_eq!(ck.record[5], 0, "{hash} count 0: check beyond");
+        eprintln!("{hash} count 0: no writes either side; check record {:?}", &ck.record[..10]);
+    }
+    assert!(p1_caught, "{hash}: planted 1 never caught");
+    assert!(p2_caught, "{hash}: planted 2 never caught");
+    assert!(ck1_caught, "{hash}: check observer never saw planted 1 (vacuous)");
+    assert!(ck2_caught, "{hash}: check observer never saw planted 2 (vacuous)");
+    let (big, _vals) = case_b13(&typed, 300000, 900);
+    let reps: u32 = env("LARP_NATIVE_REPS").map_or(16, |r| r.parse().expect("reps"));
+    let med = |p: &ID3D12PipelineState| {
+        let mut v: Vec<f64> = (0..5).map(|_| run(&host, &root, &t, &[p], &big, reps, None).us).collect();
+        v.sort_by(f64::total_cmp);
+        v[2]
+    };
+    let (tt, te, tf) = (med(&t_pso), med(&exact), med(&fused));
+    eprintln!("{hash} card time (300000 elements), median of 5 x {reps}: translation {tt:.2} us, exact {te:.2} us ({:.2}x), fused {tf:.2} us ({:.2}x)", tt / te, tt / tf);
 }
