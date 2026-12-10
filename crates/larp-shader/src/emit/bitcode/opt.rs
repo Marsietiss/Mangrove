@@ -524,8 +524,9 @@ impl Module {
             }
         }
         // `LARP_LEGACY_MUL_PROVE` (`bitcode/legacy.rs`); off, nothing here runs.
-        if crate::emit::xcost::legacy_mul_prove() {
-            self.prove_legacy_muls();
+        // A guard it leaves out has its compares unread: the dead pass runs again.
+        if crate::emit::xcost::legacy_mul_prove() && self.prove_legacy_muls().proven > 0 {
+            dead_clean = false;
         }
         if passes & DEAD != 0 {
             if !dead_clean {
@@ -3094,6 +3095,41 @@ mod tests {
         m.call(b, f_store, vec![op_store, uav, c0, undef, s, s, s, s, all, c4]);
         m.terminate(b, Term::Ret);
         m
+    }
+
+    /// `LARP_LEGACY_MUL_PROVE` leaves a guard out after the clean-up rounds, and the
+    /// dead pass then takes its compare. Must fail: the dead pass skipped because a round
+    /// had run it (`dead_clean`), which leaves the unread compare in the shader.
+    #[test]
+    fn a_legacy_guard_proved_needless_leaves_no_compare() {
+        use crate::emit::bitcode::pred;
+        use crate::emit::xcost::Override;
+        let compares = |legacy: bool| {
+            let _o = Override::set(0, legacy, 0);
+            // Three reads and a store of their sum; here the sum is one factor of a
+            // guarded product of unsigned integers, which the pass proves needless.
+            let mut m = three_read_module(false);
+            let store = *m.blocks[0].body.last().expect("the store");
+            let Op::Call(f, args) = m.insts[store as usize].op.clone() else { panic!("the store is a call") };
+            m.blocks[0].body.pop();
+            let float = m.float();
+            let i32t = m.int(32);
+            let x = m.cast(0, Cast::UiToFp, args[4], float);
+            let zero = m.f32(0);
+            let c = m.cmp(0, pred::OEQ, x, zero);
+            let product = m.bin(0, Bin::Mul, x, x);
+            let guarded = m.select(0, c, zero, product);
+            let bits = m.cast(0, Cast::Bitcast, guarded, i32t);
+            let mut args = args;
+            for a in &mut args[4..8] {
+                *a = bits;
+            }
+            m.call(0, V::Func(f), args);
+            m.optimise(ALL);
+            m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(..))).count()
+        };
+        assert_eq!(compares(false), 1, "the guard is not there with the switch off (positive control)");
+        assert_eq!(compares(true), 0, "the guard's compare stayed");
     }
 
     /// The dwords each raw read of `m` reads (its mask's bits), in order.
