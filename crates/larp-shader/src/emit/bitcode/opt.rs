@@ -512,7 +512,11 @@ impl Module {
                     dead_clean = false;
                 }
                 if passes & WIDE != 0 {
-                    changed |= self.coalesce_raw_loads();
+                    // The joined reads leave the old ones unread: the dead pass runs again.
+                    if self.coalesce_raw_loads() {
+                        changed = true;
+                        dead_clean = false;
+                    }
                 }
                 if !changed {
                     break;
