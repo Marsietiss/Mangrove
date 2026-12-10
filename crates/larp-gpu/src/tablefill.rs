@@ -262,6 +262,7 @@ pub(crate) fn writes(i: u32) -> u64 {
 /// The device is about to write the view descriptors `[dst, dst + len)`
 /// (bytes): in a rewrite of a global table, each persistent table they meet is
 /// kept from draws until the rewrite ends.
+#[cfg(feature = "defer-lists")]
 pub(crate) fn will_write(dst: u64, len: u64) {
     if !crate::list::tables_rewriting() {
         return;

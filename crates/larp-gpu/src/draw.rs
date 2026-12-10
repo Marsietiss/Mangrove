@@ -2687,6 +2687,25 @@ impl State {
     /// another address is a persistent table's or nothing described it,
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
+    #[cfg(not(feature = "defer-lists"))]
+    pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        let slots = &mut self.table_slots[usize::from(compute)];
+        let s = slot as usize;
+        if slots.len() <= s {
+            slots.resize_with(s + 1, SlotTable::default);
+        }
+        let at = &mut slots[s];
+        if let Some(layout) = crate::tablefill::noted(handle) {
+            // (Whether the list of the fill before stands: a build from it.)
+            at.built.prior = at.built.made;
+            (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+        } else if at.table != handle || at.described == Described::None {
+            (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+        }
+        set(self.roots(compute), slot, Root::Table(handle));
+    }
+
+    #[cfg(feature = "defer-lists")]
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
         self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
     }
@@ -2694,6 +2713,7 @@ impl State {
     /// [`Self::set_table`] with the fill noted taken already
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
+    #[cfg(feature = "defer-lists")]
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
@@ -5651,6 +5671,7 @@ impl State {
                 .filter(|s| s.table == table)
                 .map_or(Described::None, |s| s.described);
             // (Not while the title rewrites that table: `crate::list::thin`.)
+            #[cfg(feature = "defer-lists")]
             let _table = match described {
                 Described::Persistent(i) => crate::list::table_reading(i),
                 _ => None,

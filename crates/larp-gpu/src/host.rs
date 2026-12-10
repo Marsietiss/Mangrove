@@ -14909,6 +14909,7 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         self.line_frames += 1;
+        #[cfg(feature = "defer-lists")]
         crate::list::thin_frame(now);
         self.plots.frame();
         crate::overlay::perf::frame();

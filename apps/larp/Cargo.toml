@@ -44,6 +44,9 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Upstream #3863 `LARP_DEFER_LISTS` (deferred list translation): built only when
+# asked for (`--features defer-lists`); without it the old code, byte for byte in source.
+defer-lists = ["larp-hle/defer-lists"]
 
 [lints]
 workspace = true

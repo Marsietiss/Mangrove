@@ -1222,6 +1222,7 @@ fn write_record(handle: u64, view: View) -> bool {
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     // A view made straight into a persistent table in a rewrite.
+    #[cfg(feature = "defer-lists")]
     crate::tablefill::will_write(handle, 1);
     let _writing = writing(handle);
     match carried {
@@ -1669,6 +1670,7 @@ fn event_record(handle: u64, view: View) {
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // A persistent table's lock, if this is one's slot in a rewrite, before
     // the host heap's lock below, not under it.
+    #[cfg(feature = "defer-lists")]
     crate::tablefill::will_write(handle, 1);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
@@ -1770,6 +1772,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
         // Before the first slot changes (`crate::list::thin`).
+        #[cfg(feature = "defer-lists")]
         if kind == VIEWS_KIND {
             crate::tablefill::will_write(dst, len);
         }

@@ -47,6 +47,9 @@ larp-shader = { workspace = true, features = ["host"] }
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
+# Upstream #3863's deferred list translation (`list::thin`, `LARP_DEFER_LISTS`):
+# compiled only when asked for, so a plain build is the old code.
+defer-lists = []
 
 [lints]
 workspace = true

@@ -1003,7 +1003,7 @@ extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
 /// A root shader resource or unordered access view: with the size the
 /// engine's setter stored on this thread (`crate::rootsize`, taken now).
 fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
-    let size = state::root_size(compute, uav, slot, address);
+    let size = state::root_size_at_call(compute, uav, slot, address);
     front(this).put(ROOT_VIEW, &[u64::from(compute) | u64::from(slot) << 32, address, size]);
 }
 extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
