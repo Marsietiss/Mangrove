@@ -109,7 +109,7 @@ pub fn mesh_counts() -> (u64, u64) {
 /// program's translation. The other switches of `crate::SWITCHES` act on what the lowering
 /// or the clean-up meets in the program (an f16 narrowing, a legacy multiply's guard, raw
 /// reads), known only once it is translated, and so stay in every program's key.
-pub const PER_PROGRAM: &[&str] = &["LARP_MESH_LOOP", "LARP_MESH_DECL_BOUNDS"];
+pub const PER_PROGRAM: &[&str] = &["LARP_MESH_LOOP", "LARP_MESH_DECL_BOUNDS", "LARP_MESH_SPLIT_GROUPS"];
 
 /// `LARP_MESH_LOOP`'s admission by a mesh group's lane count: the waves of 32 it loops
 /// over, `None` where it leaves the program whatever it is set to (a group of one wave or
@@ -207,10 +207,82 @@ pub fn decl_bounds_may_change(native: &crate::native::NativeProgram) -> bool {
     matches!(native.io, crate::native::StageIo::Ms(_))
 }
 
+/// `LARP_MESH_SPLIT_GROUPS` (DC-ARCH-1): one meshlet -> two mesh groups, each declaring
+/// half the primitives, halving the per-group primitive output reservation. Off = the
+/// old single-group translation, byte-identical.
+pub fn split_groups() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SPLIT_OVERRIDE.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_MESH_SPLIT_GROUPS").ok().as_deref()))
+}
+
+/// Whether `LARP_MESH_SPLIT_GROUPS`'s code runs at all (`crate::switched_sources`).
+pub fn split_groups_on() -> bool {
+    split_groups()
+}
+
+/// Whether the split can change `native`: a mesh program (the declaration it halves and
+/// the group-id/export remap are a mesh program's alone).
+pub fn split_groups_may_change(native: &crate::native::NativeProgram) -> bool {
+    matches!(native.io, crate::native::StageIo::Ms(_))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPLIT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The split's planted wrong form (tests): declare 1 primitive a group, too low,
+    /// which the device differential must catch as clipped primitives.
+    static SPLIT_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The split's planted too-low declaration (tests only).
+#[cfg(test)]
+pub(crate) fn split_plant() -> bool {
+    SPLIT_PLANT.get()
+}
+
+#[cfg(test)]
+pub(crate) struct SplitPlant(bool);
+
+#[cfg(test)]
+impl SplitPlant {
+    pub(crate) fn set(on: bool) -> Self {
+        Self(SPLIT_PLANT.replace(on))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SplitPlant {
+    fn drop(&mut self) {
+        SPLIT_PLANT.set(self.0);
+    }
+}
+
+/// While alive, `LARP_MESH_SPLIT_GROUPS` reads as given on this thread.
+#[cfg(test)]
+pub(crate) struct SplitOverride(Option<bool>);
+
+#[cfg(test)]
+impl SplitOverride {
+    pub(crate) fn set(on: bool) -> Self {
+        Self(SPLIT_OVERRIDE.replace(Some(on)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SplitOverride {
+    fn drop(&mut self) {
+        SPLIT_OVERRIDE.set(self.0);
+    }
+}
+
 /// For each of [`PER_PROGRAM`], in order, whether it can change the translation of the
 /// program `native` (`super::per_program_admissions` for a container).
 pub fn may_change(native: &crate::native::NativeProgram) -> [bool; PER_PROGRAM.len()] {
-    [mesh_loop_may_change(native), decl_bounds_may_change(native)]
+    [mesh_loop_may_change(native), decl_bounds_may_change(native), split_groups_may_change(native)]
 }
 
 /// `LARP_XLATE_LOADS` bits.

@@ -3034,6 +3034,19 @@ impl<'a> Lower<'a> {
                     Err(why) => super::xcost::count_decl_bounds(Err(why)),
                 }
             }
+            // `LARP_MESH_SPLIT_GROUPS` (DC-ARCH-1): one meshlet -> two mesh groups,
+            // each declaring half the primitives (the reservation lever). The
+            // group-id and primitive-export remap below + the doubled dispatch keep
+            // every console primitive; off, nothing here runs.
+            if super::xcost::split_groups()
+                && super::mesh_split::admits(ms.threads, decl.max_vertices, decl.max_primitives, ms.topology)
+            {
+                decl.max_primitives = super::mesh_split::SPLIT_PRIMS;
+                #[cfg(test)]
+                if super::xcost::split_plant() {
+                    decl.max_primitives = 1;
+                }
+            }
             s.mesh = Some(decl);
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
@@ -4060,6 +4073,14 @@ impl<'a> Lower<'a> {
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
+                };
+                // LARP_MESH_SPLIT_GROUPS: two groups per meshlet, both halves read
+                // meshlet groupId>>1 (the half itself is groupId&1, used at the export).
+                let g = if self.mesh_split_active() {
+                    let one = self.s.m.i32(1);
+                    self.s.m.bin(self.s.entry, Bin::LShr, g, one)
+                } else {
+                    g
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
@@ -15003,13 +15024,53 @@ impl<'a> Lower<'a> {
         self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, v, v, v, v, one, four]);
     }
 
+    /// Whether `LARP_MESH_SPLIT_GROUPS` split this program (the original declaration
+    /// admits it; the same test the declaration site used). Off: false, nothing remaps.
+    fn mesh_split_active(&self) -> bool {
+        if !super::xcost::split_groups() {
+            return false;
+        }
+        match &self.x.native.io {
+            StageIo::Ms(ms) => super::mesh_split::admits(ms.threads, ms.max_vertices, ms.max_primitives, ms.topology),
+            _ => false,
+        }
+    }
+
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
     /// indices 0: no area).
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        // LARP_MESH_SPLIT_GROUPS: group half h emits console primitives [64h,64h+64)
+        // into host slots [0,64). The host slot is flat-64h; only lanes in the half
+        // export (the in-half guard replaces the lane<count guard). The vertices are
+        // all written by both groups, so the indices reference present vertices.
+        let split = self.mesh_split_active();
+        let mut host_slot = flat;
+        let mut split_guard: Option<V> = None;
+        if split {
+            let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+            // The actual per-group primitive declaration (64 normally; the planted
+            // too-low form makes it 1, so the export guard clips detectably).
+            let per_group = self.s.mesh.map_or(super::mesh_split::SPLIT_PRIMS, |m| m.max_primitives);
+            let prims = self.s.m.i32(per_group);
+            let one = self.s.m.i32(1);
+            let half = self.s.m.bin(self.cur, Bin::And, g, one);
+            let base = self.s.m.bin(self.cur, Bin::Mul, half, prims);
+            host_slot = self.s.m.bin(self.cur, Bin::Sub, flat, base);
+            let lo = self.s.m.cmp(self.cur, pred::IUGE, flat, base);
+            let end = self.s.m.bin(self.cur, Bin::Add, base, prims);
+            let hi = self.s.m.cmp(self.cur, pred::IULT, flat, end);
+            split_guard = Some(self.s.m.bin(self.cur, Bin::And, lo, hi));
+        }
+        let guard = if split {
+            match (guard, split_guard) {
+                (Some(g), Some(sg)) => Some(self.s.m.bin(self.cur, Bin::And, g, sg)),
+                (None, Some(sg)) => Some(sg),
+                (g, _) => g,
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -15047,7 +15108,7 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
-        let mut args = vec![flat];
+        let mut args = vec![host_slot];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
         }
