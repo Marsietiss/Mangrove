@@ -3104,6 +3104,12 @@ mod tests {
             .filter_map(|&id| match &m.insts[id as usize].op {
                 Op::Call(f, args) if m.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") => {
                     m.int_k(args[4]).map(|(_, k)| (k as u32).count_ones())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     struct Kit {
         m: Module,
         b: usize,
@@ -3165,6 +3171,8 @@ mod tests {
         assert_eq!(off, vec![1, 1, 1, 1]);
         assert!(!on.contains(&3), "joined across a store: {on:?}");
         assert_eq!(on, vec![1, 1, 2], "the two reads after the store were not joined: {on:?}");
+    }
+
     #[test]
     fn simplify_cfg_coalesces_chains_dead_diamonds_and_unlocks_cross_block_loads() {
         // 1. Chain `entry -> b1 -> b2` with chained single-pred phis and duplicate
