@@ -124,6 +124,9 @@ mod xcost_tests;
 mod cache_key_tests;
 #[cfg(all(test, windows))]
 mod equiv_tests;
+/// DC-NATIVE-1: the native f8425d3c03df62a0 against the translation and the console's arithmetic.
+#[cfg(all(test, windows))]
+mod native_f8425d3c_tests;
 #[cfg(all(test, windows))]
 mod occ_tests;
 

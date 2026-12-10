@@ -89,6 +89,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+mod native;
 pub mod hdr;
 pub mod hwinfo;
 pub(crate) mod hudless;

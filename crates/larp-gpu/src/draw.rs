@@ -4621,6 +4621,9 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        // A program with native code (`crate::native`, `LARP_NATIVE_<HASH8>`, default off: not asked).
+        let native = crate::native::any_on() && self.native_dispatch(list, p, x, y, z);
+        if !native {
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4640,11 +4643,106 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The dispatch of bound compute pipeline `p` (`x` by `y` by `z` groups) by its program's
+    /// native code (`crate::native`), when its switch is on and its contract holds at this
+    /// dispatch: true when the work went into the list (native alone, or in check mode the
+    /// native code, the translation and the compare), false when the translation is to run as
+    /// ever. Every return between the candidate and the work is a counted refusal
+    /// (`crate::native::Refusal`).
+    fn native_dispatch(&mut self, list: &HostList, p: &HostPipeline, x: u32, y: u32, z: u32) -> bool {
+        use crate::native::{self, Refusal};
+        let Some(i) = native::candidate(p) else { return false };
+        let refuse = |why: Refusal| {
+            native::refused(i, why);
+            false
+        };
+        if let Err(why) = native::static_keys(i, p) {
+            return refuse(why);
+        }
+        let Some((param, dwords)) = p.stages[0].user_data else { return refuse(Refusal::Interface) };
+        if dwords < 8 {
+            return refuse(Refusal::Interface);
+        }
+        if z != 1 || x == 0 || y == 0 || x > crate::indirect::PART || y > crate::indirect::PART {
+            return refuse(Refusal::Shape);
+        }
+        // The views at the program's half places, found as the bind found them.
+        let heap = match self.heaps[0] {
+            0 => return refuse(Refusal::Table),
+            h => crate::descriptor::heap(h as This),
+        };
+        for &(slot, dword) in native::NATIVES[i].contract.half_places {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return refuse(Refusal::Table);
+            };
+            if heap.index(table).is_none() {
+                return refuse(Refusal::Table);
+            }
+            match half_place_format(heap, &self.live, table, dword) {
+                None => return refuse(Refusal::NoView),
+                // R16G16B16A16 FLOAT, UINT, SINT: four 16-bit channels, read as raw halves.
+                Some(10 | 12 | 14) => {}
+                Some(_) => return refuse(Refusal::Format),
+            }
+        }
+        let mode = native::mode(i);
+        let Some(pso) = native::pso(i, native::variant(i), p) else { return refuse(Refusal::Pipeline) };
+        if !mode.checks() {
+            // SAFETY: an open list; the native pipeline has the bound root signature, whose
+            // parameters the bind set.
+            unsafe {
+                list.list.SetPipelineState(&pso);
+                list.list.Dispatch(x, y, 1);
+            }
+            self.host_pipeline = pso.as_raw() as usize;
+            list.keep(&pso);
+            native::ran_native(i);
+            return true;
+        }
+        let Some(compare) = native::compare_variant(i).and_then(|v| native::pso(i, v, p)) else {
+            return refuse(Refusal::Pipeline);
+        };
+        if !native::fits(x, y) {
+            return refuse(Refusal::TooLarge);
+        }
+        let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
+        let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
+        host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
+        let number = native::check_number(i);
+        let barrier = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+        // SAFETY: an open list; the three pipelines have the bound root signature; user-data
+        // dwords 5-7 are read by no translation of the program (its contract: dword 4 alone),
+        // and are sent again at the next bind.
+        unsafe {
+            list.list.SetComputeRoot32BitConstant(param, slot, 5);
+            list.list.SetComputeRoot32BitConstant(param, x | y << 16, 6);
+            list.list.SetComputeRoot32BitConstant(param, number, 7);
+            list.list.SetPipelineState(&pso);
+            list.list.Dispatch(x, y, 1);
+            list.list.ResourceBarrier(&barrier);
+            list.list.SetPipelineState(&p.pso);
+            list.list.Dispatch(x, y, 1);
+            list.list.ResourceBarrier(&barrier);
+            list.list.SetPipelineState(&compare);
+            list.list.Dispatch(x, y, 1);
+        }
+        self.host_pipeline = compare.as_raw() as usize;
+        self.sent.forget(true, param);
+        list.keep(&pso);
+        list.keep(&compare);
+        list.keep(&scratch);
+        native::checked(i, number, x * y);
+        true
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7676,6 +7774,26 @@ fn half_twins(
         }
     }
     twins
+}
+
+/// The format of the typed buffer view at a half place (`dword` of the table at `table`), found
+/// as [`half_twins`] finds it: None when the place holds no typed buffer view (`crate::native`).
+fn half_place_format(
+    heap: &crate::descriptor::Heap,
+    live: &crate::descriptor::stage::Live,
+    table: u64,
+    dword: u32,
+) -> Option<u32> {
+    let handle = table + u64::from(dword / 8) * 32;
+    heap.index(handle)?;
+    let view = if let Some(r) = crate::descriptor::staged_record(handle)
+        && let Some(taken) = crate::descriptor::stage::find(&r, live)
+    {
+        Some(taken.view().clone())
+    } else {
+        crate::descriptor::view(handle)
+    };
+    crate::halves::buffer_format(view.as_ref()?)
 }
 
 /// The kind a list's entry is made readable as: its class in the table's

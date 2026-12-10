@@ -16,7 +16,7 @@ mod key_text;
 /// those under `tests/` and `target/`.
 const CRATES: [&str; 6] = ["larp-gpu", "larp-shader", "larp-pipeline", "larp-core", "larp-formats", "larp-tracy"];
 /// Files and folders of the workspace's root that go in too.
-const ROOT: [&str; 4] = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "shaders/omm"];
+const ROOT: [&str; 6] = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "shaders/omm", "shaders/native", "shaders/replace/view_heap_layout.hlsli"];
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -98,6 +98,7 @@ fn main() {
     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.cpp");
     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
     println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
+    natives(&root);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -109,6 +110,78 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("larp_d3d12ma");
+}
+/// DC-NATIVE-1: the native compute programs (`shaders/native/<hash>.compute.hlsl`, `src/native.rs`),
+/// each variant compiled for both view heap sizes into `OUT_DIR/native/`, and
+/// `OUT_DIR/native_programs.rs`: a table of (hash, variant, heap size, DXIL) the layer includes.
+/// A target without D3D12 gets an empty table.
+fn natives(root: &Path) {
+    const VARIANTS: [(&str, &[&str]); 6] = [
+        ("fused", &[]),
+        ("exact", &["NATIVE_EXACT"]),
+        ("check", &["NATIVE_CHECK"]),
+        ("check-exact", &["NATIVE_CHECK", "NATIVE_EXACT"]),
+        // The tolerances: native.rs FUSED_TOL_ULP and 0.
+        ("compare", &["NATIVE_COMPARE", "NATIVE_TOL=8u"]),
+        ("compare-exact", &["NATIVE_COMPARE", "NATIVE_TOL=0u"]),
+    ];
+    const HEAPS: [u32; 2] = [1_000_000, 2_097_152];
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let table = out.join("native_programs.rs");
+    let src = root.join("shaders").join("native");
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        std::fs::write(&table, "pub(crate) static PROGRAMS: &[(&str, &str, u32, &[u8])] = &[];\n").expect("native table");
+        return;
+    }
+    let dxc = native_dxc();
+    let dir = out.join("native");
+    std::fs::create_dir_all(&dir).expect("OUT_DIR/native");
+    let mut names: Vec<PathBuf> = std::fs::read_dir(&src)
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "hlsl")).collect())
+        .unwrap_or_default();
+    names.sort();
+    let mut text = String::from("pub(crate) static PROGRAMS: &[(&str, &str, u32, &[u8])] = &[\n");
+    for path in &names {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let stem = path.file_stem().and_then(|s| s.to_str()).expect("a native source's name");
+        let (hash, stage) = stem.split_once('.').expect("<hash>.compute.hlsl");
+        assert!(stage == "compute" && hash.len() == 16, "{}: native programs are <16 hex>.compute.hlsl", path.display());
+        for (variant, defines) in VARIANTS {
+            for heap in HEAPS {
+                let to = dir.join(format!("{hash}-{variant}-{heap}.dxil"));
+                let mut command = std::process::Command::new(&dxc);
+                command.args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-enable-16bit-types", "-O3", "-Qstrip_reflect", "-Qstrip_debug"]);
+                command.arg(format!("-DLARP_VIEW_HEAP_SIZE={heap}u"));
+                for d in defines {
+                    command.arg(format!("-D{d}"));
+                }
+                let run = command.arg(path).arg("-Fo").arg(&to).output().unwrap_or_else(|e| panic!("dxc ({}) did not start: {e}; name it in DXC", dxc.display()));
+                assert!(run.status.success(), "{} ({variant}, {heap}):\n{}", path.display(), String::from_utf8_lossy(&run.stderr));
+                text.push_str(&format!("    ({hash:?}, {variant:?}, {heap}, include_bytes!({:?})),\n", to.display().to_string()));
+            }
+        }
+    }
+    text.push_str("];\n");
+    std::fs::write(&table, text).expect("native table");
+}
+
+/// dxc: `DXC`, else the newest of the Windows Kits, else `dxc` on the path (as `apps/larp/build.rs`).
+fn native_dxc() -> PathBuf {
+    if let Some(d) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        return d.into();
+    }
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|v| v.path().join("x64").join("dxc.exe"))
+        .filter(|p| p.is_file())
+        .collect();
+    found.sort();
+    found.pop().unwrap_or_else(|| "dxc".into())
 }
 // dl{
 /// `LARP_DEFER_LISTS` (upstream #3863) is compiled in (`--features defer-lists`).
