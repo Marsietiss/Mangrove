@@ -17,6 +17,40 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read a switch from a value already read as text, as [`on`] does; `name`
+/// is only for the warning. For a reader that keeps its own value source
+/// (a test override, a settings file).
+pub fn on_value(name: &str, value: Option<&str>) -> bool {
+    value_on(name, value.map(OsStr::new))
+}
+
+// Test overrides of switch values, per thread: a test sets the value its
+// own thread reads, so parallel tests of one switch do not leak into each
+// other through the environment or a process-wide latch. A reader checks
+// `override_raw` before its cached environment answer.
+//
+// Always compiled (not `cfg(test)`): a dependent crate's test build sees
+// this crate as a normal dependency, where `cfg(test)` items are configured
+// out. The readers gate their override check under their own `cfg(test)`,
+// so a production build never reads or writes the map.
+thread_local! {
+    static OVERRIDES: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Set the test override of `name` on this thread (`None`: unset).
+pub fn set_override(name: &str, value: Option<&str>) {
+    OVERRIDES.with(|o| {
+        o.borrow_mut().insert(name.to_owned(), value.map(str::to_owned));
+    });
+}
+
+/// The test override of `name` on this thread: outer `None` when no
+/// override was set (read the environment), inner `None` for unset.
+pub fn override_raw(name: &str) -> Option<Option<String>> {
+    OVERRIDES.with(|o| o.borrow().get(name).cloned())
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -78,7 +112,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, on_value, override_raw, said, set_override, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -190,5 +224,29 @@ mod tests {
     #[test]
     fn word_with_no_words_reads_everything_as_unset() {
         assert_eq!(word_in("LARP_TEST", Some(OsStr::new("fast")), &[]), None);
+    }
+
+    #[test]
+    fn on_value_reads_text_as_the_environment_switch() {
+        assert!(!on_value("LARP_TEST", None));
+        assert!(!on_value("LARP_TEST", Some("0")));
+        assert!(!on_value("LARP_TEST", Some(" off ")));
+        assert!(on_value("LARP_TEST", Some("1")));
+        assert!(on_value("LARP_TEST", Some("yes")));
+    }
+
+    #[test]
+    fn test_override_is_per_thread_and_unset_means_unset() {
+        set_override("LARP_TEST_OVR", Some("1"));
+        assert_eq!(override_raw("LARP_TEST_OVR"), Some(Some("1".to_owned())));
+        assert!(on_value("LARP_TEST_OVR", override_raw("LARP_TEST_OVR").unwrap().as_deref()));
+        set_override("LARP_TEST_OVR", None);
+        assert_eq!(override_raw("LARP_TEST_OVR"), Some(None));
+        assert!(!on_value("LARP_TEST_OVR", override_raw("LARP_TEST_OVR").unwrap().as_deref()));
+        // Another thread sees no override (the map is thread-local).
+        let other = std::thread::spawn(|| override_raw("LARP_TEST_OVR")).join().unwrap();
+        assert_eq!(other, None);
+        // A name never set has no override.
+        assert_eq!(override_raw("LARP_TEST_OVR_NEVER"), None);
     }
 }

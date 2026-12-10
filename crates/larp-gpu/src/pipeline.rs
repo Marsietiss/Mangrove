@@ -1255,6 +1255,25 @@ pub(crate) fn live_quads_report() {
     );
 }
 
+/// `LARP_ASYNC_PIPELINES` (#2673): the Meter's per-second window notes the
+/// gameplay frames (>= 500 draws) or a low-draw window, so the world-load
+/// gate knows when a world is loaded and when a menu/reload resets it.
+pub(crate) fn note_gameplay_frames(frames: u64) {
+    make::note_gameplay_frames(frames);
+}
+
+pub(crate) fn note_non_gameplay_window() {
+    make::note_non_gameplay_window();
+}
+
+pub(crate) fn async_pipelines_on() -> bool {
+    make::async_pipelines_on()
+}
+
+pub(crate) fn async_pipelines_report(frames: f64) {
+    make::async_pipelines_report(frames);
+}
+
 #[cfg(test)]
 mod stream_tests {
     use super::{PIPELINE_IIDS, StreamDesc, create_stream, release, subobject_data_size, subobject_end};
