@@ -293,14 +293,14 @@ static REPACK_KEPT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn count_repack(result: Result<(), &'static str>) {
     match result {
-        Ok(()) => REPACK_LOWERED.fetch_add(1, Ordering::Relaxed),
-        Err(_) => REPACK_KEPT.fetch_add(1, Ordering::Relaxed),
+        Ok(()) => REPACK_LOWERED.fetch_add(1, Relaxed),
+        Err(_) => REPACK_KEPT.fetch_add(1, Relaxed),
     };
 }
 
 /// `(lowered, kept)` over the translations this process made.
 pub fn repack_counts() -> (u64, u64) {
-    (REPACK_LOWERED.load(Ordering::Relaxed), REPACK_KEPT.load(Ordering::Relaxed))
+    (REPACK_LOWERED.load(Relaxed), REPACK_KEPT.load(Relaxed))
 }
 
 thread_local! {
