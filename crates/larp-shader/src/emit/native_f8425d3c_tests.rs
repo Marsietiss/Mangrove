@@ -24,7 +24,7 @@
 //!    the driver did not fuse the half `mad`, or flushed f16 denormals; U_Lim until run);
 //! 4. native fused vs translation: within `TOL_ULP` last places, no NaN/infinity class change;
 //! 5. planted 1 (the pairs (k, k+1 | k+2, k+3) in place of the console's (k, k+2 | k+1, k+3):
-//!    a rounding-level fault) must FAIL 2; planted 2 (the last group of four of each tile dropped)
+//!    a rounding-level fault) must FAIL 2; planted 2 (the first group of four of each tile dropped)
 //!    must FAIL 4;
 //! 6. the check mode as the layer records it (native check -> translation -> compare, the scratch
 //!    at a heap slot named in user data): its record counts every element and reports the
@@ -196,7 +196,7 @@ fn element(buf: &[u16], i: u32) -> [u16; 4] {
 
 /// The program on `a`, `b`, `c` (four-half element buffers), in `form`: C after it, or None
 /// where a non-finite value met the arithmetic (the model's limit). `planted`: 1 pairs (k, k+1 |
-/// k+2, k+3), 2 drops the last group of four of each tile (the HLSL's planted variants).
+/// k+2, k+3), 2 drops the first group of four of each tile (the HLSL's planted variants).
 pub(crate) fn model(d: Dims, a: &[u16], b: &[u16], c: &[u16], groups: (u32, u32), form: Form, planted: u32) -> Option<Vec<u16>> {
     let mut out = c.to_vec();
     let k_first = d.slice << 8;
@@ -212,7 +212,7 @@ pub(crate) fn model(d: Dims, a: &[u16], b: &[u16], c: &[u16], groups: (u32, u32)
                     while kb < k_end {
                         // The tile's operands (zeros past M, N, K), per group of four.
                         for kq in 0..16u32 {
-                            if planted == 2 && kq == 15 {
+                            if planted == 2 && kq == 0 {
                                 continue;
                             }
                             let ka = kb + kq * 4;

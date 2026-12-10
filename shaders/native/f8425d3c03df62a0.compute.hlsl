@@ -46,7 +46,8 @@ static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
 // NATIVE_PLANTED (device test only, never built into the layer): 1 pairs (k, k+1 | k+2, k+3), a
-// rounding-level fault; 2 drops the last group of four of each tile.
+// rounding-level fault; 2 drops the first group of four of each tile (always inside a non-empty
+// slice, so the fault is exercised in every case that has one).
 #ifndef NATIVE_PLANTED
 #define NATIVE_PLANTED 0
 #endif
@@ -272,7 +273,7 @@ void main(uint3 g : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Group
             [unroll] for (uint kq = 0u; kq < 16u; kq++)
             {
 #if NATIVE_PLANTED == 2
-                if (kq == 15u)
+                if (kq == 0u)
                     continue;                     // planted: one group of four dropped
 #endif
                 uint2 a[4], b[4];
