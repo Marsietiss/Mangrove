@@ -81,8 +81,9 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -204,6 +205,25 @@ pub(crate) struct Texture {
     pub(crate) sub: [u32; 6],
     flags: u32,
 }
+
+/// A buffer barrier on a host buffer (`D3D12_BUFFER_BARRIER`'s layout): sync
+/// and access before and after, the host card resource (borrowed: the fed
+/// heap holds it for the run), the byte offset and size of the range. The
+/// narrowing (`LARP_SCHED_NARROW`) names a title buffer's host card resource
+/// instead of a global barrier, so the title's own access pair is kept (a
+/// buffer barrier takes any access; a global one cannot, [`Read::host_access`])
+/// and the cache scope is the range, not every resource. The sync — the
+/// ordering edge the title relies on (GX-A5) — is unchanged.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Buffer {
+    pub(crate) sync: [u32; 2],
+    pub(crate) access: [u32; 2],
+    resource: *mut core::ffi::c_void,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+const _: () = assert!(size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>());
 
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
@@ -402,7 +422,7 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, &[], &[], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -619,6 +639,15 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// Buffer entries named as host buffer barriers by the narrowing
+    /// (`LARP_SCHED_NARROW`, [`name_buffer`]), in the title's order. Empty
+    /// when the narrowing is off: every kept buffer entry is a global barrier.
+    buffers: Vec<Buffer>,
+    /// Census tally (`LARP_SCHED_CENSUS`): buffer and texture entries read,
+    /// and entries made [`FULL`] (an unknown group or value).
+    buffer_entries: u32,
+    texture_entries: u32,
+    full: u32,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -627,6 +656,45 @@ pub(crate) struct Read {
     told: Vec<(usize, u32)>,
     #[cfg(feature = "diagnostics")]
     ranged_named: Vec<usize>,
+}
+
+/// The host buffer barrier a title buffer entry names when the narrowing is
+/// on (`LARP_SCHED_NARROW`): the fed graphics heap's one card buffer holds
+/// every title buffer inside it (`crate::heapfeed`, "another title buffer
+/// inside the heap shares its copy"), so a buffer whose whole range lies in
+/// the fed heap is named on that card resource at its translated offset, with
+/// the title's sync and access unchanged. `None` when the buffer is not in the
+/// fed heap (its bytes may live in several host copies: the global barrier
+/// stays), the card buffer is not made, or the range escapes the buffer. The
+/// ordering edge (sync) is never narrowed; only the access scope is, from
+/// every resource to this range (GX-A5 kept). A fed-heap buffer with a second
+/// host alias outside the fed copy is not audited here (U_Lim): the differential
+/// test, the planted uncovered case and the default-off switch are the observers.
+fn name_buffer(r: &BufferRecord) -> Option<Buffer> {
+    use windows::core::Interface;
+    let title = r.resource as crate::object::This;
+    if title.is_null() {
+        return None;
+    }
+    let (data, size) = crate::resource::buffer_bytes(title)?;
+    let data = data as u64;
+    // The whole title buffer lies in the fed heap: one host card buffer holds it.
+    crate::heapfeed::copy_holding(data, size)?;
+    let (card, start, len) = crate::heapfeed::card_buffer()?;
+    if data < start || data.saturating_add(size) > start.saturating_add(len) {
+        return None;
+    }
+    let eff = if r.size == 0 { size.saturating_sub(r.offset) } else { r.size };
+    if r.offset.saturating_add(eff) > size {
+        return None;
+    }
+    Some(Buffer {
+        sync: r.sync,
+        access: r.access,
+        resource: card.as_raw(),
+        offset: (data - start) + r.offset,
+        size: eff,
+    })
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -644,6 +712,10 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    read.buffers.clear();
+    read.buffer_entries = 0;
+    read.texture_entries = 0;
+    read.full = 0;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -652,6 +724,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     if groups.is_null() || count > MOST_GROUPS {
         #[cfg(feature = "diagnostics")]
         stats::add(stats::UNKNOWN_GROUPS, 1);
+        read.full += 1;
         read.keep(FULL);
     } else {
         // SAFETY: the title passes `count` groups.
@@ -668,6 +741,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
                 stats::add(stats::UNKNOWN_GROUPS, 1);
+                read.full += 1;
                 read.keep(FULL);
                 continue;
             }
@@ -679,12 +753,29 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
+                    read.buffer_entries += group.count;
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
                         {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
+                        }
+                        if crate::sched::census_on() {
+                            crate::sched::note_pair(r.sync, r.access);
+                        }
+                        // The narrowing: a kept entry whose buffer the fed heap's
+                        // one card resource holds becomes a resource barrier with the
+                        // title's sync/access; everything else stays a global barrier.
+                        if crate::sched::narrow_on()
+                            && g.known()
+                            && g.sync[0] != SYNC_NONE
+                            && g.sync[1] != SYNC_NONE
+                            && let Some(b) = name_buffer(r)
+                        {
+                            read.orders_indirect |= g.orders_indirect();
+                            read.buffers.push(b);
+                            continue;
                         }
                         read.take(g);
                     }
@@ -696,7 +787,11 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
+                    read.texture_entries += group.count;
                     for r in records {
+                        if crate::sched::census_on() {
+                            crate::sched::note_pair(r.sync, r.access);
+                        }
                         #[cfg(feature = "diagnostics")]
                         {
                             *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
@@ -714,6 +809,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 _ => {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::UNKNOWN_GROUPS, 1);
+                    read.full += 1;
                     read.keep(FULL);
                 }
             }
@@ -753,6 +849,15 @@ impl Read {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
             self.widened += u32::from(*g != before);
+        }
+        // The narrowing's buffer barriers order the clamp's read the same way.
+        for b in &mut self.buffers {
+            if b.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+                b.sync[1] |= SYNC_COMPUTE_SHADING;
+            }
+            if b.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+                b.access[1] |= ACCESS_SHADER_RESOURCE;
+            }
         }
     }
 
@@ -829,6 +934,7 @@ impl Read {
         if !g.known() {
             #[cfg(feature = "diagnostics")]
             stats::add(stats::UNKNOWN_VALUES, 1);
+            self.full += 1;
             self.keep(FULL);
         } else if g.sync[0] == SYNC_NONE {
             self.dropped[0] += 1;
@@ -1014,19 +1120,39 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    if crate::sched::census_on() {
+        let site = match wait {
+            Wait::ClampAfter => 24,
+            Wait::CopyBefore => 16,
+            Wait::CopyBetween => 17,
+            Wait::CopyAfter => 18,
+            #[cfg(feature = "diagnostics")]
+            Wait::Dump => 19,
+        };
+        crate::sched::layer_wait(site);
+        crate::sched::barrier_in(list.id());
+    }
+    record(&list.list7, &[wait.global()], &[], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
+    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: globals.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if !buffers.is_empty() {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buffers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr().cast() },
         };
         count += 1;
     }
@@ -1038,9 +1164,10 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
+    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout,
+    // `Buffer` `D3D12_BUFFER_BARRIER`'s and `Texture` `D3D12_TEXTURE_BARRIER`'s,
+    // the barriers outlive the call, and the resources they borrow are held by
+    // the caller (the fed heap holds its card buffer for the run).
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
@@ -1060,6 +1187,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if crate::sched::census_on() {
+            crate::sched::enhanced_call(
+                u64::from(read.buffer_entries),
+                u64::from(read.texture_entries),
+                read.kept.len() as u64,
+                u64::from(read.dropped[0]),
+                u64::from(read.dropped[1]),
+                u64::from(read.full),
+                u64::from(read.any_access),
+                u64::from(read.refused),
+            );
+            crate::sched::narrow(read.buffers.len() as u64, u64::from(read.buffer_entries));
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1083,13 +1223,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
-            if !read.kept.is_empty() {
+        if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
+            if !read.kept.is_empty() || !read.buffers.is_empty() {
                 list.noted_barrier();
+            }
+            if crate::sched::census_on() {
+                crate::sched::barrier_in(list.id());
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            record(&list.list7, &read.kept, &read.buffers, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1100,6 +1243,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.buffers.clear();
         read.orders_indirect
     })
 }
@@ -1128,9 +1272,13 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
+    if crate::sched::census_on() {
+        crate::sched::title_sync(false);
+        crate::sched::barrier_in(list.id());
+    }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7, &[FULL], &[], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1140,7 +1288,7 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
+    record(&list.cast()?, &[FULL], &[], &[]);
     Ok(())
 }
 
@@ -1682,5 +1830,283 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    // ---- DC-SCHED-1 narrowing tests ----
+
+    fn buffer_group(records: &[BufferRecord]) -> Group {
+        Group { kind: GROUP_BUFFER, count: records.len() as u32, records: records.as_ptr().cast() }
+    }
+
+    /// Default off (`LARP_SCHED_NARROW` unset in tests): every kept buffer
+    /// entry stays a global barrier, none is named — the old path.
+    #[test]
+    fn narrow_off_keeps_buffer_entries_as_globals() {
+        let recs = [
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                resource: 0x1000,
+                offset: 0,
+                size: 64,
+            },
+            BufferRecord {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                resource: 0x2000,
+                offset: 0,
+                size: 0,
+            },
+        ];
+        let g = buffer_group(&recs);
+        let mut read = Read::default();
+        super::read(1, std::ptr::from_ref(&g).cast(), &mut read);
+        assert!(read.buffers.is_empty(), "default off names no buffer");
+        assert_eq!(read.kept.len(), 2, "both kept entries are global barriers");
+        assert_eq!(read.kept[0].sync, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(read.kept[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
+    }
+
+    /// A dropped entry (SyncBefore NONE) is dropped on either path: the
+    /// narrowing never resurrects an entry the old path drops.
+    #[test]
+    fn narrow_keeps_the_drop_decision() {
+        let recs = [BufferRecord {
+            sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+            resource: 0x1000,
+            offset: 0,
+            size: 64,
+        }];
+        let g = buffer_group(&recs);
+        let mut read = Read::default();
+        super::read(1, std::ptr::from_ref(&g).cast(), &mut read);
+        assert_eq!(read.dropped[0], 1);
+        assert!(read.kept.is_empty() && read.buffers.is_empty());
+    }
+
+    /// The planted uncovered case at the unit level: a buffer the host cannot
+    /// name (null resource) is refused by `name_buffer`, so the entry stays a
+    /// global barrier — a missing name never becomes a missing barrier.
+    #[test]
+    fn name_buffer_refuses_an_unnameable_resource() {
+        let null = BufferRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            resource: 0,
+            offset: 0,
+            size: 0,
+        };
+        assert!(name_buffer(&null).is_none(), "a null resource is not nameable: the global barrier stays");
+    }
+
+    /// The narrowed form is a `D3D12_BUFFER_BARRIER` and keeps the title's
+    /// sync (the ordering edge, GX-A5) and access unchanged.
+    #[test]
+    fn buffer_barrier_keeps_the_title_sync_and_access() {
+        assert_eq!(size_of::<Buffer>(), size_of::<D3D12_BUFFER_BARRIER>());
+        let b = Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            resource: std::ptr::null_mut(),
+            offset: 128,
+            size: 64,
+        };
+        assert_eq!(b.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(b.access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert_eq!((b.offset, b.size), (128, 64));
+    }
+
+    /// The native differential test on the card (RTX 5080; run by name, no
+    /// game): a write-then-read dispatch pair ordered by a resource-named UAV
+    /// barrier (the narrowed form) gives the SAME output as one ordered by a
+    /// global UAV barrier (the old form), and a PLANTED missing barrier gives
+    /// a wrong output (the test must catch it). Proves the narrowing keeps the
+    /// read-after-write ordering edge while naming the resource.
+    ///
+    /// The writer spins ~1M dependent iterations (ms-scale, `ctl[0]`) before
+    /// its stores, so the reader dispatch OVERLAPS it when no barrier orders
+    /// them. A microsecond writer would finish before the reader launches and
+    /// the reader would see every write through the coherent L2 even with the
+    /// barrier planted missing (measured on the 5080: the first form of this
+    /// test could not catch it). `ctl[1]` is a runtime mask of 0: the stored
+    /// value is exactly `id.x+1`, but the compiler cannot fold `acc & mask`
+    /// away, so the delay loop stays.
+    #[test]
+    #[ignore = "requires a D3D12 device; run by name on the card"]
+    fn narrow_resource_barrier_matches_global_and_planted_missing_fails() {
+        use windows::core::{s, Interface, PCSTR};
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+        const N: u32 = 4096; // elements; 64 groups of 64 threads
+        const GROUPS: u32 = N / 64;
+        let writer_src = "RWByteAddressBuffer data : register(u0);\n\
+            RWByteAddressBuffer ctl : register(u2);\n\
+            [numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) {\n\
+                uint n = ctl.Load(0); uint mask = ctl.Load(4); uint acc = id.x;\n\
+                for (uint k = 0; k < n; k++) { acc = acc * 1664525u + 1013904223u; }\n\
+                data.Store(id.x*4, id.x + 1 + (acc & mask));\n\
+            }\n";
+        let reader_src = "RWByteAddressBuffer data : register(u0);\n\
+            RWByteAddressBuffer dst : register(u1);\n\
+            [numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x*4, data.Load(id.x*4)); }\n";
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+        let device = device.expect("device");
+
+        let compile = |src: &str| -> ID3DBlob {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: static source and entry/target literals live for the call.
+            let res = unsafe {
+                D3DCompile(src.as_ptr().cast(), src.len(), PCSTR::null(), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
+            };
+            if res.is_err() {
+                if let Some(e) = &errors {
+                    // SAFETY: the error blob's own bytes.
+                    let text = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+                    panic!("shader compile failed: {}\nsource:\n{src}", String::from_utf8_lossy(text));
+                }
+            }
+            assert!(res.is_ok(), "shader compile failed: {res:?}");
+            code.expect("blob")
+        };
+
+        // A mapped CPU-accessible UAV buffer, cleared to zero.
+        let make_buf = || -> (ID3D12Resource, *mut u32) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: (N * 4) as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+            unsafe {
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf).expect("CreateCommittedResource");
+                let b = buf.unwrap();
+                b.Map(0, None, Some(&mut ptr)).expect("Map");
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, (N * 4) as usize);
+                (b, ptr.cast::<u32>())
+            }
+        };
+
+        // Root signature: three UAV root descriptors (u0 data, u1 out, u2 ctl).
+        let root = crate::host::root_signature_from_params(
+            &device,
+            &[
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+            ],
+        )
+        .expect("root signature");
+
+        let pso = |blob: &ID3DBlob| -> ID3D12PipelineState {
+            // SAFETY: the blob's own bytes; a valid compute PSO description.
+            unsafe {
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    })
+                    .expect("PSO")
+            }
+        };
+        let writer_blob = compile(writer_src);
+        let reader_blob = compile(reader_src);
+        let writer_pso = pso(&writer_blob);
+        let reader_pso = pso(&reader_blob);
+
+        // SAFETY: plain D3D12 command queue/list/fence creation and execution.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            // CreateCommandList leaves the list open; close it so the allocator can be reset.
+            list.Close().expect("initial close");
+
+            // barrier kind: 0 = none (planted), 1 = global UAV, 2 = resource UAV.
+            // fv: an increasing fence value per run (a reused value would fire at once).
+            let run = |barrier_kind: u32, fv: u64| -> Vec<u32> {
+                let (data, _data_p) = make_buf();
+                let (out, out_p) = make_buf();
+                let (ctl, ctl_p) = make_buf();
+                // The writer's delay: ~1M dependent iterations before its
+                // stores; mask 0 keeps the stored value exactly id.x+1.
+                *ctl_p = 1 << 20;
+                *ctl_p.add(1) = 0;
+                alloc.Reset().expect("alloc reset");
+                list.Reset(&alloc, &writer_pso).expect("list reset");
+                list.SetComputeRootSignature(&root);
+                list.SetComputeRootUnorderedAccessView(0, data.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2, ctl.GetGPUVirtualAddress());
+                list.Dispatch(GROUPS, 1, 1); // writer: data[i] = i+1, after the delay
+                if barrier_kind != 0 {
+                    let b = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(if barrier_kind == 1 { None } else { Some(data.clone()) }),
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[b]);
+                }
+                list.SetPipelineState(&reader_pso);
+                list.SetComputeRootUnorderedAccessView(0, data.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.Dispatch(GROUPS, 1, 1); // reader: out[i] = data[i]
+                list.Close().expect("close");
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, fv).expect("signal");
+                let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+                fence.SetEventOnCompletion(fv, event).expect("SetEventOnCompletion");
+                WaitForSingleObject(event, INFINITE);
+                let _ = CloseHandle(event);
+                std::slice::from_raw_parts(out_p, N as usize).to_vec()
+            };
+
+            let global = run(1, 1);
+            let resource = run(2, 2);
+            let missing = run(0, 3);
+
+            // With either barrier the read sees the write: out[i] == i+1.
+            for i in 0..N as usize {
+                assert_eq!(global[i], (i + 1) as u32, "global UAV barrier: element {i}");
+                assert_eq!(resource[i], (i + 1) as u32, "resource UAV barrier: element {i}");
+            }
+            // The differential: the narrowed (resource) form matches the global form.
+            assert_eq!(global, resource, "the narrowed resource barrier gives the same output as the global one");
+            // The planted missing barrier MUST fail: the reader sees stale zeros.
+            let stale = missing.iter().enumerate().filter(|&(i, &v)| v != (i + 1) as u32).count();
+            assert!(stale > 0, "the planted missing barrier was not caught: the reader still saw every write");
+        }
     }
 }

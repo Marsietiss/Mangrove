@@ -24,6 +24,7 @@ mod amortize;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod sched;
 mod byteviews;
 mod pix;
 mod made;
