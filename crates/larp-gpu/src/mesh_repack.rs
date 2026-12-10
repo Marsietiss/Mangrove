@@ -35,7 +35,7 @@ use larp_shader::emit::mesh_repack::{self as algo, Meshlet, MeshletCensus};
 /// The per-program meshlet record layout the repack parses and rewrites. All offsets are
 /// in dwords from the start of a meshlet record; `stride` is the record stride in dwords
 /// (the console's MeshGroup input is `groupId * stride`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MeshletLayout {
     /// Record stride in dwords (the MeshGroup multiplier).
     pub stride: u32,
