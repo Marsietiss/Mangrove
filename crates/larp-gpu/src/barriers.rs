@@ -1923,23 +1923,38 @@ mod tests {
     /// global UAV barrier (the old form), and a PLANTED missing barrier gives
     /// a wrong output (the test must catch it). Proves the narrowing keeps the
     /// read-after-write ordering edge while naming the resource.
+    ///
+    /// The writer spins ~1M dependent iterations (ms-scale, `ctl[0]`) before
+    /// its stores, so the reader dispatch OVERLAPS it when no barrier orders
+    /// them. A microsecond writer would finish before the reader launches and
+    /// the reader would see every write through the coherent L2 even with the
+    /// barrier planted missing (measured on the 5080: the first form of this
+    /// test could not catch it). `ctl[1]` is a runtime mask of 0: the stored
+    /// value is exactly `id.x+1`, but the compiler cannot fold `acc & mask`
+    /// away, so the delay loop stays.
     #[test]
     #[ignore = "requires a D3D12 device; run by name on the card"]
     fn narrow_resource_barrier_matches_global_and_planted_missing_fails() {
-        use windows::core::{s, PCSTR};
+        use windows::core::{s, Interface, PCSTR};
         use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::Graphics::Direct3D::{D3DCompile, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
         use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
         const N: u32 = 4096; // elements; 64 groups of 64 threads
         const GROUPS: u32 = N / 64;
         let writer_src = "RWByteAddressBuffer data : register(u0);\n\
-            [numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) { data.Store(id.x*4, id.x+1); }\n";
+            RWByteAddressBuffer ctl : register(u2);\n\
+            [numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) {\n\
+                uint n = ctl.Load(0); uint mask = ctl.Load(4); uint acc = id.x;\n\
+                for (uint k = 0; k < n; k++) { acc = acc * 1664525u + 1013904223u; }\n\
+                data.Store(id.x*4, id.x + 1 + (acc & mask));\n\
+            }\n";
         let reader_src = "RWByteAddressBuffer data : register(u0);\n\
-            RWByteAddressBuffer out : register(u1);\n\
-            [numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) { out.Store(id.x*4, data.Load(id.x*4)); }\n";
+            RWByteAddressBuffer dst : register(u1);\n\
+            [numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x*4, data.Load(id.x*4)); }\n";
 
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
@@ -1953,6 +1968,13 @@ mod tests {
             let res = unsafe {
                 D3DCompile(src.as_ptr().cast(), src.len(), PCSTR::null(), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
             };
+            if res.is_err() {
+                if let Some(e) = &errors {
+                    // SAFETY: the error blob's own bytes.
+                    let text = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+                    panic!("shader compile failed: {}\nsource:\n{src}", String::from_utf8_lossy(text));
+                }
+            }
             assert!(res.is_ok(), "shader compile failed: {res:?}");
             code.expect("blob")
         };
@@ -1988,12 +2010,13 @@ mod tests {
             }
         };
 
-        // Root signature: two UAV root descriptors (u0 data, u1 out).
+        // Root signature: three UAV root descriptors (u0 data, u1 out, u2 ctl).
         let root = crate::host::root_signature_from_params(
             &device,
             &[
                 crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
                 crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
             ],
         )
         .expect("root signature");
@@ -2024,24 +2047,33 @@ mod tests {
             let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            // CreateCommandList leaves the list open; close it so the allocator can be reset.
+            list.Close().expect("initial close");
 
             // barrier kind: 0 = none (planted), 1 = global UAV, 2 = resource UAV.
-            let run = |barrier_kind: u32| -> Vec<u32> {
+            // fv: an increasing fence value per run (a reused value would fire at once).
+            let run = |barrier_kind: u32, fv: u64| -> Vec<u32> {
                 let (data, _data_p) = make_buf();
                 let (out, out_p) = make_buf();
+                let (ctl, ctl_p) = make_buf();
+                // The writer's delay: ~1M dependent iterations before its
+                // stores; mask 0 keeps the stored value exactly id.x+1.
+                *ctl_p = 1 << 20;
+                *ctl_p.add(1) = 0;
                 alloc.Reset().expect("alloc reset");
                 list.Reset(&alloc, &writer_pso).expect("list reset");
                 list.SetComputeRootSignature(&root);
                 list.SetComputeRootUnorderedAccessView(0, data.GetGPUVirtualAddress());
                 list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
-                list.Dispatch(GROUPS, 1, 1); // writer: data[i] = i+1
+                list.SetComputeRootUnorderedAccessView(2, ctl.GetGPUVirtualAddress());
+                list.Dispatch(GROUPS, 1, 1); // writer: data[i] = i+1, after the delay
                 if barrier_kind != 0 {
                     let b = D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                         Anonymous: D3D12_RESOURCE_BARRIER_0 {
                             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: if barrier_kind == 1 { None } else { Some(data.clone()) },
+                                pResource: std::mem::ManuallyDrop::new(if barrier_kind == 1 { None } else { Some(data.clone()) }),
                             }),
                         },
                     };
@@ -2053,17 +2085,17 @@ mod tests {
                 list.Dispatch(GROUPS, 1, 1); // reader: out[i] = data[i]
                 list.Close().expect("close");
                 queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
-                queue.Signal(&fence, 1).expect("signal");
+                queue.Signal(&fence, fv).expect("signal");
                 let event = CreateEventW(None, false, false, None).expect("CreateEventW");
-                fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+                fence.SetEventOnCompletion(fv, event).expect("SetEventOnCompletion");
                 WaitForSingleObject(event, INFINITE);
                 let _ = CloseHandle(event);
                 std::slice::from_raw_parts(out_p, N as usize).to_vec()
             };
 
-            let global = run(1);
-            let resource = run(2);
-            let missing = run(0);
+            let global = run(1, 1);
+            let resource = run(2, 2);
+            let missing = run(0, 3);
 
             // With either barrier the read sees the write: out[i] == i+1.
             for i in 0..N as usize {

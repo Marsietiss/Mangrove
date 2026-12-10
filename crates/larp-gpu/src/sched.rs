@@ -336,10 +336,11 @@ pub(crate) fn mesh_dispatch() {
 /// texture). Mirrors `crate::draw` `ViewKey::meets` for the census's keys.
 fn meets(a: (u64, u64), b: (u64, u64)) -> bool {
     // A texture key is (resource, 0); a range is (start, end) with end>start.
-    if a.1 == 0 || b.1 == 0 {
-        a.0 == b.0
-    } else {
-        a.0 < b.1 && b.0 < a.1
+    // The two namespaces never meet (mirrors `crate::draw` `ViewKey::meets`).
+    match (a.1 == 0, b.1 == 0) {
+        (true, true) => a.0 == b.0,
+        (false, false) => a.0 < b.1 && b.0 < a.1,
+        _ => false,
     }
 }
 
