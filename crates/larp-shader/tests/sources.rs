@@ -164,7 +164,7 @@ const SCOPED: &[&str] = &[
     "emit/sites/plan.rs",
 ];
 /// LARP-CACHE-KEY-2: translator files only a switch reaches (`larp_shader::switched_sources`).
-const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "emit/mesh_split.rs"];
+const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "emit/mesh_split.rs", "emit/mesh_repack.rs"];
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
     "emit/cache_key_tests.rs",

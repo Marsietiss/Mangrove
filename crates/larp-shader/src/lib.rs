@@ -151,6 +151,7 @@ pub fn switched_sources() -> &'static [(&'static str, fn() -> bool, &'static str
         ("LARP_LEGACY_MUL_PROVE", emit::xcost::legacy_mul_prove, include_str!("emit/bitcode/legacy.rs")),
         ("LARP_MESH_DECL_BOUNDS", emit::xcost::decl_bounds_on, include_str!("emit/mesh_bounds.rs")),
         ("LARP_MESH_SPLIT_GROUPS", emit::xcost::split_groups_on, include_str!("emit/mesh_split.rs")),
+        ("LARP_MESH_REPACK", emit::xcost::repack_on, include_str!("emit/mesh_repack.rs")),
     ]
 }
 
@@ -213,4 +214,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_LOOP",
     "LARP_MESH_DECL_BOUNDS",
     "LARP_MESH_SPLIT_GROUPS",
+    "LARP_MESH_REPACK",
 ];

@@ -78,6 +78,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod mesh_repack;
 mod memcard;
 mod perf_flags;
 pub mod dxgi;

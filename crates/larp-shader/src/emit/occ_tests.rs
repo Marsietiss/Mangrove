@@ -1245,6 +1245,209 @@ fn occ_mesh_split_groups_equivalence() {
     assert!(planted_caught + single == counted, "the plant was caught in {planted_caught} of {} plantable", counted - single);
     assert!(planted_caught > 0, "the planted too-low split clipped no real primitive: NOT EXERCISED (vacuous), not a pass");
 }
+/// `LARP_MESH_REPACK` (MESH-ALLOC-2): the device proof of the repack's SHADER wiring — the
+/// 64/64 declaration the repack drives. Extends [`occ_mesh_split_groups_equivalence`]'s
+/// harness: each `ms` job is translated OFF (128/128) and ON (64/64, `RepackOverride`), run
+/// on the same pattern buffer, and the tap compared. The 64/64 declaration reserves fewer
+/// slots; the program's own guards still write what the data says, so ON's vertex exports
+/// equal OFF's at every lane (the declaration only reserves slots the program never writes
+/// past its counts), and ON never exports a primitive index >=64 (the written bound culls
+/// it). The validator must accept ON. A soundness bug (an index >=64 exported, or a vertex
+/// export changed) fails the test.
+///
+/// This proves the declaration lever on the device on the hot programs. The full repack
+/// EQUIVALENCE (repacked data drawing identically at 64/64) needs the per-program meshlet
+/// layout to repack the title's records — the census run's job (U_Lim, named in the note);
+/// the transform itself is proven by `mesh_repack::tests` and `larp_gpu::mesh_repack::tests`
+/// on controlled meshlet data (geometry preserved, planted one-index-off remap caught).
+#[test]
+#[ignore = "a title's programs named by LARP_OCC_JOBS: run by hand on the device"]
+fn occ_mesh_repack_declaration() {
+    use super::xcost::{RepackOverride, REPACK_ON, REPACK_OFF};
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(256, |s| s.parse().expect("groups"));
+    let size: u32 = env("LARP_OCC_SIZE").map_or(512, |s| s.parse().expect("size"));
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    const TAP_SLOT: u32 = HEAP - 10;
+    let tap_before = super::xcost::TAP.replace(Some(TAP_SLOT));
+    let (mut counted, mut sound, mut blank, mut skipped) = (0, 0, 0, 0);
+    let mut bad = Vec::new();
+    // SAFETY: see `Bench`.
+    unsafe {
+        let mut b = Bench::new(&host, true);
+        b.ud_pattern = true;
+        let rtv_heap: ID3D12DescriptorHeap =
+            b.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }).unwrap();
+        let dsv_heap: ID3D12DescriptorHeap =
+            b.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() }).unwrap();
+        let rstep = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+        let tap_bytes = u64::from(groups) * 128 * 256;
+        let sentinel_up = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+        {
+            let mut p = std::ptr::null_mut();
+            sentinel_up.Map(0, None, Some(&mut p)).unwrap();
+            std::slice::from_raw_parts_mut(p.cast::<u32>(), (tap_bytes / 4) as usize).fill(SENTINEL);
+            sentinel_up.Unmap(0, None);
+        }
+        let seeds: u32 = env("LARP_OCC_SEEDS").map_or(1, |s| s.parse().expect("seeds"));
+        for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') || line.split_whitespace().nth(1) != Some("ms") {
+                continue;
+            }
+            let label = line.split_whitespace().next().unwrap_or_default().to_owned();
+            let m = line.split_whitespace().nth(2).unwrap_or_default();
+            let made: Result<Vec<Job>, String> = [REPACK_OFF, REPACK_ON]
+                .into_iter()
+                .map(|form| {
+                    let _o = RepackOverride::set(form);
+                    mesh_probe_job(&host, &label, m, groups)
+                })
+                .collect();
+            let jobs = match made {
+                Ok(j) => j,
+                Err(e) => { eprintln!("{label}: NOT RUN: {e}"); skipped += 1; continue; }
+            };
+            // The ON translation must be valid (the validator accepts the 64/64 declaration).
+            let on_ms = {
+                let _o = RepackOverride::set(REPACK_ON);
+                translate_as_launched(m)
+            };
+            if let Ok(ms) = &on_ms {
+                match super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+                    Ok(mut v) => {
+                        let mut copy = ms.dxil.clone();
+                        if let Err(e) = v.validate(&mut copy) {
+                            bad.push(format!("{label}: the 64/64 repack declaration is invalid: {e}"));
+                            continue;
+                        }
+                    }
+                    Err(_) => { eprintln!("{label}: no DXIL validator: the 64/64 declaration is not validator-checked"); }
+                }
+            }
+            let mut taps: Vec<Vec<u32>> = Vec::new();
+            let mut seed_used = 0;
+            for seed in 0..seeds {
+                if b.seed != seed { b.fill(seed); }
+                taps.clear();
+                seed_used = seed;
+                for j in &jobs {
+                    let mut rtvs = vec![D3D12_CPU_DESCRIPTOR_HANDLE::default(); j.targets.iter().map(|t| t.0 as usize + 1).max().unwrap_or(0)];
+                    let mut keep = Vec::new();
+                    for &(row, format) in &j.targets {
+                        let t = target(&b.device, size, format, false).unwrap();
+                        let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + row as usize * rstep };
+                        b.device.CreateRenderTargetView(&t, None, h);
+                        rtvs[row as usize] = h;
+                        keep.push((t, false));
+                    }
+                    for row in 0..rtvs.len() {
+                        if rtvs[row].ptr == 0 {
+                            let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + row * rstep };
+                            let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+                            b.device.CreateRenderTargetView(None, Some(&desc), h);
+                            rtvs[row as usize] = h;
+                        }
+                    }
+                    let dsv = (j.dsv != DXGI_FORMAT_UNKNOWN).then(|| {
+                        let t = target(&b.device, size, j.dsv, true).unwrap();
+                        let h = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+                        b.device.CreateDepthStencilView(&t, None, h);
+                        keep.push((t, true));
+                        h
+                    });
+                    let tap = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, true).unwrap();
+                    let step = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (tap_bytes / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                        },
+                    };
+                    b.device.CreateUnorderedAccessView(&tap, None, Some(&uav_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: b.heap.GetCPUDescriptorHandleForHeapStart().ptr + TAP_SLOT as usize * step });
+                    b.begin();
+                    b.cl.CopyBufferRegion(&tap, 0, &sentinel_up, 0, tap_bytes);
+                    b.cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(tap.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            }),
+                        },
+                        ..Default::default()
+                    }]);
+                    for (k, h) in rtvs.iter().enumerate() {
+                        if j.targets.iter().any(|t| t.0 as usize == k) {
+                            b.cl.ClearRenderTargetView(*h, &[0.0; 4], None);
+                        }
+                    }
+                    if let Some(d) = &dsv {
+                        b.cl.ClearDepthStencilView(*d, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0, 0, None);
+                    }
+                    b.bind(j, &rtvs, dsv.as_ref(), size);
+                    b.cl.DispatchMesh(groups, 1, 1);
+                    b.submit();
+                    let back = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+                    b.begin();
+                    b.cl.CopyBufferRegion(&back, 0, &tap, 0, tap_bytes);
+                    b.submit();
+                    let mut p = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut p)).unwrap();
+                    taps.push(std::slice::from_raw_parts(p.cast::<u32>(), (tap_bytes / 4) as usize).to_vec());
+                    back.Unmap(0, None);
+                    for (t, depth) in &keep {
+                        let state = if *depth { D3D12_RESOURCE_STATE_DEPTH_WRITE } else { D3D12_RESOURCE_STATE_RENDER_TARGET };
+                        let _ = read_target(&b, t, state);
+                    }
+                }
+                if taps[0].iter().any(|&x| x != SENTINEL && x != 0) { break; }
+            }
+            let values = taps[0].iter().filter(|&&x| x != SENTINEL && x != 0).count();
+            if values == 0 {
+                eprintln!("{label}: off wrote no value on {seeds} seed(s): NOT COUNTED");
+                blank += 1;
+                continue;
+            }
+            counted += 1;
+            // ON (64/64) reserves fewer slots but the program writes the same data at every
+            // lane its counts reach: the vertex exports must equal OFF's, and ON must never
+            // export a primitive index >=64 (the declaration's written bound culls it).
+            let lane_dw = 64usize;
+            let g = groups as usize;
+            let mut vdiff = 0usize;
+            let mut past64 = 0usize;
+            for mm in 0..g {
+                for n in 0..128 {
+                    let ob = (mm * 128 + n) * lane_dw;
+                    for dw in 0..60 {
+                        let on = taps[1][ob + dw];
+                        let off = taps[0][ob + dw];
+                        if on != SENTINEL && on != off { vdiff += 1; }
+                    }
+                    for k in 61..64 {
+                        let on = taps[1][ob + k];
+                        if on != SENTINEL && on >= 64 { past64 += 1; }
+                    }
+                }
+            }
+            eprintln!("{label}: seed {seed_used}, vertex-export diff {vdiff}, ON indices >=64 {past64}");
+            if vdiff == 0 && past64 == 0 {
+                sound += 1;
+            } else {
+                bad.push(format!("{label}: the 64/64 declaration breaks soundness: vertex diff {vdiff}, indices>=64 {past64}"));
+            }
+        }
+    }
+    super::xcost::TAP.set(tap_before);
+    println!("mesh repack declaration: {counted} counted, {sound} sound at 64/64, {blank} blank, {skipped} not run");
+    assert!(counted > 0, "no job wrote an output value: the check proves nothing");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
 
 #[test]
 #[ignore = "a title's programs named by LARP_OCC_JOBS: run by hand on the device (under a profiler)"]
