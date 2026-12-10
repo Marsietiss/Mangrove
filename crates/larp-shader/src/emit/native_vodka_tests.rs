@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::native_dc2_tests::{
     base_case, compare, coverage, dumpbin, native_from, run, set_raw, set_tex3,
-    translate_as_launched, typed_entries, Case, Rng, Ty, SENTINEL, SLOT_SCRATCH,
+    translate_as_launched, typed_entries, Case, Data, Rng, Ty, SENTINEL, SLOT_SCRATCH,
 };
 use super::host::{Host, GPU_TEST_LOCK};
 
@@ -184,4 +184,127 @@ fn native_vodka_a25ed0e3_on_the_device() {
     };
     let (tt, te, tf) = (med(&t_pso), med(&exact), med(&fused));
     eprintln!("{hash} card time (16^3 groups = 64^3 voxels), median of 5 x {reps}: translation {tt:.2} us, exact {te:.2} us ({:.2}x), fused {tf:.2} us ({:.2}x)", tt / te, tt / tf);
+}
+
+/// Replace a typed-buffer entry's contents (four dwords an element).
+fn set_buf(c: &mut Case, k: (u32, u32), elems: Vec<[u32; 4]>) {
+    if let Some((_, Data::Buf(v))) = c.views.get_mut(&k) {
+        *v = elems;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// eae3498e6553afa8: CS_CalcRasterClassificationListCounts. 25 bin counts per 1024-tile group,
+// stored as raw uints (RWByteAddressBuffer). Integer output: tolerance 0 (bit-exact).
+// ---------------------------------------------------------------------------------------------
+
+/// A classify case: `total_tiles` tiles in a tiles_x-wide grid, `flags` the dispatch flags.
+/// tab1+96 CBV = (flags, totalTiles, tilesX); tab1+0 raw screenSize at +68; tab0+1920 classBuf
+/// (RWBuffer<float4> used READ-ONLY) carries the per-tile classification words; tab1+64 outBuf
+/// (RWByteAddressBuffer) is the count output.
+fn case_eae(typed: &BTreeMap<(u32, u32), Ty>, total_tiles: u32, tiles_x: u32, flags: u32, seed: u64) -> Case {
+    let mut c = base_case("eae", typed, &[(1, 0)], 16, 16, seed, &mut |rng, _k, _ty| {
+        [rng.u(), 0, 0, 0]
+    });
+    let groups = (total_tiles + 1023) / 1024;
+    c.groups = (groups, 1, 1);
+    let mut rng = Rng::new(seed ^ 0xeae3);
+    let tiles_y = (total_tiles + tiles_x - 1) / tiles_x;
+    // CBV (tab1+96 -> entry (1,3)): flags, totalTiles, tilesX at dwords 0,1,2.
+    let mut cbv = vec![0u32; 1024];
+    cbv[0] = flags;
+    cbv[1] = total_tiles;
+    cbv[2] = tiles_x;
+    c.heap_consts.insert((1, 3), cbv);
+    // raw screenSize (tab1+0) at byte +68 -> dwords 17,18.
+    let mut dim = vec![0u32; 1024];
+    dim[17] = ((tiles_x * 16) as f32).to_bits();
+    dim[18] = ((tiles_y * 16) as f32).to_bits();
+    set_raw(&mut c, (1, 0), dim);
+    // classBuf (tab0+1920 -> entry (0,60)): read at (totalTiles<<1)+tileIdx, so size 3*totalTiles.
+    // Each word: bit0 set (classified) + a spread of the bin-selecting bits.
+    let nclass = (total_tiles as usize) * 3 + 16;
+    let class: Vec<[u32; 4]> = (0..nclass).map(|_| {
+        let v = rng.u() | 1u32;
+        [v, 0, 0, 0]
+    }).collect();
+    set_buf(&mut c, (0, 60), class);
+    // outBuf (tab1+64 -> entry (1,2)): sentinel raw output, groups*25 dwords (+ slack).
+    if let Some((_, Data::Raw(v))) = c.views.get_mut(&(1, 2)) {
+        *v = vec![SENTINEL; (groups as usize) * 25 + 64];
+    }
+    // count_idx / group base dwords are 0 (the harness sets Other roots to 0).
+    c
+}
+
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand"]
+fn native_vodka_eae3498e_on_the_device() {
+    let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hash = "eae3498e6553afa8";
+    let t = translate_as_launched(&container(hash));
+    let typed = typed_entries(&dumpbin(&t.dxil));
+    assert_eq!(typed.get(&(0, 60)), Some(&Ty::RwBufF), "{hash}: classBuf view not recovered: {typed:?}");
+    assert_eq!(typed.get(&(1, 2)), Some(&Ty::RwRaw), "{hash}: outBuf raw UAV not recovered: {typed:?}");
+    let host = Host::new().expect("device");
+    let (root, t_pso) = host.compute_pipeline(&t).expect("the translation's pipeline");
+    let pso = |defs: &[&str]| host.compute_pipeline_with(&root, &native_from("replace-vodka", hash, defs)).expect("a native pipeline");
+    let fused = pso(&[]);
+    let exact = pso(&["NATIVE_EXACT"]);
+    let planted1 = pso(&["NATIVE_PLANTED=1"]);
+    let planted2 = pso(&["NATIVE_PLANTED=2"]);
+    let check = pso(&["NATIVE_CHECK"]);
+    let check_p1 = pso(&["NATIVE_CHECK", "NATIVE_PLANTED=1"]);
+    let check_p2 = pso(&["NATIVE_CHECK", "NATIVE_PLANTED=2"]);
+    let (mut p1_caught, mut p2_caught, mut ck1_caught, mut ck2_caught) = (false, false, false, false);
+    // Integer counts: tolerance 0 (bit-exact). Cases: base, flags bit8, ragged last group, 1 group.
+    let cases = [(2048u32, 64u32, 0u32), (2048, 64, 0x100), (3000, 70, 0), (512, 32, 0x100)];
+    for (mode, (tt, tx, fl)) in cases.iter().enumerate() {
+        let case = case_eae(&typed, *tt, *tx, *fl, 300 + mode as u64);
+        let tr = run(&host, &root, &t, &[&t_pso], &case, 1, None);
+        let (all, wrote, finite, distinct) = coverage(&tr);
+        eprintln!("{hash} case {mode} (tiles {tt}, x {tx}, flags {fl:#x}): {all} values, {wrote} written, {finite} finite, {distinct} distinct");
+        assert!(wrote > 0, "{hash} case {mode}: the translation wrote nothing");
+        let fu = run(&host, &root, &t, &[&fused], &case, 1, None);
+        let cf = compare(&tr, &fu, 0.0, 0.0);
+        eprintln!("{hash} case {mode}: fused vs translation (bit-exact): {} equal, {} beyond, {} classes", cf.equal, cf.beyond, cf.classes);
+        assert!(cf.beyond == 0 && cf.classes == 0, "{hash} case {mode}: fused counts differ");
+        let ex = run(&host, &root, &t, &[&exact], &case, 1, None);
+        let ce = compare(&tr, &ex, 0.0, 0.0);
+        assert!(ce.beyond == 0 && ce.classes == 0, "{hash} case {mode}: exact counts differ");
+        let p1 = run(&host, &root, &t, &[&planted1], &case, 1, None);
+        let c1 = compare(&tr, &p1, 0.0, 0.0);
+        eprintln!("{hash} case {mode}: planted 1 (count+1): {} beyond, {} classes", c1.beyond, c1.classes);
+        p1_caught |= c1.beyond > 0 || c1.classes > 0;
+        let p2 = run(&host, &root, &t, &[&planted2], &case, 1, None);
+        let c2 = compare(&tr, &p2, 0.0, 0.0);
+        eprintln!("{hash} case {mode}: planted 2 (count=0): {} beyond, {} classes", c2.beyond, c2.classes);
+        p2_caught |= c2.beyond > 0 || c2.classes > 0;
+        let word = SLOT_SCRATCH | 5u32 << 21;
+        let ck = run(&host, &root, &t, &[&t_pso, &check], &case, 1, Some((7, word)));
+        let cr = compare(&ck, &tr, 0.0, 0.0);
+        assert!(cr.beyond == 0 && cr.classes == 0, "{hash} case {mode}: check mode changed the translation's counts");
+        eprintln!("{hash} case {mode}: check record {:?}", &ck.record[..10]);
+        assert_eq!(ck.record[0], 6, "{hash} case {mode}: record number");
+        assert_eq!(ck.record[1], case.groups.0, "{hash} case {mode}: groups counted");
+        assert!(ck.record[2] > 0, "{hash} case {mode}: no values compared (vacuous observer)");
+        assert_eq!(ck.record[5], 0, "{hash} case {mode}: check beyond tolerance");
+        let kp1 = run(&host, &root, &t, &[&t_pso, &check_p1], &case, 1, Some((7, word)));
+        ck1_caught |= kp1.record[5] > 0;
+        let kp2 = run(&host, &root, &t, &[&t_pso, &check_p2], &case, 1, Some((7, word)));
+        ck2_caught |= kp2.record[5] > 0;
+    }
+    assert!(p1_caught, "{hash}: planted 1 never caught");
+    assert!(p2_caught, "{hash}: planted 2 never caught");
+    assert!(ck1_caught, "{hash}: check observer never saw planted 1 (vacuous)");
+    assert!(ck2_caught, "{hash}: check observer never saw planted 2 (vacuous)");
+    let big = case_eae(&typed, 65536, 256, 0, 900);
+    let reps: u32 = env("LARP_NATIVE_REPS").map_or(16, |r| r.parse().expect("reps"));
+    let med = |p: &ID3D12PipelineState| {
+        let mut v: Vec<f64> = (0..5).map(|_| run(&host, &root, &t, &[p], &big, reps, None).us).collect();
+        v.sort_by(f64::total_cmp);
+        v[2]
+    };
+    let (tt, te, tf) = (med(&t_pso), med(&exact), med(&fused));
+    eprintln!("{hash} card time (65536 tiles, 64 groups), median of 5 x {reps}: translation {tt:.2} us, exact {te:.2} us ({:.2}x), fused {tf:.2} us ({:.2}x)", tt / te, tt / tf);
 }

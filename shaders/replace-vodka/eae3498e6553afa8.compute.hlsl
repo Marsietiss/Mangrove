@@ -28,6 +28,19 @@ static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
+// VODKA-PORT-1 differential scaffolding (inert in the production fused build: NSTORE_RAW expands
+// to the direct Store, NFINISH to nothing). The counts are integers: the check compares them
+// bit-exact (chk_uint, tolerance 0). NATIVE_PLANTED (device test only) corrupts a count, MUST fail.
+#ifndef NATIVE_PLANTED
+#define NATIVE_PLANTED 0
+#endif
+#ifndef NULL_SLOT
+#define NULL_SLOT NULL_VIEW_SLOT
+#endif
+// The check word lives in user-data dword 7 (ud[1].w), which the translation does not read.
+#define NATIVE_CHECK_DWORD 7
+#include "../native/native_check.hlsli"
+
 uint table_word(uint table_base, uint byte_off)
 {
     return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
@@ -88,11 +101,10 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     const uint totalTiles = c0.y;
     const uint tilesX     = max(c0.z, 1u);
 
-    // Uniform early-out if the entire 1024-tile group is beyond totalTiles.
-    if ((groupId << 10u) >= totalTiles)
-    {
-        return;
-    }
+    // No early return (the check variant counts every dispatched group via NFINISH): a group wholly
+    // beyond totalTiles classifies nothing (valid is false for all its tiles), so g_tid0_valid is 0
+    // and it stores nothing, exactly as the translation's early-out did. The barriers below are
+    // reached by every thread of every group.
 
     // Parallel clear of the 25-bin groupshared histogram.
     if (tid < 25u)
@@ -176,6 +188,13 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         uint outBase;
         RWByteAddressBuffer outBuf = open_rw_raw(tab1, 64u, outBase);
         uint byteOff = groupId * 100u + (tid << 2u);
-        outBuf.Store(raw_off(outBase, byteOff), g_counts[tid]);
+        uint cnt = g_counts[tid];
+#if NATIVE_PLANTED == 1
+        cnt += 1u;      // every count off by one: MUST fail the differential
+#elif NATIVE_PLANTED == 2
+        cnt = 0u;       // dropped counts: MUST fail
+#endif
+        NSTORE_RAW(outBuf, raw_off(outBase, byteOff), cnt);
     }
+    NFINISH(tid);
 }
