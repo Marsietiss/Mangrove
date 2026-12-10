@@ -109,7 +109,15 @@ const DEP_NARROWABLE: usize = 38;
 const DEP_NO_WRITER: usize = 39;
 const DEP_CONSUMER_READ: usize = 40;
 const DEP_CONSUMER_WRITE: usize = 41;
-const COUNTERS: usize = 42;
+// Completeness-gated proofs (DC-SCHED-1 restart 2): a REMOVABLE / mergeable /
+// fusion-candidate verdict is proven only when the observer saw every view.
+const FUSION_UNPROVEN: usize = 42;
+const DISPATCH_TINY_COMPLETE: usize = 43;
+const DEP_INCOMPLETE_WRITES: usize = 44;
+const DEP_TEXTURE: usize = 45;
+const DEP_GLOBAL_REQUIRED: usize = 46;
+const DEP_GLOBAL_NARROWABLE: usize = 47;
+const COUNTERS: usize = 48;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -141,6 +149,8 @@ struct Last {
     /// The UAV view keys the previous dispatch bound (ranges and textures).
     keys: Vec<(u64, u64)>,
     stores: bool,
+    /// Whether the observer saw every view the previous dispatch touches.
+    complete: bool,
     /// A barrier or draw since the previous dispatch breaks adjacency.
     broken: bool,
     seen: bool,
@@ -199,6 +209,9 @@ struct WriteEv {
     list: u64,
     seq: u64,
     ordered: bool,
+    /// Whether the writing dispatch's views were fully seen (a complete write
+    /// proves the hazard; an incomplete one may hide writes the observer missed).
+    complete: bool,
 }
 /// A classified barrier awaiting its next consumer (the reader/writer that
 /// follows it on the same range), for the per-barrier sample lines.
@@ -222,29 +235,32 @@ fn ranges_meet(a: (u64, u64), b: (u64, u64)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
-/// Record a dispatch's writes and resolve the next consumer of any pending
-/// barrier on the same range. Called from `dispatch_counted` (census on).
-fn note_dispatch_writes(list: u64, keys: &[(u64, u64)], stores: bool) {
+/// Record a dispatch's writes (buffer ranges and texture keys) and resolve the
+/// next consumer of any pending barrier on the same resource. `complete` says
+/// whether the observer saw every view the dispatch touches; an incomplete
+/// storing dispatch is counted so a no-hazard verdict is never read as proven
+/// while writes may be hidden. Called from `dispatch_counted` (census on).
+fn note_dispatch_writes(list: u64, keys: &[(u64, u64)], stores: bool, complete: bool) {
     let seq = SEQ.fetch_add(1, Relaxed) + 1;
     if stores {
+        if !complete {
+            add(DEP_INCOMPLETE_WRITES, 1);
+        }
         let mut w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
         let v = w.get_or_insert_with(Vec::new);
         for &(start, end) in keys {
-            if end > start {
-                if v.len() >= DEP_CAP {
-                    v.remove(0);
-                }
-                v.push(WriteEv { start, end, list, seq, ordered: false });
+            // end > start: a buffer range; end == 0: a texture key (start = resource).
+            if v.len() >= DEP_CAP {
+                v.remove(0);
             }
+            v.push(WriteEv { start, end, list, seq, ordered: false, complete });
         }
     }
-    // The first dispatch touching a pending barrier's range is its consumer.
+    // The first dispatch touching a pending barrier's resource is its consumer.
     let mut b = BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = b.as_mut() {
         for bev in v.iter_mut() {
-            if bev.consumer.is_none()
-                && keys.iter().any(|&k| k.1 > k.0 && ranges_meet((bev.start, bev.end), k))
-            {
+            if bev.consumer.is_none() && keys.iter().any(|&k| meets((bev.start, bev.end), k)) {
                 bev.consumer = Some((list, seq, stores));
                 add(if stores { DEP_CONSUMER_WRITE } else { DEP_CONSUMER_READ }, 1);
             }
@@ -321,6 +337,76 @@ pub(crate) fn classify_flush(list: u64) {
         }
     }
     let _ = list;
+}
+
+/// A texture barrier naming host texture `resource`: REQUIRED — it transitions
+/// the texture's layout, a resource-state change the next pass's access relies
+/// on (KIT resource-state contract), independent of any access hazard. The
+/// texture's last writer and next consumer are still reconstructed (the access
+/// edge). Covers the enhanced TEXTURE entries and the legacy transitions mapped
+/// to them (`crate::barriers` `title_transition`). Census only.
+pub(crate) fn classify_texture_barrier(list: u64, resource: u64) {
+    if !census_on() {
+        return;
+    }
+    classify_texture_counted(list, resource);
+}
+
+fn classify_texture_counted(list: u64, resource: u64) {
+    let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    let mut writer: Option<(u64, u64)> = None;
+    {
+        let mut w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = w.as_mut() {
+            for we in v.iter_mut() {
+                if !we.ordered && we.end == 0 && we.start == resource {
+                    if writer.map_or(true, |(_, s)| we.seq > s) {
+                        writer = Some((we.list, we.seq));
+                    }
+                    we.ordered = true;
+                }
+            }
+        }
+    }
+    add(DEP_BARRIERS, 1);
+    add(DEP_TEXTURE, 1);
+    let mut b = BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+    let v = b.get_or_insert_with(Vec::new);
+    if v.len() >= DEP_CAP {
+        v.remove(0);
+    }
+    v.push(BarrierEv { start: resource, end: 0, list, seq, class: 1, writer, consumer: None });
+}
+
+/// A global barrier (a kept buffer entry that stayed global, a FULL, or a legacy
+/// global UAV): orders EVERY resource. REQUIRED if any unordered write is
+/// pending (a hazard on some resource), else NARROWABLE (no hazard seen). Marks
+/// every pending write ordered. Not logged as a range edge (its consumer is
+/// everything). Census only.
+pub(crate) fn classify_global_barrier(list: u64) {
+    if !census_on() {
+        return;
+    }
+    classify_global_counted(list);
+}
+
+fn classify_global_counted(list: u64) {
+    let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    let mut hazard = false;
+    {
+        let mut w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = w.as_mut() {
+            for we in v.iter_mut() {
+                if !we.ordered {
+                    hazard = true;
+                    we.ordered = true;
+                }
+            }
+        }
+    }
+    add(DEP_BARRIERS, 1);
+    add(if hazard { DEP_GLOBAL_REQUIRED } else { DEP_GLOBAL_NARROWABLE }, 1);
+    let _ = (list, seq);
 }
 
 // ---- hooks (each one relaxed load + branch when the census is off) ----
@@ -427,18 +513,21 @@ pub(crate) enum ListEnd {
 
 /// One compute dispatch of `groups` thread groups, each of `group_threads`
 /// threads, into host list `list`, binding the unordered-access view `keys`
-/// (each `(start, end)` range or `(texture, 0)`) and possibly storing
-/// (`stores`). Counts the size histogram, the tiny dispatches, and the
-/// fusion candidates (adjacent compute, no consumer between).
-pub(crate) fn dispatch(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u64)], stores: bool) {
+/// (each `(start, end)` range or `(texture, 0)`), possibly storing (`stores`),
+/// and whether the observer saw every view (`complete`). Counts the size
+/// histogram, the tiny dispatches (and the complete, mergeable-visible ones),
+/// and the fusion verdicts: a consumer (a seen UAV overlap = REQUIRED ordering)
+/// or, when disjoint, a PROVEN removable candidate (both complete) vs an
+/// unproven upper bound (either incomplete).
+pub(crate) fn dispatch(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u64)], stores: bool, complete: bool) {
     if !census_on() {
         return;
     }
-    dispatch_counted(list, groups, group_threads, keys, stores);
+    dispatch_counted(list, groups, group_threads, keys, stores, complete);
 }
 
 /// The dispatch counting core, without the switch gate (the test exercises it).
-fn dispatch_counted(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u64)], stores: bool) {
+fn dispatch_counted(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u64)], stores: bool, complete: bool) {
     add(DISPATCHES, 1);
     add(DISPATCH_GROUPS, groups);
     let waves_per_group = group_threads.div_ceil(WAVE).max(1);
@@ -446,6 +535,9 @@ fn dispatch_counted(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u6
     add(DISPATCH_WAVES, waves);
     if waves < sms() {
         add(DISPATCH_TINY, 1);
+        if complete {
+            add(DISPATCH_TINY_COMPLETE, 1);
+        }
     }
     let bucket = match groups {
         0 | 1 => 0,
@@ -457,28 +549,35 @@ fn dispatch_counted(list: u64, groups: u64, group_threads: u64, keys: &[(u64, u6
     };
     GROUP_BUCKET[bucket].fetch_add(1, Relaxed);
 
-    // Fusion: adjacent compute dispatches in this list with no barrier or
-    // draw between, whose UAV views do not intersect the previous's.
+    // Fusion: adjacent compute dispatches in this list with no barrier or draw
+    // between. A seen UAV overlap is a consumer (REQUIRED ordering, sound even
+    // if the observer is incomplete — a hazard seen is a hazard). Disjoint is a
+    // removable candidate ONLY when both dispatches' views were fully seen
+    // (complete); otherwise it is an unproven upper bound (a hidden view may be
+    // the consumer).
     with_last(list, |l| {
         if l.seen && !l.broken {
             add(FUSION_ADJACENT, 1);
             let consumer = l.stores && keys.iter().any(|k| l.keys.iter().any(|b| meets(*b, *k)));
             if consumer {
                 add(FUSION_CONSUMER, 1);
-            } else {
+            } else if l.complete && complete {
                 add(FUSION_CANDIDATES, 1);
+            } else {
+                add(FUSION_UNPROVEN, 1);
             }
         }
         l.keys.clear();
         l.keys.extend_from_slice(keys);
         l.stores = stores;
+        l.complete = complete;
         l.broken = false;
         l.seen = true;
     });
 
     // Per-resource dependency reconstruction: log this dispatch's writes and
-    // resolve the next consumer of any pending barrier on the same range.
-    note_dispatch_writes(list, keys, stores);
+    // resolve the next consumer of any pending barrier on the same resource.
+    note_dispatch_writes(list, keys, stores, complete);
 }
 
 /// A mesh dispatch (counted apart; its groups are mesh groups, not compute).
@@ -576,24 +675,28 @@ pub(crate) fn report(frames: f64) {
     );
     tracing::info!(
         "SCHED CENSUS dispatches (per frame): {:.1} compute ({:.1} groups, {:.1} waves), {:.1} tiny (< {} waves = \
-         one wave/SM over {} SMs), {:.1} mesh; groups by bucket [1: {:.1}, 2-8: {:.1}, 9-64: {:.1}, 65-512: {:.1}, \
-         513-4096: {:.1}, >4096: {:.1}]",
+         one wave/SM over {} SMs) of which {:.1} complete-visible (mergeable population), {:.1} mesh; groups by bucket \
+         [1: {:.1}, 2-8: {:.1}, 9-64: {:.1}, 65-512: {:.1}, 513-4096: {:.1}, >4096: {:.1}]",
         per(DISPATCHES), per(DISPATCH_GROUPS), per(DISPATCH_WAVES), per(DISPATCH_TINY), sms(), sms(),
-        per(DISPATCH_MESH), buckets[0], buckets[1], buckets[2], buckets[3], buckets[4], buckets[5],
+        per(DISPATCH_TINY_COMPLETE), per(DISPATCH_MESH), buckets[0], buckets[1], buckets[2], buckets[3], buckets[4], buckets[5],
     );
     tracing::info!(
-        "SCHED CENSUS fusion (per frame): {:.1} adjacent compute pairs (no barrier/draw between), {:.1} with a \
-         consumer (UAV overlap), {:.1} fusion candidates (disjoint UAV; upper bound: heap-indexed views not seen)",
-        per(FUSION_ADJACENT), per(FUSION_CONSUMER), per(FUSION_CANDIDATES),
+        "SCHED CENSUS fusion (per frame): {:.1} adjacent compute pairs (no barrier/draw between), {:.1} REQUIRED \
+         consumer (a seen UAV overlap = RAW/WAW), {:.1} PROVEN removable candidates (disjoint UAV, both complete), \
+         {:.1} unproven (disjoint but observer incomplete: upper bound)",
+        per(FUSION_ADJACENT), per(FUSION_CONSUMER), per(FUSION_CANDIDATES), per(FUSION_UNPROVEN),
     );
     let barriers = per(DEP_BARRIERS);
     let no_consumer = (barriers - per(DEP_CONSUMER_READ) - per(DEP_CONSUMER_WRITE)).max(0.0);
     tracing::info!(
-        "SCHED CENSUS deps (per frame): {:.1} barriers classified: {:.1} REQUIRED (RAW/WAW seen), {:.1} REQUIRED \
-         (console flush GX-A5), {:.1} NARROWABLE (no hazard seen); {:.1} had no tracked writer (observer reachability); \
+        "SCHED CENSUS deps (per frame): {:.1} barriers classified: buffer {:.1} REQUIRED (RAW/WAW seen) / {:.1} \
+         NARROWABLE (no hazard seen); texture {:.1} REQUIRED (layout transition KIT); global {:.1} REQUIRED (pending \
+         write) / {:.1} NARROWABLE; console flush {:.1} REQUIRED (GX-A5). Observer: {:.1} incomplete storing dispatches \
+         (a NARROWABLE/no-hazard verdict is proven only when this is 0), {:.1} barriers had no tracked writer; \
          next consumer: {:.1} read, {:.1} write, {:.1} none seen",
-        barriers, per(DEP_REQUIRED_HAZARD), per(DEP_REQUIRED_FLUSH), per(DEP_NARROWABLE),
-        per(DEP_NO_WRITER), per(DEP_CONSUMER_READ), per(DEP_CONSUMER_WRITE), no_consumer,
+        barriers, per(DEP_REQUIRED_HAZARD), per(DEP_NARROWABLE), per(DEP_TEXTURE),
+        per(DEP_GLOBAL_REQUIRED), per(DEP_GLOBAL_NARROWABLE), per(DEP_REQUIRED_FLUSH),
+        per(DEP_INCOMPLETE_WRITES), per(DEP_NO_WRITER), per(DEP_CONSUMER_READ), per(DEP_CONSUMER_WRITE), no_consumer,
     );
     // A few per-resource edges (range, last writer list@seq, next consumer
     // list@seq kind, class) so the reconstruction is inspectable, not just counted.
@@ -681,15 +784,23 @@ mod tests {
         let cand0 = COUNT[FUSION_CANDIDATES].load(Relaxed);
         let cons0 = COUNT[FUSION_CONSUMER].load(Relaxed);
         let adj0 = COUNT[FUSION_ADJACENT].load(Relaxed);
-        dispatch_counted(list, 4, 64, &[(100, 200)], true);
-        dispatch_counted(list, 4, 64, &[(300, 400)], true); // disjoint -> candidate
+        let unp0 = COUNT[FUSION_UNPROVEN].load(Relaxed);
+        dispatch_counted(list, 4, 64, &[(100, 200)], true, true);
+        dispatch_counted(list, 4, 64, &[(300, 400)], true, true); // disjoint + complete -> proven candidate
         assert_eq!(COUNT[FUSION_CANDIDATES].load(Relaxed) - cand0, 1);
         with_last(list, |l| l.broken = true); // a barrier between
-        dispatch_counted(list, 4, 64, &[(500, 600)], true); // broken -> not adjacent
+        dispatch_counted(list, 4, 64, &[(500, 600)], true, true); // broken -> not adjacent
         assert_eq!(COUNT[FUSION_ADJACENT].load(Relaxed) - adj0, 1);
-        dispatch_counted(list, 4, 64, &[(500, 600)], true); // shared with previous -> consumer
+        dispatch_counted(list, 4, 64, &[(500, 600)], true, true); // shared with previous -> consumer
         assert_eq!(COUNT[FUSION_CONSUMER].load(Relaxed) - cons0, 1);
         assert_eq!(COUNT[FUSION_ADJACENT].load(Relaxed) - adj0, 2);
+        // Completeness gate: disjoint but the second dispatch's views incomplete
+        // -> UNPROVEN (upper bound), never a proven removable candidate.
+        with_last(list, |l| l.broken = true);
+        dispatch_counted(list, 4, 64, &[(700, 800)], true, true);
+        dispatch_counted(list, 4, 64, &[(900, 1000)], true, false); // disjoint, incomplete
+        assert_eq!(COUNT[FUSION_UNPROVEN].load(Relaxed) - unp0, 1, "incomplete observer must not prove removable");
+        assert_eq!(COUNT[FUSION_CANDIDATES].load(Relaxed) - cand0, 1, "no extra proven candidate from the incomplete pair");
         if let Some(m) = LAST.lock().unwrap().as_mut() {
             m.remove(&list);
         }
@@ -697,34 +808,50 @@ mod tests {
 
     #[test]
     fn planted_raw_is_required_and_no_hazard_is_narrowable() {
-        // Per-resource dependency reconstruction: a planted write->barrier->read
-        // on a unique range must classify the barrier REQUIRED (a RAW was seen)
-        // and record the read as its next consumer; a barrier with no write is
-        // NARROWABLE and counted as having no tracked writer (the reachability
-        // diagnostic that guards against a vacuous tracker). Uses the hazard core
-        // `note_dispatch_writes` directly (NOT `dispatch_counted`) so it never
-        // touches the global fusion counters the fusion test asserts deltas on;
-        // unique range so parallel tests' writes never meet it; counter deltas.
+        // Per-resource dependency reconstruction across barrier kinds. Uses the
+        // hazard cores directly (NOT `dispatch_counted`) so it never touches the
+        // global fusion counters the fusion test asserts deltas on; unique
+        // ranges/resources so parallel tests never meet them; counter deltas.
+        // One sequential test for buffer + texture + global so the shared DEP
+        // counters are not raced by a second classifying test.
         let list = 0x00DE_9000u64;
         let r = (0x9000_0000u64, 0x9000_0100u64);
         let req0 = COUNT[DEP_REQUIRED_HAZARD].load(Relaxed);
         let nar0 = COUNT[DEP_NARROWABLE].load(Relaxed);
         let nw0 = COUNT[DEP_NO_WRITER].load(Relaxed);
-        let bar0 = COUNT[DEP_BARRIERS].load(Relaxed);
         let cr0 = COUNT[DEP_CONSUMER_READ].load(Relaxed);
-        // Plant a write to r, then a barrier naming r: a RAW was seen -> REQUIRED.
-        note_dispatch_writes(list, &[r], true);
+        // Plant a write to r, then a buffer barrier naming r: RAW seen -> REQUIRED.
+        note_dispatch_writes(list, &[r], true, true);
         classify_buffer_range(list, r.0, r.1);
         assert_eq!(COUNT[DEP_REQUIRED_HAZARD].load(Relaxed) - req0, 1, "planted RAW must be REQUIRED");
         assert_eq!(COUNT[DEP_NO_WRITER].load(Relaxed) - nw0, 0, "the tracker saw the planted write (reachability)");
         // The next reader of r is the barrier's consumer.
-        note_dispatch_writes(list, &[r], false);
+        note_dispatch_writes(list, &[r], false, true);
         assert_eq!(COUNT[DEP_CONSUMER_READ].load(Relaxed) - cr0, 1, "the next reader is the consumer");
-        // Negative control: a barrier on a range with no write -> NARROWABLE.
+        // Negative control: a buffer barrier on a range with no write -> NARROWABLE.
         let empty = (0x9000_2000u64, 0x9000_2100u64);
         classify_buffer_range(list, empty.0, empty.1);
         assert_eq!(COUNT[DEP_NARROWABLE].load(Relaxed) - nar0, 1, "no hazard seen -> NARROWABLE");
         assert_eq!(COUNT[DEP_NO_WRITER].load(Relaxed) - nw0, 1, "no tracked writer counted");
-        assert_eq!(COUNT[DEP_BARRIERS].load(Relaxed) - bar0, 2);
+
+        // Texture barrier: REQUIRED (layout transition, KIT) and its texture's
+        // write->read edge reconstructed. Unique texture resource.
+        let tex = 0x00DE_7000u64;
+        let tex0 = COUNT[DEP_TEXTURE].load(Relaxed);
+        let tcr0 = COUNT[DEP_CONSUMER_READ].load(Relaxed);
+        note_dispatch_writes(list, &[(tex, 0)], true, true); // a write to the texture
+        classify_texture_counted(list, tex);
+        assert_eq!(COUNT[DEP_TEXTURE].load(Relaxed) - tex0, 1, "texture barrier classified REQUIRED");
+        note_dispatch_writes(list, &[(tex, 0)], false, true); // the next reader
+        assert_eq!(COUNT[DEP_CONSUMER_READ].load(Relaxed) - tcr0, 1, "texture's next reader is its consumer");
+
+        // Global barrier: REQUIRED when a write is pending, NARROWABLE when none.
+        let greq0 = COUNT[DEP_GLOBAL_REQUIRED].load(Relaxed);
+        let gnar0 = COUNT[DEP_GLOBAL_NARROWABLE].load(Relaxed);
+        note_dispatch_writes(list, &[(0x9000_3000u64, 0x9000_3100u64)], true, true);
+        classify_global_counted(list); // a pending write exists -> REQUIRED
+        assert_eq!(COUNT[DEP_GLOBAL_REQUIRED].load(Relaxed) - greq0, 1, "global barrier with a pending write is REQUIRED");
+        classify_global_counted(list); // the write was ordered -> no hazard -> NARROWABLE
+        assert_eq!(COUNT[DEP_GLOBAL_NARROWABLE].load(Relaxed) - gnar0, 1, "global barrier with no pending write is NARROWABLE");
     }
 }

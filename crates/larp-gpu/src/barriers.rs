@@ -647,6 +647,9 @@ pub(crate) struct Read {
     /// names, for the per-resource dependency reconstruction
     /// (`crate::sched::classify_buffer_barriers`). Empty when the census is off.
     dep_buffers: Vec<(u64, u64)>,
+    /// Census: the title texture resource each texture entry names
+    /// (`crate::sched::classify_texture_barrier`). Empty when the census is off.
+    dep_textures: Vec<u64>,
     /// Census tally (`LARP_SCHED_CENSUS`): buffer and texture entries read,
     /// and entries made [`FULL`] (an unknown group or value).
     buffer_entries: u32,
@@ -718,6 +721,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.refused = 0;
     read.buffers.clear();
     read.dep_buffers.clear();
+    read.dep_textures.clear();
     read.buffer_entries = 0;
     read.texture_entries = 0;
     read.full = 0;
@@ -811,6 +815,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     for r in records {
                         if crate::sched::census_on() {
                             crate::sched::note_pair(r.sync, r.access);
+                            read.dep_textures.push(r.resource as u64);
                         }
                         #[cfg(feature = "diagnostics")]
                         {
@@ -1220,6 +1225,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             );
             crate::sched::narrow(read.buffers.len() as u64, u64::from(read.buffer_entries));
             crate::sched::classify_buffer_barriers(list.id(), &read.dep_buffers);
+            for &t in &read.dep_textures {
+                crate::sched::classify_texture_barrier(list.id(), t);
+            }
+            // Each kept global barrier orders every resource (REQUIRED if a write
+            // is pending, else no hazard seen).
+            for _ in 0..read.kept.len() {
+                crate::sched::classify_global_barrier(list.id());
+            }
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1266,6 +1279,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.buffers.clear();
         read.dep_buffers.clear();
+        read.dep_textures.clear();
         read.orders_indirect
     })
 }
