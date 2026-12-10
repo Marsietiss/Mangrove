@@ -812,9 +812,12 @@ mod tests {
             let p = crate::spill::build(&native).expect("ir");
             let StageIo::Ms(ms) = &native.io else { continue };
             let proven = super::prove(&p, ms.max_vertices, ms.max_primitives, false);
+            // The raw computed field bounds (against an unlimited declaration):
+            // shows whether the counts clamp to the declaration or are unbounded.
+            let raw = super::prove(&p, u32::MAX, u32::MAX, false);
             println!(
-                "==== {label}: threads {} declared {}/{} lds {} outputs {} wave64 {} proven {:?}",
-                ms.threads, ms.max_vertices, ms.max_primitives, ms.lds_bytes, ms.outputs.len(), p.wave64, proven
+                "==== {label}: threads {} declared {}/{} lds {} outputs {} wave64 {} proven {:?} raw {:?}",
+                ms.threads, ms.max_vertices, ms.max_primitives, ms.lds_bytes, ms.outputs.len(), p.wave64, proven, raw
             );
             let site = p.blocks.iter().position(|b| {
                 b.insts.iter().any(|i| {
@@ -832,10 +835,24 @@ mod tests {
                 }
                 let alloc = b.insts.iter().any(|i| i.name() == "s_sendmsg");
                 let keep = |i: &crate::ir::Inst| {
+                    let n = i.name();
                     alloc
-                        || i.name().starts_with("s_")
-                        || i.name().contains("load")
-                        || i.name().contains("readfirstlane")
+                        || n.starts_with("s_")
+                        || n.contains("load")
+                        || n.contains("readfirstlane")
+                        || n.starts_with("v_and")
+                        || n.starts_with("v_or")
+                        || n.starts_with("v_xor")
+                        || n.starts_with("v_min")
+                        || n.starts_with("v_max")
+                        || n.starts_with("v_bfe")
+                        || n.starts_with("v_lsh")
+                        || n.starts_with("v_ash")
+                        || n.starts_with("v_cndmask")
+                        || n.starts_with("v_mov")
+                        || n.starts_with("v_add")
+                        || n.starts_with("v_sub")
+                        || n.starts_with("v_mul")
                 };
                 let shown: Vec<_> = b.insts.iter().filter(|i| keep(i)).collect();
                 if shown.is_empty() && !alloc {
