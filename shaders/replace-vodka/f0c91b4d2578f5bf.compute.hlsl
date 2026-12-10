@@ -43,6 +43,20 @@ static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 static const uint BUF_MAX_INDEX    = 134217727u;
 
+// VODKA-PORT-1 differential scaffolding (inert in the production fused build: NSTORE expands to
+// the direct store, NFINISH to nothing). The flag/class/quad outputs are asfloat(uint) bit
+// patterns (compared bit-exact); the oct-normal/roughness channels carry a 2^-7 tolerance.
+// NATIVE_PLANTED (device test only) corrupts the GI flags / specular roughness and MUST fail.
+#ifndef NATIVE_PLANTED
+#define NATIVE_PLANTED 0
+#endif
+#ifndef NULL_SLOT
+#define NULL_SLOT NULL_VIEW_SLOT
+#endif
+// The check word lives in user-data dword 7 (ud[1].w), which the translation does not read.
+#define NATIVE_CHECK_DWORD 7
+#include "../native/native_check.hlsli"
+
 static const uint MAT_FLAGS[32] = {
     0u, 1u, 4u, 2u, 64u, 16u, 128u, 8u,
     4096u, 512u, 16384u, 32768u, 98304u, 5u, 32769u, 98305u,
@@ -268,18 +282,19 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     {
         float2 vpWH = asfloat(camBuf.Load2(raw_off(camBase, 68u)));
         uint2 clampedPix = uint2(min(float2(pix), vpWH - 1.0f));
-        outMatClass[pix] = 1.0f;
+        NSTORE(outMatClass, pix, 1.0f);
         RWTexture2D<float4> outClr224 = ResourceDescriptorHeap[min(tab1_1.w, NULL_VIEW_SLOT)];
         RWTexture2D<float4> outClr128 = ResourceDescriptorHeap[min(tab1_1.x, NULL_VIEW_SLOT)];
-        outClr224[clampedPix] = 0.0f;
-        outClr128[clampedPix] = 0.0f;
-        outGiFlags[pix] = 0.0f;
+        NSTORE(outClr224, clampedPix, 0.0f);
+        NSTORE(outClr128, clampedPix, 0.0f);
+        NSTORE(outGiFlags, pix, 0.0f);
     }
 
-    if (!WaveActiveAnyTrue(active))
+    // No early return (the check variant counts every dispatched group via NFINISH): a wave with
+    // no active lane writes only the inactive outputs above and skips the rest. Wave-uniform guard,
+    // so the quad reduction's wave ops below stay convergent.
+    if (WaveActiveAnyTrue(active))
     {
-        return;
-    }
 
     // Wave-uniform buffers shared across pre-quad and post-quad stages (opened once per wave).
     const uint3 tab0_bufs = t_tables.Load3(t0Base + 88u);  // +704 matBuf, +736 unused, +768 envBuf
@@ -373,7 +388,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 select(envFlag, 90u, 0u)));
             matClass = matId + addOff;
         }
-        outMatClass[pix] = (float)(matClass & 255u) * 1.52590219e-05f;
+        NSTORE(outMatClass, pix, (float)(matClass & 255u) * 1.52590219e-05f);
 
         // Reconstruct camera ray & load cb5504.
         float4 cam16 = asfloat(camBuf.Load4(raw_off(camBase, 16u)));
@@ -859,14 +874,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     if ((qHasAny != 0u) & (((pix.x | pix.y) & 1u) == 0u))
     {
         RWTexture2D<float4> outHalfQuad = ResourceDescriptorHeap[min(tab1_0.y, NULL_VIEW_SLOT)];
-        outHalfQuad[pix >> 1u] = asfloat(qBits);
+        NSTORE(outHalfQuad, pix >> 1u, asfloat(qBits));
     }
 
-    if (!active)
+    // No early return: an inactive lane skips the specular/diffuse/GI stores but reaches NFINISH.
+    if (active)
     {
-        return;
-    }
-
     // Select specular lobe normal & roughness (L3343..L3428).
     float3 specN = select(lobe0 == 2u, Ncoat, select(lobe0 == 3u, Nwet, Nbase));
     float  specR = select(lobe0 == 1u, rSss, select(lobe0 == 2u, rCoat, select(lobe0 == 3u, rWet, rMainOrCar)));
@@ -936,14 +949,17 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
     // Write outSpecNormRough (tab1+96) and outDiffNormRough (tab1+160).
     RWTexture2D<float4> outSpecNR = ResourceDescriptorHeap[min(tab1_0.w, NULL_VIEW_SLOT)];
-    outSpecNR[pix] = float4(encode_oct24(specN), specRough0);
+#if NATIVE_PLANTED == 2
+    specRough0 = saturate(specRough0 * 0.5f);   // halved specular roughness: MUST fail
+#endif
+    NSTORE(outSpecNR, pix, float4(encode_oct24(specN), specRough0));
 
     float3 diffN = ((flags2 & 128u) == 0u)
         ? Ndiff
         : ((gbufType == 5u) ? normalize(mad(0.99000001f, Nbase, Nfuzz)) : Nfuzz);
     float diffW = (float)(((uint)(127.0f * rMainOrCar)) | (flags2 & 128u)) * 0.00392156886f;
     RWTexture2D<float4> outDiffNR = ResourceDescriptorHeap[min(tab1_1.y, NULL_VIEW_SLOT)];
-    outDiffNR[pix] = float4(encode_oct24(diffN), diffW);
+    NSTORE(outDiffNR, pix, float4(encode_oct24(diffN), diffW));
 
     // Pack and write outGiFlags (tab1+192).
     uint giFlags = (lobe0 << 4u) | (hasSecLobe ? 8u : 0u);
@@ -1010,5 +1026,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             }
         }
     }
-    outGiFlags[pix] = asfloat(giFlags);
+#if NATIVE_PLANTED == 1
+    giFlags ^= 4u;   // flip the RT reflection bit: MUST fail the differential
+#endif
+    NSTORE(outGiFlags, pix, asfloat(giFlags));
+    } // if (active)
+    } // if (WaveActiveAnyTrue(active))
+    NFINISH(tid);
 }
