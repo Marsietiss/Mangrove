@@ -766,17 +766,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
-        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        // Lists whose calls are written down: the lists of ours made from them.
-        #[cfg(feature = "defer-lists")]
-        let made;
-        #[cfg(feature = "defer-lists")]
-        let lists = if crate::list::thin_on() {
-            made = crate::list::thin_submitted(lists);
-            &made[..]
-        } else {
-            lists
-        };
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };/*dl{*/ #[cfg(feature = "defer-lists")] let made; #[cfg(feature = "defer-lists")] let lists = if crate::list::thin_on() { made = crate::list::thin_submitted(lists); &made[..] } else { lists };/*}dl*/
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]

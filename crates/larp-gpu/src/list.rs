@@ -135,11 +135,7 @@ struct List {
     /// title list, kept when `pix::forward_enabled()` so host list splits
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
-    open_events: std::sync::Mutex<OpenEvents>,
-    /// With `LARP_DEFER_LISTS=1`, of a title's list: its calls written
-    /// down ([`thin`]); it has no host list then.
-    #[cfg(feature = "defer-lists")]
-    thin: thin::Front,
+    open_events: std::sync::Mutex<OpenEvents>,/*dl{*/ #[cfg(feature = "defer-lists")] thin: thin::Front,/*}dl*/
 }
 
 #[derive(Default)]
@@ -173,17 +169,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    // A title list written down: the list of ours, its stream translated so far.
-    #[cfg(feature = "defer-lists")]
-    let this = thin::for_external(this);
-    // SAFETY: the title passes one of our lists (null: none); a command list is
-    // recorded by one thread at a time and `host` / `state` are disjoint fields.
-    #[cfg(feature = "defer-lists")]
-    let Some(list) = (if this.is_null() { None } else { unsafe { (*this.cast_mut().cast::<List>()).host.as_ref() } }) else {
-        return;
-    };
-    #[cfg(not(feature = "defer-lists"))]
-    let Some(list) = host_list(this) else { return };
+    /*dl{*/#[cfg(feature = "defer-lists")] let this = thin::for_external(this); #[cfg(feature = "defer-lists")] let Some(list) = (if this.is_null() { None } else { unsafe { (*this.cast_mut().cast::<List>()).host.as_ref() } }) else { return }; #[cfg(not(feature = "defer-lists"))] /*}dl*/let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -226,9 +212,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 }
 
 /// The host list behind a title list, if there is a host GPU.
-pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
-    #[cfg(feature = "defer-lists")]
-    let this = thin::for_external(this);
+pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {/*dl{*/ #[cfg(feature = "defer-lists")] let this = thin::for_external(this);/*}dl*/
     if this.is_null() {
         return None;
     }
@@ -256,10 +240,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
 pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
-) -> Option<R> {
-    // A title list written down (its table is not one of the two below): the list of ours.
-    #[cfg(feature = "defer-lists")]
-    let this = if this.is_null() { this } else { thin::for_external(this) };
+) -> Option<R> {/*dl{*/ #[cfg(feature = "defer-lists")] let this = if this.is_null() { this } else { thin::for_external(this) };/*}dl*/
     if this.is_null() {
         return None;
     }
@@ -905,8 +886,7 @@ pub(crate) extern "system" fn create_list_x(
 
 /// `pipeline` is the list's initial pipeline (null: none), bound until the
 /// title sets another, as after a reset.
-#[cfg(not(feature = "defer-lists"))]
-fn new_list(
+/*dl{*/#[cfg(not(feature = "defer-lists"))] /*}dl*/fn new_list(
     kind: u32,
     allocator: This,
     pipeline: This,
@@ -954,93 +934,6 @@ fn new_list(
         open_events: std::sync::Mutex::new(OpenEvents::default()),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
-}
-
-/// `pipeline` is the list's initial pipeline (null: none), bound until the
-/// title sets another, as after a reset.
-#[cfg(feature = "defer-lists")]
-fn new_list(
-    kind: u32,
-    allocator: This,
-    pipeline: This,
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    if allocator.is_null() {
-        return E_INVALIDARG;
-    }
-    tracing::debug!(kind, "command lists: made");
-    if thin::on() {
-        let mut list = boxed(kind, pipeline, Made::Front);
-        list.thin.begin(kind, pipeline);
-        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
-    }
-    object::hand_out(LIST, boxed(kind, pipeline, Made::Title), iid, &LIST_IIDS, out)
-}
-
-/// How a list is made ([`boxed`]).
-#[cfg(feature = "defer-lists")]
-#[derive(Clone, Copy, PartialEq)]
-enum Made {
-    /// A title's, recording into a host list.
-    Title,
-    /// A title's whose calls are written down ([`thin`]): no host list.
-    Front,
-    /// Ours, that a written-down recording is made on ([`thin`]): a host
-    /// list closed, opened by the recording's first call (a reset).
-    Back,
-}
-
-/// A list of ours for [`thin`] to make recordings on.
-#[cfg(feature = "defer-lists")]
-fn back_list_boxed(kind: u32) -> Box<List> {
-    boxed(kind, std::ptr::null(), Made::Back)
-}
-
-#[cfg(feature = "defer-lists")]
-fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
-    Box::new(List {
-        object: match (crate::device::newer(), made == Made::Front) {
-            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
-            (false, false) => Object::new(&LIST_FUNCTIONS),
-            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
-            (false, true) => Object::new(&THIN_FUNCTIONS),
-        },
-        kind,
-        put: [0; 5],
-        reserved: [0; 64],
-        graphics_root_headers: [0; 128],
-        compute_root_headers: [0; 128],
-        pipeline_shadow: [0; 8],
-        newer: [0; 256],
-        uploads: Default::default(),
-        host: match made {
-            Made::Title => crate::host::host().and_then(|h| match h.new_list() {
-                Ok(mut list) => {
-                    list.mark_title();
-                    Some(list)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "command lists: no host command list");
-                    None
-                }
-            }),
-            Made::Front => None,
-            Made::Back => spare_list(),
-        },
-        state: {
-            let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
-        },
-        earlier: Vec::new(),
-        gate: Vec::new(),
-        taken: std::sync::atomic::AtomicBool::new(false),
-        worked: std::sync::atomic::AtomicBool::new(false),
-        syncs: std::sync::atomic::AtomicU32::new(0),
-        open_events: std::sync::Mutex::new(OpenEvents::default()),
-        thin: thin::Front::default(),
-    })
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -2251,12 +2144,7 @@ extern "system" fn ignored_state(_: This) {}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
-mod state {
-    /// [`root_size`] for `super::thin` (a list written down takes the size at the call).
-    #[cfg(feature = "defer-lists")]
-    pub(super) fn root_size_at_call(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
-        root_size(compute, uav, slot, address)
-    }
+mod state {/*dl{*/ #[cfg(feature = "defer-lists")] pub(super) fn root_size_at_call(compute: bool, uav: bool, slot: u32, address: u64) -> u64 { root_size(compute, uav, slot, address) }/*}dl*/
     use super::{This, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
@@ -3118,71 +3006,6 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
-/// Of lists whose calls are written down ([`thin`]).
-#[cfg(feature = "defer-lists")]
-static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
-#[cfg(feature = "defer-lists")]
-static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
-
-#[cfg(feature = "defer-lists")]
-mod thin;
-
-/// Whether list calls are written down and translated by threads of ours
-/// (`LARP_DEFER_LISTS=1`).
-#[cfg(feature = "defer-lists")]
-pub(crate) fn thin_on() -> bool {
-    thin::on()
-}
-
-/// A frame the title presented (`LARP_DEFER_LISTS=auto` chooses who
-/// translates from them).
-#[cfg(feature = "defer-lists")]
-pub(crate) fn thin_frame(now: std::time::Instant) {
-    thin::frame(now);
-}
-
-/// The lists to run for a submission of the title's `lists`: with calls
-/// written down, the lists of ours they were translated into (waited for).
-#[cfg(feature = "defer-lists")]
-pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
-    thin::submitted(lists)
-}
-
-/// Before the title rewrites a global block's table (the caller lets one
-/// rewrite run at a time): while the returned guard lives, the persistent
-/// tables this thread writes are kept from draws being translated (none unless
-/// lists are written down).
-#[cfg(feature = "defer-lists")]
-pub fn thin_drain() -> Option<impl Sized> {
-    thin::drain()
-}
-
-/// Held around a draw's reading of persistent table `i` (none unless list
-/// calls are written down: `thin`).
-#[cfg(feature = "defer-lists")]
-pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {
-    thin::reading(i)
-}
-
-/// Whether this thread is rewriting a global table.
-#[cfg(feature = "defer-lists")]
-pub(crate) fn tables_rewriting() -> bool {
-    thin::rewriting()
-}
-
-/// Persistent table `i` is about to be written (`crate::tablefill`).
-#[cfg(feature = "defer-lists")]
-pub(crate) fn table_writing(i: u32) {
-    thin::table_writing(i);
-}
-
-/// The list a submission names in place of title list `this` (with calls
-/// written down, the list of ours they are translated into; for what is
-/// keyed by the list until its submission, `crate::dlssfg`).
-#[cfg(feature = "defer-lists")]
-pub(crate) fn submitted_as(this: This) -> This {
-    if thin::on() { thin::submitted_as(this) } else { this }
-}
 
 #[cfg(test)]
 mod wait_tests;
@@ -3211,9 +3034,7 @@ mod pix_table_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
-            open_events: std::sync::Mutex::new(OpenEvents::default()),
-            #[cfg(feature = "defer-lists")]
-            thin: thin::Front::default(),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),/*dl{*/ #[cfg(feature = "defer-lists")] thin: thin::Front::default(),/*}dl*/
         })
     }
 
@@ -3448,3 +3269,156 @@ mod pix_table_tests {
         assert_eq!(begins, ends);
     }
 }
+// dl{
+/// `LARP_DEFER_LISTS` (upstream larpcity/larp #3863): a title list made while it is on.
+#[cfg(feature = "defer-lists")]
+fn new_list(
+    kind: u32,
+    allocator: This,
+    pipeline: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    tracing::debug!(kind, "command lists: made");
+    if thin::on() {
+        let mut list = boxed(kind, pipeline, Made::Front);
+        list.thin.begin(kind, pipeline);
+        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
+    object::hand_out(LIST, boxed(kind, pipeline, Made::Title), iid, &LIST_IIDS, out)
+}
+
+/// How a list is made ([`boxed`]).
+#[cfg(feature = "defer-lists")]
+#[derive(Clone, Copy, PartialEq)]
+enum Made {
+    /// A title's, recording into a host list.
+    Title,
+    /// A title's whose calls are written down ([`thin`]): no host list.
+    Front,
+    /// Ours, that a written-down recording is made on ([`thin`]): a host
+    /// list closed, opened by the recording's first call (a reset).
+    Back,
+}
+
+/// A list of ours for [`thin`] to make recordings on.
+#[cfg(feature = "defer-lists")]
+fn back_list_boxed(kind: u32) -> Box<List> {
+    boxed(kind, std::ptr::null(), Made::Back)
+}
+
+#[cfg(feature = "defer-lists")]
+fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
+    Box::new(List {
+        object: match (crate::device::newer(), made == Made::Front) {
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
+            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+            (false, true) => Object::new(&THIN_FUNCTIONS),
+        },
+        kind,
+        put: [0; 5],
+        reserved: [0; 64],
+        graphics_root_headers: [0; 128],
+        compute_root_headers: [0; 128],
+        pipeline_shadow: [0; 8],
+        newer: [0; 256],
+        uploads: Default::default(),
+        host: match made {
+            Made::Title => crate::host::host().and_then(|h| match h.new_list() {
+                Ok(mut list) => {
+                    list.mark_title();
+                    Some(list)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "command lists: no host command list");
+                    None
+                }
+            }),
+            Made::Front => None,
+            Made::Back => spare_list(),
+        },
+        state: {
+            let mut state = crate::draw::State::default();
+            state.set_pipeline(pipeline);
+            std::sync::Mutex::new(state)
+        },
+        earlier: Vec::new(),
+        gate: Vec::new(),
+        taken: std::sync::atomic::AtomicBool::new(false),
+        worked: std::sync::atomic::AtomicBool::new(false),
+        syncs: std::sync::atomic::AtomicU32::new(0),
+        open_events: std::sync::Mutex::new(OpenEvents::default()),
+        thin: thin::Front::default(),
+    })
+}
+
+/// Of lists whose calls are written down ([`thin`]).
+#[cfg(feature = "defer-lists")]
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+#[cfg(feature = "defer-lists")]
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+#[cfg(feature = "defer-lists")]
+mod thin;
+
+/// Whether list calls are written down and translated by threads of ours
+/// (`LARP_DEFER_LISTS=1`).
+#[cfg(feature = "defer-lists")]
+pub(crate) fn thin_on() -> bool {
+    thin::on()
+}
+
+/// A frame the title presented (`LARP_DEFER_LISTS=auto` chooses who
+/// translates from them).
+#[cfg(feature = "defer-lists")]
+pub(crate) fn thin_frame(now: std::time::Instant) {
+    thin::frame(now);
+}
+
+/// The lists to run for a submission of the title's `lists`: with calls
+/// written down, the lists of ours they were translated into (waited for).
+#[cfg(feature = "defer-lists")]
+pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
+    thin::submitted(lists)
+}
+
+/// Before the title rewrites a global block's table (the caller lets one
+/// rewrite run at a time): while the returned guard lives, the persistent
+/// tables this thread writes are kept from draws being translated (none unless
+/// lists are written down).
+#[cfg(feature = "defer-lists")]
+pub fn thin_drain() -> Option<impl Sized> {
+    thin::drain()
+}
+
+/// Held around a draw's reading of persistent table `i` (none unless list
+/// calls are written down: `thin`).
+#[cfg(feature = "defer-lists")]
+pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {
+    thin::reading(i)
+}
+
+/// Whether this thread is rewriting a global table.
+#[cfg(feature = "defer-lists")]
+pub(crate) fn tables_rewriting() -> bool {
+    thin::rewriting()
+}
+
+/// Persistent table `i` is about to be written (`crate::tablefill`).
+#[cfg(feature = "defer-lists")]
+pub(crate) fn table_writing(i: u32) {
+    thin::table_writing(i);
+}
+
+/// The list a submission names in place of title list `this` (with calls
+/// written down, the list of ours they are translated into; for what is
+/// keyed by the list until its submission, `crate::dlssfg`).
+#[cfg(feature = "defer-lists")]
+pub(crate) fn submitted_as(this: This) -> This {
+    if thin::on() { thin::submitted_as(this) } else { this }
+}
+// }dl

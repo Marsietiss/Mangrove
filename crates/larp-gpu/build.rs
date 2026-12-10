@@ -56,11 +56,11 @@ fn description_code(root: &Path) -> String {
         .into_iter()
         .map(|p| (p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/"), p))
         .collect();
-    named.sort();
+    named.sort();/*dl{*/ named.retain(|(n, _)| defer_lists() || !(n == "crates/larp-gpu/src/list/thin.rs" || n.starts_with("crates/larp-gpu/src/list/thin/")));/*}dl*/
     let mut hash = blake3::Hasher::new();
     hash.update(b"LARP-CACHE-KEY-2 description code v1");
     for (name, path) in &named {
-        let bytes = std::fs::read(path).unwrap_or_default();
+        let bytes = std::fs::read(path).unwrap_or_default();/*dl{*/ let bytes = if defer_lists() { bytes } else { off_text(bytes) };/*}dl*/
         let bytes = match String::from_utf8(bytes) {
             Ok(text) => key_text::key_text(&text).into_bytes(),
             Err(e) => e.into_bytes(),
@@ -110,3 +110,43 @@ fn main() {
         .warnings(false)
         .compile("larp_d3d12ma");
 }
+// dl{
+/// `LARP_DEFER_LISTS` (upstream #3863) is compiled in (`--features defer-lists`).
+fn defer_lists() -> bool {
+    std::env::var_os("CARGO_FEATURE_DEFER_LISTS").is_some()
+}
+
+/// Without `defer-lists`, the text the build compiles: the port's parts taken out, so the
+/// digest is that of the code before the port (and a warm manifest made by it stays warm).
+/// The port lies only in `/*dl{*/ .. /*}dl*/` within a line and in whole lines from one that
+/// is `// dl{` or `# dl{` through `// }dl` or `# }dl`; `list::thin` is left out by name.
+fn off_text(bytes: Vec<u8>) -> Vec<u8> {
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        // Not text: as the digest takes it otherwise.
+        Err(e) => return e.into_bytes(),
+    };
+    let (open, close) = (concat!("/*", "dl{*/"), concat!("/*}", "dl*/"));
+    let mut out = String::with_capacity(text.len());
+    let mut skipping = false;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim();
+        if !skipping && (bare == "// dl{" || bare == "# dl{") {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            skipping = !(bare == "// }dl" || bare == "# }dl");
+            continue;
+        }
+        let mut rest = line;
+        while let Some(a) = rest.find(open) {
+            out.push_str(&rest[..a]);
+            let after = &rest[a + open.len()..];
+            rest = after.find(close).map_or("", |b| &after[b + close.len()..]);
+        }
+        out.push_str(rest);
+    }
+    out.into_bytes()
+}
+// }dl

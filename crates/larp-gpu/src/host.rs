@@ -14908,9 +14908,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        self.line_frames += 1;
-        #[cfg(feature = "defer-lists")]
-        crate::list::thin_frame(now);
+        self.line_frames += 1;/*dl{*/ #[cfg(feature = "defer-lists")] crate::list::thin_frame(now);/*}dl*/
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
