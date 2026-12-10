@@ -15116,6 +15116,16 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        // LARP_ASYNC_PIPELINES (#2673): note this window's gameplay frames
+        // (>= 500 draws) or a low-draw window for the world-load gate, before
+        // the counters reset. Only while the switch is on (off path unchanged).
+        if crate::pipeline::async_pipelines_on() {
+            if draws >= 500.0 {
+                crate::pipeline::note_gameplay_frames(u64::from(self.frames));
+            } else {
+                crate::pipeline::note_non_gameplay_window();
+            }
+        }
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
@@ -15414,6 +15424,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             mips_wave_report(line_frames);
+            crate::pipeline::async_pipelines_report(line_frames);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

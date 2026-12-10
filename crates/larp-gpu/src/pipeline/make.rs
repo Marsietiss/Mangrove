@@ -688,7 +688,29 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
-                    wait_for(p, frame);
+                    // LARP_ASYNC_PIPELINES (#2673): once the world is loaded,
+                    // non-lasting graphics pipelines build on the background
+                    // workers instead of stalling this thread in wait_for.
+                    // `once` bounds the miss to the first use (dropped_once);
+                    // `1`/`repeat` allows repeated skips. lasting() (compute +
+                    // skin-bake, the lighting/LUT caches) and pre-world-load
+                    // always wait. Off (default): today's synchronous wait_for.
+                    let mode = async_pipelines();
+                    if mode != AsyncPipelines::Off {
+                        ASYNC_ASKS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if mode == AsyncPipelines::Off
+                        || !claim_async_skip(
+                            p.lasting(),
+                            world_loaded(),
+                            &p.dropped_once,
+                            mode == AsyncPipelines::Repeat,
+                        )
+                    {
+                        wait_for(p, frame);
+                    } else {
+                        ASYNC_SKIPS.fetch_add(1, Ordering::Relaxed);
+                    }
                 } else {
                     wait(p, frame);
                     if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -771,6 +793,226 @@ fn pipeline_wait_budget() -> Option<Duration> {
         }
         budget
     })
+}
+
+/// `LARP_ASYNC_PIPELINES` (#2673): how a pending non-lasting
+/// graphics pipeline is treated after the world loads. `Off` (default):
+/// today's synchronous `wait_for`. `Once`: skip only the first pending use
+/// (`dropped_once`), then wait — upstream's bounded default. `Repeat`
+/// (`1`/`on`/`true`/`yes`/`repeat`): repeated async skips — upstream's opt-in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AsyncPipelines {
+    Off,
+    Once,
+    Repeat,
+}
+
+fn parse_async_pipelines(raw: Option<&str>) -> AsyncPipelines {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("0") | Some("off") | Some("false") | Some("no") => AsyncPipelines::Off,
+        Some("once") | Some("bounded") => AsyncPipelines::Once,
+        Some("1") | Some("on") | Some("true") | Some("yes") | Some("repeat") => AsyncPipelines::Repeat,
+        Some(_) => {
+            tracing::warn!("LARP_ASYNC_PIPELINES: unknown value, read as `once` (bounded); use off, once or 1");
+            AsyncPipelines::Once
+        }
+    }
+}
+
+/// The latched mode; a test override is per thread (checked before the latch).
+pub(crate) fn async_pipelines() -> AsyncPipelines {
+    #[cfg(test)]
+    if let Some(v) = larp_core::switch::override_raw("LARP_ASYNC_PIPELINES") {
+        return parse_async_pipelines(v.as_deref());
+    }
+    static MODE: OnceLock<AsyncPipelines> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_async_pipelines(std::env::var("LARP_ASYNC_PIPELINES").ok().as_deref());
+        if mode != AsyncPipelines::Off {
+            tracing::info!(?mode, "pipelines: non-lasting graphics pipelines build async after world load (LARP_ASYNC_PIPELINES)");
+        }
+        mode
+    })
+}
+
+/// Whether the async path is enabled at all (for the Meter hook and report).
+pub(crate) fn async_pipelines_on() -> bool {
+    async_pipelines() != AsyncPipelines::Off
+}
+
+/// Gameplay frames (>= 500 draws) rendered in the current world. Once a world
+/// has finished loading (120 gameplay frames after PHASES_DONE), non-lasting
+/// graphics pipelines build asynchronously. Returning to a menu/loading
+/// screen (3 consecutive <500-draw windows) resets the counter so a newly
+/// loaded world/mission gets synchronous first-frame waits again.
+static GAMEPLAY_FRAMES: AtomicU64 = AtomicU64::new(0);
+static NON_GAMEPLAY_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_gameplay_frames(frames: u64) {
+    NON_GAMEPLAY_WINDOWS.store(0, Ordering::Relaxed);
+    GAMEPLAY_FRAMES.fetch_add(frames, Ordering::Relaxed);
+}
+
+pub(crate) fn note_non_gameplay_window() {
+    if NON_GAMEPLAY_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+        GAMEPLAY_FRAMES.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn world_loaded() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed) && GAMEPLAY_FRAMES.load(Ordering::Relaxed) >= 120
+}
+
+/// Atomically claims a post-load async skip for a pending graphics pipeline.
+/// `Once`: `dropped_once.swap(true, AcqRel)` guarantees at most one thread
+/// skips waiting per pending pipeline (the first miss); `Repeat`: repeated
+/// skips allowed. lasting or pre-load never skips.
+fn claim_async_skip(lasting: bool, loaded: bool, dropped_once: &AtomicBool, repeat: bool) -> bool {
+    if lasting || !loaded {
+        return false;
+    }
+    if repeat {
+        dropped_once.store(true, Ordering::Relaxed);
+        return true;
+    }
+    !dropped_once.swap(true, Ordering::AcqRel)
+}
+
+/// Admission of the async-skip mechanism (only while the switch is on):
+/// asks = skips + waits, unaccounted 0. `waits` covers lasting pipelines,
+/// pre-world-load, and the bounded second use.
+static ASYNC_ASKS: AtomicU64 = AtomicU64::new(0);
+static ASYNC_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn async_pipelines_report(frames: f64) {
+    if !async_pipelines_on() {
+        return;
+    }
+    let asks = ASYNC_ASKS.load(Ordering::Relaxed);
+    let skips = ASYNC_SKIPS.load(Ordering::Relaxed);
+    let waits = asks.saturating_sub(skips);
+    tracing::debug!(
+        "async pipelines (LARP_ASYNC_PIPELINES {:?}): {:.2} asks/frame = {:.2} skips + {:.2} waits (unaccounted {}), \
+         world_loaded {}, gameplay frames {}",
+        async_pipelines(),
+        asks as f64 / frames,
+        skips as f64 / frames,
+        waits as f64 / frames,
+        asks - skips - waits,
+        world_loaded(),
+        GAMEPLAY_FRAMES.load(Ordering::Relaxed),
+    );
+}
+
+#[cfg(test)]
+mod world_load_tests {
+    use super::{
+        AsyncPipelines, GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, PHASES_DONE, claim_async_skip,
+        note_gameplay_frames, note_non_gameplay_window, parse_async_pipelines, world_loaded,
+    };
+    use std::sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ResetGuard {
+        prev_frames: u64,
+        prev_non_gp: u64,
+        prev_phases: bool,
+    }
+
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            GAMEPLAY_FRAMES.store(self.prev_frames, Ordering::Relaxed);
+            NON_GAMEPLAY_WINDOWS.store(self.prev_non_gp, Ordering::Relaxed);
+            PHASES_DONE.store(self.prev_phases, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn world_loaded_resets_across_menu_and_world_reload() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetGuard {
+            prev_frames: GAMEPLAY_FRAMES.swap(0, Ordering::Relaxed),
+            prev_non_gp: NON_GAMEPLAY_WINDOWS.swap(0, Ordering::Relaxed),
+            prev_phases: PHASES_DONE.swap(false, Ordering::Relaxed),
+        };
+
+        // Even >=120 high-draw frames before PHASES_DONE must not unlock async skips.
+        note_gameplay_frames(150);
+        assert!(!world_loaded());
+
+        PHASES_DONE.store(true, Ordering::Relaxed);
+        assert!(world_loaded());
+
+        note_non_gameplay_window();
+        note_non_gameplay_window();
+        assert!(world_loaded());
+        note_non_gameplay_window();
+        assert!(!world_loaded());
+
+        note_gameplay_frames(60);
+        assert!(!world_loaded());
+        note_gameplay_frames(60);
+        assert!(world_loaded());
+    }
+
+    #[test]
+    fn pending_non_lasting_pipeline_bounds_drops_unless_opted_in() {
+        let flag = AtomicBool::new(false);
+        assert!(!claim_async_skip(false, false, &flag, false));
+        assert!(!flag.load(Ordering::Relaxed));
+        assert!(!claim_async_skip(true, true, &flag, true));
+        assert!(!flag.load(Ordering::Relaxed));
+        // Once: bounded to first miss (dropped_once == false), waits on second use.
+        assert!(claim_async_skip(false, true, &flag, false));
+        assert!(!claim_async_skip(false, true, &flag, false));
+        // Repeat (LARP_ASYNC_PIPELINES=1): allows repeated async misses while pending.
+        assert!(claim_async_skip(false, true, &flag, true));
+    }
+
+    #[test]
+    fn concurrent_claim_async_skip_allows_exactly_one_skip_by_default() {
+        const THREADS: usize = 8;
+        let flag = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let flag = Arc::clone(&flag);
+                let barrier = Arc::clone(&barrier);
+                let winners = Arc::clone(&winners);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if claim_async_skip(false, true, &flag, false) {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn async_pipelines_modes_parse_off_once_repeat() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
+            assert_eq!(parse_async_pipelines(off), AsyncPipelines::Off, "{off:?}");
+        }
+        for once in [Some("once"), Some("bounded"), Some("ONCE")] {
+            assert_eq!(parse_async_pipelines(once), AsyncPipelines::Once, "{once:?}");
+        }
+        for repeat in [Some("1"), Some("on"), Some("true"), Some("yes"), Some("repeat")] {
+            assert_eq!(parse_async_pipelines(repeat), AsyncPipelines::Repeat, "{repeat:?}");
+        }
+        // Unknown reads as the bounded mode, never the aggressive one.
+        assert_eq!(parse_async_pipelines(Some("garbage")), AsyncPipelines::Once);
+    }
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
