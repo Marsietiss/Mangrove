@@ -4286,6 +4286,53 @@ impl State {
         stores
     }
 
+    /// The census's (`LARP_SCHED_CENSUS`) unordered-access view keys of the
+    /// bound pipeline, release-available: the same views [`Self::view_keys`]
+    /// tells apart in diagnostics, as `(start, end)` ranges or `(texture, 0)`,
+    /// and whether a stage may store. Heap-indexed views (a program picks from
+    /// the heap by index) are not seen, so the fusion count is an upper bound.
+    fn census_uav_keys(&self, compute: bool) -> (Vec<(u64, u64)>, bool) {
+        let mut keys = Vec::new();
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return (keys, false);
+        };
+        let roots = self.roots_ref(compute);
+        let mut stores = false;
+        for stage in &p.stages {
+            let t = stage.translated();
+            stores |= t.stores || t.stores_images;
+            for &(slot, _) in &stage.root_uavs {
+                if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                    continue;
+                }
+                if let Some(&Root::View(address, size)) = roots.get(usize::from(slot)) {
+                    keys.push((address, address.saturating_add(size.max(4))));
+                }
+            }
+            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Uav) {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                    continue;
+                };
+                let key = match (crate::descriptor::host::buffer_range(&view), &view) {
+                    (Some((at, len)), _) => (at, at.saturating_add(len.max(1))),
+                    (None, View::Unordered(r, _, desc)) => match crate::resource::buffer_bytes(*r as This) {
+                        Some((base, size)) if desc.is_none() => (base as u64, (base as u64).saturating_add(size.max(1))),
+                        _ => (*r as u64, 0),
+                    },
+                    (None, View::Placed(true, _, desc)) => {
+                        ((u64::from(desc[10]) | u64::from(desc[11]) << 32), 0)
+                    }
+                    _ => continue,
+                };
+                keys.push(key);
+            }
+        }
+        (keys, stores)
+    }
+
     /// Opacity micromaps (`crate::omm::link`), in a dispatch of the bound compute program `p`, by
     /// whichever `path` it came by (`dispatch`, `execute_indirect`: every path a title program is
     /// recorded through has this call): when `p` holds the bake and bottom levels wait for it, the
@@ -4537,6 +4584,17 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
+        if crate::sched::census_on() {
+            let groups = u64::from(x) * u64::from(y) * u64::from(z);
+            let group_threads = p
+                .stages
+                .first()
+                .and_then(|s| s.translated().threads)
+                .map(|g| u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]))
+                .unwrap_or(0);
+            let (keys, stores) = self.census_uav_keys(true);
+            crate::sched::dispatch(list.id(), groups, group_threads, &keys, stores);
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -5323,6 +5381,10 @@ impl State {
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         if self.masked_out() {
             return;
+        }
+        if crate::sched::census_on() {
+            crate::sched::mesh_dispatch();
+            crate::sched::draw_in(list.id());
         }
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
@@ -6777,6 +6839,9 @@ impl State {
         if self.masked_out() {
             return;
         }
+        if crate::sched::census_on() {
+            crate::sched::draw_in(list.id());
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
@@ -7084,6 +7149,9 @@ impl State {
     ) {
         if self.masked_out() {
             return;
+        }
+        if crate::sched::census_on() {
+            crate::sched::draw_in(list.id());
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);

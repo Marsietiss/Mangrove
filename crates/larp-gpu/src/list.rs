@@ -621,6 +621,10 @@ fn end_at_write_with(
     let open = crate::query::hand_over(current);
     current.end_at_write();
     current.close();
+    if crate::sched::census_on() {
+        crate::sched::list_end(crate::sched::ListEnd::Write);
+        crate::sched::list_ended(current.id());
+    }
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(
@@ -962,6 +966,10 @@ extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+        if crate::sched::census_on() {
+            crate::sched::list_end(crate::sched::ListEnd::Close);
+            crate::sched::list_ended(host.id());
+        }
         host.close();
     }
     S_OK
@@ -973,6 +981,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
+    if crate::sched::census_on()
+        && let Some(host) = host_list(this)
+    {
+        crate::sched::list_end(crate::sched::ListEnd::Reset);
+        crate::sched::list_ended(host.id());
+    }
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -1097,15 +1111,25 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        let pushed = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        });
+        if pushed {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        if crate::sched::census_on() {
+            for b in barriers {
+                crate::sched::legacy_barrier(b.kind, b.kind == 2 && b.first.is_null());
+            }
+            crate::sched::legacy_call(pushed);
+        }
         if !host.is_empty() {
             list.noted_barrier();
+            if crate::sched::census_on() {
+                crate::sched::barrier_in(list.id());
+            }
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -2080,6 +2104,9 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
+    }
+    if crate::sched::census_on() {
+        crate::sched::title_sync(true);
     }
     let _ = (this, flags, control);
 }
