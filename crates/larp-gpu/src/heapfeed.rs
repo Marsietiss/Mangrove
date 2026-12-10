@@ -3094,11 +3094,17 @@ mod tests {
         let mut feed = Feed {
             heap: None,
             queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            coalesced_blocks: Vec::new(),
+            scratch: Vec::new(),
+            block_buf: Vec::new(),
             staging: Staging::new("test", |_, _| {}),
             cards_own: Vec::new(),
             mirror: Some(mirror),
             direct: None,
-            scratch: Vec::new(),
+            direct_scratch: Vec::new(),
         };
         let bytes = [5u8; 32];
         let mut made = None;
