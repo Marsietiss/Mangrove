@@ -809,7 +809,11 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= SMALL_MAX {
+        // Ours: with a mirror (`LARP_HEAP_COALESCE=1`, `LARP_FEED_DIRECT`) every write goes
+        // by the mirror's route below. The small-write buffer never tells the mirror, and
+        // `join_queued` builds its blocks from the mirror: they would carry the bytes of
+        // before the write.
+        if coalesce_on() && self.mirror.is_none() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
@@ -3119,6 +3123,43 @@ mod tests {
         careless.covered(0, 2 * crate::heapmirror::PAGE);
         careless.store(64, &bytes);
         assert_eq!(careless.changed(64, &bytes), None, "a careless order loses the piece");
+    }
+
+    /// #936's small-write buffer and our mirror routes: with a mirror a small write takes
+    /// the mirror's route (here: it asks for upload memory, nothing buffered); without one it
+    /// is buffered as upstream does. Must fail: buffered with a mirror, the mirror keeps the
+    /// bytes of before the write and `join_queued` uploads those.
+    #[cfg(not(feature = "diagnostics"))]
+    #[test]
+    fn a_small_write_with_a_mirror_goes_by_the_mirror() {
+        fn feed_with(mirror: Option<Mirror>) -> Feed {
+            Feed {
+                heap: None,
+                queued: Vec::new(),
+                pending_small: Vec::new(),
+                pending_min_at: u64::MAX,
+                pending_max_end: 0,
+                coalesced_blocks: Vec::new(),
+                scratch: Vec::new(),
+                block_buf: Vec::new(),
+                staging: Staging::new("test", |_, _| {}),
+                cards_own: Vec::new(),
+                mirror,
+                direct: None,
+                direct_scratch: Vec::new(),
+            }
+        }
+        let title = [7u8; 64];
+        let start = title.as_ptr() as usize;
+        let mut made = None;
+        let mut mirrored = feed_with(Some(Mirror::new(2 * crate::heapmirror::PAGE)));
+        assert!(mirrored.queue(start, start, start + title.len(), &mut made).is_err());
+        assert!(mirrored.pending_small.is_empty(), "a small write passed the mirror by");
+        if coalesce_on() {
+            let mut plain = feed_with(None);
+            assert!(plain.queue(start, start, start + title.len(), &mut made).is_ok());
+            assert_eq!((plain.pending_small.len(), plain.scratch.as_slice()), (1, &title[..]));
+        }
     }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
