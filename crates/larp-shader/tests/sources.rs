@@ -171,6 +171,7 @@ const AUX: &[&str] = &[
     "emit/equiv_tests.rs",
     "emit/occ_tests.rs",
     "emit/native_f8425d3c_tests.rs",
+    "emit/native_dc2_tests.rs",
     "emit/xcost_tests.rs",
     "emit/host.rs",
     "emit/rect.rs",
