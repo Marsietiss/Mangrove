@@ -257,6 +257,9 @@ impl Pending {
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
+            if let Some(p) = &made {
+                crate::slowdown::pipeline_born(windows::core::Interface::as_raw(&p.pso) as usize);
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);

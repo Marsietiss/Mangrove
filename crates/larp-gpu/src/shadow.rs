@@ -289,34 +289,57 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
+    use crate::slowdown::{Card as Why, card_outcome};
+    crate::slowdown::card_asked(size);
     let (least, most) = (CARD_LEAST, CARD_MOST);
-    if size < least || size >= 1 << 30 {
+    if size < least {
+        card_outcome(Why::Small, size);
         return None;
     }
-    let host = host()?;
+    if size >= 1 << 30 {
+        card_outcome(Why::Huge, size);
+        return None;
+    }
+    let Some(host) = host() else {
+        card_outcome(Why::NotReady, size);
+        return None;
+    };
     if !host.card_ready() {
+        card_outcome(Why::NotReady, size);
         return None;
     }
     // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
     // copy is not made either: the copy stays on the host. Uploads that
     // return host memory are never gated on this.
     if !crate::host::host_ram_ok() {
+        card_outcome(Why::HostRam, size);
         return None;
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
+        card_outcome(Why::Gate, size);
         return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        card_outcome(Why::Most, size);
         return None;
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        card_outcome(Why::MakeFailed, size);
+    } else {
+        card_outcome(Why::Placed, size);
     }
     buffer
+}
+
+/// Entries of the card copies' list, dead ones not yet swept among them
+/// (`crate::slowdown`'s CPU-side count).
+pub(crate) fn carded_len() -> usize {
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
