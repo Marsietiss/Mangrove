@@ -359,7 +359,7 @@ pub fn waited(which: usize, us: u64) {
 
 /// Takes `m` for lock `which`, timing the wait when the watch is on (the
 /// old plain lock when off). Registers the probe on the first call.
-pub fn lock<T>(which: usize, name: &'static str, probe: fn(usize) -> bool, arg: usize, m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<'a, T>(which: usize, name: &'static str, probe: fn(usize) -> bool, arg: usize, m: &'a Mutex<T>) -> MutexGuard<'a, T> {
     if !on() {
         return m.lock().unwrap_or_else(|e| e.into_inner());
     }
@@ -464,24 +464,25 @@ fn pdh() -> Option<&'static Pdh> {
             PdhAddEnglishCounterW, PdhCollectQueryData, PdhOpenQueryW,
         };
         let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
-        let mut query: isize = 0;
+        let mut query_h: *mut core::ffi::c_void = std::ptr::null_mut();
         // SAFETY: PDH query open; the handles live for the process.
-        let ok = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } == 0;
+        let ok = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query_h) } == 0;
+        let query = query_h as isize;
         if !ok {
             return None;
         }
         let mut add = |path: &str| -> isize {
-            let mut counter: isize = 0;
+            let mut counter: *mut core::ffi::c_void = std::ptr::null_mut();
             let w = wide(path);
             // SAFETY: a valid query and a null-terminated counter path.
-            let ok = unsafe { PdhAddEnglishCounterW(query, w.as_ptr(), 0, &mut counter) } == 0;
-            if ok { counter } else { 0 }
+            let ok = unsafe { PdhAddEnglishCounterW(query_h, w.as_ptr(), 0, &mut counter) } == 0;
+            if ok { counter as isize } else { 0 }
         };
         let pages_input = add("\\Memory\\Pages Input/sec");
         let page_reads = add("\\Memory\\Page Reads/sec");
         // Prime the rate counters (the first collection has no rate yet).
         // SAFETY: a valid query.
-        unsafe { PdhCollectQueryData(query) };
+        unsafe { PdhCollectQueryData(query_h) };
         Some(Pdh { query, pages_input, page_reads })
     })
     .as_ref()
@@ -495,7 +496,7 @@ fn pdh_rate(counter: isize) -> f64 {
     let mut ty = 0u32;
     let mut value: windows_sys::Win32::System::Performance::PDH_FMT_COUNTERVALUE = unsafe { std::mem::zeroed() };
     // SAFETY: a valid counter and a correctly sized value union.
-    let ok = unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, &mut ty, &mut value) } == 0;
+    let ok = unsafe { PdhGetFormattedCounterValue(counter as *mut core::ffi::c_void, PDH_FMT_DOUBLE, &mut ty, &mut value) } == 0;
     if ok { unsafe { value.Anonymous.doubleValue } } else { 0.0 }
 }
 
@@ -545,7 +546,7 @@ fn sample_mem(now: u64) {
     if let Some(p) = pdh() {
         use windows_sys::Win32::System::Performance::PdhCollectQueryData;
         // SAFETY: a valid query; collected once a second for the rates.
-        unsafe { PdhCollectQueryData(p.query) };
+        unsafe { PdhCollectQueryData(p.query as *mut core::ffi::c_void) };
         s.pages_input = pdh_rate(p.pages_input);
         s.page_reads = pdh_rate(p.page_reads);
     }
@@ -823,9 +824,12 @@ mod tests {
         }
         // Simulate the take time 600 ms ago so the poll sees a >500 ms hold.
         REG[7].taker.store(u64::from(crate::stall::thread_id()), Relaxed);
-        REG[7].at.store(crate::stall::now_ms().saturating_sub(600), Relaxed);
+        // A clock base past 10 s: now_ms counts from process start, so a
+        // fresh test binary would clamp `now - 600` to 0.
+        let now = crate::stall::now_ms() + 10_000;
+        REG[7].at.store(now - 600, Relaxed);
         REG[7].said.store(false, Relaxed);
-        let (_, lines) = capture(|| poll_locks(crate::stall::now_ms()));
+        let (_, lines) = capture(|| poll_locks(now));
         t.join().unwrap();
         let hit = lines.iter().find(|l| l.contains("a lock held over 500 ms")).expect("hold line");
         assert!(hit.contains("test lock"), "{hit}");
@@ -856,8 +860,9 @@ mod tests {
         let _ = DUMP.set(dump);
         DUMPS.store(0, Relaxed);
         DUMPED_BEAT.store(0, Relaxed);
-        let now = crate::stall::now_ms();
-        BEAT.store(now.saturating_sub(1500), Relaxed);
+        // Past 10 s so `now - 2000` never clamps to 0 (= no beat yet).
+        let now = crate::stall::now_ms() + 10_000;
+        BEAT.store(now - 1500, Relaxed);
         let (_, lines) = capture(|| {
             check_present(now);
             check_present(now); // same beat: no second dump
@@ -867,9 +872,32 @@ mod tests {
         // A new beat re-arms.
         BEAT.store(now, Relaxed);
         check_present(now); // no gap now
-        BEAT.store(now.saturating_sub(2000), Relaxed);
+        BEAT.store(now - 2000, Relaxed);
         check_present(now + 2000);
         assert_eq!(PATHS.lock().unwrap().len(), 2);
+    }
+
+    /// STALL-WATCH-1 H4 positive control: the memory plant (256 MB touched,
+    /// working set trimmed, read back) must show as page faults in the
+    /// sampler. Trimmed pages usually come back from the standby list
+    /// (soft faults); true disk reads need real memory pressure, so the
+    /// control proves the fault observer, not a disk read.
+    #[test]
+    fn memory_plant_shows_in_the_fault_count() {
+        LAST_MEM_MS.store(0, Relaxed);
+        sample_mem(1);
+        let before = LAST_FAULTS.load(Relaxed);
+        plant_memory_pressure(256);
+        LAST_MEM_MS.store(0, Relaxed);
+        sample_mem(5000);
+        let after = LAST_FAULTS.load(Relaxed);
+        let pages = (256u64 << 20) / 4096;
+        assert!(
+            after.saturating_sub(before) >= pages,
+            "plant faults {} < {} pages: the observer missed it",
+            after.saturating_sub(before),
+            pages
+        );
     }
 
     /// The memory ring keeps the last 10 s and a sample records the figures.

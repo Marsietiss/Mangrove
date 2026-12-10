@@ -604,9 +604,9 @@ fn frames_of_self() -> Vec<u64> {
         // SAFETY: the current thread context (no suspend); its live stack is
         // copied through the kernel and unwound in the copy.
         unsafe {
-            if GetThreadContext(GetCurrentThread(), &mut context.0) == 0 {
-                return;
-            }
+            // GetThreadContext on the calling thread is not valid (it is
+            // not suspended); RtlCaptureContext captures it at this call.
+            windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureContext(&mut context.0);
             let rsp = context.0.Rsp as usize;
             let want = high.saturating_sub(rsp).min(COPY_BYTES);
             let mut read = 0usize;
@@ -639,6 +639,34 @@ mod watch_tests {
         assert!(
             s.contains("symbolizer_plant_marker"),
             "our frame was not named from the pdb (is it beside the test exe?): {s}"
+        );
+    }
+
+    #[inline(never)]
+    fn other_thread_plant_marker(rx: std::sync::mpsc::Receiver<()>) {
+        // Parked here until the dump is taken.
+        let _ = rx.recv();
+        std::hint::black_box(());
+    }
+
+    /// STALL-WATCH-1: a dump of ANOTHER (suspended) thread names its frame
+    /// from the pdb: the path a present-stall dump takes for every thread.
+    #[test]
+    fn symbolizer_names_another_threads_frame() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (idtx, idrx) = std::sync::mpsc::channel::<u32>();
+        let h = std::thread::spawn(move || {
+            idtx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            other_thread_plant_marker(rx);
+        });
+        let tid = idrx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let s = dump_thread_symbolized(tid);
+        tx.send(()).unwrap();
+        h.join().unwrap();
+        assert!(
+            s.contains("other_thread_plant_marker"),
+            "the other thread's frame was not named: {s}"
         );
     }
 
