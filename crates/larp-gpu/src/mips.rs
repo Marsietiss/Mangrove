@@ -539,6 +539,13 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
+/// Tests drain [`Host::mips_send`] over ops they queue themselves (the
+/// title's handle machinery is not needed to record the copies).
+#[cfg(test)]
+pub(crate) fn queue_for_test(ops: impl IntoIterator<Item = Op>) {
+    queue(ops);
+}
+
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
