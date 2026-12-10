@@ -313,6 +313,10 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
+    /// Tests only: a planted ordering break (two chunks swapped), which
+    /// [`order_tests`] must catch.
+    #[cfg(test)]
+    planted_reorder: AtomicBool,
 }
 
 #[derive(Default)]
@@ -338,6 +342,8 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
+            #[cfg(test)]
+            planted_reorder: AtomicBool::new(false),
         }
     }
 
@@ -399,7 +405,20 @@ impl Recording {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
+                // (Planted, once: the second chunk waiting before the first, once
+                // the first chunk, its reset, is translated and before the last.)
+                #[cfg(test)]
+                let next = if self.translated.load(Acquire) >= 1
+                    && inner.chunks.len() >= 3
+                    && self.planted_reorder.swap(false, Relaxed)
+                {
+                    inner.chunks.remove(1)
+                } else {
+                    inner.chunks.pop_front()
+                };
+                #[cfg(not(test))]
+                let next = inner.chunks.pop_front();
+                let Some(chunk) = next else {
                     inner.scheduled = false;
                     self.moved.notify_all();
                     return;
@@ -778,6 +797,10 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+/// Tests only: a call that notes its words where [`order_tests`] reads them,
+/// in the order the stream is translated.
+#[cfg(test)]
+const PROBE: u64 = after(100);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -1209,6 +1232,8 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     at(w, 3 + RECORD, n),
                 );
             }
+            #[cfg(test)]
+            PROBE => order_tests::seen(w),
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
@@ -1471,5 +1496,108 @@ mod upload_tests {
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
         assert_eq!(list.thin.unrecorded.len(), 1);
         assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    //! The title-visible order (perf/larp-defer-lists, our port): a title
+    //! list's calls are translated in the order it made them, across chunks
+    //! and with threads competing to translate, and its submission
+    //! ([`Recording::wait`] with `whole`, as [`submitted`] calls it) returns
+    //! only once every call is translated, also when no thread of ours took
+    //! it. A planted break (two chunks swapped) must be caught.
+    use super::*;
+    use std::collections::HashMap;
+
+    static SEEN: Mutex<Option<HashMap<u64, Vec<u64>>>> = Mutex::new(None);
+
+    /// A [`PROBE`] call translated: its words are `[tag, sequence]`.
+    pub(super) fn seen(w: &[u64]) {
+        let mut seen = held(&SEEN);
+        seen.get_or_insert_with(HashMap::new).entry(w[0]).or_default().push(w[1]);
+    }
+
+    fn taken(tag: u64) -> Vec<u64> {
+        held(&SEEN).as_mut().and_then(|m| m.remove(&tag)).unwrap_or_default()
+    }
+
+    /// Records `n` probes (many chunks: three words each, `CHUNK` = 384) on a
+    /// fresh front, then closes it; `helpers` threads meanwhile keep asking
+    /// for what was handed over so far (as an upscaler's call or a method not
+    /// written down does, [`for_external`]). Returns the recording.
+    fn record(tag: u64, n: u64, helpers: usize, plant: bool) -> Arc<Recording> {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().expect("begun");
+        recording.planted_reorder.store(plant, Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads: Vec<_> = (0..helpers)
+            .map(|_| {
+                let (r, stop) = (recording.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Acquire) {
+                        r.wait(false);
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for k in 0..n {
+            front.put(PROBE, &[tag, k]);
+        }
+        front.close();
+        front.submitted = true;
+        stop.store(true, Release);
+        for t in threads {
+            t.join().unwrap();
+        }
+        recording
+    }
+
+    /// Whether the probes came out as recorded: `Err` names the first place
+    /// they did not.
+    fn in_order(seen: &[u64], n: u64) -> Result<(), String> {
+        if seen.len() as u64 != n {
+            return Err(format!("{} of {n} calls translated", seen.len()));
+        }
+        match seen.iter().enumerate().find(|&(i, &k)| i as u64 != k) {
+            Some((i, k)) => Err(format!("call {i} translated as call {k}")),
+            None => Ok(()),
+        }
+    }
+
+    #[test]
+    fn a_lists_calls_are_translated_in_order_across_chunks_and_threads() {
+        let n = 20 * CHUNK as u64;
+        let recording = record(0xa1, n, 3, false);
+        // The submission: waits for the whole list (translates the rest here).
+        recording.wait(true);
+        assert!(recording.done(), "a submission returned before its list was translated");
+        assert_eq!(recording.translated.load(Acquire), recording.handed.load(Acquire));
+        in_order(&taken(0xa1), n).unwrap();
+    }
+
+    #[test]
+    fn a_submission_translates_its_list_itself_when_no_thread_took_it() {
+        let n = 5 * CHUNK as u64;
+        let recording = record(0xa2, n, 0, false);
+        // Nothing translated yet: no thread of ours runs in tests.
+        assert!(taken(0xa2).is_empty());
+        recording.wait(true);
+        assert!(recording.done());
+        in_order(&taken(0xa2), n).unwrap();
+    }
+
+    /// The must-fail case: two chunks swapped (planted) must be seen
+    /// as out of order by the check above.
+    #[test]
+    fn a_planted_reorder_of_chunks_is_caught() {
+        let n = 5 * CHUNK as u64;
+        let recording = record(0xa3, n, 0, true);
+        recording.wait(true);
+        let seen = taken(0xa3);
+        let verdict = in_order(&seen, n);
+        assert!(verdict.is_err(), "the order check passed a planted reorder of {} calls", seen.len());
     }
 }
