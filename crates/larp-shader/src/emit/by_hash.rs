@@ -793,7 +793,8 @@ mod tests {
         // LARP-CACHE-KEY-2: + the four modules `emit/mod.rs` declares only for tests.
         // + DC-NATIVE-1's device test module (`native_f8425d3c_tests`, tests only).
         // + DC-NATIVE-2's device test module (`native_dc2_tests`, tests only).
-        assert_eq!(aux.len(), 11);
+        // + VODKA-PORT-1's device test module (`native_vodka_tests`, tests only).
+        assert_eq!(aux.len(), 12);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
