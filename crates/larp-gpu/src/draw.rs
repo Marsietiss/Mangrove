@@ -5760,6 +5760,61 @@ impl State {
         out
     }
 
+    /// LARP_MESH_REPACK=census: record the raw runtime facts of a mesh draw (MAX 19:1x) —
+    /// the program hash, group count, the mesh stage's user-data dwords (incl. offset 0xc0
+    /// and the dword feeding s21/s28), and each root buffer's GPU VA/size/descriptor plus a
+    /// bounded copy of its first records (the candidate meshlet records and the bytes the
+    /// vertex-index loads hit). Rate-limited per program (one a minute); every census-target
+    /// program that draws emits a line, so zero lines = not observed. No layout needed: the
+    /// layout is recovered FROM these lines after the run.
+    fn mesh_repack_census(&mut self, groups: u32) {
+        if !crate::mesh_repack::census_mode() {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        if !p.mesh {
+            return;
+        }
+        let Some(stage) = p.stages.iter().find(|s| s.shader.stage == "mesh") else { return };
+        let hash = stage.shader.hash.clone();
+        if !crate::mesh_repack::record_due(&hash) {
+            return;
+        }
+        let roots = self.roots_ref(false);
+        let user_data = match stage.user_data {
+            Some((param, _)) => match roots.get(param as usize) {
+                Some(Root::Constants(c)) => c.clone(),
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let mut buffers = Vec::new();
+        for &(title_param, slot) in stage.root_srvs.iter().chain(stage.root_cbvs.iter()) {
+            if let Some(&Root::View(address, size)) = roots.get(slot as usize) {
+                #[cfg(feature = "diagnostics")]
+                let desc = crate::resource::describe_at(address, None);
+                #[cfg(not(feature = "diagnostics"))]
+                let desc = format!("va={address:#x} size={size}");
+                buffers.push(crate::mesh_repack::BufferFact {
+                    title_param,
+                    slot,
+                    address,
+                    size,
+                    desc,
+                    first_dwords: crate::mesh_repack::first_dwords(address, size),
+                });
+            }
+        }
+        crate::mesh_repack::record_census(&crate::mesh_repack::CensusFacts {
+            hot: crate::mesh_repack::is_hot(&hash),
+            hash,
+            groups,
+            user_data,
+            buffers,
+            planted: false,
+        });
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -5770,6 +5825,9 @@ impl State {
             crate::sched::mesh_dispatch();
             crate::sched::draw_in(list.id());
         }
+        // LARP_MESH_REPACK=census: record the raw runtime facts of this mesh draw (no
+        // layout needed); the layout is recovered from these lines after the run.
+        self.mesh_repack_census(x);
         // LARP_MESH_SPLIT_GROUPS: one meshlet -> two mesh groups (the split shader
         // emits half the primitives a group, reading meshlet groupId>>1).
         let x = if larp_shader::emit::xcost::split_groups() { x.saturating_mul(2) } else { x };
@@ -7780,7 +7838,12 @@ impl State {
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            MESH => {
+                // LARP_MESH_REPACK=census: record this cull-fed mesh draw's raw facts too
+                // (the hot mesh programs run indirect); the group count is the record's x.
+                self.mesh_repack_census(crate::mesh_repack::indirect_group_count(arguments));
+                self.prepare_for(list, false, true)
+            }
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };

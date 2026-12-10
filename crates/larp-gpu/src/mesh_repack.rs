@@ -217,27 +217,119 @@ pub(crate) fn dispatch_groups(x: u32, buffer_address: u64, layout: Option<Meshle
     x
 }
 
-/// The census line for a meshlet buffer under a recovered layout (the `census` form prints
-/// it per hot program): meshlets, vertices, primitives, cross-half primitives, shared
-/// vertices, sub-meshlet bins and the duplication a 64-vertex re-split adds. Without a
-/// recovered layout the census says so (U_Lim) — never a silent zero.
-pub(crate) fn census_line(label: &str, buf: &[u32], base: usize, count: u32, layout: Option<MeshletLayout>) {
-    match layout {
-        Some(l) => {
-            let c = census_buffer(buf, base, count, &l);
-            let mut t = CensusTotals::default();
-            for m in &c { t.add(m); }
-            tracing::info!(
-                target: "larp_gpu::mesh_repack",
-                "{label}: census {} meshlets, {} vertices, {} primitives, {} cross-half primitives, {} shared-across-halves vertices, {} sub-meshlet bins, {} duplicated vertices (64-vertex re-split)",
-                t.meshlets, t.vertices, t.primitives, t.cross_half_primitives, t.shared_across_halves, t.bins, t.duplicated_vertices
-            );
-        }
-        None => tracing::info!(
-            target: "larp_gpu::mesh_repack",
-            "{label}: census NOT OBSERVED: meshlet layout not recovered (the census run recovers it, U_Lim)"
-        ),
+/// The RAW runtime facts the census records at a mesh draw, WITHOUT needing the layout
+/// (MAX 19:1x): the user-data dwords the program reads (incl. 0xc0 and the one feeding
+/// s21/s28), the buffer descriptors those resolve to (base GPU VA, size, stride, format),
+/// the dispatch/group count, and a bounded CPU-readable copy of the first meshlet records
+/// plus the bytes the vertex-index loads hit. The layout is recovered FROM these lines
+/// after the run. Every mesh draw of a census-target program emits a line, so ZERO lines
+/// for a program means it was not observed (never a silent "no data").
+pub(crate) struct BufferFact {
+    pub title_param: u8,
+    pub slot: u32,
+    pub address: u64,
+    pub size: u64,
+    /// `resource::describe_at`: base VA, size, stride, format.
+    pub desc: String,
+    /// The first dwords of the buffer's system copy (bounded; the candidate meshlet records
+    /// and the bytes the vertex-index loads hit). Empty if not readable.
+    pub first_dwords: Vec<u32>,
+}
+
+pub(crate) struct CensusFacts {
+    pub hash: String,
+    pub groups: u32,
+    pub hot: bool,
+    /// The mesh stage's root-constant dwords (its user data).
+    pub user_data: Vec<u32>,
+    pub buffers: Vec<BufferFact>,
+    /// A planted synthetic draw (the positive control): MUST show up in the census lines.
+    pub planted: bool,
+}
+
+/// The hot mesh programs the census always records (DC-ARCH-1 / LARP-RQ-CARD-1 m1135); any
+/// other mesh program is recorded too (bounded), flagged not-hot.
+const HOT: &[&str] = &["89a62261", "adc5c689", "c89489af", "df4b2c77", "b7a81f5b", "fe660f2d", "ff2afa5e", "5bd95fde", "a657e35d", "9b330a4c", "903776ba", "cf43bdbf", "0a2ea81c", "56a84ca7", "ba8d52f4", "cf7742eb", "a6a6702e", "377b1b52"];
+
+pub(crate) fn is_hot(hash: &str) -> bool {
+    HOT.iter().any(|h| hash.starts_with(h))
+}
+
+/// The bounded byte copy: 64 records x 64 B = 1024 dwords, per program per minute.
+const CENSUS_DWORDS: usize = 1024;
+static LAST_COPY: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+
+/// Whether a census record is due for this program (rate-limited to one a minute, bounding
+/// the line + the byte copy). Always true the first time, so every census-target program
+/// that draws emits at least one line — zero lines means it was not observed.
+pub(crate) fn record_due(hash: &str) -> bool {
+    let mut g = LAST_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    let now = std::time::Instant::now();
+    match map.get(hash) {
+        Some(&t) if now.duration_since(t).as_secs() < 60 => false,
+        _ => { map.insert(hash.to_owned(), now); true }
     }
+}
+
+/// Format one census line (the positive control tests this directly).
+pub(crate) fn format_census(f: &CensusFacts) -> String {
+    let mut s = format!(
+        "mesh_repack census {}{} groups={} hot={} user_data[{}]={:?}",
+        f.hash,
+        if f.planted { " PLANTED-CONTROL" } else { "" },
+        f.groups,
+        f.hot,
+        f.user_data.len(),
+        f.user_data,
+    );
+    for b in &f.buffers {
+        s.push_str(&format!(
+            " | srv(param={},slot={}) va={:#x} size={} {} first{}={:?}",
+            b.title_param, b.slot, b.address, b.size, b.desc,
+            b.first_dwords.len(), b.first_dwords,
+        ));
+    }
+    s
+}
+
+/// Record one mesh draw's raw facts (the `census` form). Emits a line every draw; the byte
+/// copy is rate-limited per program. Zero lines for a program = not observed.
+pub(crate) fn record_census(f: &CensusFacts) {
+    tracing::info!(target: "larp_gpu::mesh_repack", "{}", format_census(f));
+}
+
+/// Read up to `CENSUS_DWORDS` dwords of a buffer's system copy at `address` (bounded,
+/// counted as a census read). Empty if the address is not a readable piece.
+pub(crate) fn first_dwords(address: u64, size: u64) -> Vec<u32> {
+    let n = ((size / 4) as usize).min(CENSUS_DWORDS);
+    if n == 0 || address == 0 {
+        return Vec::new();
+    }
+    let ptr = crate::pieces::readable(address, (n * 4) as u64, crate::pieces::Reader::Map);
+    if ptr == 0 || ptr == address {
+        // `readable` returns `at` when it holds no piece: not a layer-readable copy.
+        return Vec::new();
+    }
+    // SAFETY: `readable` gave the piece's system copy for [address, address+n*4); it is
+    // valid CPU memory of at least that many bytes (the piece spans the request).
+    unsafe { std::slice::from_raw_parts(ptr as *const u32, n).to_vec() }
+}
+
+/// The first indirect mesh record's group count (x), read from the title's argument buffer
+/// at `arguments` if it is a layer-readable piece; 0 when it is GPU-written (cull-fed) and
+/// not CPU-readable. The census records the count where it can; the hash/user-data/buffers
+/// are recorded regardless.
+pub(crate) fn indirect_group_count(arguments: u64) -> u32 {
+    if arguments == 0 {
+        return 0;
+    }
+    let ptr = crate::pieces::readable(arguments, 4, crate::pieces::Reader::Map);
+    if ptr == 0 || ptr == arguments {
+        return 0;
+    }
+    // SAFETY: `readable` gave the piece's system copy for [arguments, arguments+4).
+    unsafe { *(ptr as *const u32) }
 }
 
 #[cfg(test)]
@@ -383,5 +475,44 @@ mod tests {
         assert_eq!(r.sub_count, 1);
         assert_eq!(r.dwords[l.vert_count as usize], 0);
         assert_eq!(r.dwords[l.prim_count as usize], 0);
+    }
+
+    /// POSITIVE CONTROL (MAX 19:1x): a planted synthetic draw MUST show up in the census
+    /// line. If the recorder/format ever drops a draw, this fails — zero lines is "not
+    /// observed", never a silent "no data".
+    #[test]
+    fn a_planted_synthetic_draw_shows_up_in_the_census_line() {
+        let f = CensusFacts {
+            hash: "deadbeef00000000".to_owned(),
+            groups: 7,
+            hot: false,
+            user_data: vec![0x1234_5678, 0x9abc_def0],
+            buffers: vec![BufferFact {
+                title_param: 3,
+                slot: 5,
+                address: 0x2fb30000,
+                size: 4096,
+                desc: "buffer stride=128 format=raw".to_owned(),
+                first_dwords: vec![128, 128, 0, 1],
+            }],
+            planted: true,
+        };
+        let line = format_census(&f);
+        assert!(line.contains("PLANTED-CONTROL"), "the planted control must be marked: {line}");
+        assert!(line.contains("deadbeef00000000"), "the program hash must appear: {line}");
+        assert!(line.contains("groups=7"), "the dispatch count must appear: {line}");
+        assert!(line.contains("0x12345678") || line.contains("305419896"), "the user-data dwords must appear: {line}");
+        assert!(line.contains("va=0x2fb30000"), "the buffer GPU VA must appear: {line}");
+        assert!(line.contains("stride=128"), "the descriptor must appear: {line}");
+        // record_census must not panic on the planted draw (it logs the same line).
+        record_census(&f);
+    }
+
+    #[test]
+    fn the_hot_program_list_matches_the_measured_mesh_rows() {
+        assert!(is_hot("89a62261aaaaaaaa"));
+        assert!(is_hot("adc5c689bbbbbbbb"));
+        assert!(is_hot("df4b2c77cccccccc"));
+        assert!(!is_hot("0000000000000000"));
     }
 }

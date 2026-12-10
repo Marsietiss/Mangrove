@@ -435,4 +435,87 @@ mod tests {
         assert!(refs.iter().filter(|&&r| r == 0).count() >= 1);
         assert!(preserves_geometry(&m, &subs));
     }
+
+    /// Layout recovery (the instruction analysis the partial listing could not give): for
+    /// each hot mesh program, dump every `buffer_load`'s address-operand definition chain
+    /// from the FULL program IR, so the meshlet record stride / counts offset / vertex-list
+    /// and primitive-list offsets can be read off the address expressions (groupId/lane/
+    /// constants). Run by hand: LARP_OCC_JOBS=occ-ms.jobs.
+    #[test]
+    #[ignore = "layout recovery: dump the meshlet load address chains of the hot programs"]
+    fn mesh_repack_layout_listing() {
+        use crate::ir::{Program, Value};
+        use std::collections::HashMap;
+        let Some(file) = std::env::var("LARP_OCC_JOBS").ok() else {
+            eprintln!("LARP_OCC_JOBS names the job list");
+            return;
+        };
+        // Every value's maker: (block, inst); phis and inputs marked separately.
+        enum D { In, Phi, I(usize, usize) }
+        fn chain(v: Value, p: &Program, defs: &HashMap<Value, D>, depth: usize, out: &mut String) {
+            if depth > 7 {
+                out.push_str("…");
+                return;
+            }
+            match defs.get(&v) {
+                None | Some(D::In) => out.push_str(&format!("in({v:?})")),
+                Some(D::Phi) => out.push_str(&format!("phi({v:?})")),
+                Some(&D::I(b, i)) => {
+                    let inst = &p.blocks[b].insts[i];
+                    out.push_str(inst.name());
+                    out.push('(');
+                    for &(reg, val) in &inst.reads {
+                        out.push_str(&format!("{reg:?}:"));
+                        chain(val, p, defs, depth + 1, out);
+                        out.push(' ');
+                    }
+                    out.push(')');
+                }
+            }
+        }
+        for line in std::fs::read_to_string(&file).expect("jobs").lines().map(str::trim) {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            if w.len() < 3 || w[1] != "ms" {
+                continue;
+            }
+            let (label, path) = (w[0], w[2]);
+            let bytes = std::fs::read(path).expect("container");
+            let c = crate::dxbc::Container::parse(&bytes).expect("parse");
+            let native = super::super::translated_program(&c).expect("native");
+            let p = crate::spill::build(&native).expect("ir");
+            let mut defs: HashMap<Value, D> = HashMap::new();
+            for &(_, v) in &p.inputs {
+                defs.insert(v, D::In);
+            }
+            for (b, blk) in p.blocks.iter().enumerate() {
+                for ph in &blk.phis {
+                    defs.insert(ph.value, D::Phi);
+                }
+                for (i, inst) in blk.insts.iter().enumerate() {
+                    for &(_, v) in &inst.writes {
+                        defs.insert(v, D::I(b, i));
+                    }
+                }
+            }
+            println!("==== {label}");
+            for (b, blk) in p.blocks.iter().enumerate() {
+                for (i, inst) in blk.insts.iter().enumerate() {
+                    let n = inst.name();
+                    if !n.starts_with("buffer_load") && !n.starts_with("tbuffer_load") {
+                        continue;
+                    }
+                    // The address operand (a vector reg) and the scalar descriptor.
+                    let mut addr = String::new();
+                    if let crate::gfx10::Fields::Buffer { addr: op, .. } = &inst.fields {
+                        if let crate::gfx10::Operand::Vector { reg, .. } = op {
+                            if let Some(v) = inst.read(crate::ir::Reg::V(*reg)) {
+                                chain(v, &p, &defs, 0, &mut addr);
+                            }
+                        }
+                    }
+                    println!("  b{b} i{i} {n} fields={:?} addr={addr}", inst.fields);
+                }
+            }
+        }
+    }
 }
