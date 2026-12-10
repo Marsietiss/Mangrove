@@ -1000,7 +1000,14 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 });
 
 fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+    // The stall-watch times any wait/hold over 500 ms on the title's physical
+    // map/unmap/scatter lock (the placement mover runs under it too). Off by default.
+    larp_gpu::stallwatch::lock(3, "xmem physical", physical_held, 0, &PHYSICAL)
+}
+
+/// The stall-watch's non-blocking probe of the physical-pages lock.
+fn physical_held(_: usize) -> bool {
+    matches!(PHYSICAL.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.

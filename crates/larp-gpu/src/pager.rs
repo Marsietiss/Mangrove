@@ -539,7 +539,12 @@ fn settle_resting(
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    crate::stallwatch::lock(4, "pager state", state_held, 0, &STATE)
+}
+
+/// The stall-watch's non-blocking probe of the pager's state lock.
+fn state_held(_: usize) -> bool {
+    matches!(STATE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 impl State {

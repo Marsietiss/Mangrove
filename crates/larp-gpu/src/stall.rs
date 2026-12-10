@@ -110,7 +110,7 @@ static COARSE: AtomicU64 = AtomicU64::new(0);
 
 /// [`COARSE`], or the clock itself while nothing keeps it (the watching
 /// thread not started, or `LARP_STALL_S=0`).
-fn coarse() -> u64 {
+pub(crate) fn coarse() -> u64 {
     match COARSE.load(Relaxed) {
         0 => now_ms(),
         at => at,
@@ -123,12 +123,12 @@ thread_local! {
     static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-fn thread_id() -> u32 {
+pub(crate) fn thread_id() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
@@ -235,6 +235,9 @@ pub(crate) fn took(which: usize) {
     if TAKER[which][1].load(Relaxed) != at {
         TAKER[which][1].store(at, Relaxed);
     }
+    // The stall-watch's hold detector keeps its own taker for every watched
+    // lock (the guards and journal here; the memory locks at their sites).
+    crate::stallwatch::took(which);
 }
 
 /// The seconds without a new frame after which the stall is said
@@ -266,15 +269,25 @@ mod tests {
     }
 }
 
-/// Starts the thread that watches for stalls, once.
+/// Starts the thread that watches for stalls, once. With the stall-watch on
+/// it runs even at `LARP_STALL_S=0` (its present heartbeat, lock holds and
+/// memory ring need it), and at time-critical priority so it is not itself
+/// starved by the title's threads during the freeze it must catch
+/// (FREEZE-CYCLE-1: a priority-9 holder starved by priority-10 threads).
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if after_s() == 0 {
+    if after_s() == 0 && !crate::stallwatch::wants_thread() {
         return;
     }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
-        let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
+        let watch = crate::stallwatch::on();
+        let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(move || {
+            if watch {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                // SAFETY: the current thread pseudo-handle; a plain priority set.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+            }
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
             // Said at the time, and once more at three times it (what
@@ -282,11 +295,16 @@ pub(crate) fn start() {
             let mut said = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                COARSE.store(now_ms(), Relaxed);
+                let coarse_now = now_ms();
+                COARSE.store(coarse_now, Relaxed);
                 crate::host::tick();
+                crate::stallwatch::tick(coarse_now);
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    continue;
+                }
+                if after_s() == 0 {
                     continue;
                 }
                 let s = since.elapsed().as_secs();
@@ -328,7 +346,7 @@ fn stacks(why: &str) {
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.
-fn name_of(thread: u32) -> String {
+pub(crate) fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     // SAFETY: a handle opened and closed here; the description is the

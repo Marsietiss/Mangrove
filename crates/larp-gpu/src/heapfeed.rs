@@ -569,7 +569,12 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    crate::stallwatch::lock(5, "heap feed", feed_held, 0, &FEED)
+}
+
+/// The stall-watch's non-blocking probe of the fed heap's lock.
+fn feed_held(_: usize) -> bool {
+    matches!(FEED.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -1176,6 +1181,25 @@ fn my_shard(shards: &'static [Mutex<Shard>]) -> (usize, &'static Mutex<Shard>) {
     (i, &shards[i])
 }
 
+/// The stall-watch: a name per announcement shard (leaked once) and a
+/// non-blocking probe of whether shard `i` is held.
+fn shard_name(i: usize) -> &'static str {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        (0..MAX_SHARDS)
+            .map(|i| Box::leak(format!("heap shard {i}").into_boxed_str()) as &'static str)
+            .collect()
+    });
+    names.get(i).copied().unwrap_or("heap shard")
+}
+
+fn shard_held(i: usize) -> bool {
+    shards()
+        .get(i)
+        .map(|m| matches!(m.try_lock(), Err(std::sync::TryLockError::WouldBlock)))
+        .unwrap_or(false)
+}
+
 /// The card's own ranges as last told ([`cards_own`]), read without the feed's lock.
 static CARDS_OWN: std::sync::RwLock<Option<Arc<Vec<(usize, usize)>>>> = std::sync::RwLock::new(None);
 
@@ -1251,7 +1275,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
         let mut want = None;
         let mut n = 0;
         {
-            let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = crate::stallwatch::lock(6 + index, shard_name(index), shard_held, index, shard);
             while i < pieces.len() && n < pending.len() {
                 let (a, b) = pieces[i];
                 match s.staging.cut_from((b - a) as u64, &mut made) {
@@ -1316,8 +1340,11 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
 /// (`feed_queued`) merged in, in [`SEQ`] order. Returns the generation taken.
 fn take_all(number: u64, feed_queued: &mut Vec<Queued>) -> usize {
     let shards = shards();
-    let mut held: Vec<std::sync::MutexGuard<'static, Shard>> =
-        shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
+    let mut held: Vec<std::sync::MutexGuard<'static, Shard>> = shards
+        .iter()
+        .enumerate()
+        .map(|(i, m)| crate::stallwatch::lock(6 + i, shard_name(i), shard_held, i, m))
+        .collect();
     let generation = next_generation();
     let mut queues = Vec::with_capacity(held.len());
     for s in held.iter_mut() {
@@ -2770,8 +2797,8 @@ pub(crate) fn report(frames: f64) {
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    for shard in shards() {
-        let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+    for (i, shard) in shards().iter().enumerate() {
+        let mut s = crate::stallwatch::lock(6 + i, shard_name(i), shard_held, i, shard);
         for (sum, n) in c.iter_mut().zip(std::mem::replace(&mut s.counts, [0; 2 * EVENTS + 6])) {
             *sum += n;
         }

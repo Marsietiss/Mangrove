@@ -72,6 +72,12 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// The stall-watch's record of this pipeline's create (only written when
+    /// `LARP_STALL_WATCH=1`): translation us, driver-create us, and flags
+    /// (bit 0 blob hit, bit 1 recorded). The thread that waits reads them.
+    watch_translate_us: AtomicU64,
+    watch_driver_us: AtomicU64,
+    watch_flags: AtomicU32,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -106,6 +112,9 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            watch_translate_us: AtomicU64::new(0),
+            watch_driver_us: AtomicU64::new(0),
+            watch_flags: AtomicU32::new(0),
         }
     }
 
@@ -127,6 +136,9 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            watch_translate_us: AtomicU64::new(0),
+            watch_driver_us: AtomicU64::new(0),
+            watch_flags: AtomicU32::new(0),
         }
     }
 
@@ -152,6 +164,30 @@ impl Pending {
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// The stall-watch: keep this thread's last create stats (translation us,
+    /// driver us, blob hit) on the pending, for the thread that waits for it.
+    fn record_watch_stats(&self) {
+        if crate::stallwatch::on()
+            && let Some((t, d, b)) = crate::stallwatch::take_create()
+        {
+            self.watch_translate_us.store(t, Ordering::Relaxed);
+            self.watch_driver_us.store(d, Ordering::Relaxed);
+            self.watch_flags.store(2 | u32::from(b), Ordering::Relaxed);
+        }
+    }
+
+    /// The stall-watch: this pending's create stats, when they were recorded.
+    fn watch_stats(&self) -> Option<(u64, u64, bool)> {
+        let f = self.watch_flags.load(Ordering::Relaxed);
+        (f & 2 != 0).then(|| {
+            (
+                self.watch_translate_us.load(Ordering::Relaxed),
+                self.watch_driver_us.load(Ordering::Relaxed),
+                f & 1 != 0,
+            )
+        })
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -1190,6 +1226,17 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    // The stall-watch: every hard wait over 50 ms said with its create split,
+    // and every wait fed to the per-5 s line. Off by default.
+    crate::stallwatch::note_wait(
+        &p.key(),
+        p.computes(),
+        crate::stall::thread_id(),
+        waited,
+        here,
+        p.watch_stats(),
+        frame,
+    );
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1431,7 +1478,14 @@ fn claim(p: &Pending) -> bool {
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    // The stall-watch's pipeline-create plant (a positive control): a 1.5 s
+    // create the over-50 ms wait line must catch. Off by default.
+    let plant = crate::stallwatch::plant_pipeline_ms();
+    if plant > 0 {
+        std::thread::sleep(Duration::from_millis(plant));
+    }
     super::blobs::in_play(|| p.make());
+    p.record_watch_stats();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -2247,6 +2301,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
+            p.record_watch_stats();
         }
         return;
     }
@@ -2437,6 +2492,7 @@ fn workers() -> bool {
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
                             p.make();
+                            p.record_watch_stats();
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
@@ -2874,6 +2930,60 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// STALL-WATCH-1 plant 1: a 1.5 s pipeline create (planted in make_here)
+    /// drives wait_for, and the over-50 ms hard-wait line MUST be said with
+    /// its milliseconds. A watch silent under its plant is a failed test.
+    #[test]
+    fn stall_watch_plant_pipeline_create_is_caught() {
+        use std::sync::{Arc, Mutex};
+        struct Lines(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for Lines {
+            fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+                *m.level() <= tracing::Level::WARN
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, e: &tracing::Event<'_>) {
+                struct T(String);
+                impl tracing::field::Visit for T {
+                    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                        if f.name() == "message" {
+                            self.0 = format!("{v:?}");
+                        } else {
+                            self.0.push_str(&format!(" {}={:?}", f.name(), v));
+                        }
+                    }
+                }
+                let mut t = T(String::new());
+                e.record(&mut t);
+                self.0.lock().unwrap().push(t.0);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        crate::stallwatch::force_on_for_test(true);
+        crate::stallwatch::set_plant_pipeline_ms(1500);
+        let p = Arc::new(Pending::new_described(Vec::new(), None, ""));
+        p.queue_state.store(QUEUED, Ordering::Relaxed);
+        let sub = Lines(lines.clone());
+        let began = std::time::Instant::now();
+        tracing::subscriber::with_default(sub, || wait_for(&p, 1));
+        let elapsed = began.elapsed();
+        crate::stallwatch::set_plant_pipeline_ms(0);
+        crate::stallwatch::force_on_for_test(false);
+        let got = lines.lock().unwrap().clone();
+        assert!(elapsed >= Duration::from_millis(1400), "the plant stalled the create: {elapsed:?}");
+        let hit = got
+            .iter()
+            .find(|l| l.contains("hard pipeline wait over 50 ms"))
+            .unwrap_or_else(|| panic!("no wait line under the plant; got {got:?}"));
+        assert!(hit.contains("ms=1500") || hit.contains("ms=1501") || hit.contains("ms=1499"), "{hit}");
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {

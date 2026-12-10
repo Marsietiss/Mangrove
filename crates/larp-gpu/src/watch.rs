@@ -672,10 +672,12 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            crate::stallwatch::waited(1, us);
             g
         }
     };
     crate::stall::took(1);
+    crate::stallwatch::register(1, "watch journal", watch_held, 1);
     g
 }
 
@@ -693,10 +695,12 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            crate::stallwatch::waited(1, us);
             g
         }
     };
     crate::stall::took(1);
+    crate::stallwatch::register(1, "watch journal", watch_held, 1);
     g
 }
 
@@ -721,11 +725,30 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
             if us >= 100 {
                 LOCK_WAITS[2 + which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            crate::stallwatch::waited(which, us);
             g
         }
     };
     crate::stall::took(which);
+    crate::stallwatch::register(
+        which,
+        if which == 0 { "watch guards" } else { "watch journal" },
+        watch_held,
+        which,
+    );
     g
+}
+
+/// The stall-watch's non-blocking probe of the guards' (0), journal's (1) and
+/// spans' (2) locks: whether each is held now.
+pub(crate) fn watch_held(which: usize) -> bool {
+    use std::sync::TryLockError::WouldBlock;
+    match which {
+        0 => matches!(GUARDS.try_lock(), Err(WouldBlock)),
+        1 => matches!(JOURNAL.try_write(), Err(WouldBlock)),
+        2 => matches!(SPANS.try_lock(), Err(WouldBlock)),
+        _ => false,
+    }
 }
 
 /// For [`crate::stall`]: whether the guards' lock and the journal's are
@@ -1533,7 +1556,7 @@ static SPANS: Mutex<Spans> = Mutex::new(Spans {
 static SPANS_LEFT: std::sync::Condvar = std::sync::Condvar::new();
 
 fn spans() -> std::sync::MutexGuard<'static, Spans> {
-    SPANS.lock().unwrap_or_else(|e| e.into_inner())
+    crate::stallwatch::lock(2, "watch spans", watch_held, 2, &SPANS)
 }
 
 /// Waits until a read or a change ends (`what`: a read waiting, or a

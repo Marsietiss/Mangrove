@@ -652,6 +652,9 @@ impl HostPipeline {
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
+        // The stall-watch: milliseconds of host-side work (shader translation,
+        // root signature, description) before the driver's create. Off by default.
+        let watch_t0 = crate::stallwatch::on().then(std::time::Instant::now);
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));
@@ -887,6 +890,9 @@ impl HostPipeline {
             let name = super::blobs::name("compute", &root_blob, &[dxil(0)], crate::omm::pipeline_tag());
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
+            if let Some(t0) = watch_t0 {
+                crate::stallwatch::set_translation(t0.elapsed().as_micros() as u64);
+            }
             tracing::trace!(?shaders, "host pipeline: creating");
             let made = super::blobs::pipeline(
                 &name,
@@ -1051,6 +1057,9 @@ impl HostPipeline {
         };
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
+        if let Some(t0) = watch_t0 {
+            crate::stallwatch::set_translation(t0.elapsed().as_micros() as u64);
+        }
         tracing::trace!(?shaders, "host pipeline: creating");
         let made = with_rect_fallback(
             rect_gs.is_some(),

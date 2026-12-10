@@ -228,6 +228,14 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    // The stall-watch (LARP_STALL_WATCH): its symbolized dump, single-thread
+    // stack, priority query and hard-fault count come from the loader.
+    larp_gpu::stallwatch::wire(
+        larp_loader::dump_stacks_to_file,
+        larp_loader::dump_thread_symbolized,
+        larp_loader::thread_priority,
+        larp_loader::process_hard_faults,
+    );
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.

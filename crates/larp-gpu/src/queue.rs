@@ -1183,6 +1183,10 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    // The stall-watch's present heartbeat (and its plant, which stalls here
+    // 1.5 s so the dump names plant_present_stall). Off by default.
+    crate::stallwatch::plant_present();
+    crate::stallwatch::present_beat();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]
