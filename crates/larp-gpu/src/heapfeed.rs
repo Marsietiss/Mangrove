@@ -510,7 +510,7 @@ struct Feed {
     direct: Option<(usize, usize)>,
     /// `LARP_FEED_DIRECT`: an announced piece's bytes, read before they
     /// are held against the mirror.
-    scratch: Vec<u8>,
+    direct_scratch: Vec<u8>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -537,7 +537,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     cards_own: Vec::new(),
     mirror: None,
     direct: None,
-    scratch: Vec::new(),
+    direct_scratch: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -891,12 +891,12 @@ impl Feed {
     fn announce(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = to - from;
         let at = from - start;
-        let mut bytes = std::mem::take(&mut self.scratch);
+        let mut bytes = std::mem::take(&mut self.direct_scratch);
         bytes.clear();
         bytes.resize(len, 0);
         take(from, bytes.as_mut_ptr(), len);
         let routed = self.route_piece(at, &bytes, made);
-        self.scratch = bytes;
+        self.direct_scratch = bytes;
         routed
     }
 
