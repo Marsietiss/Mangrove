@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod placeline;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +323,22 @@ pub(crate) fn place_bound(f: &Figures, gate: Gate) -> u64 {
     }
 }
 
+/// The bytes still free under the run's placement gate ([`place_bound`]),
+/// with what [`may_place`] allowed since the frame's look counted: the room
+/// the placement mover (`placeline`) re-homes spilled read-only copies
+/// into. With no figures, none (the mover does not guess). Under the
+/// default four-fifths gate with the use above it after a heavy scene this
+/// is 0: `LARP_PLACE_GATE=target` is what gives the room back.
+pub(crate) fn placement_room() -> u64 {
+    let Some(f) = figures() else { return 0 };
+    room_since(&f, PLACED_SINCE.load(Relaxed), gate())
+}
+
+/// [`placement_room`]'s arithmetic, apart from the look so it is testable.
+fn room_since(f: &Figures, placed: u64, gate: Gate) -> u64 {
+    place_bound(f, gate).saturating_sub(f.used.saturating_add(placed))
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
@@ -476,6 +494,26 @@ mod tests {
         let f = at(0, budget);
         assert_eq!(place_bound(&f, Gate::Target), f.target() - f.reserve());
         assert!(place_bound(&f, Gate::Target) + f.reserve() + (f.budget / 16) <= f.budget);
+    }
+
+    /// The placement mover's room (placeline): 0 under the four fifths
+    /// after the heavy scene (the must-fail case for a re-home without the
+    /// gate fix), positive under the target gate at the same use, and what
+    /// may_place allowed since the look counts against it.
+    #[test]
+    fn the_movers_room_follows_the_gate_and_the_placed_bytes() {
+        let budget = 14_744;
+        let f = at(12_500, budget);
+        assert_eq!(room_since(&f, 0, Gate::FourFifths), 0, "no room under the four fifths after the heavy scene");
+        let room = room_since(&f, 0, Gate::Target);
+        assert!(room > 0, "the target gate must give the mover room at the quiet spot");
+        assert_eq!(room, place_bound(&f, Gate::Target) - f.used);
+        // What was placed since the look counts against the room.
+        assert_eq!(room_since(&f, room, Gate::Target), 0);
+        assert_eq!(room_since(&f, room + 1, Gate::Target), 0, "never negative");
+        // A fresh card: the room is the whole bound.
+        let fresh = at(0, budget);
+        assert_eq!(room_since(&fresh, 0, Gate::FourFifths), place_bound(&fresh, Gate::FourFifths));
     }
 
     /// A small card's budget (7.1 GB, as a Series S): the target gate is
