@@ -2184,10 +2184,19 @@ mod tests {
             assert!(
                 site.starts_with("pub(crate) fn dispatch(")
                     || site.starts_with("pub(crate) fn execute_indirect(")
-                    || site.starts_with("fn omm_bake("),
+                    || site.starts_with("fn omm_bake(")
+                    || site.starts_with("fn native_dispatch("),
                 "a dispatch is recorded in `{site}`, which has no bake hook"
             );
         }
+        // `native_dispatch` (`crate::native`) records its own Dispatch, but only as a step of
+        // `State::dispatch` after that path's hook: its one caller must be there, after the hook.
+        let direct = body(draw, "pub(crate) fn dispatch(&mut self");
+        let calls = draw.matches("self.native_dispatch(").count();
+        assert_eq!(calls, 1, "native_dispatch has one caller");
+        let hook = direct.find("omm_bake(list, p, crate::omm::link::Path::Direct)").expect("the direct hook");
+        let call = direct.find("self.native_dispatch(").expect("native_dispatch is called from State::dispatch");
+        assert!(hook < call, "native_dispatch runs after the direct bake hook");
         assert!(sites.len() >= 4, "the scan found {} sites (the control that it looks at all)", sites.len());
     }
 
