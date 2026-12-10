@@ -2492,6 +2492,30 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// User-data dwords folded to a constant for a specialization variant
+    /// ([`with_spec_facts`], `super::translate_spec`): `(index, value)`. Empty
+    /// on the general path, so a translation with no facts is byte-identical
+    /// to one without this mechanism (DC-SPEC-1).
+    static SPEC_FACTS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with the user-data dwords in `facts` (`(index, value)`) folded to
+/// constants where the program reads them ([`Lower::user_at`]): the clean-up
+/// passes (`opt.rs` FOLD/FACTS/DEAD) then propagate each constant through the
+/// branches and loads it feeds, shortening register lifetimes and removing
+/// paths the bound value never takes. The dword stays in the shader's
+/// user-data list (the host still binds it, the root signature is unchanged),
+/// so the variant is a drop-in for the general program; a guard on the bound
+/// value (`larp_gpu::spec`) falls back to the general program the moment an
+/// input differs. Only dwords the caller proved invariant are passed; the
+/// fold itself asserts nothing about inputs it was not given.
+pub(super) fn with_spec_facts<R>(facts: &[(u32, u32)], f: impl FnOnce() -> R) -> R {
+    SPEC_FACTS.with(|c| {
+        let old = std::mem::replace(&mut *c.borrow_mut(), facts.to_vec());
+        let r = f();
+        *c.borrow_mut() = old;
+        r
+    })
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -4375,6 +4399,13 @@ impl<'a> Lower<'a> {
     /// User-data dword `index`, loaded in the entry block.
     fn user_at(&mut self, index: u32) -> V {
         self.s.user_data = self.s.user_data.max(index + 1);
+        // A specialization variant folds a proven-invariant dword to its value
+        // (`with_spec_facts`); the dword stays bound (above), the read becomes
+        // a constant the clean-up passes propagate. No facts: the load below,
+        // byte-identical to the general translation.
+        if let Some(v) = SPEC_FACTS.with(|c| c.borrow().iter().find(|&&(i, _)| i == index).map(|&(_, v)| v)) {
+            return self.s.m.i32(v);
+        }
         let h = match self.user_data {
             Some(h) => h,
             None => {

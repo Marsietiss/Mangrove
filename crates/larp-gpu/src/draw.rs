@@ -3154,6 +3154,38 @@ impl State {
 
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
+    /// The host pipeline a draw/dispatch runs with under `LARP_SPEC` (DC-SPEC-1):
+    /// the specialization variant of the selected program when its proven
+    /// invariants still hold (the guard reads the title's bound root words) and
+    /// the variant is made; `p` itself otherwise — while learning, while the
+    /// variant compiles off the frame, and the moment an input changes (the
+    /// variant is poisoned). A pipeline that does not bind the selected program
+    /// is out of the mechanism's population and returns `p` uncounted.
+    fn spec_select<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+        if !crate::spec::enabled() {
+            return p;
+        }
+        let Some(want) = crate::spec::hash() else { return p };
+        let this = self.pipeline as usize;
+        let Some((idx, stage)) = p.stages.iter().enumerate().find(|(_, s)| s.shader.hash == want) else {
+            return p;
+        };
+        // A pixel program with an active quad sample mask keeps its quad-mask
+        // variant (the spec variant is built from the general base and would drop
+        // the mask). Excluded by that mechanism, named and counted.
+        if stage.shader.stage == "pixel" && self.quad_mask.is_some() {
+            crate::spec::excluded_quad();
+            return p;
+        }
+        let compute = p.compute;
+        let t = stage.translated();
+        let read = |slot: u8, dword: u32| self.user_value(compute, slot, RootType::Constants, dword);
+        match crate::spec::step(this, idx, compute, &stage.shader, &t.host.user_data, read) {
+            Some(v) => v,
+            None => p,
+        }
+    }
+
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
         self.prepare_for(list, indexed, false)
     }
@@ -3179,6 +3211,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
+        let p = self.spec_select(p);
         if !self.bind(list, p, false) {
             return false;
         }
@@ -3411,7 +3444,7 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -3513,7 +3546,29 @@ impl State {
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
+                crate::spec::census_constants(
+                    stage.shader.hash.trim_end_matches("-spec"),
+                    self.pipeline as usize,
+                    stage_idx,
+                    &t.host.user_data,
+                    &values,
+                );
                 self.scratch.values = values;
+            }
+            if crate::spec::census_on() {
+                let this = self.pipeline as usize;
+                let hash = stage.shader.hash.trim_end_matches("-spec");
+                crate::spec::census_descriptors(hash, this, stage_idx, &t.used);
+                // The stage's root constant views: the title's bound address and
+                // size (Root::View). Table-resident CBVs live in the view heap and
+                // are counted in the descriptor class, not sampled here.
+                let mut cb: Vec<(u64, u32)> = Vec::new();
+                for &(slot, _param) in &stage.root_cbvs {
+                    if let Some(Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) {
+                        cb.push((*address, *size as u32));
+                    }
+                }
+                crate::spec::census_cb(hash, this, stage_idx, &cb);
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
@@ -4487,6 +4542,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        let p = self.spec_select(p);
         if !self.bind(list, p, true) {
             if crate::omm::on() && crate::omm::vet::bakes(p) {
                 crate::omm::link::dispatch_not_recorded();
@@ -4500,6 +4556,17 @@ impl State {
         if !self.omm_bake(list, p, crate::omm::link::Path::Direct) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        if crate::spec::census_on()
+            && let Some(s) = p.stages.first()
+        {
+            crate::spec::census_shape(
+                s.shader.hash.trim_end_matches("-spec"),
+                self.pipeline as usize,
+                0,
+                Some([x, y, z]),
+                false,
+            );
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -6777,6 +6844,18 @@ impl State {
         if self.masked_out() {
             return;
         }
+        if crate::spec::census_on()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(s) = p.stages.first()
+        {
+            crate::spec::census_shape(
+                s.shader.hash.trim_end_matches("-spec"),
+                self.pipeline as usize,
+                0,
+                Some([vertices, instances, first]),
+                false,
+            );
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
@@ -7358,6 +7437,15 @@ impl State {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
         // SAFETY: an open list with everything set; the scratch buffer and
+        if crate::spec::census_on()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(s) = p.stages.first()
+        {
+            // Indirect: the dispatch shape lives in a GPU buffer, not read on the
+            // CPU; counted as its own class (the census accounts for it, never
+            // silently drops it).
+            crate::spec::census_shape(s.shader.hash.trim_end_matches("-spec"), self.pipeline as usize, 0, None, true);
+        }
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if let Some(((param, dword), signature)) = &parts {

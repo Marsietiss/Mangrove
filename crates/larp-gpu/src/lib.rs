@@ -108,6 +108,7 @@ mod queues;
 pub mod reflex;
 pub mod regions;
 mod residency;
+mod spec;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
