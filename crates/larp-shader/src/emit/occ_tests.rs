@@ -902,6 +902,8 @@ fn occ_spec_equivalence() {
     assert!(counted > 0, "no job wrote an output value: the check proves nothing");
     assert!(bad.is_empty(), "{bad:#?}");
     assert!(caught == counted, "the planted wrong invariant was caught in {caught} of {counted}: the comparison cannot fail there");
+}
+
 /// `LARP_MESH_DECL_BOUNDS` (DC-ARCH-1): each `ms` job of `LARP_OCC_JOBS` drawn
 /// with the declaration off, on (the proven bound) and planted (the minimum
 /// 1/1, too low). The outputs (`Lower::tap`), the DRAWN pipeline statistics
