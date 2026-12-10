@@ -147,7 +147,11 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// (`LARP_LEGACY_MUL_PROVE`), and by `xcost::counts` for the end-of-load report, which
 /// makes nothing (`tests/sources.rs` holds the references to these known sites).
 pub fn switched_sources() -> &'static [(&'static str, fn() -> bool, &'static str)] {
-    &[("LARP_LEGACY_MUL_PROVE", emit::xcost::legacy_mul_prove, include_str!("emit/bitcode/legacy.rs"))]
+    &[
+        ("LARP_LEGACY_MUL_PROVE", emit::xcost::legacy_mul_prove, include_str!("emit/bitcode/legacy.rs")),
+        ("LARP_MESH_DECL_BOUNDS", emit::xcost::decl_bounds_on, include_str!("emit/mesh_bounds.rs")),
+        ("LARP_MESH_SPLIT_GROUPS", emit::xcost::split_groups_on, include_str!("emit/mesh_split.rs")),
+    ]
 }
 
 /// LARP-CACHE-KEY-2: the translator's identity in a kept translation's key when
@@ -207,4 +211,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LEGACY_MUL_PROVE",
     "LARP_XLATE_LOADS",
     "LARP_MESH_LOOP",
+    "LARP_MESH_DECL_BOUNDS",
+    "LARP_MESH_SPLIT_GROUPS",
 ];

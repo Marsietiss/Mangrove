@@ -38,6 +38,11 @@
 //!   every thread's state in a lane's registers at once; in the loop a lane holds one
 //!   pass's. Programs it would change the meaning of (shared memory, barriers, other
 //!   thread ids) are left as they were.
+//! - `LARP_MESH_DECL_BOUNDS` ([`decl_bounds`], DC-ARCH-1): `1` lowers a mesh program's
+//!   DECLARED maxima to a proven static bound on the counts its allocation request
+//!   sends (`emit::mesh_bounds`): the per-group output allocation the driver reserves
+//!   is sized from the declaration, so a proven lower bound raises the groups in
+//!   flight. Programs without a proven bound below their declaration keep it.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -104,7 +109,7 @@ pub fn mesh_counts() -> (u64, u64) {
 /// program's translation. The other switches of `crate::SWITCHES` act on what the lowering
 /// or the clean-up meets in the program (an f16 narrowing, a legacy multiply's guard, raw
 /// reads), known only once it is translated, and so stay in every program's key.
-pub const PER_PROGRAM: &[&str] = &["LARP_MESH_LOOP"];
+pub const PER_PROGRAM: &[&str] = &["LARP_MESH_LOOP", "LARP_MESH_DECL_BOUNDS", "LARP_MESH_SPLIT_GROUPS"];
 
 /// `LARP_MESH_LOOP`'s admission by a mesh group's lane count: the waves of 32 it loops
 /// over, `None` where it leaves the program whatever it is set to (a group of one wave or
@@ -127,10 +132,157 @@ pub fn mesh_loop_may_change(native: &crate::native::NativeProgram) -> bool {
     }
 }
 
+/// `LARP_MESH_DECL_BOUNDS`'s forms: off, on, and (tests only) the planted wrong form
+/// (the declaration at the minimum 1/1: too low, which the device check must catch).
+pub const DECL_BOUNDS_OFF: u8 = 0;
+pub const DECL_BOUNDS_ON: u8 = 1;
+#[cfg(test)]
+pub const DECL_BOUNDS_PLANTED: u8 = 2;
+
+/// Mesh programs `LARP_MESH_DECL_BOUNDS` lowered to a proven bound, and kept at their
+/// declaration (a positive control: the site is reached; the refusals by reason are
+/// counted by [`count_decl_bounds`]).
+static DECL_LOWERED: AtomicU64 = AtomicU64::new(0);
+static DECL_KEPT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn count_decl_bounds(result: Result<(), &'static str>) {
+    if result.is_ok() { &DECL_LOWERED } else { &DECL_KEPT }.fetch_add(1, Relaxed);
+    #[cfg(test)]
+    LAST_DECL.set(Some(result));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The last `LARP_MESH_DECL_BOUNDS` outcome on this thread (`Err`: why the declaration stayed).
+    pub(crate) static LAST_DECL: std::cell::Cell<Option<Result<(), &'static str>>> = const { std::cell::Cell::new(None) };
+}
+
+/// (mesh declarations lowered to a proven bound, declarations kept) since the start.
+pub fn decl_bounds_counts() -> (u64, u64) {
+    (DECL_LOWERED.load(Relaxed), DECL_KEPT.load(Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    static DECL_BOUNDS_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, `LARP_MESH_DECL_BOUNDS` reads as given on this thread.
+#[cfg(test)]
+pub(crate) struct DeclBoundsOverride(Option<u8>);
+
+#[cfg(test)]
+impl DeclBoundsOverride {
+    pub(crate) fn set(form: u8) -> Self {
+        Self(DECL_BOUNDS_OVERRIDE.replace(Some(form)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for DeclBoundsOverride {
+    fn drop(&mut self) {
+        DECL_BOUNDS_OVERRIDE.set(self.0);
+    }
+}
+
+/// `LARP_MESH_DECL_BOUNDS`'s form ([`DECL_BOUNDS_OFF`], [`DECL_BOUNDS_ON`]).
+pub fn decl_bounds() -> u8 {
+    #[cfg(test)]
+    if let Some(form) = DECL_BOUNDS_OVERRIDE.get() {
+        return form;
+    }
+    static FORM: OnceLock<u8> = OnceLock::new();
+    *FORM.get_or_init(|| if parse_on(std::env::var("LARP_MESH_DECL_BOUNDS").ok().as_deref()) { DECL_BOUNDS_ON } else { DECL_BOUNDS_OFF })
+}
+
+/// Whether `LARP_MESH_DECL_BOUNDS`'s code runs at all (`crate::switched_sources`).
+pub fn decl_bounds_on() -> bool {
+    decl_bounds() != DECL_BOUNDS_OFF
+}
+
+/// Whether `LARP_MESH_DECL_BOUNDS` can change the translation of `native`: a mesh
+/// program (the declaration it lowers is a mesh program's alone). `false` is a proof
+/// the translation is the same with the switch on or off.
+pub fn decl_bounds_may_change(native: &crate::native::NativeProgram) -> bool {
+    matches!(native.io, crate::native::StageIo::Ms(_))
+}
+
+/// `LARP_MESH_SPLIT_GROUPS` (DC-ARCH-1): one meshlet -> two mesh groups, each declaring
+/// half the primitives, halving the per-group primitive output reservation. Off = the
+/// old single-group translation, byte-identical.
+pub fn split_groups() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SPLIT_OVERRIDE.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_MESH_SPLIT_GROUPS").ok().as_deref()))
+}
+
+/// Whether `LARP_MESH_SPLIT_GROUPS`'s code runs at all (`crate::switched_sources`).
+pub fn split_groups_on() -> bool {
+    split_groups()
+}
+
+/// Whether the split can change `native`: a mesh program (the declaration it halves and
+/// the group-id/export remap are a mesh program's alone).
+pub fn split_groups_may_change(native: &crate::native::NativeProgram) -> bool {
+    matches!(native.io, crate::native::StageIo::Ms(_))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPLIT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The split's planted wrong form (tests): declare 1 primitive a group, too low,
+    /// which the device differential must catch as clipped primitives.
+    static SPLIT_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The split's planted too-low declaration (tests only).
+#[cfg(test)]
+pub(crate) fn split_plant() -> bool {
+    SPLIT_PLANT.get()
+}
+
+#[cfg(test)]
+pub(crate) struct SplitPlant(bool);
+
+#[cfg(test)]
+impl SplitPlant {
+    pub(crate) fn set(on: bool) -> Self {
+        Self(SPLIT_PLANT.replace(on))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SplitPlant {
+    fn drop(&mut self) {
+        SPLIT_PLANT.set(self.0);
+    }
+}
+
+/// While alive, `LARP_MESH_SPLIT_GROUPS` reads as given on this thread.
+#[cfg(test)]
+pub(crate) struct SplitOverride(Option<bool>);
+
+#[cfg(test)]
+impl SplitOverride {
+    pub(crate) fn set(on: bool) -> Self {
+        Self(SPLIT_OVERRIDE.replace(Some(on)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SplitOverride {
+    fn drop(&mut self) {
+        SPLIT_OVERRIDE.set(self.0);
+    }
+}
+
 /// For each of [`PER_PROGRAM`], in order, whether it can change the translation of the
 /// program `native` (`super::per_program_admissions` for a container).
 pub fn may_change(native: &crate::native::NativeProgram) -> [bool; PER_PROGRAM.len()] {
-    [mesh_loop_may_change(native)]
+    [mesh_loop_may_change(native), decl_bounds_may_change(native), split_groups_may_change(native)]
 }
 
 /// `LARP_XLATE_LOADS` bits.

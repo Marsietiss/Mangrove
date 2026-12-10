@@ -164,7 +164,7 @@ const SCOPED: &[&str] = &[
     "emit/sites/plan.rs",
 ];
 /// LARP-CACHE-KEY-2: translator files only a switch reaches (`larp_shader::switched_sources`).
-const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs"];
+const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "emit/mesh_split.rs"];
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
     "emit/cache_key_tests.rs",
@@ -491,17 +491,26 @@ fn switched_code_is_reached_only_under_its_switch() {
 #[test]
 fn a_switched_file_is_in_the_key_only_when_its_switch_runs_it() {
     let core = larp_shader::sources();
-    let (name, _, text) = larp_shader::switched_sources()[0];
+    let sw = larp_shader::switched_sources();
+    let (name, accessor, text) = sw[0];
     let edited = text.replacen("fn ", "fn  ", 1);
     assert_ne!(edited, text);
-    let off = larp_shader::digest_with(core, &[(name, false, text)]);
-    assert_eq!(off, larp_shader::digest_with(core, &[(name, false, &edited)]), "off: an edit of the switched file changed the key");
-    let on = larp_shader::digest_with(core, &[(name, true, text)]);
+    // The other switched sources stay at their running state: the digest takes
+    // them all, so toggling only the file under test isolates its effect.
+    let others: Vec<(&str, bool, &str)> = sw[1..].iter().map(|&(n, a, t)| (n, a(), t)).collect();
+    let with = |on0: bool, t0: &str| {
+        let mut v = vec![(name, on0, t0)];
+        v.extend(others.iter().copied());
+        larp_shader::digest_with(core, &v)
+    };
+    let off = with(false, text);
+    assert_eq!(off, with(false, &edited), "off: an edit of the switched file changed the key");
+    let on = with(true, text);
     assert_ne!(on, off, "on and off the same key");
-    assert_ne!(on, larp_shader::digest_with(core, &[(name, true, &edited)]), "on: an edit of the switched file kept the key");
+    assert_ne!(on, with(true, &edited), "on: an edit of the switched file kept the key");
     // This run (the switch unset in the test's environment unless set): the run's digest is
     // the one its accessor says.
-    let running = (larp_shader::switched_sources()[0].1)();
+    let running = accessor();
     let expect = if running { on } else { off };
     assert_eq!(&expect, larp_shader::translator_digest());
 }

@@ -902,6 +902,508 @@ fn occ_spec_equivalence() {
     assert!(counted > 0, "no job wrote an output value: the check proves nothing");
     assert!(bad.is_empty(), "{bad:#?}");
     assert!(caught == counted, "the planted wrong invariant was caught in {caught} of {counted}: the comparison cannot fail there");
+/// `LARP_MESH_DECL_BOUNDS` (DC-ARCH-1): each `ms` job of `LARP_OCC_JOBS` drawn
+/// with the declaration off, on (the proven bound) and planted (the minimum
+/// 1/1, too low). The outputs (`Lower::tap`), the DRAWN pipeline statistics
+/// (clipper in/out, pixels — not MSPrimitives, which is the declared count and
+/// legitimately falls) and the targets compared: on must equal off; the planted
+/// form must be caught in every lowered job that draws more than one primitive.
+/// Programs with no proven bound below their declaration are counted as kept
+/// (their three arms are the same translation).
+#[test]
+#[ignore = "a title's mesh programs named by LARP_OCC_JOBS: run by hand on the device"]
+fn occ_mesh_decl_bounds_equivalence() {
+    use super::xcost::{DECL_BOUNDS_OFF, DECL_BOUNDS_ON, DECL_BOUNDS_PLANTED, DeclBoundsOverride};
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(256, |s| s.parse().expect("groups"));
+    let size: u32 = env("LARP_OCC_SIZE").map_or(512, |s| s.parse().expect("size"));
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    const TAP_SLOT: u32 = HEAP - 10;
+    let tap_before = super::xcost::TAP.replace(Some(TAP_SLOT));
+    let (mut counted, mut same, mut planted_caught, mut blank, mut skipped, mut kept, mut single) = (0, 0, 0, 0, 0, 0, 0);
+    let (mut seeded, mut values_total) = (0u32, 0usize);
+    let mut bad = Vec::new();
+    // SAFETY: see `Bench`.
+    unsafe {
+        let mut b = Bench::new(&host, true);
+        b.ud_pattern = true;
+        let rtv_heap: ID3D12DescriptorHeap =
+            b.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }).unwrap();
+        let dsv_heap: ID3D12DescriptorHeap =
+            b.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() }).unwrap();
+        let rstep = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+        let stats_heap: ID3D12QueryHeap = {
+            let mut q: Option<ID3D12QueryHeap> = None;
+            b.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: 1, NodeMask: 0 }, &mut q).unwrap();
+            q.unwrap()
+        };
+        let stats_back = buffer(&b.device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+        let seeds: u32 = env("LARP_OCC_SEEDS").map_or(1, |s| s.parse().expect("seeds"));
+        let tap_bytes = u64::from(groups) * 128 * 256;
+        let sentinel_up = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+        {
+            let mut p = std::ptr::null_mut();
+            sentinel_up.Map(0, None, Some(&mut p)).unwrap();
+            std::slice::from_raw_parts_mut(p.cast::<u32>(), (tap_bytes / 4) as usize).fill(SENTINEL);
+            sentinel_up.Unmap(0, None);
+        }
+        for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') || line.split_whitespace().nth(1) != Some("ms") {
+                continue;
+            }
+            let label = line.split_whitespace().next().unwrap_or_default().to_owned();
+            let mut forms = Vec::new();
+            let made: Result<Vec<Job>, String> = [DECL_BOUNDS_OFF, DECL_BOUNDS_ON, DECL_BOUNDS_PLANTED]
+                .into_iter()
+                .map(|form| {
+                    let _o = DeclBoundsOverride::set(form);
+                    super::xcost::LAST_DECL.set(None);
+                    let m = line.split_whitespace().nth(2).unwrap_or_default();
+                    let j = mesh_probe_job(&host, &label, m, groups);
+                    forms.push(super::xcost::LAST_DECL.get());
+                    j
+                })
+                .collect();
+            let jobs = match made {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("{label}: NOT RUN: {e}");
+                    skipped += 1;
+                    continue;
+                }
+            };
+            // forms[1] is the ON arm's outcome: Ok = lowered, Err = kept.
+            let lowered = match forms[1] {
+                Some(Ok(())) => true,
+                Some(Err(why)) => {
+                    eprintln!("{label}: kept at the declaration ({why})");
+                    kept += 1;
+                    false
+                }
+                None => {
+                    eprintln!("{label}: the declaration site did not run: NOT COMPARED");
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if !lowered {
+                continue;
+            }
+            let mut pictures: Vec<Vec<Vec<u8>>> = Vec::new();
+            let mut stats = Vec::new();
+            let mut taps: Vec<Vec<u32>> = Vec::new();
+            let mut seed_used = 0;
+            for seed in 0..seeds {
+                if b.seed != seed {
+                    b.fill(seed);
+                }
+                pictures.clear();
+                stats.clear();
+                taps.clear();
+                seed_used = seed;
+                for j in &jobs {
+                    let mut keep = Vec::new();
+                    let mut rtvs = vec![D3D12_CPU_DESCRIPTOR_HANDLE::default(); j.targets.iter().map(|t| t.0 as usize + 1).max().unwrap_or(0)];
+                    for &(row, format) in &j.targets {
+                        let t = target(&b.device, size, format, false).unwrap();
+                        let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + row as usize * rstep };
+                        b.device.CreateRenderTargetView(&t, None, h);
+                        rtvs[row as usize] = h;
+                        keep.push((t, false));
+                    }
+                    for row in 0..rtvs.len() {
+                        if rtvs[row].ptr == 0 {
+                            let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + row * rstep };
+                            let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+                            b.device.CreateRenderTargetView(None, Some(&desc), h);
+                            rtvs[row] = h;
+                        }
+                    }
+                    let dsv = (j.dsv != DXGI_FORMAT_UNKNOWN).then(|| {
+                        let t = target(&b.device, size, j.dsv, true).unwrap();
+                        let h = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+                        b.device.CreateDepthStencilView(&t, None, h);
+                        keep.push((t, true));
+                        h
+                    });
+                    let tap = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, true).unwrap();
+                    let step = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (tap_bytes / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                        },
+                    };
+                    b.device.CreateUnorderedAccessView(&tap, None, Some(&uav_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: b.heap.GetCPUDescriptorHandleForHeapStart().ptr + TAP_SLOT as usize * step });
+                    b.begin();
+                    b.cl.CopyBufferRegion(&tap, 0, &sentinel_up, 0, tap_bytes);
+                    b.cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(tap.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            }),
+                        },
+                        ..Default::default()
+                    }]);
+                    for (k, h) in rtvs.iter().enumerate() {
+                        if j.targets.iter().any(|t| t.0 as usize == k) {
+                            b.cl.ClearRenderTargetView(*h, &[0.0; 4], None);
+                        }
+                    }
+                    if let Some(d) = &dsv {
+                        b.cl.ClearDepthStencilView(*d, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0, 0, None);
+                    }
+                    b.bind(j, &rtvs, dsv.as_ref(), size);
+                    let Call::Mesh(g) = j.call else { unreachable!() };
+                    b.cl.BeginQuery(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+                    b.cl.DispatchMesh(g, 1, 1);
+                    b.cl.EndQuery(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+                    b.cl.ResolveQueryData(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, 1, &stats_back, 0);
+                    b.submit();
+                    let mut p = std::ptr::null_mut();
+                    stats_back.Map(0, None, Some(&mut p)).unwrap();
+                    let st = *p.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>();
+                    stats_back.Unmap(0, None);
+                    stats.push((st.MSInvocations, st.MSPrimitives, st.CInvocations, st.CPrimitives, st.PSInvocations));
+                    let back = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+                    b.begin();
+                    b.cl.CopyBufferRegion(&back, 0, &tap, 0, tap_bytes);
+                    b.submit();
+                    let mut p = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut p)).unwrap();
+                    taps.push(std::slice::from_raw_parts(p.cast::<u32>(), (tap_bytes / 4) as usize).to_vec());
+                    back.Unmap(0, None);
+                    let mut pic = Vec::new();
+                    for (t, depth) in &keep {
+                        let state = if *depth { D3D12_RESOURCE_STATE_DEPTH_WRITE } else { D3D12_RESOURCE_STATE_RENDER_TARGET };
+                        pic.push(read_target(&b, t, state));
+                    }
+                    pictures.push(pic);
+                }
+                if taps[0].iter().any(|&x| x != SENTINEL && x != 0) {
+                    break;
+                }
+            }
+            let differs = |a: &Vec<Vec<u8>>, z: &Vec<Vec<u8>>| -> usize {
+                a.iter().zip(z).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).sum()
+            };
+            eprintln!("{label}: (mesh lanes, mesh primitives, clipper in, clipper out, pixels) off {:?} on {:?} planted {:?}", stats[0], stats[1], stats[2]);
+            // Lowering the declaration reserves fewer slots. The clipper processes
+            // the reserved (mostly culled, zero-area) primitives, so clipper in/out
+            // fall BY DESIGN exactly as MSPrimitives does; only the pixel count is a
+            // picture invariant. The tap is 64 dwords a lane: 0..59 the vertex
+            // exports, 60..63 the primitive export (lane id, i0, i1, i2). A REAL
+            // primitive is one OFF exported with non-zero indices; a CULLED one has
+            // indices (0,0,0) (zero area, no pixel). The EQUIVALENCE is: the rendered
+            // picture, every vertex export, and every REAL primitive OFF exported
+            // are identical in ON -- ON may remove only CULLED slots (the reserved
+            // slots the program never fills), never drop or change a real primitive
+            // or a vertex. An unsound bound that clips a real primitive fails this.
+            let pixels = |t: &(u64, u64, u64, u64, u64)| t.4;
+            let lane_dw = 64usize;
+            let lanes = taps[0].len() / lane_dw;
+            let vertex_tap_diff = |k: usize| taps[0].iter().zip(&taps[k]).enumerate()
+                .filter(|(i, (a, z))| i % lane_dw < 60 && a != z).count();
+            // A lane's OFF primitive is REAL when it exported (not SENTINEL) with
+            // non-zero indices. real_drop(k): OFF real but ON's 4 dwords differ
+            // (dropped to SENTINEL, culled to 0, or changed) -- an equivalence break.
+            let off_real = |lane: usize| {
+                let b = lane * lane_dw;
+                taps[0][b + 60] != SENTINEL
+                    && !(taps[0][b + 61] == 0 && taps[0][b + 62] == 0 && taps[0][b + 63] == 0)
+            };
+            let real_drop = |k: usize| (0..lanes).filter(|&lane| {
+                if !off_real(lane) { return false; }
+                let b = lane * lane_dw;
+                taps[0][b + 60..b + 64] != taps[k][b + 60..b + 64]
+            }).count();
+            let off_real_count = (0..lanes).filter(|&lane| off_real(lane)).count();
+            let full_tap_diff = |k: usize| taps[0].iter().zip(&taps[k]).filter(|(a, z)| a != z).count();
+            let written = taps[0].iter().filter(|&&x| x != SENTINEL).count();
+            let values = taps[0].iter().filter(|&&x| x != SENTINEL && x != 0).count();
+            if values == 0 {
+                eprintln!("{label}: off wrote {written} output dwords, none other than zero, on {seeds} seed(s): NOT COUNTED");
+                blank += 1;
+                continue;
+            }
+            counted += 1;
+            values_total += values;
+            if seed_used > 0 {
+                seeded += 1;
+            }
+            let pic_on = differs(&pictures[0], &pictures[1]);
+            let pic_planted = differs(&pictures[0], &pictures[2]);
+            let (v_on, rd_on, ft_on) = (vertex_tap_diff(1), real_drop(1), full_tap_diff(1));
+            let (rd_planted, ft_planted) = (real_drop(2), full_tap_diff(2));
+            eprintln!("{label}: seed {seed_used}, output dwords written {written} ({values} not zero), OFF real primitives {off_real_count}; picture diff on {pic_on} planted {pic_planted}; vertex-tap diff on {v_on}; REAL-primitive drop on {rd_on} planted {rd_planted}; full-tap diff on {ft_on} planted {ft_planted}");
+            if pic_on == 0 && v_on == 0 && rd_on == 0 && pixels(&stats[0]) == pixels(&stats[1]) {
+                same += 1;
+            } else {
+                bad.push(format!("{label}: on breaks equivalence: picture {pic_on}, vertex-tap {v_on}, real-primitive drop {rd_on}, pixels {:?} vs {:?}", pixels(&stats[0]), pixels(&stats[1])));
+            }
+            // The planted minimum (1/1) must clip a REAL primitive (or change the
+            // picture). A job whose OFF draw has no real primitive cannot show the
+            // plant -- counted apart as unplantable, never a silent pass.
+            if off_real_count == 0 {
+                single += 1;
+                eprintln!("{label}: off exported no real primitive (all culled): the plant cannot clip it");
+            } else if rd_planted > 0 || pic_planted > 0 {
+                planted_caught += 1;
+            } else {
+                bad.push(format!("{label}: the planted too-low declaration was NOT caught (real-primitive drop {rd_planted}, picture {pic_planted}, full-tap {ft_planted})"));
+            }
+        }
+    }
+    super::xcost::TAP.set(tap_before);
+    println!("mesh decl-bounds equivalence: {counted} counted ({seeded} on a seed past 0; {values_total} output dwords other than zero compared), {same} same as off, planted caught in {planted_caught}, {single} unplantable (no real primitive), {blank} blank (not counted), {kept} kept at the declaration, {skipped} not run");
+    assert!(counted > 0, "no lowered job wrote an output value: the check proves nothing");
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(planted_caught + single == counted, "the planted wrong form was caught in {planted_caught} of {} plantable: the comparison cannot fail there", counted - single);
+    // Non-vacuity: the plant must actually clip a real primitive somewhere, or the
+    // differential never exercised a violation (a green run would prove nothing).
+    assert!(planted_caught > 0, "the planted too-low declaration clipped no real primitive in any job: the differential is NOT EXERCISED (vacuous), not a pass");
+}
+
+#[test]
+#[ignore = "a title's mesh programs named by LARP_OCC_JOBS: the split differential, by hand on the device"]
+fn occ_mesh_split_groups_equivalence() {
+    use super::xcost::{SplitOverride, SplitPlant};
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
+    let groups: u32 = env("LARP_OCC_GROUPS").map_or(256, |s| s.parse().expect("groups"));
+    let size: u32 = env("LARP_OCC_SIZE").map_or(512, |s| s.parse().expect("size"));
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    const TAP_SLOT: u32 = HEAP - 10;
+    let tap_before = super::xcost::TAP.replace(Some(TAP_SLOT));
+    let (mut counted, mut same, mut planted_caught, mut blank, mut skipped, mut single) = (0, 0, 0, 0, 0, 0);
+    let mut bad = Vec::new();
+    // SAFETY: see `Bench`.
+    unsafe {
+        let mut b = Bench::new(&host, true);
+        b.ud_pattern = true;
+        let rtv_heap: ID3D12DescriptorHeap =
+            b.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }).unwrap();
+        let dsv_heap: ID3D12DescriptorHeap =
+            b.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() }).unwrap();
+        let rstep = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+        let stats_heap: ID3D12QueryHeap = {
+            let mut q: Option<ID3D12QueryHeap> = None;
+            b.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: 1, NodeMask: 0 }, &mut q).unwrap();
+            q.unwrap()
+        };
+        let stats_back = buffer(&b.device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+        let seeds: u32 = env("LARP_OCC_SEEDS").map_or(1, |s| s.parse().expect("seeds"));
+        // the split dispatches twice the groups; the sentinel covers the larger tap.
+        let tap_bytes = u64::from(groups) * 2 * 128 * 256;
+        let sentinel_up = buffer(&b.device, tap_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+        {
+            let mut p = std::ptr::null_mut();
+            sentinel_up.Map(0, None, Some(&mut p)).unwrap();
+            std::slice::from_raw_parts_mut(p.cast::<u32>(), (tap_bytes / 4) as usize).fill(SENTINEL);
+            sentinel_up.Unmap(0, None);
+        }
+        for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') || line.split_whitespace().nth(1) != Some("ms") {
+                continue;
+            }
+            let label = line.split_whitespace().next().unwrap_or_default().to_owned();
+            let m = line.split_whitespace().nth(2).unwrap_or_default();
+            // off: one group a meshlet; on/planted: two (the split dispatches 2x).
+            let made: Result<Vec<Job>, String> = [(false, false, groups), (true, false, groups * 2), (true, true, groups * 2)]
+                .into_iter()
+                .map(|(split, plant, g)| {
+                    let _o = SplitOverride::set(split);
+                    let _p = SplitPlant::set(plant);
+                    mesh_probe_job(&host, &label, m, g)
+                })
+                .collect();
+            let jobs = match made {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("{label}: NOT RUN: {e}");
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let mut pictures: Vec<Vec<Vec<u8>>> = Vec::new();
+            let mut taps: Vec<Vec<u32>> = Vec::new();
+            let mut seed_used = 0;
+            for seed in 0..seeds {
+                if b.seed != seed {
+                    b.fill(seed);
+                }
+                pictures.clear();
+                taps.clear();
+                seed_used = seed;
+                for j in &jobs {
+                    let Call::Mesh(g) = j.call else { unreachable!() };
+                    let jtap_bytes = u64::from(g) * 128 * 256;
+                    let mut rtvs = vec![D3D12_CPU_DESCRIPTOR_HANDLE::default(); j.targets.iter().map(|t| t.0 as usize + 1).max().unwrap_or(0)];
+                    let mut keep = Vec::new();
+                    for &(row, format) in &j.targets {
+                        let t = target(&b.device, size, format, false).unwrap();
+                        let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + row as usize * rstep };
+                        b.device.CreateRenderTargetView(&t, None, h);
+                        rtvs[row as usize] = h;
+                        keep.push((t, false));
+                    }
+                    for row in 0..rtvs.len() {
+                        if rtvs[row].ptr == 0 {
+                            let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + row * rstep };
+                            let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+                            b.device.CreateRenderTargetView(None, Some(&desc), h);
+                            rtvs[row] = h;
+                        }
+                    }
+                    let dsv = (j.dsv != DXGI_FORMAT_UNKNOWN).then(|| {
+                        let t = target(&b.device, size, j.dsv, true).unwrap();
+                        let h = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+                        b.device.CreateDepthStencilView(&t, None, h);
+                        keep.push((t, true));
+                        h
+                    });
+                    let tap = buffer(&b.device, jtap_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, true).unwrap();
+                    let step = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (jtap_bytes / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                        },
+                    };
+                    b.device.CreateUnorderedAccessView(&tap, None, Some(&uav_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: b.heap.GetCPUDescriptorHandleForHeapStart().ptr + TAP_SLOT as usize * step });
+                    b.begin();
+                    b.cl.CopyBufferRegion(&tap, 0, &sentinel_up, 0, jtap_bytes);
+                    b.cl.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(tap.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            }),
+                        },
+                        ..Default::default()
+                    }]);
+                    for (k, h) in rtvs.iter().enumerate() {
+                        if j.targets.iter().any(|t| t.0 as usize == k) {
+                            b.cl.ClearRenderTargetView(*h, &[0.0; 4], None);
+                        }
+                    }
+                    if let Some(d) = &dsv {
+                        b.cl.ClearDepthStencilView(*d, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0, 0, None);
+                    }
+                    b.bind(j, &rtvs, dsv.as_ref(), size);
+                    b.cl.BeginQuery(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+                    b.cl.DispatchMesh(g, 1, 1);
+                    b.cl.EndQuery(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+                    b.cl.ResolveQueryData(&stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, 1, &stats_back, 0);
+                    b.submit();
+                    let back = buffer(&b.device, jtap_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
+                    b.begin();
+                    b.cl.CopyBufferRegion(&back, 0, &tap, 0, jtap_bytes);
+                    b.submit();
+                    let mut p = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut p)).unwrap();
+                    taps.push(std::slice::from_raw_parts(p.cast::<u32>(), (jtap_bytes / 4) as usize).to_vec());
+                    back.Unmap(0, None);
+                    let mut pic = Vec::new();
+                    for (t, depth) in &keep {
+                        let state = if *depth { D3D12_RESOURCE_STATE_DEPTH_WRITE } else { D3D12_RESOURCE_STATE_RENDER_TARGET };
+                        pic.push(read_target(&b, t, state));
+                    }
+                    pictures.push(pic);
+                }
+                if taps[0].iter().any(|&x| x != SENTINEL && x != 0) {
+                    break;
+                }
+            }
+            // Map the split's two groups back to one meshlet: OFF group m lane p is
+            // console primitive p of meshlet m; ON group 2m+(p/64) lane p%64 is the
+            // same console primitive (host slot p%64). The vertices: OFF group m lane
+            // n == ON group 2m lane n (both halves write every vertex). The EQUIVALENCE
+            // is the picture + every vertex export + every REAL primitive's indices.
+            let lane_dw = 64usize;
+            let g = groups as usize;
+            let differs = |a: &Vec<Vec<u8>>, z: &Vec<Vec<u8>>| -> usize {
+                a.iter().zip(z).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).sum()
+            };
+            let mut vdiff = 0usize;
+            for mm in 0..g {
+                for n in 0..128 {
+                    let ob = (mm * 128 + n) * lane_dw;
+                    let nb = (2 * mm * 128 + n) * lane_dw;
+                    for dw in 0..60 {
+                        if taps[0][ob + dw] != taps[1][nb + dw] {
+                            vdiff += 1;
+                        }
+                    }
+                }
+            }
+            let real_drop = |k: usize| -> (usize, usize) {
+                let mut drop = 0;
+                let mut real = 0;
+                for mm in 0..g {
+                    for p in 0..128usize {
+                        let ob = (mm * 128 + p) * lane_dw;
+                        let o_real = taps[0][ob + 60] != SENTINEL
+                            && !(taps[0][ob + 61] == 0 && taps[0][ob + 62] == 0 && taps[0][ob + 63] == 0);
+                        if !o_real {
+                            continue;
+                        }
+                        real += 1;
+                        // The tap is indexed by the LANE (flat=p), not the host slot:
+                        // half h exports console primitive p at lane p, host slot p-64h.
+                        let nb = ((2 * mm + p / 64) * 128 + p) * lane_dw;
+                        if taps[k][nb + 60] == SENTINEL || taps[0][ob + 61..ob + 64] != taps[k][nb + 61..nb + 64] {
+                            drop += 1;
+                        }
+                    }
+                }
+                (drop, real)
+            };
+            let (rd_on, off_real) = real_drop(1);
+            let (rd_planted, _) = real_drop(2);
+            let pic_on = differs(&pictures[0], &pictures[1]);
+            let pic_planted = differs(&pictures[0], &pictures[2]);
+            let values = taps[0].iter().filter(|&&x| x != SENTINEL && x != 0).count();
+            if values == 0 {
+                eprintln!("{label}: off wrote no value on {seeds} seed(s): NOT COUNTED");
+                blank += 1;
+                continue;
+            }
+            counted += 1;
+            eprintln!("{label}: seed {seed_used}, OFF real primitives {off_real}; vertex-tap diff {vdiff}; real-primitive drop on {rd_on} planted {rd_planted}; picture diff on {pic_on} planted {pic_planted}");
+            if vdiff == 0 && rd_on == 0 && pic_on == 0 {
+                same += 1;
+            } else {
+                bad.push(format!("{label}: split breaks equivalence: vertex-tap {vdiff}, real-primitive drop {rd_on}, picture {pic_on}"));
+            }
+            if off_real == 0 {
+                single += 1;
+                eprintln!("{label}: off exported no real primitive: the plant cannot clip it");
+            } else if rd_planted > 0 || pic_planted > 0 {
+                planted_caught += 1;
+            } else {
+                bad.push(format!("{label}: the planted too-low split declaration was NOT caught (real-primitive drop {rd_planted}, picture {pic_planted})"));
+            }
+        }
+    }
+    super::xcost::TAP.set(tap_before);
+    println!("mesh split-groups equivalence: {counted} counted, {same} same as off, planted caught in {planted_caught}, {single} unplantable, {blank} blank, {skipped} not run");
+    assert!(counted > 0, "no job wrote an output value: the check proves nothing");
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(planted_caught + single == counted, "the plant was caught in {planted_caught} of {} plantable", counted - single);
+    assert!(planted_caught > 0, "the planted too-low split clipped no real primitive: NOT EXERCISED (vacuous), not a pass");
 }
 
 #[test]

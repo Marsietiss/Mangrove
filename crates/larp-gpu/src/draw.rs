@@ -5658,6 +5658,9 @@ impl State {
             crate::sched::mesh_dispatch();
             crate::sched::draw_in(list.id());
         }
+        // LARP_MESH_SPLIT_GROUPS: one meshlet -> two mesh groups (the split shader
+        // emits half the primitives a group, reading meshlet groupId>>1).
+        let x = if larp_shader::emit::xcost::split_groups() { x.saturating_mul(2) } else { x };
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -7628,9 +7631,14 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            // LARP_MESH_SPLIT_GROUPS: a mesh dispatch runs twice the groups (the split
+            // shader emits half the primitives a group, reading meshlet groupId>>1).
+            let mesh_split = kind == MESH && larp_shader::emit::xcost::split_groups();
+            let unclamped = parts.is_none() && !mesh_split;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if mesh_split {
+                crate::indirect::mesh_double(list, (&args.buffer, offset), max)
             } else {
                 Some((args.buffer.clone(), offset))
             };
