@@ -259,6 +259,7 @@ fn op_bound(
             }
         }
         Operand::Vector { reg, .. } => inst.read(Reg::V(*reg)).map(val).unwrap_or(UNKNOWN),
+        Operand::Literal(k) => Range::exact(*k),
         _ => UNKNOWN,
     }
 }
@@ -280,10 +281,22 @@ fn bound_inst(
     visiting: &mut HashSet<Value>,
 ) -> Range {
     let name = inst.name();
-    let Fields::Sop { src, imm, .. } = &inst.fields else {
-        // A load, an export, a message: the value it writes is not a number
-        // this analysis follows (a dword read from memory can be anything).
-        return UNKNOWN;
+    // Scalar (Sop) and vector (Valu) arithmetic both feed the counts (the
+    // console computes them per lane, then readfirstlane). A load, an export, a
+    // message or anything else: the value is not a number this analysis follows.
+    let (src, imm): (&[Operand], Option<u16>) = match &inst.fields {
+        Fields::Sop { src, imm, .. } => (src, *imm),
+        Fields::Valu(v) => {
+            // Sub-dword selects, negation/abs, clamping, output modifiers and
+            // 16-bit opsel change the value beyond these rules: nothing known.
+            // DPP/swizzle only move whole values between lanes (each lane's
+            // range is preserved), so they stay safe.
+            if v.sdwa.is_some() || v.neg != 0 || v.abs != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 || v.opsel != 0 || v.opsel_hi != 0 {
+                return UNKNOWN;
+            }
+            (&v.src, None)
+        }
+        _ => return UNKNOWN,
     };
     let mut ob = |k: usize| src.get(k).map(|op| op_bound(inst, op, p, defs, memo, visiting)).unwrap_or(UNKNOWN);
     let x = ob(0);
@@ -295,27 +308,27 @@ fn bound_inst(
         _ => None,
     };
     match name {
-        "s_mov_b32" | "v_mov_b32" | "v_readfirstlane_b32" => x,
+        "s_mov_b32" | "v_mov_b32" | "v_readfirstlane_b32" | "v_mov_b32_e32" => x,
         "s_movk_i32" => Range::exact(sext()),
         "s_getpc_b64" => Range::exact(inst.machine.offset as u32 + 4),
-        "s_and_b32" => Range { b: x.b.min(y.b), p: x.p & y.p, l: x.l.min(y.l), h: x.h.min(y.h), k: both(|a, b| a & b) },
-        "s_andn2_b32" => Range { k: both(|a, b| a & !b), ..x }, // x & ~y: bits a subset of x's
-        "s_or_b32" => Range {
+        "s_and_b32" | "v_and_b32" => Range { b: x.b.min(y.b), p: x.p & y.p, l: x.l.min(y.l), h: x.h.min(y.h), k: both(|a, b| a & b) },
+        "s_andn2_b32" | "v_andn2_b32" => Range { k: both(|a, b| a & !b), ..x }, // x & ~y: bits a subset of x's
+        "s_or_b32" | "v_or_b32" => Range {
             b: sat_add(x.b, y.b),
             p: x.p | y.p,
             l: cap(sat_add(x.l, y.l)),
             h: cap(sat_add(x.h, y.h)),
             k: both(|a, b| a | b),
         },
-        "s_xor_b32" => Range {
+        "s_xor_b32" | "v_xor_b32" => Range {
             b: sat_add(x.b, y.b),
             p: x.p | y.p,
             l: cap(sat_add(x.l, y.l)),
             h: cap(sat_add(x.h, y.h)),
             k: both(|a, b| a ^ b),
         },
-        "s_lshr_b32" | "s_ashr_i32" => {
-            if name == "s_ashr_i32" && x.b >= 0x8000_0000 {
+        "s_lshr_b32" | "s_ashr_i32" | "v_lshr_b32" | "v_ashr_i32" => {
+            if (name == "s_ashr_i32" || name == "v_ashr_i32") && x.b >= 0x8000_0000 {
                 return UNKNOWN; // a negative value stays negative: as u32, near MAX
             }
             match y.k {
@@ -332,7 +345,7 @@ fn bound_inst(
                 None => Range { b: x.b, p: smears(x.p), l: COUNT_MASK, h: COUNT_MASK, k: None },
             }
         }
-        "s_lshl_b32" => match y.k {
+        "s_lshl_b32" | "v_lshl_b32" => match y.k {
             Some(0) => x,
             Some(k) if k < 32 => {
                 let l = if k >= 12 { 0 } else { cap(x.l << k) };
@@ -342,25 +355,25 @@ fn bound_inst(
             Some(_) => Range::zero(),
             None => UNKNOWN,
         },
-        "s_min_u32" => Range { b: x.b.min(y.b), p: x.p | y.p, l: x.l.min(y.l), h: x.h.min(y.h), k: both(|a, b| a.min(b)) },
-        "s_max_u32" => Range { b: x.b.max(y.b), p: x.p | y.p, l: x.l.max(y.l), h: x.h.max(y.h), k: both(|a, b| a.max(b)) },
-        "s_min_i32" | "s_max_i32" => {
+        "s_min_u32" | "v_min_u32" => Range { b: x.b.min(y.b), p: x.p | y.p, l: x.l.min(y.l), h: x.h.min(y.h), k: both(|a, b| a.min(b)) },
+        "s_max_u32" | "v_max_u32" => Range { b: x.b.max(y.b), p: x.p | y.p, l: x.l.max(y.l), h: x.h.max(y.h), k: both(|a, b| a.max(b)) },
+        "s_min_i32" | "s_max_i32" | "v_min_i32" | "v_max_i32" => {
             if x.b >= 0x8000_0000 || y.b >= 0x8000_0000 {
                 UNKNOWN
-            } else if name == "s_min_i32" {
+            } else if name == "s_min_i32" || name == "v_min_i32" {
                 Range { b: x.b.min(y.b), p: x.p | y.p, l: x.l.min(y.l), h: x.h.min(y.h), k: both(|a, b| a.min(b)) }
             } else {
                 Range { b: x.b.max(y.b), p: x.p | y.p, l: x.l.max(y.l), h: x.h.max(y.h), k: both(|a, b| a.max(b)) }
             }
         }
-        "s_cselect_b32" => Range {
+        "s_cselect_b32" | "v_cndmask_b32" => Range {
             b: x.b.max(y.b),
             p: x.p | y.p,
             l: x.l.max(y.l),
             h: x.h.max(y.h),
             k: match (x.k, y.k) { (Some(a), Some(b)) if a == b => Some(a), _ => None },
         },
-        "s_add_u32" | "s_add_i32" => {
+        "s_add_u32" | "s_add_i32" | "v_add_u32" | "v_add_i32" => {
             if y.p == 0 {
                 x
             } else if x.p == 0 {
@@ -378,10 +391,10 @@ fn bound_inst(
                 UNKNOWN // a negative add can wrap
             }
         }
-        "s_sub_u32" | "s_sub_i32" => {
+        "s_sub_u32" | "s_sub_i32" | "v_sub_u32" | "v_sub_i32" => {
             if y.p == 0 { x } else { Range { k: both(|a, b| a.wrapping_sub(b)), ..UNKNOWN } } // a borrow wraps the bounds
         }
-        "s_mul_u32" | "s_mul_i32" => {
+        "s_mul_u32" | "s_mul_i32" | "v_mul_u32" | "v_mul_i32" => {
             if x.p == 0 || y.p == 0 {
                 Range::zero()
             } else if y.k == Some(1) {
@@ -402,7 +415,7 @@ fn bound_inst(
                 UNKNOWN
             }
         }
-        "s_bfe_u32" => match y.k {
+        "s_bfe_u32" | "v_bfe_u32" => match y.k {
             Some(k) => {
                 let width = (k >> 8) & 0x1F;
                 let offset = k & 0x1F;
