@@ -4799,11 +4799,20 @@ impl State {
         if z != 1 || x == 0 || y == 0 || x > crate::indirect::PART || y > crate::indirect::PART {
             return refuse(Refusal::Shape);
         }
-        // The views at the program's half places, found as the bind found them.
+        // The tables the program reads, bound and indexed as the bind made them.
         let heap = match self.heaps[0] {
             0 => return refuse(Refusal::Table),
             h => crate::descriptor::heap(h as This),
         };
+        for &slot in native::NATIVES[i].contract.tables {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return refuse(Refusal::Table);
+            };
+            if heap.index(table).is_none() {
+                return refuse(Refusal::Table);
+            }
+        }
+        // The views at the program's half places, found as the bind found them.
         for &(slot, dword) in native::NATIVES[i].contract.half_places {
             let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return refuse(Refusal::Table);
@@ -4832,42 +4841,122 @@ impl State {
             native::ran_native(i);
             return true;
         }
-        let Some(compare) = native::compare_variant(i).and_then(|v| native::pso(i, v, p)) else {
-            return refuse(Refusal::Pipeline);
-        };
-        if !native::fits(x, y) {
-            return refuse(Refusal::TooLarge);
+        match native::NATIVES[i].contract.check {
+            native::CheckKind::Half { .. } => {
+                let Some(compare) = native::compare_variant(i).and_then(|v| native::pso(i, v, p)) else {
+                    return refuse(Refusal::Pipeline);
+                };
+                if !native::fits(x, y) {
+                    return refuse(Refusal::TooLarge);
+                }
+                let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
+                let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
+                let heap_key = std::ptr::from_ref(heap) as usize;
+                let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
+                host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
+                let number = native::check_number(i);
+                let barrier = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+                // SAFETY: an open list; the three pipelines have the bound root signature; user-data
+                // dwords 5-7 are read by no translation of the program (its contract: dword 4 alone),
+                // and are sent again at the next bind.
+                unsafe {
+                    list.list.SetComputeRoot32BitConstant(param, slot, 5);
+                    list.list.SetComputeRoot32BitConstant(param, x | y << 16, 6);
+                    list.list.SetComputeRoot32BitConstant(param, number, 7);
+                    list.list.SetPipelineState(&pso);
+                    list.list.Dispatch(x, y, 1);
+                    list.list.ResourceBarrier(&barrier);
+                    list.list.SetPipelineState(&p.pso);
+                    list.list.Dispatch(x, y, 1);
+                    list.list.ResourceBarrier(&barrier);
+                    list.list.SetPipelineState(&compare);
+                    list.list.Dispatch(x, y, 1);
+                }
+                self.host_pipeline = compare.as_raw() as usize;
+                self.sent.forget(true, param);
+                list.keep(&pso);
+                list.keep(&compare);
+                list.keep(&scratch);
+                native::checked(i, number, x * y);
+                true
+            }
+            native::CheckKind::Texel { dword, .. } => {
+                // The translation first (its result is the one the title keeps), then the native
+                // check variant: it recomputes, compares each value against the translation's texel
+                // in place and restores it (shaders/native/native_check.hlsli). Only the 64-byte
+                // record is written to the scratch, so any dispatch fits.
+                let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
+                let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
+                let heap_key = std::ptr::from_ref(heap) as usize;
+                let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
+                host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
+                let number = native::check_number(i);
+                let barrier = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+                // SAFETY: an open list; both pipelines have the bound root signature; the check
+                // dword is read by no translation of the program (its contract), and is sent again
+                // at the next bind.
+                unsafe {
+                    list.list.SetComputeRoot32BitConstant(param, slot | number << 21, dword);
+                    list.list.SetPipelineState(&p.pso);
+                    list.list.Dispatch(x, y, 1);
+                    list.list.ResourceBarrier(&barrier);
+                    list.list.SetPipelineState(&pso);
+                    list.list.Dispatch(x, y, 1);
+                }
+                self.host_pipeline = pso.as_raw() as usize;
+                self.sent.forget(true, param);
+                list.keep(&pso);
+                list.keep(&scratch);
+                native::checked(i, number, x * y);
+                true
+            }
         }
+    }
+
+    /// The native candidate of an INDIRECT dispatch of bound compute pipeline `p`
+    /// (`crate::native::Indirect`): the same keys as the direct path (static interface, tables
+    /// bound), the PSO made with the bound root signature; check mode's scratch and number ready.
+    /// Every return between the candidate and the work is a counted refusal. The half form's check
+    /// cannot run here (its scratch is sized by the group count, which is on the card); no half-form
+    /// program is dispatched indirectly today.
+    fn native_indirect(&mut self, p: &HostPipeline) -> crate::native::Indirect {
+        use crate::native::{self, Indirect, Refusal};
+        let Some(i) = native::candidate(p) else { return Indirect::No };
+        let refuse = |why: Refusal| {
+            native::refused(i, why);
+            Indirect::No
+        };
+        if let Err(why) = native::static_keys(i, p) {
+            return refuse(why);
+        }
+        let Some((param, _)) = p.stages[0].user_data else { return refuse(Refusal::Interface) };
+        let heap = match self.heaps[0] {
+            0 => return refuse(Refusal::Table),
+            h => crate::descriptor::heap(h as This),
+        };
+        for &slot in native::NATIVES[i].contract.tables {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return refuse(Refusal::Table);
+            };
+            if heap.index(table).is_none() {
+                return refuse(Refusal::Table);
+            }
+        }
+        let mode = native::mode(i);
+        let Some(pso) = native::pso(i, native::variant(i), p) else { return refuse(Refusal::Pipeline) };
+        if !mode.checks() {
+            return Indirect::Run { i, pso };
+        }
+        let native::CheckKind::Texel { dword, .. } = native::NATIVES[i].contract.check else {
+            return refuse(Refusal::TooLarge);
+        };
         let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
         let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
         let heap_key = std::ptr::from_ref(heap) as usize;
         let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
         host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
         let number = native::check_number(i);
-        let barrier = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
-        // SAFETY: an open list; the three pipelines have the bound root signature; user-data
-        // dwords 5-7 are read by no translation of the program (its contract: dword 4 alone),
-        // and are sent again at the next bind.
-        unsafe {
-            list.list.SetComputeRoot32BitConstant(param, slot, 5);
-            list.list.SetComputeRoot32BitConstant(param, x | y << 16, 6);
-            list.list.SetComputeRoot32BitConstant(param, number, 7);
-            list.list.SetPipelineState(&pso);
-            list.list.Dispatch(x, y, 1);
-            list.list.ResourceBarrier(&barrier);
-            list.list.SetPipelineState(&p.pso);
-            list.list.Dispatch(x, y, 1);
-            list.list.ResourceBarrier(&barrier);
-            list.list.SetPipelineState(&compare);
-            list.list.Dispatch(x, y, 1);
-        }
-        self.host_pipeline = compare.as_raw() as usize;
-        self.sent.forget(true, param);
-        list.keep(&pso);
-        list.keep(&compare);
-        list.keep(&scratch);
-        native::checked(i, number, x * y);
-        true
+        Indirect::Check { i, pso, param, dword, word: slot | number << 21, number, scratch }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7717,6 +7806,11 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        // A program with native code (`crate::native`), dispatched indirectly: the same keys as the
+        // direct path; the records, the parts and the group base stay the title's, only the bound
+        // pipeline changes. Check mode runs the translation's execution first, then the check
+        // variant's (the title keeps the translation's result).
+        let nat = if kind == DISPATCH && crate::native::any_on() { self.native_indirect(p) } else { crate::native::Indirect::No };
         // SAFETY: an open list with everything set; the scratch buffer and
         if crate::spec::census_on()
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
@@ -7728,7 +7822,7 @@ impl State {
             crate::spec::census_shape(s.shader.hash.trim_end_matches("-spec"), self.pipeline as usize, 0, None, true);
         }
         // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
+        let mut exec = || unsafe {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
@@ -7748,6 +7842,36 @@ impl State {
                 )
             }
         };
+        match nat {
+            crate::native::Indirect::No => exec(),
+            crate::native::Indirect::Run { i, pso } => {
+                // SAFETY: an open list; the native pipeline has the bound root signature, whose
+                // parameters the bind set.
+                unsafe { list.list.SetPipelineState(&pso) };
+                exec();
+                self.host_pipeline = pso.as_raw() as usize;
+                list.keep(&pso);
+                crate::native::ran_native(i);
+            }
+            crate::native::Indirect::Check { i, pso, param, dword, word, number, scratch } => {
+                exec();
+                let barrier = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+                // SAFETY: an open list; the check pipeline has the bound root signature; the check
+                // dword is read by no translation of the program (its contract), and is sent again
+                // at the next bind.
+                unsafe {
+                    list.list.ResourceBarrier(&barrier);
+                    list.list.SetComputeRoot32BitConstant(param, word, dword);
+                    list.list.SetPipelineState(&pso);
+                }
+                exec();
+                self.host_pipeline = pso.as_raw() as usize;
+                self.sent.forget(true, param);
+                list.keep(&pso);
+                list.keep(&scratch);
+                crate::native::checked(i, number, 0);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
