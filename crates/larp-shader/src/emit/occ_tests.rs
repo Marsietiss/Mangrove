@@ -1310,9 +1310,14 @@ fn occ_mesh_repack_declaration() {
                 Err(e) => { eprintln!("{label}: NOT RUN: {e}"); skipped += 1; continue; }
             };
             // The ON translation must be valid (the validator accepts the 64/64 declaration).
+            // Validate WITHOUT the test-only tap UAV (its store write mask is a harness
+            // artifact, not the shipping translation; the split test never validated it).
             let on_ms = {
                 let _o = RepackOverride::set(REPACK_ON);
-                translate_as_launched(m)
+                let tap_save = super::xcost::TAP.replace(None);
+                let r = translate_as_launched(m);
+                super::xcost::TAP.set(tap_save);
+                r
             };
             if let Ok(ms) = &on_ms {
                 match super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
