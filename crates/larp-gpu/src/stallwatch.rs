@@ -566,6 +566,17 @@ fn sample_mem(now: u64) {
     }
 }
 
+/// STREAM-HELP-1 (`LARP_STREAM_MEM`): the last second's sample, if any.
+pub(crate) fn last_sample() -> Option<MemSample> {
+    RING.lock().unwrap_or_else(|e| e.into_inner()).last().copied()
+}
+
+/// STREAM-HELP-1: a sample taken now (at most once a second) by a caller
+/// that is the only sampler (the stall watch is off).
+pub(crate) fn sample_mem_now() {
+    sample_mem(crate::stall::now_ms().max(1));
+}
+
 /// The ring's last 10 s, as lines for a stall dump.
 pub fn mem_ring_lines() -> Vec<String> {
     let ring = RING.lock().unwrap_or_else(|e| e.into_inner());

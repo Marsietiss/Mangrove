@@ -81,6 +81,10 @@
 //! the overrun line must name.
 
 use std::collections::{BTreeMap, VecDeque};
+
+/// STREAM-HELP-1: the stream queue, the back-off floor, earlier naming of
+/// title textures, the making's priority and the memory watch.
+pub mod stream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -316,6 +320,9 @@ const NAMES: [(&str, &[&str]); CLASSES] = [
             "queue full",
             "memory low (backed off)",
             "a frame over 100 ms in the last 2 s (backed off)",
+            "already queued (the same texture)",
+            "over the queue's byte cap",
+            "still queued (the class's thread had not reached it)",
         ],
     ),
     ("memory relief", &["low looks", "relieved", "cooldown", "nothing to give back"]),
@@ -920,6 +927,8 @@ fn start() {
         s.ahead,
         u8::from(s.plant),
     );
+    stream::start_line();
+    stream::start(&s);
     let helper_s = s.clone();
     let spawned = std::thread::Builder::new().name("larp-cpu-help".into()).spawn(move || {
         let (lowered, mask) = place_this_thread();
@@ -973,6 +982,7 @@ fn run(s: Switches) {
     let mut memory = Memory::new();
     let started = Instant::now();
     let mut plants = Plants::new(s.plant);
+    let mut stream_watch = stream::Watch::new();
     let mut card_checked = s.card == CardMode::Off;
     loop {
         // Wait for the next present (or the idle window).
@@ -1005,7 +1015,11 @@ fn run(s: Switches) {
         if s.driver_cache {
             keeper.step(&s);
         }
-        if s.stream {
+        stream_watch.step(&mut memory);
+        if s.stream && stream::queue_on() {
+            // LARP_STREAM_QUEUE=1: the class's own thread works the queue.
+            stream::window_still_queued();
+        } else if s.stream {
             // Backed off (MAX 12-11, run d5-on: 18,905 made ahead with RAM at
             // 1.2-1.5 GB and hitches worse): the queue is let go (the old path
             // makes them where the bytes land), not worked.
@@ -1113,7 +1127,11 @@ fn summary(keeper: &Keeper, memory: &Memory) {
         QUEUED_NOW[STREAM].load(Relaxed),
         parts.join("; ")
     );
+    if stream::queue_on() {
+        tracing::info!("cpu-help {}", stream::queue_part());
+    }
     tex_summary();
+    stream::name_summary();
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,14 +1170,20 @@ static STREAM_LOW: AtomicBool = AtomicBool::new(false);
 /// available RAM under the memory mark (going again over the mark plus
 /// 1024 MB), or a frame over 100 ms in the last 2 s.
 fn stream_backoff(mem_low_mb: u64) -> Option<usize> {
+    let mark_mb = stream::stream_mark_mb(mem_low_mb);
     let was = STREAM_LOW.load(Relaxed);
-    let low = available_mb().map_or(was, |a| tex_low_next(was, a, mem_low_mb));
+    let avail = available_mb();
+    let low = avail.map_or(was, |a| tex_low_next(was, a, mark_mb));
     if low != was {
         STREAM_LOW.store(low, Relaxed);
         tracing::info!(
-            mark_mb = mem_low_mb,
-            "cpu-help stream ahead: {}",
-            if low { "BACKS OFF: available RAM under the memory mark" } else { "goes again: RAM over the mark plus 1024 MB" }
+            mark_mb,
+            available_mb = avail.unwrap_or(0),
+            frames_over_100_ms_back_off = stream::big_frames_back_off(),
+            "cpu-help stream ahead: {} (available {} MB, {} {mark_mb} MB)",
+            if low { "BACKS OFF: available RAM under the memory mark" } else { "goes again: RAM over the mark plus 1024 MB" },
+            avail.unwrap_or(0),
+            if stream::big_frames_back_off() { "the memory mark" } else { "the floor LARP_STREAM_FLOOR_MB" }
         );
     }
     stream_slot(low, LAST_BIG_US.load(Relaxed), clock_us())
@@ -1168,7 +1192,7 @@ fn stream_backoff(mem_low_mb: u64) -> Option<usize> {
 fn stream_slot(low: bool, last_big_us: u64, now_us: u64) -> Option<usize> {
     if low {
         Some(S_LOW)
-    } else if last_big_us != 0 && now_us.saturating_sub(last_big_us) < BIG_HOLD_US {
+    } else if stream::big_frames_back_off() && last_big_us != 0 && now_us.saturating_sub(last_big_us) < BIG_HOLD_US {
         Some(S_BIG)
     } else {
         None
@@ -1176,6 +1200,10 @@ fn stream_slot(low: bool, last_big_us: u64, now_us: u64) -> Option<usize> {
 }
 
 fn push_stream(job: StreamJob) {
+    if stream::queue_on() {
+        stream::push(job);
+        return;
+    }
     let mut q = STREAM_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() >= STREAM_CAP {
         drop(q);
@@ -1278,6 +1306,12 @@ const F_REFUSED: usize = 8;
 
 static TEX_QUEUE: Mutex<VecDeque<usize>> = Mutex::new(VecDeque::new());
 const TEX_CAP: usize = 8192;
+
+/// The texture queue's cap: 8192, or 65536 when `LARP_STREAM_NAME` queues
+/// at creation, views and Maps too (many more namings than list calls).
+fn tex_cap() -> usize {
+    if stream::help().name == stream::NameMode::Ahead { 8 * TEX_CAP } else { TEX_CAP }
+}
 /// The texture class is stopped: available RAM under its mark.
 static TEX_LOW: AtomicBool = AtomicBool::new(false);
 static TEX_AVAIL_MB: AtomicU64 = AtomicU64::new(0);
@@ -1350,6 +1384,13 @@ fn add_made(kind: usize, bytes: u64, us: u64) {
 /// names it in the call). The first naming of a texture without a host copy
 /// is a candidate: queued for the helper (`Ahead`), or only counted.
 pub(crate) fn texture_named(this: crate::object::This) {
+    stream::list_named(this);
+    texture_name(this);
+}
+
+/// [`texture_named`]'s naming, also from `LARP_STREAM_NAME`'s signals
+/// ([`stream::signal`]).
+fn texture_name(this: crate::object::This) {
     let mode = tex_mode();
     if mode == TexMode::Off || this.is_null() {
         return;
@@ -1382,7 +1423,7 @@ pub(crate) fn texture_named(this: crate::object::This) {
         _ if TEX_LOW.load(Relaxed) => (A_LOW, T_LOW),
         _ => {
             let mut q = TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            if q.len() >= TEX_CAP {
+            if q.len() >= tex_cap() {
                 (A_FULL, T_FULL)
             } else {
                 if state.compare_exchange(was, A_QUEUED, Relaxed, Relaxed).is_err() {
@@ -1437,7 +1478,7 @@ fn tex_run(s: &Switches) {
         }
         while s.tex_cap_us == 0 || used < s.tex_cap_us {
             let t = Instant::now();
-            let worked = tex_step(&crate::resource::make_ahead);
+            let worked = stream::boosted(|| tex_step(&crate::resource::make_ahead));
             let us = micros(t.elapsed());
             if !worked {
                 break;
@@ -1560,7 +1601,12 @@ pub(crate) fn use_begins(state: u8) -> Option<Instant> {
 
 /// A use found the copy made (`waited_since`: it began while the helper was
 /// making it). The first use of a copy made ahead is counted with its margin.
-pub(crate) fn used(state: &std::sync::atomic::AtomicU8, at_us: &AtomicU64, waited_since: Option<Instant>) {
+pub(crate) fn used(
+    state: &std::sync::atomic::AtomicU8,
+    at_us: &AtomicU64,
+    signals: &[AtomicU64; stream::SIGNALS],
+    waited_since: Option<Instant>,
+) {
     if is_helper() {
         return;
     }
@@ -1574,6 +1620,7 @@ pub(crate) fn used(state: &std::sync::atomic::AtomicU8, at_us: &AtomicU64, waite
     }
     if state.load(Relaxed) == A_AHEAD && state.compare_exchange(A_AHEAD, A_USED, Relaxed, Relaxed).is_ok() {
         let margin = clock_us().saturating_sub(at_us.load(Relaxed));
+        stream::first_use(signals);
         MARGIN[0].fetch_add(1, Relaxed);
         MARGIN[1].fetch_add(margin, Relaxed);
         MARGIN[2].fetch_min(margin, Relaxed);
@@ -1586,6 +1633,8 @@ pub(crate) fn used(state: &std::sync::atomic::AtomicU8, at_us: &AtomicU64, waite
 pub(crate) fn copy_made(
     state: &std::sync::atomic::AtomicU8,
     at_us: &AtomicU64,
+    signals: &[AtomicU64; stream::SIGNALS],
+    site: &'static std::panic::Location<'static>,
     before: u8,
     bytes: Option<u64>,
     took: Duration,
@@ -1606,6 +1655,10 @@ pub(crate) fn copy_made(
     };
     outcome(FIRST_USE, first_use_slot(maker, before), 1);
     add_made(if maker == Maker::Title { K_TITLE } else { K_OURS }, bytes, micros(took));
+    stream::first_use(signals);
+    if maker == Maker::Title {
+        stream::title_site(site, micros(took));
+    }
     state.store(A_FIRST, Relaxed);
 }
 
@@ -1893,7 +1946,7 @@ impl Memory {
         self.avail_mb = avail;
         match look(avail, s.mem_low_mb, self.last_relief.map(|t| t.elapsed())) {
             Look::Fine { clear } => {
-                if clear {
+                if clear && !stream::paging_holds() {
                     set_low(false, avail, s.mem_low_mb, "available memory is back");
                 }
             }
@@ -3405,6 +3458,7 @@ impl Plants {
                 crate::pipeline::make::ahead_plant();
                 push_stream(StreamJob::Plant);
                 self.tex.start();
+                stream::plant();
                 let _ = card_birth_plant();
                 // The card decision on a planted same-bytes pair, and on the
                 // same pair once a write outside our sends was seen; the
@@ -3765,6 +3819,11 @@ mod tests {
 
     /// The tests below move the process-wide counters: one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// [`SERIAL`] for the tests of `stream`.
+    pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// A copy method of a table of its own (the observer test): counts and
     /// calls the driver's.
@@ -4388,9 +4447,11 @@ mod tests {
         let title_before = MADE_TOT[K_TITLE][0].load(Relaxed);
         std::thread::spawn(|| {
             let (state, at) = (std::sync::atomic::AtomicU8::new(A_QUEUED), AtomicU64::new(0));
-            copy_made(&state, &at, A_QUEUED, Some(4096), Duration::from_millis(3));
+            let sig = [const { AtomicU64::new(0) }; stream::SIGNALS];
+            let here = std::panic::Location::caller();
+            copy_made(&state, &at, &sig, here, A_QUEUED, Some(4096), Duration::from_millis(3));
             assert_eq!(state.load(Relaxed), A_FIRST);
-            copy_made(&state, &at, A_NONE, None, Duration::from_millis(1));
+            copy_made(&state, &at, &sig, here, A_NONE, None, Duration::from_millis(1));
         })
         .join()
         .unwrap();
@@ -4404,15 +4465,16 @@ mod tests {
         let helper_before = MADE_TOT[K_HELPER][0].load(Relaxed);
         IS_HELPER.with(|h| h.set(true));
         let (state, at) = (std::sync::atomic::AtomicU8::new(A_MAKING), AtomicU64::new(0));
-        copy_made(&state, &at, A_MAKING, Some(4096), Duration::from_millis(2));
+        let sig = [const { AtomicU64::new(0) }; stream::SIGNALS];
+        copy_made(&state, &at, &sig, std::panic::Location::caller(), A_MAKING, Some(4096), Duration::from_millis(2));
         IS_HELPER.with(|h| h.set(false));
         assert_eq!(state.load(Relaxed), A_AHEAD);
         assert_eq!(totals(FIRST_USE)[0], after[0], "(F) the helper's making counted as a first use");
         assert_eq!(MADE_TOT[K_HELPER][0].load(Relaxed) - helper_before, 1);
         // A later use finds it made ahead: counted with its margin, once.
         let margins = MARGIN[0].load(Relaxed);
-        used(&state, &at, None);
-        used(&state, &at, None);
+        used(&state, &at, &sig, None);
+        used(&state, &at, &sig, None);
         assert_eq!(MARGIN[0].load(Relaxed) - margins, 1);
         assert_eq!(state.load(Relaxed), A_USED);
     }

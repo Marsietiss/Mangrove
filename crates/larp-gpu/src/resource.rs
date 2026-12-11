@@ -409,6 +409,7 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The twin's texture, for the unordered access views of `this`.
+#[track_caller]
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -427,6 +428,7 @@ pub(crate) fn twin_resource<'a>(
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
+#[track_caller]
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -1449,6 +1451,10 @@ struct Hosted {
     /// the class off.
     ahead: std::sync::atomic::AtomicU8,
     ahead_us: std::sync::atomic::AtomicU64,
+    /// `LARP_STREAM_NAME` (STREAM-HELP-1): the helper's clock (µs) of each
+    /// signal that named it before its first use (`crate::cpuhelp::stream`
+    /// `S_*`). Untouched with the switch off.
+    signal_us: [std::sync::atomic::AtomicU64; crate::cpuhelp::stream::SIGNALS],
 }
 
 /// How a title texture came to be, for the texture events' counts.
@@ -1514,6 +1520,16 @@ pub(crate) fn addressed(this: This) -> bool {
 /// title's own object take theirs from the same events: the creation is the
 /// first, so those with a host copy are filled now.
 fn evented_from_creation(this: This, kind: Creation) {
+    evented_from_creation_inner(this, kind);
+    // LARP_STREAM_NAME (STREAM-HELP-1): the creation's signal, once the
+    // texture is in the table and marked as its events make it (a copy made
+    // from here on is filled as a first use's would be).
+    if !this.is_null() {
+        crate::cpuhelp::stream::signal(this, crate::cpuhelp::stream::S_CREATE);
+    }
+}
+
+fn evented_from_creation_inner(this: This, kind: Creation) {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
         return;
@@ -1656,6 +1672,7 @@ pub(crate) enum Left {
 /// castable to `format`, of the shape [`alias_of`] takes: the view is a
 /// view of it. `Err`: why the view is left to the copy. `None`: no such
 /// pair at that address.
+#[track_caller]
 pub(crate) fn cast_at(
     address: u64,
     desc: &[u32; 14],
@@ -1760,8 +1777,12 @@ pub(crate) fn host_waits(this: This) -> bool {
 
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
+/// (`#[track_caller]`: `LARP_STREAM_NAME` counts the title-thread first uses
+/// by the call site that asked.)
+#[track_caller]
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
+    let site = std::panic::Location::caller();
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
@@ -1773,7 +1794,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     let waited_since = if counting { crate::cpuhelp::use_begins(before) } else { None };
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if counting && made.is_some() {
-        crate::cpuhelp::used(&r.host.ahead, &r.host.ahead_us, waited_since);
+        crate::cpuhelp::used(&r.host.ahead, &r.host.ahead_us, &r.host.signal_us, waited_since);
     }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
@@ -1798,7 +1819,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
             if let Some(t) = started {
-                crate::cpuhelp::copy_made(&r.host.ahead, &r.host.ahead_us, before, None, t.elapsed());
+                crate::cpuhelp::copy_made(&r.host.ahead, &r.host.ahead_us, &r.host.signal_us, site, before, None, t.elapsed());
             }
             return None;
         };
@@ -1837,7 +1858,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         COPIES_MADE.fetch_add(1, Relaxed);
         if let Some(t) = started {
-            crate::cpuhelp::copy_made(&r.host.ahead, &r.host.ahead_us, before, Some(host.bytes), t.elapsed());
+            crate::cpuhelp::copy_made(
+                &r.host.ahead,
+                &r.host.ahead_us,
+                &r.host.signal_us,
+                site,
+                before,
+                Some(host.bytes),
+                t.elapsed(),
+            );
         }
         let host = std::sync::Arc::new(host);
         // A texture of the title's events: filled whole from title memory
@@ -1863,6 +1892,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// making fills it from the statement. Whether it was. `resource` may be
 /// gone by now (whoever found it holds nothing of it): it is looked up
 /// under the table's lock, which a texture leaves before it is freed.
+#[track_caller]
 pub(crate) fn host_copy_stated(resource: This) -> bool {
     let all = textures();
     all.contains(&(resource as usize))
@@ -2285,6 +2315,7 @@ pub(crate) fn placed_textures() -> u64 {
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
+#[track_caller]
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -2298,6 +2329,7 @@ pub(crate) fn host_resource<'a>(
 }
 
 /// A title texture's host copy, shared, for a list to hold.
+#[track_caller]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
@@ -2356,6 +2388,21 @@ pub(crate) fn ahead_cell<'a>(
     let r = resource(this);
     (r.desc.dimension != BUFFER && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed))
         .then_some((&r.host.ahead, &r.host.ahead_us))
+}
+
+/// STREAM-HELP-1: the signal clocks of title texture `this` (`None` for a
+/// buffer). `this` is alive (named by the title in the call that signals).
+pub(crate) fn signal_cells<'a>(
+    this: This,
+) -> Option<&'a [std::sync::atomic::AtomicU64; crate::cpuhelp::stream::SIGNALS]> {
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then_some(&r.host.signal_us)
+}
+
+/// STREAM-HELP-1: the bytes texture `desc` takes in title memory (0 for a
+/// layout the host does not know).
+pub(crate) fn footprint_size(desc: &ResourceDesc) -> usize {
+    footprint(desc).map_or(0, |f| f.size as usize)
 }
 
 /// CPU-HELP-2: whether title texture `this` has its host copy; `None` while
@@ -2430,6 +2477,7 @@ pub(crate) fn release_title_object(this: This) -> u32 {
 /// A title texture's host copy and twin, made now if this is its first use,
 /// in one ask ([`hosted`]): what a use passes down to the steps that need
 /// either. Asking is a use.
+#[track_caller]
 pub(crate) fn host_side(this: This) -> Option<Made> {
     if this.is_null() {
         return None;
@@ -2810,6 +2858,7 @@ fn new_resource(
             casts: casts.into(),
             ahead: std::sync::atomic::AtomicU8::new(0),
             ahead_us: std::sync::atomic::AtomicU64::new(0),
+            signal_us: [const { std::sync::atomic::AtomicU64::new(0) }; crate::cpuhelp::stream::SIGNALS],
         },
     })
 }

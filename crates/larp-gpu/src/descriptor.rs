@@ -1143,6 +1143,9 @@ fn wait_for(resource: usize, handle: u64) {
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
+    // LARP_STREAM_NAME (STREAM-HELP-1): a view written while the texture has
+    // no host copy is a signal that it will be used.
+    crate::cpuhelp::stream::signal(resource as This, crate::cpuhelp::stream::S_VIEW);
     let many = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         let slots = waiting.entry(resource).or_default();

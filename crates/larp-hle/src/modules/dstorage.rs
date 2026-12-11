@@ -673,6 +673,14 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // LARP_STREAM_NAME (STREAM-HELP-1): a read into title memory landed;
+        // its range and clock are kept for the textures created on it.
+        if result.is_ok()
+            && job.into.is_none()
+            && let Some((at, len)) = job.request.address_destination()
+        {
+            larp_gpu::cpuhelp::stream::read_landed(at, len);
+        }
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {

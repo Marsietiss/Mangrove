@@ -807,6 +807,15 @@ impl Hosted {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
     }
 
+    /// An upper estimate of its bytes on the card before it is made (4 bytes
+    /// a texel over every slice, a third more for the levels below the
+    /// first): the stream queue's byte cap (`crate::cpuhelp::stream`).
+    pub(crate) fn estimate_bytes(&self) -> u64 {
+        let d = &self.desc;
+        let texels = d.Width.saturating_mul(u64::from(d.Height)).saturating_mul(u64::from(d.DepthOrArraySize.max(1)));
+        texels.saturating_mul(4).saturating_mul(4) / 3
+    }
+
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
         matches!(self.made.get(), Some(None))
@@ -3155,6 +3164,8 @@ pub(crate) fn object_released(resource: crate::object::This) {
 
 /// A Map of texture `resource` gave the title its memory.
 pub(crate) fn object_mapped(resource: crate::object::This) {
+    // LARP_STREAM_NAME (STREAM-HELP-1): the title maps a texture to write it.
+    crate::cpuhelp::stream::signal(resource, crate::cpuhelp::stream::S_MAP);
     let frame = crate::frame::current();
     with_objects(|o| {
         o.open.entry(resource as usize).or_default().maps.push(frame);
