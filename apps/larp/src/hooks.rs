@@ -489,22 +489,6 @@ mod alias_pool_tests {
     }
 }
 
-#[cfg(test)]
-mod alias_pool_tests {
-    use super::ALIAS_PAGES;
-
-    #[test]
-    fn alias_pool_count_survives_the_titles_32_bit_shift() {
-        // The page allocation does `mov ecx, count; shl ecx, 16` and then
-        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
-        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
-        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
-        // The most bytes of aliased resources at one step seen on Series X
-        // at 3840x2160 with every quality option at ultra (#4585).
-        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
-    }
-}
-
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.

@@ -250,7 +250,14 @@ impl Pending {
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), commit_low);
+        // LARP-RAM-CUT-1: `LARP_RAM_KEEP_CAP_QUAD=1` puts the quad mask
+        // variants under the cap too (the ram-cap run kept 16,459 of them by
+        // this rule past a cap of 8000: 27,643 alive). One drawn in an
+        // earlier run stays kept; past the cap any other is made again at its
+        // first draw (drawn whole with its base pipeline until then).
+        let quad_capped = self.base.is_some()
+            && quad_under_cap(keep_cap_quad(), drawn_before(&self.key), KEPT_FOR_DRAWS.load(Ordering::Relaxed), keep_cap());
+        let keep_quad = !compute && !quad_capped && keeps_quad_variant(self.base.is_some(), commit_low);
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
@@ -259,7 +266,10 @@ impl Pending {
         let ahead = !compute && kept_under_commit_guard(self.ahead.load(Ordering::Relaxed), commit_low);
         // LARP_KEEP_GRAPHICS_PIPELINES=1 pauses while the CPU helper's memory
         // class says RAM is low (`LARP_CPU_HELP_MEM`; never while it is off).
-        let keep_all = keep_graphics_pipelines();
+        // LARP-RAM-CUT-1: `LARP_RAM_KEEP_CAP=<n>` stops keeping every graphics
+        // pipeline once n are alive (the drawn, quad, world-load and ahead
+        // ones are still kept, under their commit guard).
+        let keep_all = keep_all_under_cap(keep_graphics_pipelines(), KEPT_FOR_DRAWS.load(Ordering::Relaxed), keep_cap());
         let paused = !compute && keep_all && crate::cpuhelp::keep_paused();
         if keep_all && !compute && crate::cpuhelp::on() {
             crate::cpuhelp::keep_noted(paused);
@@ -724,6 +734,50 @@ fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
 
+/// LARP-RAM-CUT-1 (D86): the most graphics pipelines kept alive by
+/// `LARP_KEEP_GRAPHICS_PIPELINES=1` (`LARP_RAM_KEEP_CAP`; unset or 0 = no
+/// cap, the old path). Each one alive holds the driver's code and state for
+/// it in the process's RAM: the 12-11 count run kept 97,419 and the NVIDIA
+/// driver's rows grew 2.0 -> 6.3 GB while they were made (14:34:26-14:38:26),
+/// the compiler's 0.85 -> 1.95 GB; 3,539 of them had ever been drawn.
+fn keep_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| keep_cap_of(std::env::var("LARP_RAM_KEEP_CAP").ok().as_deref()))
+}
+
+fn keep_cap_of(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+/// `LARP_RAM_KEEP_CAP_QUAD=1`: the cap also stops the prewarmed quad mask
+/// variants (default off: they keep their own rule).
+fn keep_cap_quad() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RAM_KEEP_CAP_QUAD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether a quad mask variant is refused its keeping by the cap: the
+/// switch on, a cap set and reached, and no earlier run drew it.
+fn quad_under_cap(on: bool, drawn_before: bool, kept: u64, cap: u64) -> bool {
+    on && !drawn_before && cap != 0 && kept >= cap
+}
+
+/// Whether "keep every graphics pipeline" still applies with `kept` alive.
+fn keep_all_under_cap(keep_all: bool, kept: u64, cap: u64) -> bool {
+    keep_all && (cap == 0 || kept < cap)
+}
+
+/// For the RAM count's line: graphics pipelines kept, compute kept,
+/// released once made, the cap (0 = none).
+pub(crate) fn ram_counts() -> [u64; 4] {
+    [
+        KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        KEPT_COMPUTE.load(Ordering::Relaxed),
+        RELEASED.load(Ordering::Relaxed),
+        keep_cap(),
+    ]
+}
+
 /// Whether every graphics pipeline is kept (`LARP_KEEP_GRAPHICS_PIPELINES=1`).
 pub(crate) fn keeps_all_graphics() -> bool {
     keep_graphics_pipelines()
@@ -739,7 +793,8 @@ pub(crate) fn always_keep(compute: bool, keep_all: bool, paused: bool) -> bool {
 /// Whether a graphics pipeline made now is kept by the keep switch (the CPU
 /// helper's positive control).
 pub(crate) fn graphics_kept_now() -> bool {
-    always_keep(false, keep_graphics_pipelines(), crate::cpuhelp::keep_paused())
+    let keep_all = keep_all_under_cap(keep_graphics_pipelines(), KEPT_FOR_DRAWS.load(Ordering::Relaxed), keep_cap());
+    always_keep(false, keep_all, crate::cpuhelp::keep_paused())
 }
 
 struct SystemCommit {
@@ -3548,6 +3603,49 @@ mod cpu_help_tests {
         assert!(kept_under_commit_guard(true, false));
         assert!(!kept_under_commit_guard(true, true));
         assert!(!kept_under_commit_guard(false, false));
+    }
+}
+
+#[cfg(test)]
+mod ram_cut_tests {
+    use super::*;
+
+    /// LARP-RAM-CUT-1: the cap is off unless a positive number is given
+    /// (the old path), and "keep every graphics pipeline" stops at it.
+    /// MUST-FAIL half: past the cap a pipeline is not kept by keep-all (a cap
+    /// that kept counting on would keep it and fail here); compute and the
+    /// guarded ones are untouched by it.
+    #[test]
+    fn the_keep_cap_stops_keep_all_at_its_count_and_is_off_by_default() {
+        assert_eq!(keep_cap_of(None), 0);
+        assert_eq!(keep_cap_of(Some("")), 0);
+        assert_eq!(keep_cap_of(Some("x")), 0);
+        assert_eq!(keep_cap_of(Some(" 8000 ")), 8000);
+        // Off: keep-all as asked, at any count.
+        assert!(keep_all_under_cap(true, 1_000_000, 0));
+        assert!(!keep_all_under_cap(false, 0, 0));
+        // On: below the cap kept, at and past it not.
+        assert!(keep_all_under_cap(true, 7999, 8000));
+        assert!(!keep_all_under_cap(true, 8000, 8000));
+        assert!(!keep_all_under_cap(true, 97_419, 8000));
+        // Past the cap a graphics pipeline is no longer always kept; a
+        // compute one still is.
+        assert!(!always_keep(false, keep_all_under_cap(true, 8000, 8000), false));
+        assert!(always_keep(true, keep_all_under_cap(true, 8000, 8000), false));
+        // The guarded ones (drawn, quad, world, ahead) keep their own rule.
+        assert!(kept_under_commit_guard(true, false));
+    }
+
+    /// LARP_RAM_KEEP_CAP_QUAD: off (default) never refuses a quad variant;
+    /// on, refused only past a set cap and when no earlier run drew it.
+    /// MUST-FAIL half: a drawn-before variant is never refused.
+    #[test]
+    fn the_quad_cap_is_off_by_default_and_spares_drawn_variants() {
+        assert!(!quad_under_cap(false, false, 100_000, 8000));
+        assert!(!quad_under_cap(true, false, 100_000, 0));
+        assert!(!quad_under_cap(true, false, 7999, 8000));
+        assert!(quad_under_cap(true, false, 8000, 8000));
+        assert!(!quad_under_cap(true, true, 100_000, 8000));
     }
 }
 

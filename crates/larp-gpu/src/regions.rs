@@ -1718,6 +1718,42 @@ pub(crate) fn stale_readers() -> Vec<(String, u64, u64)> {
     out
 }
 
+/// LARP-RAM-CUT-1 (`crate::ramcut`): every title reservation `(base, len,
+/// class)`, smallest first (an address belongs to the smallest that holds
+/// it). The class names the layer's own knowledge of it where it has one,
+/// else who reaches it by the title's flags.
+pub(crate) fn census_classes() -> Vec<(usize, usize, &'static str)> {
+    let spans: Vec<(usize, usize, u64, u32)> = {
+        let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        regions.iter().map(|r| (r.base, r.len, r.flags, r.protect)).collect()
+    };
+    let mut out: Vec<(usize, usize, &'static str)> = spans
+        .into_iter()
+        .map(|(base, len, flags, protect)| {
+            let low = base < (1 << 32);
+            let class = if in_wc_heap(base, len) {
+                "title write-combined heap"
+            } else if owned(base, len) {
+                "title alias pool"
+            } else if in_coherent(base, len) {
+                "title coherent memory"
+            } else {
+                match (flags & 3, low, protect & 0x400 != 0) {
+                    (_, true, _) => "title 32-bit memory",
+                    (_, false, true) => "title write-combined memory",
+                    (1, ..) => "title memory reached by the CPU only",
+                    (2, ..) => "title memory reached by the GPU only",
+                    (3, ..) => "title memory reached by both",
+                    _ => "title memory reached by neither (plain)",
+                }
+            };
+            (base, len, class)
+        })
+        .collect();
+    out.sort_unstable_by_key(|&(base, len, _)| (len, base));
+    out
+}
+
 /// The console's protection bits in words.
 fn words(flags: u64, protect: u32) -> String {
     let mut w = Vec::new();

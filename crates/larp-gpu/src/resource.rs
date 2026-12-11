@@ -2399,6 +2399,31 @@ pub(crate) fn signal_cells<'a>(
     (r.desc.dimension != BUFFER).then_some(&r.host.signal_us)
 }
 
+/// LARP-RAM-CUT-1 (`crate::ramcut`): the title memory `[start, end)` of every
+/// title texture whose host copy is made (the card holds its texels), sorted
+/// by start; objects at a loaded handle hold no title memory and are left out.
+pub(crate) fn hosted_title_ranges() -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock held here (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        if matches!(r.backing, Backing::Handle(_)) {
+            continue;
+        }
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let size = footprint_size(&r.desc);
+        if made && size != 0 {
+            let start = r.data() as usize;
+            out.push((start, start + size));
+        }
+    }
+    drop(all);
+    out.sort_unstable();
+    out
+}
+
 /// STREAM-HELP-1: the bytes texture `desc` takes in title memory (0 for a
 /// layout the host does not know).
 pub(crate) fn footprint_size(desc: &ResourceDesc) -> usize {

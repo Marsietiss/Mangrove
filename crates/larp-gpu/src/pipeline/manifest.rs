@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: [&str; 28] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -81,9 +81,16 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_MIP_PRECREATE",
     "LARP_ASYNC_PIPELINES",
     "LARP_SENDPREP",
+    // LARP-RAM-CUT-1: the RAM count and its cuts (`crate::ramcut`, the keep
+    // caps of `super::make`): which host pipelines stay alive and which pages
+    // stay resident, no shader or description changes. Out of the identity,
+    // else each run with them on found the manifest "of another setting",
+    // translated all ~100k pipelines and kept their translations (ram-cap,
+    // ram-trim 12-11: 821 MB of our heap).
+    "LARP_RAM",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RAM_"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
@@ -798,6 +805,10 @@ mod tests {
             ("LARP_STACKS", "10,60"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
+            ("LARP_RAM", "trim"),
+            ("LARP_RAM_KEEP_CAP", "8000"),
+            ("LARP_RAM_KEEP_CAP_QUAD", "1"),
+            ("LARP_RAM_TRIM_ALSO", "nvgpucomp64.dll"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }

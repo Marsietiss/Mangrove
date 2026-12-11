@@ -84,6 +84,11 @@ fn records(kind: u32) -> bool {
 /// Bytes of `XMemAllocDefault` blocks not freed yet (outside 32-bit
 /// memory, which is a reservation above).
 static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// LARP-RAM-CUT-1: the bytes of the title's `XMemAllocDefault` blocks not
+/// freed yet, which live in larp.exe's own allocator (for the RAM count).
+pub fn title_heap_bytes() -> usize {
+    HEAP_BYTES.load(Ordering::Relaxed)
+}
 /// Bytes of physical pages allocated and not freed yet.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 

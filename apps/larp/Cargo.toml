@@ -25,7 +25,7 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
@@ -49,6 +49,10 @@ aftermath = ["larp-hle/aftermath"]
 # (`--features defer-lists`); without it the old code.
 defer-lists = ["larp-hle/defer-lists"]
 # }dl
+# LARP-RAM-CUT-1: the RAM count's heap sampler around the global allocator
+# (`larp_gpu::ramheap::Sampled`); built only when asked for
+# (`--features ram-heap-sampler`); without it the allocator item is the old one.
+ram-heap-sampler = []
 
 [lints]
 workspace = true

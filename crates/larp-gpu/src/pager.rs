@@ -561,6 +561,42 @@ pub(crate) fn give_back_kept() -> u64 {
     given
 }
 
+/// LARP-RAM-CUT-1 (`crate::ramcut`): the arena's committed ranges by what
+/// holds them, each sorted by address: GPU chunks (physical chunks, read by
+/// the card from their pieces), CPU chunks (resource maps' virtual chunks),
+/// and pages kept committed while free (`LARP_ARENA_KEEP`). Blocks resting
+/// for a storage read count as GPU chunks (a read still writes them).
+pub(crate) fn census_ranges() -> [Vec<(usize, usize)>; 3] {
+    let mut out: [Vec<(usize, usize)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let g = state();
+    let Some(s) = g.as_ref() else { return out };
+    let at = |page: u32| s.base + page as usize * PAGE;
+    for (&page, b) in &s.blocks {
+        if b.committed == 0 {
+            continue;
+        }
+        let i = if b.kind == Kind::Gpu { 0 } else { 1 };
+        out[i].push((at(page), at(page) + b.committed as usize * PAGE));
+    }
+    for &(page, _, committed) in &s.resting {
+        if committed != 0 {
+            out[0].push((at(page), at(page) + committed as usize * PAGE));
+        }
+    }
+    for (&page, small) in &s.small {
+        let i = if small.gpu { 0 } else { 1 };
+        out[i].push((at(page), at(page) + PAGE));
+    }
+    for (page, pages) in kept_runs(&s.kept_bits, s.pages) {
+        out[2].push((at(page), at(page + pages)));
+    }
+    drop(g);
+    for v in &mut out {
+        v.sort_unstable();
+    }
+    out
+}
+
 /// The runs of kept pages (first page, pages), pure so it is testable.
 fn kept_runs(kept_bits: &[u64], pages: u32) -> Vec<(u32, u32)> {
     let mut runs = Vec::new();

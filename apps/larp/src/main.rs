@@ -19,6 +19,8 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+#[cfg(windows)]
+mod ramhooks;
 mod recommend;
 mod run;
 mod shader;
@@ -49,7 +51,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
 /// does not promise the memory back.
-#[cfg(not(feature = "diagnostics"))]
+#[cfg(all(not(feature = "diagnostics"), not(feature = "ram-heap-sampler")))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -58,9 +60,22 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `larp-gpu/diagnostics` (feature unification
 /// included), leave their allocator uncounted and those counters at zero.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", not(feature = "ram-heap-sampler")))]
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
+/// LARP-RAM-CUT-1 (`--features ram-heap-sampler`, the RAM count's build
+/// only): [`larp_gpu::ramheap::Sampled`] stands around the allocator and,
+/// with `LARP_RAM=count|trim`, samples our live blocks by call site. Without
+/// the feature the two items above are the allocator, as before this task.
+#[cfg(all(not(feature = "diagnostics"), feature = "ram-heap-sampler"))]
+#[global_allocator]
+static HEAP: larp_gpu::ramheap::Sampled<mimalloc::MiMalloc> = larp_gpu::ramheap::Sampled(mimalloc::MiMalloc);
+
+#[cfg(all(feature = "diagnostics", feature = "ram-heap-sampler"))]
+#[global_allocator]
+static HEAP: larp_gpu::ramheap::Sampled<larp_gpu::Counting<mimalloc::MiMalloc>> =
+    larp_gpu::ramheap::Sampled(larp_gpu::Counting(mimalloc::MiMalloc));
 
 #[derive(Parser)]
 #[command(
@@ -313,6 +328,10 @@ fn main() -> Result<()> {
         } => {
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // LARP-RAM-CUT-1 (`LARP_RAM=count|trim`, default off: nothing put in): the
+            // allocation hooks go in before any graphics DLL is loaded.
+            #[cfg(windows)]
+            ramhooks::install();
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
