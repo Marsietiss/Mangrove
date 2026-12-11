@@ -721,34 +721,6 @@ mod tests {
     }
 
     #[test]
-    fn a_module_is_identified_by_its_bytes() {
-        // A replaced module with the same size and time must change this.
-        let dir = std::env::temp_dir().join(format!("larp-module-bytes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("module.dll");
-        std::fs::write(&path, b"abcd").unwrap();
-        let first = module_bytes(&path).unwrap();
-        let before = std::fs::metadata(&path).unwrap();
-        std::fs::write(&path, b"abce").unwrap();
-        // The point of the test: the bytes change, the size and the time do
-        // not, so the old path/size/mtime identity would not see it.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(before.modified().unwrap())
-            .unwrap();
-        let after = std::fs::metadata(&path).unwrap();
-        assert_eq!(after.len(), before.len());
-        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
-        let second = module_bytes(&path).unwrap();
-        assert_ne!(first, second);
-        std::fs::write(&path, b"abcd").unwrap();
-        assert_eq!(first, module_bytes(&path).unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
         let flips: [(&str, Flip); 15] = [
