@@ -523,9 +523,32 @@ pub(super) fn boosted<R>(f: impl FnOnce() -> R) -> R {
         // SAFETY: as above.
         unsafe { SetThreadPriority(GetCurrentThread(), before) };
         BOOSTS.fetch_add(1, Relaxed);
-        BOOST_LONGEST_US.fetch_max(micros(t.elapsed()), Relaxed);
+        let us = micros(t.elapsed());
+        BOOST_LONGEST_US.fetch_max(us, Relaxed);
+        if boost_slow(us) {
+            let n = BOOST_SLOW.fetch_add(1, Relaxed) + 1;
+            tracing::warn!(
+                ms = us as f64 / 1000.0,
+                over_50_ms = n,
+                paging_holds = PAGING_HOLDS.load(Relaxed),
+                "stream help: a boosted making took {:.1} ms (LARP_STREAM_BOOST=1, the {n}th over {} ms; match its time \
+                 to PresentMon's frames: STREAM-HELP-2)",
+                us as f64 / 1000.0,
+                BOOST_SLOW_US / 1000
+            );
+        }
     }
     r
+}
+
+/// A boosted making this long gets its own line (STREAM-HELP-2: the
+/// longest, 611.5 ms in play-stream2 and 813.2 ms in ram-trim, were known
+/// only as a maximum per 5 s, not as times to set beside the frames).
+const BOOST_SLOW_US: u64 = 50_000;
+static BOOST_SLOW: AtomicU64 = AtomicU64::new(0);
+
+fn boost_slow(us: u64) -> bool {
+    us >= BOOST_SLOW_US
 }
 
 // ---------------------------------------------------------------------------
@@ -707,7 +730,7 @@ pub(super) fn name_summary() {
         .collect();
     tracing::info!(
         "stream help: naming textures earlier (LARP_STREAM_NAME={:?}, queue at {}): first uses measured {}, no signal \
-         before {}; {}; title-thread first uses by site: {}; boosted makings {} (longest {:.1} ms)",
+         before {}; {}; title-thread first uses by site: {}; boosted makings {} (longest {:.1} ms, over 50 ms {})",
         h.name,
         signal_list(h.name_signals),
         FIRST_USES.load(Relaxed),
@@ -716,6 +739,7 @@ pub(super) fn name_summary() {
         sites_part(),
         BOOSTS.load(Relaxed),
         BOOST_LONGEST_US.load(Relaxed) as f64 / 1000.0,
+        BOOST_SLOW.load(Relaxed),
     );
 }
 
@@ -1239,6 +1263,14 @@ mod tests {
         let h = help_from(&all, true, 4096);
         assert_eq!((h.trim, h.trim_give, h.trim_mips_mb), (T_ALL, true, 64));
         assert_eq!(help_from(env(&[]), true, 4096).trim, 0);
+    }
+
+    #[test]
+    fn a_boosted_making_of_50_ms_or_more_gets_its_own_line() {
+        // STREAM-HELP-2: play-stream2 611.5 ms, ram-trim 813.2 ms (each its own line).
+        assert!(boost_slow(611_500) && boost_slow(813_200) && boost_slow(BOOST_SLOW_US));
+        // (F) an ordinary making (2.5 ms in play-stream2) stays silent.
+        assert!(!boost_slow(2_500) && !boost_slow(BOOST_SLOW_US - 1));
     }
 
     #[test]
