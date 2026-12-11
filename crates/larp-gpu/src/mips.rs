@@ -610,6 +610,11 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found_hashes,
         hashes: Hashes::new(),
     });
+    // LARP_CPU_HELP_STREAM: the change's host texture made on the helper
+    // ahead of its read landing (off: nothing).
+    if let Some(h) = r.changes.back().and_then(|c| c.hosted.as_ref()) {
+        crate::cpuhelp::stream_ahead(h);
+    }
 }
 
 /// The levels of `r`'s description.

@@ -1187,6 +1187,8 @@ extern "system" fn present(
     // 1.5 s so the dump names plant_present_stall). Off by default.
     crate::stallwatch::plant_present();
     crate::stallwatch::present_beat();
+    // LARP_CPU_HELP: a new window of the helper's budget (off: returns at once).
+    crate::cpuhelp::frame();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]

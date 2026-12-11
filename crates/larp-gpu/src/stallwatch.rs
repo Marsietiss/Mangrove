@@ -98,6 +98,13 @@ pub fn wire(
     let _ = HARD_FAULTS.set(hard_faults);
 }
 
+/// The process's hard-fault count now, if the loader's counter is wired
+/// (the exe wires it whether the watch is on or not): the CPU helper's
+/// memory relief measures its effect with it (`crate::cpuhelp`).
+pub(crate) fn hard_faults_now() -> Option<u64> {
+    HARD_FAULTS.get().map(|f| f())
+}
+
 fn priority_of(tid: u32) -> (i32, i32) {
     PRIORITY.get().map(|f| f(tid)).unwrap_or((0, 0))
 }

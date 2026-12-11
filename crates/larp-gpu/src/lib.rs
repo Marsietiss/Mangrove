@@ -150,6 +150,8 @@ mod titleviews;
 pub mod planes;
 mod stall;
 pub mod stallwatch;
+/// `LARP_CPU_HELP` (CPU-HELP-1): the spare CPU of a card-bound frame on stutter work, under a per-frame budget.
+pub mod cpuhelp;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;

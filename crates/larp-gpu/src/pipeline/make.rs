@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -78,6 +78,10 @@ pub(crate) struct Pending {
     watch_translate_us: AtomicU64,
     watch_driver_us: AtomicU64,
     watch_flags: AtomicU32,
+    /// Made ahead of its first draw by the CPU helper (`LARP_CPU_HELP`,
+    /// [`ahead_step`]): kept once made, under the same commit guard as the
+    /// drawn ones. Never set while the helper is off.
+    ahead: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -115,6 +119,7 @@ impl Pending {
             watch_translate_us: AtomicU64::new(0),
             watch_driver_us: AtomicU64::new(0),
             watch_flags: AtomicU32::new(0),
+            ahead: AtomicBool::new(false),
         }
     }
 
@@ -139,6 +144,7 @@ impl Pending {
             watch_translate_us: AtomicU64::new(0),
             watch_driver_us: AtomicU64::new(0),
             watch_flags: AtomicU32::new(0),
+            ahead: AtomicBool::new(false),
         }
     }
 
@@ -235,7 +241,9 @@ impl Pending {
         let compute = self.computes();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // Loading draw history for the first time can publish a commit pause.
-        let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+        // The CPU helper's memory relief (`LARP_CPU_HELP_MEM`, never while the
+        // helper is off) pauses it too while available RAM is low.
+        let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed) || crate::cpuhelp::ram_low();
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
@@ -247,8 +255,10 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        // Made ahead by the CPU helper (`LARP_CPU_HELP`): kept like the drawn ones.
+        let ahead = !compute && kept_under_commit_guard(self.ahead.load(Ordering::Relaxed), commit_low);
         let always_keep = compute || keep_graphics_pipelines();
-        let guarded = keep_drawn || keep_quad || world;
+        let guarded = keep_drawn || keep_quad || world || ahead;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -718,6 +728,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            // The CPU helper: its successors in the first-use order are made
+            // ahead ([`ahead_step`]). Off: nothing.
+            if crate::cpuhelp::pipelines_on() {
+                note_first_use(&p.key);
+            }
         }
     }
     if p.made.get().is_none() {
@@ -2951,6 +2966,257 @@ fn flush_limit_s(value: Option<&str>) -> u64 {
 /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
 fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+}
+
+// ---------------------------------------------------------------------------
+// LARP_CPU_HELP class 1 (`crate::cpuhelp`): pipelines made ahead of their
+// first draw, on the helper thread, in the first-use order of earlier runs.
+// ---------------------------------------------------------------------------
+
+/// The first-use order of earlier runs (`drawn-pipelines.txt`: each key
+/// appended at its first ask): each key and its place.
+struct Order {
+    keys: Vec<String>,
+    at: HashMap<String, u32>,
+}
+
+fn first_use_order() -> &'static Order {
+    static ORDER: OnceLock<Order> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        let keys = super::created::drawn_in_order();
+        let at = keys.iter().enumerate().map(|(i, k)| (k.clone(), i as u32)).collect();
+        tracing::info!(
+            keys = keys.len(),
+            "cpu-help pipelines: the first-use order of earlier runs is read (drawn-pipelines.txt); a first ask in \
+             play has its successors in it made ahead"
+        );
+        Order { keys, at }
+    })
+}
+
+/// What the helper makes ahead.
+enum AheadItem {
+    Key(String),
+    /// The positive control (`LARP_CPU_HELP_PLANT=1`).
+    Plant,
+}
+
+/// Keys a draw first asked for in play ([`ready`]), for the helper to look past.
+static FIRST_USES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+/// The helper's candidates, by first-use place, then arrival.
+static AHEAD: Mutex<BTreeMap<(u32, u64), AheadItem>> = Mutex::new(BTreeMap::new());
+/// Keys ever put in [`AHEAD`]: each is looked at once a run.
+static AHEAD_SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+static AHEAD_SEQ: AtomicU64 = AtomicU64::new(0);
+static AHEAD_MADE: AtomicU64 = AtomicU64::new(0);
+const AHEAD_CAP: usize = 4096;
+const FIRST_USES_CAP: usize = 1024;
+
+/// A draw asked for `key` the first time ([`ready`]; only with the helper's
+/// pipeline class on).
+fn note_first_use(key: &str) {
+    let mut q = FIRST_USES.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() < FIRST_USES_CAP {
+        q.push_back(key.to_owned());
+    }
+}
+
+/// The positive control: one planted item through the queue.
+pub(crate) fn ahead_plant() {
+    let seq = AHEAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    AHEAD.lock().unwrap_or_else(|e| e.into_inner()).insert((0, seq), AheadItem::Plant);
+}
+
+/// The successors of the first uses noted since the last call, in the
+/// first-use order (`window` after each), each key once a run.
+fn expand_first_uses(order: &Order, firsts: &[String], window: usize, seen: &mut std::collections::HashSet<String>) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for k in firsts {
+        let Some(&at) = order.at.get(k) else { continue };
+        for (i, next) in order.keys.iter().enumerate().skip(at as usize + 1).take(window) {
+            if seen.insert(next.clone()) {
+                out.push((i as u32, next.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// How the helper's look at one candidate ended (the admission slots of
+/// `crate::cpuhelp`'s pipeline class).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ahead {
+    Made = 1,
+    MadeAlready = 2,
+    Taken = 3,
+    Compute = 4,
+    MemoryLow = 5,
+    NotInPlay = 7,
+    NotMade = 8,
+    NotCreated = 9,
+}
+
+/// The decision before the helper takes a pipeline, pure so it is testable:
+/// `None` = take it.
+fn ahead_refusal(holding: bool, created: bool, made: bool, compute: bool, memory_low: bool, state: u8) -> Option<Ahead> {
+    if holding {
+        Some(Ahead::NotInPlay)
+    } else if !created {
+        Some(Ahead::NotCreated)
+    } else if made {
+        Some(Ahead::MadeAlready)
+    } else if compute {
+        Some(Ahead::Compute)
+    } else if memory_low {
+        Some(Ahead::MemoryLow)
+    } else if state == MAKING {
+        Some(Ahead::Taken)
+    } else {
+        None
+    }
+}
+
+/// One step of the helper's pipeline class: takes the new first uses' successors
+/// in, then makes the first candidate ahead if it is created and not made.
+/// Whether it looked at one.
+pub(crate) fn ahead_step() -> bool {
+    use crate::cpuhelp::{PIPELINES, candidate, outcome};
+    let firsts: Vec<String> = FIRST_USES.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+    if !firsts.is_empty() {
+        let order = first_use_order();
+        let window = crate::cpuhelp::switches().ahead;
+        let new = {
+            let mut seen = AHEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            expand_first_uses(order, &firsts, window, seen.get_or_insert_with(Default::default))
+        };
+        let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        for (at, key) in new {
+            if ahead.len() >= AHEAD_CAP {
+                candidate(PIPELINES, 1);
+                outcome(PIPELINES, 10, 1);
+                continue;
+            }
+            let seq = AHEAD_SEQ.fetch_add(1, Ordering::Relaxed);
+            ahead.insert((at, seq), AheadItem::Key(key));
+        }
+    }
+    let Some((_, item)) = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).pop_first() else { return false };
+    candidate(PIPELINES, 1);
+    let key = match item {
+        AheadItem::Plant => {
+            tracing::info!("cpu-help plant: a planted pipeline item went through the helper's pipeline queue");
+            outcome(PIPELINES, Ahead::Made as usize, 1);
+            return true;
+        }
+        AheadItem::Key(key) => key,
+    };
+    let p = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
+    let memory_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed) || crate::cpuhelp::ram_low();
+    // Taken under the queue's lock, as a worker or a draw's thread takes one:
+    // one not queued (released after its blob was written) or queued and not
+    // taken by a worker yet.
+    let taken = {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let refusal = ahead_refusal(
+            holding_input(),
+            p.is_some(),
+            p.as_ref().is_some_and(|p| p.made.get().is_some()),
+            p.as_ref().is_some_and(|p| p.computes()),
+            memory_low,
+            p.as_ref().map_or(NOT_QUEUED, |p| p.queue_state.load(Ordering::Relaxed)),
+        );
+        match (refusal, &p) {
+            (None, Some(p)) => {
+                let was = p.queue_state.load(Ordering::Relaxed);
+                p.ahead.store(true, Ordering::Relaxed);
+                p.queue_state.store(MAKING, Ordering::Relaxed);
+                Ok(was)
+            }
+            (Some(r), _) => Err(r),
+            (None, None) => Err(Ahead::NotCreated),
+        }
+    };
+    let (was, p) = match (taken, p) {
+        (Ok(was), Some(p)) => (was, p),
+        (Err(r), _) => {
+            outcome(PIPELINES, r as usize, 1);
+            return true;
+        }
+        (Ok(_), None) => {
+            outcome(PIPELINES, Ahead::NotCreated as usize, 1);
+            return true;
+        }
+    };
+    super::blobs::in_play(|| p.make());
+    p.record_watch_stats();
+    // One taken from the queue was counted waiting when it was queued.
+    if was != NOT_QUEUED {
+        finished();
+    }
+    let made = p.made.get().is_some_and(Option::is_some);
+    if made {
+        AHEAD_MADE.fetch_add(1, Ordering::Relaxed);
+    }
+    let slot = if made { Ahead::Made } else { Ahead::NotMade };
+    outcome(PIPELINES, slot as usize, 1);
+    true
+}
+
+/// The window's budget ran out: the candidates still queued are counted as
+/// refused for it (they stay queued for the next window).
+pub(crate) fn ahead_budget_left() {
+    let left = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    if left > 0 {
+        crate::cpuhelp::candidate(crate::cpuhelp::PIPELINES, left);
+        crate::cpuhelp::outcome(crate::cpuhelp::PIPELINES, 6, left);
+    }
+}
+
+#[cfg(test)]
+mod cpu_help_tests {
+    use super::*;
+
+    fn order(keys: &[&str]) -> Order {
+        let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+        let at = keys.iter().enumerate().map(|(i, k)| (k.clone(), i as u32)).collect();
+        Order { keys, at }
+    }
+
+    #[test]
+    fn a_first_use_brings_its_successors_in_first_use_order_each_once() {
+        let o = order(&["a", "b", "c", "d", "e"]);
+        let mut seen = Default::default();
+        let got = expand_first_uses(&o, &["b".into()], 2, &mut seen);
+        assert_eq!(got, vec![(2, "c".to_owned()), (3, "d".to_owned())]);
+        // The same area again: nothing new.
+        assert!(expand_first_uses(&o, &["b".into()], 2, &mut seen).is_empty());
+        // A key no earlier run drew predicts nothing.
+        assert!(expand_first_uses(&o, &["zz".into()], 2, &mut seen).is_empty());
+        // Must fail: predecessors are never predicted.
+        let got = expand_first_uses(&o, &["d".into()], 4, &mut Default::default());
+        assert!(!got.iter().any(|(_, k)| k == "a" || k == "c"), "{got:?}");
+    }
+
+    #[test]
+    fn the_helper_takes_only_a_created_unmade_graphics_pipeline_in_play_that_no_one_makes() {
+        assert_eq!(ahead_refusal(false, true, false, false, false, NOT_QUEUED), None);
+        assert_eq!(ahead_refusal(false, true, false, false, false, QUEUED), None);
+        assert_eq!(ahead_refusal(false, true, false, false, false, REQUESTED), None);
+        assert_eq!(ahead_refusal(true, true, false, false, false, NOT_QUEUED), Some(Ahead::NotInPlay));
+        assert_eq!(ahead_refusal(false, false, false, false, false, NOT_QUEUED), Some(Ahead::NotCreated));
+        assert_eq!(ahead_refusal(false, true, true, false, false, NOT_QUEUED), Some(Ahead::MadeAlready));
+        assert_eq!(ahead_refusal(false, true, false, true, false, NOT_QUEUED), Some(Ahead::Compute));
+        assert_eq!(ahead_refusal(false, true, false, false, true, NOT_QUEUED), Some(Ahead::MemoryLow));
+        // Must fail: one a worker or a draw's thread is making is never taken twice.
+        assert_eq!(ahead_refusal(false, true, false, false, false, MAKING), Some(Ahead::Taken));
+    }
+
+    #[test]
+    fn a_pipeline_marked_ahead_is_kept_only_under_the_commit_guard() {
+        assert!(kept_under_commit_guard(true, false));
+        assert!(!kept_under_commit_guard(true, true));
+        assert!(!kept_under_commit_guard(false, false));
+    }
 }
 
 #[cfg(test)]

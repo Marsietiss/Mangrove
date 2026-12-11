@@ -538,6 +538,72 @@ fn settle_resting(
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// `LARP_CPU_HELP_MEM` (`crate::cpuhelp`): while available memory is low, the
+/// arena pages kept committed (`LARP_ARENA_KEEP`) are decommitted, as they
+/// would have been without the switch: they are free pages (their holders
+/// gave them back, and no storage read writes them: [`State::give`] rests
+/// such a block instead), so nothing reads them. The bytes given back.
+pub(crate) fn give_back_kept() -> u64 {
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return 0 };
+    if s.kept == 0 {
+        return 0;
+    }
+    let mut given = 0u64;
+    for (page, pages) in kept_runs(&s.kept_bits, s.pages) {
+        for p in page..page + pages {
+            s.kept_bits[(p / 64) as usize] &= !(1u64 << (p % 64));
+        }
+        s.kept -= pages;
+        State::decommit_at(s.base, page, pages);
+        given += u64::from(pages) * PAGE as u64;
+    }
+    given
+}
+
+/// The runs of kept pages (first page, pages), pure so it is testable.
+fn kept_runs(kept_bits: &[u64], pages: u32) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    let mut p = 0u32;
+    while p < pages {
+        let word = kept_bits.get((p / 64) as usize).copied().unwrap_or(0);
+        if p % 64 == 0 && word == 0 {
+            p += 64;
+            continue;
+        }
+        if word & (1u64 << (p % 64)) == 0 {
+            p += 1;
+            continue;
+        }
+        let start = p;
+        while p < pages && kept_bits.get((p / 64) as usize).is_some_and(|w| w & (1u64 << (p % 64)) != 0) {
+            p += 1;
+        }
+        runs.push((start, p - start));
+    }
+    runs
+}
+
+#[cfg(test)]
+mod cpu_help_tests {
+    use super::*;
+
+    #[test]
+    fn kept_runs_name_exactly_the_kept_pages() {
+        let mut bits = vec![0u64; 3];
+        let mut kept = 0u32;
+        assert!(State::keep_range(&mut bits, &mut kept, 3, 2, 1000));
+        assert!(State::keep_range(&mut bits, &mut kept, 62, 5, 1000));
+        assert!(State::keep_range(&mut bits, &mut kept, 190, 2, 1000));
+        let runs = kept_runs(&bits, 192);
+        assert_eq!(runs, vec![(3, 2), (62, 5), (190, 2)]);
+        assert_eq!(runs.iter().map(|r| r.1).sum::<u32>(), kept);
+        // Must fail: a page that is not kept is never in a run (it may be handed out).
+        assert!(!runs.iter().any(|&(p, n)| (p..p + n).contains(&5) || (p..p + n).contains(&61)));
+        assert!(kept_runs(&[0, 0], 128).is_empty());
+    }
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     crate::stallwatch::lock(4, "pager state", state_held, 0, &STATE)
 }

@@ -832,6 +832,31 @@ pub(crate) fn drawn() -> HashSet<String> {
         .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
 }
 
+/// The keys of [`drawn`] in the order the file has them, the order in which
+/// draws of earlier runs first asked for them (each appended at its first
+/// ask, `note_drawn`), each once: the CPU helper's first-use order
+/// (`LARP_CPU_HELP`, `make::ahead_step`).
+pub(crate) fn drawn_in_order() -> Vec<String> {
+    let Some(bytes) = super::blobs::dir().and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok()) else {
+        return Vec::new();
+    };
+    drawn_order(&bytes)
+}
+
+/// [`drawn_in_order`]'s reading, apart from the file so it is testable: the
+/// same keys as [`drawn_index`], first place kept.
+fn drawn_order(bytes: &[u8]) -> Vec<String> {
+    let whole = drawn_index(bytes).1;
+    let mut seen = HashSet::new();
+    bytes[..whole]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && seen.insert((*line).to_owned()))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
 /// Preserve complete keys without LF and leave unfamiliar records intact.
 fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
@@ -1752,5 +1777,20 @@ mod seed_tests {
         drop(held);
         assert!(empty.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod cpu_help_order_tests {
+    use super::*;
+
+    #[test]
+    fn the_first_use_order_keeps_the_file_order_once_each_and_drops_a_torn_tail() {
+        let k = |c: char| std::iter::repeat_n(c, 32).collect::<String>();
+        let bytes = format!("{}\n{}\n{}\nabc", k('b'), k('a'), k('b'));
+        let order = drawn_order(bytes.as_bytes());
+        assert_eq!(order, vec![k('b'), k('a')]);
+        // Must fail: sorted or last-place order is not the first-use order.
+        assert_ne!(order, vec![k('a'), k('b')]);
     }
 }

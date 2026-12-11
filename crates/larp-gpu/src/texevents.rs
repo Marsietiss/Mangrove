@@ -3510,28 +3510,53 @@ fn feed_made(
             add(counts.left + kind, 1);
             continue;
         };
-        jobs.push((t.resource, kind, host, layout, footprints, runs));
+        jobs.push((t.resource, kind, host, layout, footprints, runs, first));
     }
     if jobs.is_empty() {
         stated(address, fill, from);
         return 0;
     }
-    let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
-    let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    let size = jobs.iter().map(|(_, _, _, layout, _, _, _)| layout.size as usize).max().unwrap_or(0);
+    let runs = union(jobs.iter().flat_map(|(.., runs, _)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
-        for (resource, kind, host, layout, f, _) in jobs {
+        for (resource, kind, host, layout, f, job_runs, first) in jobs {
+            // LARP_CPU_HELP_CARD: the same bytes as the last upload into a
+            // host copy the card cannot have written since: skipped with `1`
+            // (counted and uploaded with `count`). Off: not looked at.
+            let card = (crate::cpuhelp::card_mode() != crate::cpuhelp::CardMode::Off).then(|| {
+                crate::cpuhelp::card_look(
+                    &host,
+                    crate::texture::host_wrote(resource as usize),
+                    first,
+                    layout.size,
+                    &job_runs,
+                    tiled,
+                )
+            });
+            if let Some((crate::cpuhelp::CardVerdict::Skip, _)) = card {
+                // The host copy holds these bytes (the last upload's, queued
+                // before): fed as it is.
+                fed.push((resource, host));
+                continue;
+            }
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+                if card.is_some() {
+                    crate::cpuhelp::card_fed(&host, None);
+                }
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
             if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+                if card.is_some() {
+                    crate::cpuhelp::card_fed(&host, None);
+                }
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -3553,6 +3578,9 @@ fn feed_made(
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
             with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            if let Some((_, digest)) = card {
+                crate::cpuhelp::card_fed(&host, digest);
+            }
             fed.push((resource, host));
         }
     });

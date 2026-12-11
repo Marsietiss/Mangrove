@@ -263,7 +263,9 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    if let Some(mask) = bound_to() {
+        // The CPU helper (LARP_CPU_HELP) keeps off these processors.
+        larp_gpu::cpuhelp::title_processors(mask);
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
