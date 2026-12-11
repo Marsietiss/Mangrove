@@ -50,7 +50,8 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -95,6 +96,10 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// When a piece was last taken from it (or it was made): a trim on
+    /// paging releases a spare only once it has stood unused
+    /// [`SPARE_IDLE`] (STREAM-HELP-2).
+    taken_at: Instant,
 }
 
 impl Heap {
@@ -221,6 +226,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.taken_at = Instant::now();
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -256,6 +262,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         return None;
     };
     crate::made::at("heap of placed buffers", HEAP);
+    HEAPS_MADE.fetch_add(1, Ordering::Relaxed);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(
         device,
@@ -266,6 +273,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
+        taken_at: Instant::now(),
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -288,20 +296,35 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Paging keeps no spare (`LARP_STREAM_TRIM` with `spares`,
-/// `crate::cpuhelp::stream`): while set, a heap left empty is released even
-/// where it would be its kind's spare. Off (the default): one spare is kept.
-static NO_SPARE: AtomicBool = AtomicBool::new(false);
+/// How long a spare must have stood unused before a trim on paging
+/// releases it (`LARP_STREAM_TRIM` with `spares`). STREAM-HELP-2: the
+/// first form released every spare and kept none while paging lasted; the
+/// buffers made and let go every frame then made and released a 128 MiB
+/// heap at the boundary ("Heaps go back" above): play-stream2 released 173
+/// heaps in one minute (play-stream, without it: 4 in 11 min), with the
+/// helper's makings up to 611 ms and frames up to 2.4 s in that minute. A
+/// spare in use is the boundary's heap, not memory held for nothing.
+const SPARE_IDLE: Duration = Duration::from_secs(2);
 
-/// Spare heaps released because of [`NO_SPARE`] (at [`give_back_spares`] or
-/// in [`put_back`] while it holds), and their bytes, by place (card, PC),
-/// since the start.
+/// Heaps made since the start (each a 128 MiB driver allocation), for the
+/// stream memory line: made and released counts side by side show churn.
+static HEAPS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Spare heaps released at a trim ([`give_back_spares`]), and their bytes,
+/// by place (card, PC), since the start.
 static SPARES_GONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Whether an empty heap goes (pure: [`put_back`]'s decision): with another
-/// empty one of its kind (the spare stays), or with no spare kept at all.
-fn releases(no_spare: bool, other_empty: impl FnOnce() -> bool) -> bool {
-    no_spare || other_empty()
+/// Whether an emptied heap goes when its piece comes back (pure:
+/// [`put_back`]'s decision): only with another empty one of its kind, so
+/// one spare stays, paging or not.
+fn releases(empty: bool, other_empty: bool) -> bool {
+    empty && other_empty
+}
+
+/// Whether a trim releases a heap (pure: [`give_back_spares`]' decision):
+/// empty, and no piece taken from it for [`SPARE_IDLE`] or longer.
+fn idle_spare(empty: bool, idle_for: Duration) -> bool {
+    empty && idle_for >= SPARE_IDLE
 }
 
 /// The empty heaps now (every kind), split card / PC: count and bytes.
@@ -317,20 +340,17 @@ pub(crate) fn spares_now() -> [u64; 4] {
     v
 }
 
-/// Sets or clears [`NO_SPARE`]; set, releases every empty heap now (each
-/// kind's spare), counted. Returns what went: card heaps, bytes, PC heaps,
-/// bytes.
-pub(crate) fn give_back_spares(on: bool) -> [u64; 4] {
-    NO_SPARE.store(on, Ordering::Relaxed);
-    if !on {
-        return [0; 4];
-    }
+/// At a trim on paging: releases every empty heap that has stood unused
+/// [`SPARE_IDLE`] or longer (a spare in use stays: STREAM-HELP-2), counted.
+/// Holds nothing afterwards: the one-spare rule of [`put_back`] stays.
+/// Returns what went: card heaps, bytes, PC heaps, bytes.
+pub(crate) fn give_back_spares() -> [u64; 4] {
     let mut gone: Vec<(usize, Heap)> = Vec::new();
     {
         let mut pools = pools();
         for (kind, pool) in pools.iter_mut().enumerate() {
             for slot in pool.heaps.iter_mut() {
-                if slot.as_ref().is_some_and(Heap::empty) {
+                if slot.as_ref().is_some_and(|h| idle_spare(h.empty(), h.taken_at.elapsed())) {
                     gone.extend(slot.take().map(|h| (kind, h)));
                 }
             }
@@ -353,6 +373,12 @@ pub(crate) fn give_back_spares(on: bool) -> [u64; 4] {
     v
 }
 
+/// Heaps made and released since the start (the released count is
+/// [`counts`]' last).
+pub(crate) fn made_and_released() -> (u64, u64) {
+    (HEAPS_MADE.load(Ordering::Relaxed), COUNT[3].load(Ordering::Relaxed))
+}
+
 /// [`SPARES_GONE`]: card heaps, bytes, PC heaps, bytes since the start.
 pub(crate) fn spares_gone() -> [u64; 4] {
     std::array::from_fn(|i| SPARES_GONE[i].load(Ordering::Relaxed))
@@ -360,7 +386,7 @@ pub(crate) fn spares_gone() -> [u64; 4] {
 
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back"), or with [`NO_SPARE`] set.
+/// "Heaps go back"); paging keeps the rule (STREAM-HELP-2, [`SPARE_IDLE`]).
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pools = pools();
@@ -369,23 +395,13 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         h.free.give_back(at, len);
         let empty = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
         let other = empty && pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if empty && releases(NO_SPARE.load(Ordering::Relaxed), || other) {
-            // (a spare: it went only because paging keeps none)
-            pool.heaps[heap].take().map(|h| (h, !other))
-        } else {
-            None
-        }
+        if releases(empty, other) { pool.heaps[heap].take() } else { None }
     };
     // Dropped outside the lock: the host's release of the heap.
-    if let Some((h, spare)) = released {
+    if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        if spare {
-            let at = if kind == Kind::Card as usize { 0 } else { 2 };
-            SPARES_GONE[at].fetch_add(1, Ordering::Relaxed);
-            SPARES_GONE[at + 1].fetch_add(HEAP, Ordering::Relaxed);
-        }
         drop(h);
     }
 }
@@ -592,13 +608,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_empty_heap_with_no_other_empty_stays_the_spare_unless_paging_keeps_none() {
-        // Off: the only empty heap of its kind stays (F: NO_SPARE must not
-        // leak into the default); with another empty one it goes.
-        assert!(!releases(false, || false));
-        assert!(releases(false, || true));
-        // On: it goes, spare or not.
-        assert!(releases(true, || false));
+    fn the_only_empty_heap_stays_the_spare_also_while_paging_and_a_trim_takes_only_an_idle_one() {
+        // put_back: the only empty heap of its kind stays (STREAM-HELP-2: no
+        // hold releases it while paging); with another empty one it goes.
+        assert!(!releases(true, false));
+        assert!(releases(true, true));
+        // (F) a heap with pieces taken never goes.
+        assert!(!releases(false, true));
+        // A trim: an empty heap unused for SPARE_IDLE goes.
+        assert!(idle_spare(true, SPARE_IDLE));
+        assert!(idle_spare(true, Duration::from_secs(60)));
+        // (F) the boundary's spare (taken from within SPARE_IDLE) stays, and
+        // a heap in use stays however long.
+        assert!(!idle_spare(true, Duration::from_millis(16)));
+        assert!(!idle_spare(true, SPARE_IDLE - Duration::from_millis(1)));
+        assert!(!idle_spare(false, Duration::from_secs(60)));
     }
 
     #[test]

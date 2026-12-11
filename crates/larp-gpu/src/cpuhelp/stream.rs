@@ -49,7 +49,10 @@
 //!   kept, the helper's queues, each with its change over 5 s and over the
 //!   last minute (the largest growers named). With `1`, paging (system hard
 //!   reads/s over `LARP_STREAM_MEM_READS`, default 10000, with available RAM
-//!   under `LARP_STREAM_MEM_MB`, default 4096) gives back what the memory
+//!   under `LARP_STREAM_MEM_MB`, default 1024; 4096 before STREAM-HELP-2,
+//!   which on a PC whose other programs leave 2-5 GB available held the
+//!   relief through most of play-stream2's driving on other programs' reads)
+//!   gives back what the memory
 //!   class gives back (kept arena pages, pipeline retention paused, the
 //!   driver-cache touch stopped) without waiting for the low mark, held until
 //!   paging stays under half the threshold for 10 s.
@@ -64,8 +67,10 @@
 //!   no structure or piece uses (`crate::sparse`: unmapped at the next
 //!   submission instead of after 2 s idle, and at once while paging lasts),
 //!   `spares` the empty heaps kept as each kind's spare (`crate::heaps`:
-//!   released now, none kept while paging lasts; three of the four kinds lie
-//!   in the PC's memory). Each trim is a line with what each gave back; the
+//!   those unused for 2 s are released now; the one-spare rule stays while
+//!   paging lasts, STREAM-HELP-2: keeping none made a 128 MiB heap at the
+//!   boundary of the buffers made every frame, 173 heaps released in one
+//!   minute of play-stream2; three of the four kinds lie in the PC's memory). Each trim is a line with what each gave back; the
 //!   5 s line carries their totals. Lifted when paging stays under half its
 //!   threshold for 10 s.
 
@@ -126,6 +131,15 @@ pub(crate) struct Help {
     pub trim_give: bool,
     pub trim_mips_mb: u64,
 }
+
+/// `LARP_STREAM_MEM_MB`'s default: paging relief and the trim act only with
+/// available RAM under it. STREAM-HELP-2: 4096 (STREAM-HELP-1) held the
+/// relief in most of play-stream2's in-world windows (available 2-5 GB on a
+/// PC whose other programs hold ~15 GB; the reads/s were the system's, the
+/// process's own hard faults 0 before and after every relief), with the
+/// texture class stopped, the driver-cache touch stopped and the spare heaps
+/// released under it; play-stream at the 512 MB mark had none of it.
+pub(crate) const MEM_MB_DEFAULT: u64 = 1024;
 
 pub(crate) const T_MIPS: u8 = 1;
 pub(crate) const T_CHUNKS: u8 = 2;
@@ -221,7 +235,7 @@ pub(crate) fn help_from(get: impl Fn(&str) -> Option<String>, on: bool, mem_low_
         boost: one("LARP_STREAM_BOOST"),
         mem: parse_mem(get("LARP_STREAM_MEM").as_deref()),
         mem_reads: parse_mb(get("LARP_STREAM_MEM_READS").as_deref(), 10_000),
-        mem_mb: parse_mb(get("LARP_STREAM_MEM_MB").as_deref(), 4096),
+        mem_mb: parse_mb(get("LARP_STREAM_MEM_MB").as_deref(), MEM_MB_DEFAULT),
         trim,
         trim_give,
         trim_mips_mb: parse_mb(get("LARP_STREAM_TRIM_MIPS_MB").as_deref(), 0),
@@ -877,10 +891,12 @@ impl Watch {
             figs.iter().map(|&(n, v)| (change_of(&base, n, v), n)).filter(|&(d, _)| d > 0).collect();
         growers.sort_by_key(|&(d, _)| std::cmp::Reverse(d));
         let grew: Vec<String> = growers.iter().take(3).map(|&(d, n)| format!("{n} +{d}")).collect();
+        let (heaps_made, heaps_released) = crate::heaps::made_and_released();
         self.lines += 1;
         tracing::info!(
             "stream memory {} (LARP_STREAM_MEM={:?}), MB: available {avail}, system hard reads/s {reads:.0}, low mark {}, \
-             paging holds {}, reliefs on paging {}; {}; {}; grew most over the last minute: {}",
+             paging holds {}, reliefs on paging {}; {}; heaps of placed buffers made {heaps_made}, released \
+             {heaps_released} since the start; {}; grew most over the last minute: {}",
             self.lines,
             h.mem,
             RAM_LOW.load(Relaxed),
@@ -970,7 +986,7 @@ fn trim(reads: f64, avail: u64, h: &Help) {
         ));
     }
     if h.trim & T_SPARES != 0 {
-        let v = if h.trim_give { crate::heaps::give_back_spares(true) } else { crate::heaps::spares_now() };
+        let v = if h.trim_give { crate::heaps::give_back_spares() } else { crate::heaps::spares_now() };
         total += v[1] + v[3];
         parts.push(format!(
             "spare heaps {} card {} ({} MB), PC {} ({} MB){}",
@@ -979,7 +995,7 @@ fn trim(reads: f64, avail: u64, h: &Help) {
             v[1] >> 20,
             v[2],
             v[3] >> 20,
-            if h.trim_give { ", none kept while paging lasts" } else { "" }
+            if h.trim_give { " (unused 2 s or more; the one-spare rule stays)" } else { "" }
         ));
     }
     if total == 0 {
@@ -1003,7 +1019,6 @@ fn trim(reads: f64, avail: u64, h: &Help) {
 fn trim_lift() {
     crate::mips::give_back_kept(None);
     crate::sparse::hurry(false);
-    crate::heaps::give_back_spares(false);
 }
 
 /// The trim's totals for the 5 s line: trims, those with nothing to give,
@@ -1087,7 +1102,7 @@ mod tests {
 
     #[test]
     fn every_switch_is_off_unless_asked_and_all_need_the_master() {
-        assert_eq!(help_from(env(&[]), true, 4096), Help { floor_mb: 4096, queue_bytes: 1024 << 20, mem_reads: 10_000, mem_mb: 4096, ..Help::OFF });
+        assert_eq!(help_from(env(&[]), true, 4096), Help { floor_mb: 4096, queue_bytes: 1024 << 20, mem_reads: 10_000, mem_mb: MEM_MB_DEFAULT, ..Help::OFF });
         let all = env(&[
             ("LARP_STREAM_QUEUE", "1"),
             ("LARP_STREAM_BACKOFF", "floor"),
@@ -1224,6 +1239,22 @@ mod tests {
         let h = help_from(&all, true, 4096);
         assert_eq!((h.trim, h.trim_give, h.trim_mips_mb), (T_ALL, true, 64));
         assert_eq!(help_from(env(&[]), true, 4096).trim, 0);
+    }
+
+    #[test]
+    fn the_paging_mark_defaults_to_1024_mb_not_4096() {
+        // STREAM-HELP-2: play-stream2 sat at 2-5 GB available in the world
+        // and the 4096 default held the relief nearly throughout.
+        let h = help_from(env(&[("LARP_STREAM_MEM", "1"), ("LARP_STREAM_TRIM", "1")]), true, 512);
+        assert_eq!(h.mem_mb, 1024);
+        // (F) play-stream2's in-world reading (reads 25555/s, 3863 MB
+        // available) must not count as paging at the default.
+        assert!(!paging_seen(25_555.0, 3863, &h));
+        assert!(!paging_relieves(25_555.0, 3863, &h));
+        // Under the mark it still does; an explicit mark still wins.
+        assert!(paging_relieves(25_555.0, 900, &h));
+        let h = help_from(env(&[("LARP_STREAM_MEM", "1"), ("LARP_STREAM_MEM_MB", "4096")]), true, 512);
+        assert!(paging_relieves(25_555.0, 3863, &h));
     }
 
     #[test]
