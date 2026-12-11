@@ -4852,7 +4852,16 @@ impl State {
         }
         let mode = native::mode(i);
         let Some(pso) = native::pso(i, native::variant(i), p) else { return refuse(Refusal::Pipeline) };
+        // DC-NATIVE-3: a program whose variant reads a prepass's constants: made ready here (a counted
+        // refusal before anything is recorded), recorded right before the program's work below.
+        let konst = match self.native_konst(i, p) {
+            Ok(k) => k,
+            Err(why) => return refuse(why),
+        };
         if !mode.checks() {
+            if let Some(k) = &konst {
+                self.native_konst_record(list, p, param, k);
+            }
             // SAFETY: an open list; the native pipeline has the bound root signature, whose
             // parameters the bind set.
             unsafe {
@@ -4866,6 +4875,10 @@ impl State {
         }
         match native::NATIVES[i].contract.check {
             native::CheckKind::Half { .. } => {
+                if konst.is_some() {
+                    // No half-form program has a prepass (its contract); refused, not guessed.
+                    return refuse(Refusal::Konst);
+                }
                 let Some(compare) = native::compare_variant(i).and_then(|v| native::pso(i, v, p)) else {
                     return refuse(Refusal::Pipeline);
                 };
@@ -4915,6 +4928,9 @@ impl State {
                 host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
                 let number = native::check_number(i);
                 let barrier = [D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+                if let Some(k) = &konst {
+                    self.native_konst_record(list, p, param, k);
+                }
                 // SAFETY: an open list; both pipelines have the bound root signature; the check
                 // dword is read by no translation of the program (its contract), and is sent again
                 // at the next bind.
@@ -4942,7 +4958,7 @@ impl State {
     /// Every return between the candidate and the work is a counted refusal. The half form's check
     /// cannot run here (its scratch is sized by the group count, which is on the card); no half-form
     /// program is dispatched indirectly today.
-    fn native_indirect(&mut self, p: &HostPipeline) -> crate::native::Indirect {
+    fn native_indirect(&mut self, list: &HostList, p: &HostPipeline) -> crate::native::Indirect {
         use crate::native::{self, Indirect, Refusal};
         let Some(i) = native::candidate(p) else { return Indirect::No };
         let refuse = |why: Refusal| {
@@ -4967,7 +4983,16 @@ impl State {
         }
         let mode = native::mode(i);
         let Some(pso) = native::pso(i, native::variant(i), p) else { return refuse(Refusal::Pipeline) };
+        // DC-NATIVE-3: made ready here (a counted refusal before anything is recorded); recorded at
+        // the end, before the executions (the title's records, parts and group base unchanged).
+        let konst = match self.native_konst(i, p) {
+            Ok(k) => k,
+            Err(why) => return refuse(why),
+        };
         if !mode.checks() {
+            if let Some(k) = &konst {
+                self.native_konst_record(list, p, param, k);
+            }
             return Indirect::Run { i, pso };
         }
         let native::CheckKind::Texel { dword, .. } = native::NATIVES[i].contract.check else {
@@ -4979,7 +5004,58 @@ impl State {
         let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
         host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
         let number = native::check_number(i);
+        if let Some(k) = &konst {
+            self.native_konst_record(list, p, param, k);
+        }
         Indirect::Check { i, pso, param, dword, word: slot | number << 21, number, scratch }
+    }
+
+    /// DC-NATIVE-3: the prepass of native program `i` in bound pipeline `p`, made ready (its PSO, a
+    /// region of the constants ring, a raw UAV and a CBV slot naming it), when its contract has one
+    /// and its mode's variant reads it; `Ok(None)` otherwise. Nothing is recorded here.
+    fn native_konst(&mut self, i: usize, p: &HostPipeline) -> Result<Option<crate::native::Konst>, crate::native::Refusal> {
+        use crate::native::{self, Refusal};
+        let Some(dword) = native::NATIVES[i].contract.konst else { return Ok(None) };
+        if !native::mode(i).konst() {
+            return Ok(None);
+        }
+        let Some(prepass) = native::pso(i, "prepass", p) else { return Err(Refusal::Pipeline) };
+        let heap = match self.heaps[0] {
+            0 => return Err(Refusal::Table),
+            h => crate::descriptor::heap(h as This),
+        };
+        let Some(host) = heap.host() else { return Err(Refusal::Konst) };
+        let Some((buffer, offset)) = native::konst_region() else { return Err(Refusal::Konst) };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let Some(uav) = self.single(heap_key, host) else { return Err(Refusal::Konst) };
+        let Some(cbv) = self.single(heap_key, host) else { return Err(Refusal::Konst) };
+        host.raw_uav_at(uav, &buffer, offset, native::KONST_BYTES);
+        host.constant_view_at(cbv, &buffer, offset, native::KONST_BYTES as u32);
+        Ok(Some(native::Konst { prepass, buffer, offset, uav, cbv, dword }))
+    }
+
+    /// DC-NATIVE-3: records prepass `k` (one thread, under the bound root signature, its region's
+    /// UAV slot in its dword), the barrier that makes its writes the program's constants, then
+    /// leaves the CBV slot in the dword and `p`'s own pipeline bound (the caller binds what runs).
+    fn native_konst_record(&mut self, list: &HostList, p: &HostPipeline, param: u32, k: &crate::native::Konst) {
+        // SAFETY: an open list; the prepass has the bound root signature, whose parameters the bind
+        // set; the dword is read by no translation of the program (its contract) and is sent again
+        // at the next bind (`sent.forget`).
+        unsafe {
+            list.list.SetComputeRoot32BitConstant(param, k.uav, k.dword);
+            list.list.SetPipelineState(&k.prepass);
+            list.list.Dispatch(1, 1, 1);
+        }
+        crate::barriers::written_for_constants(list, &k.buffer, k.offset, crate::native::KONST_BYTES);
+        // SAFETY: as above.
+        unsafe {
+            list.list.SetComputeRoot32BitConstant(param, k.cbv, k.dword);
+            list.list.SetPipelineState(&p.pso);
+        }
+        self.host_pipeline = p.pso.as_raw() as usize;
+        self.sent.forget(true, param);
+        list.keep(&k.prepass);
+        list.keep(&k.buffer);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7896,7 +7972,7 @@ impl State {
         // direct path; the records, the parts and the group base stay the title's, only the bound
         // pipeline changes. Check mode runs the translation's execution first, then the check
         // variant's (the title keeps the translation's result).
-        let nat = if kind == DISPATCH && crate::native::any_on() { self.native_indirect(p) } else { crate::native::Indirect::No };
+        let nat = if kind == DISPATCH && crate::native::any_on() { self.native_indirect(list, p) } else { crate::native::Indirect::No };
         // SAFETY: an open list with everything set; the scratch buffer and
         if crate::spec::census_on()
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)

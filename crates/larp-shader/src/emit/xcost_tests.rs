@@ -643,6 +643,390 @@ fn loads_forms_validate() {
     }
 }
 
+// ---- LARP_MAXMIN_PROVE and LARP_CLAMP_PROVE (GPU-RECOMPILE-1) ----
+
+use super::xcost::{SPEC_CLAMP, SPEC_MAXMIN, SPEC_PLANT, SPEC_PROBE_MAXMIN, SpecOverride};
+use std::collections::HashMap;
+
+const V_MAX_F32: u32 = 0x10;
+const V_MIN_F32: u32 = 0x0F;
+const V_AND_B32: u32 = 0x1B;
+/// Inline float constants: 1.0, -1.0.
+const F_1_0: u32 = 242;
+const F_NEG_1_0: u32 = 243;
+
+/// `v2 = v_max_f32(c, v1)` (or min): `v1`'s bits are every pattern a base gives.
+fn maxmin_program(max: bool, c: u32) -> Vec<u32> {
+    per_thread(&[vop2(if max { V_MAX_F32 } else { V_MIN_F32 }, 2, c, 1)])
+}
+
+/// `v2 = v_max_f32(v1, v1 >> 8)`: nothing is known of either.
+fn maxmin_unknown() -> Vec<u32> {
+    per_thread(&[vop2(0x16 /* v_lshrrev_b32 */, 6, int(8), 1), vop2(V_MAX_F32, 2, v(1), 6)])
+}
+
+fn translate_spec(words: &[u32], bits: u32) -> HostShader {
+    let _o = SpecOverride::set(bits);
+    translate(words)
+}
+
+/// The two-zeros fixes in a container's code: the magnitude mask they test.
+fn fixes(dxil: &[u8]) -> usize {
+    disassemble(dxil).lines().filter(|l| l.contains("and i32") && l.contains("2147483647")).count()
+}
+
+#[test]
+fn maxmin_off_is_byte_identical() {
+    for w in [maxmin_program(true, F_1_0), maxmin_program(false, int(0)), maxmin_unknown()] {
+        assert_eq!(translate(&w).dxil, translate_spec(&w, 0).dxil, "LARP_MAXMIN_PROVE=0 changed the translation");
+    }
+}
+
+#[test]
+fn maxmin_fixes_proved_and_kept() {
+    // A constant other than +-0: the fix never fires, so it goes.
+    for (max, c) in [(true, F_1_0), (false, F_1_0), (true, F_NEG_1_0), (false, F_0_5)] {
+        let w = maxmin_program(max, c);
+        let off = translate(&w);
+        assert!(fixes(&off.dxil) > 0, "the fix is not in the translation (positive control)");
+        let before = super::xcost::spec_counts();
+        let on = translate_spec(&w, SPEC_MAXMIN);
+        let after = super::xcost::spec_counts();
+        assert!(after.0 > before.0 && after.1 > before.1, "the pass saw or proved nothing: {before:?} -> {after:?}");
+        assert_eq!(fixes(&on.dxil), 0, "a fix proved needless stayed (max {max}, c {c})");
+    }
+    // +0 against a value that may be -0: kept (max(+0, -0) is +0 on the console, either on
+    // the host).
+    let w = maxmin_program(true, int(0));
+    assert!(fixes(&translate_spec(&w, SPEC_MAXMIN).dxil) > 0, "the fix of max(+0, x) was left out");
+    // Nothing known: kept; the probe (tests only) leaves it out all the same.
+    let w = maxmin_unknown();
+    assert!(fixes(&translate_spec(&w, SPEC_MAXMIN).dxil) > 0, "an unknown pair's fix was left out");
+    assert_eq!(fixes(&translate_spec(&w, SPEC_MAXMIN | SPEC_PROBE_MAXMIN).dxil), 0, "the probe kept a fix");
+}
+
+/// `v2 = data[(v1 & 63)]` from the read-only view at [`SRV_DWORD`]: an offset of at most
+/// 252 bytes, so its clamp is the identity; the store's offset (the thread's index in the
+/// dispatch, from the group) is not bounded and keeps its clamp.
+fn small_read() -> Reads {
+    let mut b = s_load_dwordx4_off(12, 4, SRV_DWORD * 4).to_vec();
+    b.push(vop2(V_AND_B32, 6, int(63), 1));
+    b.push(vop2(V_LSHLREV_B32, 6, int(2), 6));
+    b.extend(load_offen(2, 6, 12, 0));
+    (per_thread(&b), ResourceType::Srv)
+}
+
+/// The same read at `v1 << 2`: not bounded, kept.
+fn wide_read() -> Reads {
+    let mut b = s_load_dwordx4_off(12, 4, SRV_DWORD * 4).to_vec();
+    b.push(vop2(V_LSHLREV_B32, 6, int(2), 1));
+    b.extend(load_offen(2, 6, 12, 0));
+    (per_thread(&b), ResourceType::Srv)
+}
+
+fn translate_clamp(w: &Reads, bits: u32) -> HostShader {
+    let _o = SpecOverride::set(bits);
+    translate_used(&w.0, Some((SRV_DWORD, w.1)))
+}
+
+/// The buffer clamps in a container's code (`UMin` calls).
+fn clamps(dxil: &[u8]) -> usize {
+    disassemble(dxil).lines().filter(|l| l.contains("UMin(a,b)")).count()
+}
+
+#[test]
+fn clamp_off_is_byte_identical() {
+    for w in [small_read(), wide_read()] {
+        assert_eq!(translate_used(&w.0, Some((SRV_DWORD, w.1))).dxil, translate_clamp(&w, 0).dxil, "LARP_CLAMP_PROVE=0 changed the translation");
+    }
+}
+
+/// The disassembly's value definitions (`%name` -> right-hand side) and the offset operand
+/// of each raw / typed buffer access, in program order.
+fn accesses(dxil: &[u8]) -> (HashMap<String, String>, Vec<String>) {
+    let text = disassemble(dxil);
+    let mut defs = HashMap::new();
+    let mut offs = Vec::new();
+    for line in text.lines() {
+        let code = line.split(';').next().unwrap_or("").trim();
+        // A function's declaration names the access too: its operands are types, not offsets.
+        if code.starts_with("declare ") {
+            continue;
+        }
+        if let Some((lhs, rhs)) = code.split_once(" = ") {
+            if lhs.starts_with('%') {
+                defs.insert(lhs.to_string(), rhs.to_string());
+            }
+        }
+        for f in ["@dx.op.rawBufferLoad", "@dx.op.rawBufferStore", "@dx.op.bufferLoad", "@dx.op.bufferStore"] {
+            let Some(at) = code.find(f) else { continue };
+            let Some(open) = code[at..].find('(') else { continue };
+            let inner = &code[at + open + 1..];
+            let inner = &inner[..inner.find(')').unwrap_or(inner.len())];
+            let args: Vec<&str> = inner.split(", ").collect();
+            if let Some(a) = args.get(2) {
+                offs.push(a.split_whitespace().last().unwrap_or("").to_string());
+            }
+        }
+    }
+    (defs, offs)
+}
+
+/// The definitions `v` is built from (for a failure message).
+fn chain(defs: &HashMap<String, String>, v: &str) -> String {
+    let mut out = String::new();
+    let mut todo = vec![v.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(x) = todo.pop() {
+        if !seen.insert(x.clone()) || seen.len() > 40 { continue; }
+        let Some(d) = defs.get(&x) else { continue };
+        out.push_str(&format!("  {x} = {d}
+"));
+        for w in d.split(|c: char| c == ' ' || c == ',' || c == '(' || c == ')') {
+            if w.starts_with('%') { todo.push(w.to_string()); }
+        }
+    }
+    out
+}
+
+/// `UMin(x, K)`'s `x`, if `v` is defined by that call (`dx.op.binary` 40).
+fn umin_input(defs: &HashMap<String, String>, v: &str) -> Option<String> {
+    let d = defs.get(v)?;
+    let at = d.find("@dx.op.binary.i32(i32 40, ")?;
+    let rest = &d[at + "@dx.op.binary.i32(i32 40, ".len()..];
+    Some(rest.split(',').next()?.split_whitespace().last()?.to_string())
+}
+
+/// `UMin(x, K)`'s constant `K`, if `v` is defined by that call with a constant bound.
+fn umin_k(defs: &HashMap<String, String>, v: &str) -> Option<u64> {
+    let d = defs.get(v)?;
+    let at = d.find("@dx.op.binary.i32(i32 40, ")?;
+    let rest = &d[at + "@dx.op.binary.i32(i32 40, ".len()..];
+    let k = rest.split(',').nth(1)?.trim().trim_end_matches(')').split_whitespace().last()?;
+    k.parse::<i64>().ok().map(|k| k as u32 as u64)
+}
+
+/// The largest unsigned value `v` can take, read from the text (`None`: any 32-bit value).
+/// Integer rules only, each sound for every input: a constant; `UMin(x, K)` <= K; `lshr x, c`
+/// <= max(x) >> c (max(x) = 2^32 - 1 when unknown); `shl x, c` only when max(x) << c does
+/// not wrap; `add` only when the sum does not wrap; `or` <= the next power of two less one;
+/// `and` <= the smaller known side; `select` <= the larger arm. A loaded value, an input or
+/// the thread's index is unknown. (Replaces a check that took `lshr` of a loaded value as
+/// unbounded, although a shift right by a constant bounds any 32-bit value.)
+fn umax_text(defs: &HashMap<String, String>, v: &str, depth: u32) -> Option<u64> {
+    const ALL: u64 = 0xFFFF_FFFF;
+    if let Ok(c) = v.parse::<i64>() {
+        return Some(c as u32 as u64);
+    }
+    if depth > 32 {
+        return None;
+    }
+    let d = defs.get(v)?;
+    if let Some(k) = umin_k(defs, v) {
+        let x = umin_input(defs, v).and_then(|x| umax_text(defs, &x, depth + 1)).unwrap_or(ALL);
+        return Some(k.min(x));
+    }
+    let mut t = d.split_whitespace();
+    let op = t.next().unwrap_or("");
+    let rest: Vec<&str> = t.skip_while(|w| matches!(*w, "nuw" | "nsw" | "exact")).collect();
+    let rest = rest.join(" ");
+    let operands = |s: &str| -> Vec<String> { s.split(", ").map(|a| a.split_whitespace().last().unwrap_or("").to_string()).collect() };
+    let o = operands(rest.strip_prefix("i32 ").unwrap_or(&rest));
+    let m = |x: &str| umax_text(defs, x, depth + 1);
+    let shift = |x: &str| x.parse::<i64>().ok().filter(|c| (0..32).contains(c)).map(|c| c as u32);
+    match op {
+        "lshr" if o.len() == 2 => shift(&o[1]).map(|c| m(&o[0]).unwrap_or(ALL) >> c),
+        "shl" if o.len() == 2 => {
+            let c = shift(&o[1])?;
+            let x = m(&o[0])? << c;
+            (x <= ALL).then_some(x)
+        }
+        "add" if o.len() == 2 => {
+            let x = m(&o[0])? + m(&o[1])?;
+            (x <= ALL).then_some(x)
+        }
+        "or" if o.len() == 2 => {
+            let x = m(&o[0])?.max(m(&o[1])?);
+            Some((x + 1).next_power_of_two() - 1)
+        }
+        "and" if o.len() == 2 => match (m(&o[0]), m(&o[1])) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            _ => None,
+        },
+        "select" => {
+            let o = operands(&rest);
+            (o.len() == 3).then(|| Some(m(&o[1])?.max(m(&o[2])?))).flatten()
+        }
+        _ => None,
+    }
+}
+
+
+/// The pass runs on the lowering's clamps (positive control: it sees them and leaves some
+/// out), every access whose clamp input is not bounded keeps its clamp, and every clamp left
+/// out had an input bounded by construction (another clamp shifted, such as the view-shift
+/// and stride table reads at `UMin(slot, COUNT - 1) << 2`, `lower.rs` `shift_at`). Checked
+/// per access in the disassembly, not by a count: the lowering clamps more than the title's
+/// own offsets, so a count of every clamp is the wrong observer (it failed in the conductor's
+/// run2 although the pass was right: 8 -> 4, the 4 table reads). A read of a raw view through
+/// a table's list adds the view's byte shift, loaded, to its offset (`lower.rs` `shifted`),
+/// so even the masked read is not bounded here: the proof itself is
+/// `bitcode::spec::tests::bounded_clamps_go_and_the_others_stay`.
+#[test]
+fn clamps_seen_and_unbounded_kept() {
+    let off = clamps(&translate_clamp(&small_read(), 0).dxil);
+    assert!(off > 0, "no clamp in the translation (positive control)");
+    let before = super::xcost::spec_counts();
+    let _ = translate_clamp(&small_read(), SPEC_CLAMP);
+    let after = super::xcost::spec_counts();
+    assert!(after.2 > before.2, "the pass saw no clamp: {before:?} -> {after:?}");
+    for (name, w) in [("small", small_read()), ("wide", wide_read())] {
+        let (d0, a0) = accesses(&translate_clamp(&w, 0).dxil);
+        let (d1, a1) = accesses(&translate_clamp(&w, SPEC_CLAMP).dxil);
+        assert!(!a0.is_empty(), "{name}: no buffer access found in the disassembly (observer)");
+        assert_eq!(a0.len(), a1.len(), "{name}: the pass changed the accesses");
+        let mut unbounded = 0;
+        let mut gone = 0;
+        for (k, (o0, o1)) in a0.iter().zip(&a1).enumerate() {
+            let Some(x) = umin_input(&d0, o0) else {
+                // A constant offset (its clamp folded) is the only unclamped form allowed.
+                assert!(o0.parse::<i64>().is_ok(), "{name}: access {k} is not clamped with the switch off ({o0})");
+                continue;
+            };
+            // The clamp's own bound: the offset needs it only when it can exceed it.
+            let bound = umin_k(&d0, o0).unwrap_or(0);
+            let bounded = |d: &HashMap<String, String>, v: &str| umax_text(d, v, 0).is_some_and(|m| m <= bound);
+            if bounded(&d0, &x) {
+                // May go; if it went, the offset read instead is bounded.
+                if umin_input(&d1, o1).is_none() {
+                    gone += 1;
+                    assert!(bounded(&d1, o1), "{name}: access {k} lost its clamp, and its offset {o1} is not bounded by {bound:#x}\n{}", chain(&d1, o1));
+                }
+            } else {
+                unbounded += 1;
+                assert!(umin_input(&d1, o1).is_some(), "{name}: access {k}'s offset {x} is not bounded and lost its clamp\n{}", chain(&d0, &x));
+            }
+        }
+        assert!(unbounded >= 2, "{name}: fewer than two unbounded accesses (the read and the store): the observer sees nothing to keep");
+        if name == "wide" {
+            assert!(gone > 0, "wide: no clamp left out: the pass did nothing here (run2 saw 8 -> 4)");
+        }
+    }
+}
+
+#[test]
+fn spec_forms_validate() {
+    let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) else {
+        panic!("no DXIL validator: the forms are not checked");
+    };
+    for bits in [0, SPEC_MAXMIN, SPEC_MAXMIN | SPEC_PROBE_MAXMIN] {
+        for w in [maxmin_program(true, F_1_0), maxmin_program(false, int(0)), maxmin_unknown()] {
+            let mut dxil = translate_spec(&w, bits).dxil;
+            v.validate(&mut dxil).unwrap_or_else(|e| panic!("maxmin {bits}: {e}"));
+        }
+    }
+    for bits in [0, SPEC_CLAMP] {
+        for w in [small_read(), wide_read()] {
+            let mut dxil = translate_clamp(&w, bits).dxil;
+            v.validate(&mut dxil).unwrap_or_else(|e| panic!("clamp {bits}: {e}"));
+        }
+    }
+    let _ = SPEC_PLANT;
+}
+
+// ---- LARP_UNIFORM (GPU-RECOMPILE-1) ----
+
+use super::xcost::SPEC_UNIFORM;
+
+/// A scalar read of the read-only view (`s_buffer_load_dword` at byte 4: one read a wave on
+/// the console, a read every lane makes at the same address in the translation) into
+/// `v2`, plus a per-lane read at the thread's own offset added to it.
+fn scalar_srv_read() -> Reads {
+    let mut b = s_load_dwordx4_off(12, 4, SRV_DWORD * 4).to_vec();
+    b.extend(s_buffer_load_dword(20, 12, 4));
+    b.push(vop1(V_MOV_B32, 2, 20));
+    b.push(vop2(V_LSHLREV_B32, 6, int(4), 5));
+    b.extend(load_offen(7, 6, 12, 0));
+    b.push(vop2(V_ADD_NC_U32, 2, v(7), 2));
+    (per_thread(&b), ResourceType::Srv)
+}
+
+fn translate_uniform(w: &Reads, bits: u32) -> HostShader {
+    let _o = SpecOverride::set(bits);
+    translate_used(&w.0, Some((SRV_DWORD, w.1)))
+}
+
+/// `WaveReadLaneFirst` calls in a container's code.
+fn read_firsts(dxil: &[u8]) -> usize {
+    disassemble(dxil).lines().filter(|l| l.contains("@dx.op.waveReadLaneFirst")).count()
+}
+
+#[test]
+fn uniform_off_is_byte_identical() {
+    for w in [scalar_srv_read(), dominated_read(false), three_reads(false)] {
+        assert_eq!(translate_used(&w.0, Some((SRV_DWORD, w.1))).dxil, translate_uniform(&w, 0).dxil, "LARP_UNIFORM=0 changed the translation");
+    }
+}
+
+/// The scalar read is marked uniform (more `WaveReadLaneFirst` than off; the pass counts
+/// it: the positive control), the planted form differs from the exact one (the must-fail
+/// control the device differential relies on).
+#[test]
+fn uniform_marks_the_scalar_read() {
+    let w = scalar_srv_read();
+    let off = translate_uniform(&w, 0);
+    let before = super::xcost::uniform_counts();
+    let on = translate_uniform(&w, SPEC_UNIFORM);
+    let after = super::xcost::uniform_counts();
+    assert!(after.0 > before.0, "the pass saw no read: {before:?} -> {after:?}");
+    assert!(after.1 > before.1, "the pass marked no read: {before:?} -> {after:?}");
+    assert!(read_firsts(&on.dxil) > read_firsts(&off.dxil), "no WaveReadLaneFirst added");
+    let planted = translate_uniform(&w, SPEC_UNIFORM | SPEC_PLANT);
+    assert_ne!(planted.dxil, on.dxil, "the planted form is the exact one: the control cannot fail");
+}
+
+#[test]
+fn uniform_forms_validate() {
+    let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) else {
+        panic!("no DXIL validator: the forms are not checked");
+    };
+    for w in [scalar_srv_read(), dominated_read(false), three_reads(false)] {
+        for bits in [0, SPEC_UNIFORM, SPEC_UNIFORM | SPEC_PLANT, SPEC_UNIFORM | SPEC_MAXMIN | SPEC_CLAMP] {
+            let mut dxil = translate_uniform(&w, bits).dxil;
+            v.validate(&mut dxil).unwrap_or_else(|e| panic!("uniform {bits}: {e}"));
+        }
+    }
+}
+
+/// `LARP_NATIVE_IR`: the listed program is translated with the exact passes (its fix goes),
+/// any other program exactly as before; only the listed program's key changes.
+#[test]
+fn native_ir_runs_the_exact_passes_for_the_listed_program_only() {
+    use super::xcost::NativeIrOverride;
+    let w = maxmin_program(true, F_1_0);
+    let off = translate(&w);
+    assert!(fixes(&off.dxil) > 0, "the fix is not in the translation (positive control)");
+    let h: u64 = 0x1234_5678_9ABC_DEF0;
+    let listed = {
+        let _l = NativeIrOverride::set(h);
+        let _e = super::by_hash::enter_hash(h);
+        translate(&w)
+    };
+    assert_eq!(fixes(&listed.dxil), 0, "the listed program kept its fix");
+    let other = {
+        let _l = NativeIrOverride::set(h);
+        let _e = super::by_hash::enter_hash(h ^ 1);
+        translate(&w)
+    };
+    assert_eq!(other.dxil, off.dxil, "an unlisted program changed");
+    let d = [7u8; 32];
+    let _l = NativeIrOverride::set(h);
+    assert_ne!(super::by_hash::native_ir_keyed(h, d), d, "the listed program's key did not change");
+    assert_eq!(super::by_hash::native_ir_keyed(h ^ 1, d), d, "an unlisted program's key changed");
+    assert!(super::xcost::native_ir_count() > 0, "the positive control did not count the listed program");
+}
+
 // ---- on the devices ----
 
 #[cfg(windows)]
@@ -1083,4 +1467,31 @@ mod gpu {
         }
         assert!(ran > 0, "no SM 6.6 device");
     }
+
+    /// GPU-RECOMPILE-1: the max/min programs with the fix proved away give the fixed
+    /// results, bit for bit, on the devices over every input class; the planted form
+    /// (FMax <-> FMin at the sites left out) must differ (the control that the sites are
+    /// compared).
+    #[test]
+    fn maxmin_proved_results_are_the_fixed_ones() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bases: Vec<u32> = (0..64u32).map(|k| k << 26).chain([0, 1024, 0x8000_0000, 0xFFFF_FC00]).collect();
+        let mut ran = 0;
+        for warp in [false, true] {
+            let Ok(host) = device(warp) else { continue };
+            for (max, c) in [(true, F_1_0), (false, F_1_0), (true, F_NEG_1_0), (false, F_0_5)] {
+                let w = maxmin_program(max, c);
+                let (off, on) = (translate(&w), translate_spec(&w, SPEC_MAXMIN));
+                assert_ne!(off.dxil, on.dxil);
+                let a = run(&host, &off, &bases, 1).expect("off");
+                let b = run(&host, &on, &bases, 1).expect("on");
+                assert_eq!(a, b, "warp {warp}, max {max}, c {c}: the proved program's results differ");
+                let p = run(&host, &translate_spec(&w, SPEC_MAXMIN | SPEC_PLANT), &bases, 1).expect("planted");
+                assert_ne!(a, p, "warp {warp}, max {max}, c {c}: the planted form was not caught");
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
+
 }

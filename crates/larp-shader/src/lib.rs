@@ -148,13 +148,20 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// only when it does. `emit/bitcode/legacy.rs` is reached only by
 /// `bitcode::opt`'s `prove_legacy_muls()` under `emit::xcost::legacy_mul_prove()`
 /// (`LARP_LEGACY_MUL_PROVE`), and by `xcost::counts` for the end-of-load report, which
-/// makes nothing (`tests/sources.rs` holds the references to these known sites).
+/// makes nothing (`tests/sources.rs` holds the references to these known sites); it is
+/// in the key also when `LARP_MAXMIN_PROVE` runs (GPU-RECOMPILE-1: that pass reads its
+/// facts). `emit/bitcode/spec.rs` is reached only by `prove_maxmin_fixes()` under
+/// `maxmin_prove()` and `prove_clamps()` under `clamp_prove()`, and by `xcost::spec_counts`.
+/// `emit/bitcode/uniform.rs` is reached only by `uniform_recover()` under
+/// `xcost::uniform_recover()` (`LARP_UNIFORM`), and by `xcost::uniform_counts`.
 pub fn switched_sources() -> &'static [(&'static str, fn() -> bool, &'static str)] {
     &[
-        ("LARP_LEGACY_MUL_PROVE", emit::xcost::legacy_mul_prove, include_str!("emit/bitcode/legacy.rs")),
+        ("LARP_LEGACY_MUL_PROVE", emit::xcost::legacy_code_runs, include_str!("emit/bitcode/legacy.rs")),
         ("LARP_MESH_DECL_BOUNDS", emit::xcost::decl_bounds_on, include_str!("emit/mesh_bounds.rs")),
         ("LARP_MESH_SPLIT_GROUPS", emit::xcost::split_groups_on, include_str!("emit/mesh_split.rs")),
         ("LARP_MESH_REPACK", emit::xcost::repack_on, include_str!("emit/mesh_repack.rs")),
+        ("LARP_MAXMIN_PROVE", emit::xcost::spec_code_runs, include_str!("emit/bitcode/spec.rs")),
+        ("LARP_UNIFORM", emit::xcost::uniform_code_runs, include_str!("emit/bitcode/uniform.rs")),
     ]
 }
 
@@ -218,4 +225,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_DECL_BOUNDS",
     "LARP_MESH_SPLIT_GROUPS",
     "LARP_MESH_REPACK",
+    "LARP_MAXMIN_PROVE",
+    "LARP_CLAMP_PROVE",
+    "LARP_UNIFORM",
 ];

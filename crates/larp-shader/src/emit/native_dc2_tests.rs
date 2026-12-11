@@ -941,6 +941,12 @@ pub(super) struct Cmp {
     pub(super) beyond: u64,
     pub(super) classes: u64,
     pub(super) max_rel: f32,
+    /// GPU-RECOMPILE-1: the largest distance in last places of two differing finite values
+    /// of one sign, whatever the tolerance (`max_rel` is updated only above `abs`, so its 0
+    /// says nothing of the differences below that floor: DC-NATIVE-3 sec. 5).
+    pub(super) max_ulp: u32,
+    /// Values that differ in bits at all (within, beyond or class).
+    pub(super) differ: u64,
 }
 
 pub(super) fn compare(a: &Out, b: &Out, rel: f32, abs: f32) -> Cmp {
@@ -956,7 +962,11 @@ pub(super) fn compare(a: &Out, b: &Out, rel: f32, abs: f32) -> Cmp {
                 c.equal += 1;
                 continue;
             }
+            c.differ += 1;
             let (fx, fy) = (f32::from_bits(x), f32::from_bits(y));
+            if fx.is_finite() && fy.is_finite() && (x ^ y) >> 31 == 0 {
+                c.max_ulp = c.max_ulp.max((x & 0x7FFF_FFFF).abs_diff(y & 0x7FFF_FFFF));
+            }
             let cls = |v: u32, f: f32| if v == SENTINEL { 0 } else if f.is_nan() { 1 } else if f.is_infinite() { 2 } else { 3 };
             if cls(x, fx) != cls(y, fy) {
                 c.classes += 1;
@@ -1539,4 +1549,143 @@ fn native_dc2_940c2635_on_the_device() {
 #[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand"]
 fn native_dc2_2dc364df_on_the_device() {
     gi_on_the_device("2dc364df5d3278b8", 7);
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPU-RECOMPILE-1: translator switches on these programs (the specialized path, and the
+// translator-IR route for the exactness of DC-NATIVE-2's three: a program made by the
+// translator keeps the translation's operations, so its exactness is decided here at zero
+// tolerance).
+// ---------------------------------------------------------------------------------------------
+
+/// The program translated as a launch translates it, with translator switches `set` on this
+/// thread (`equiv_tests::switch_set`'s order: f16 form, legacy, loads, spec bits).
+fn translate_switched(container: &[u8], set: (u8, bool, u32, u32)) -> HostShader {
+    let _o = super::xcost::Override::set(set.0, set.1, set.2);
+    let _s = super::xcost::SpecOverride::set(set.3);
+    translate_as_launched(container)
+}
+
+/// `LARP_EQUIV_SWITCHES` (as `equiv_tests`): the switched translation of `hash` against the
+/// translation with every switch off, bit for bit, on the program's cases; the planted form
+/// must be caught; then both timed on the large case.
+fn switches_on_the_device(hash: &str, case: &dyn Fn(&BTreeMap<(u32, u32), Ty>, u32, u32, u64, u32) -> Case, modes: u32) {
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let switches = env("LARP_EQUIV_SWITCHES").expect("LARP_EQUIV_SWITCHES names the switches (legacy,maxmin,clamp,f16=..,loads=..,probe-legacy,probe-maxmin)");
+    let set = super::equiv_tests::switch_set(&switches);
+    let probe = set.3 & (super::xcost::SPEC_PROBE_LEGACY | super::xcost::SPEC_PROBE_MAXMIN) != 0;
+    let container = std::fs::read(dir().join(format!("{hash}.cdxil"))).expect("container");
+    let off = translate_switched(&container, (super::xcost::F16_BITS, false, 0, 0));
+    let before = (super::xcost::counts(), super::xcost::spec_counts());
+    let uni_before = super::xcost::uniform_counts();
+    let on = translate_switched(&container, set);
+    let after = (super::xcost::counts(), super::xcost::spec_counts());
+    let uni_after = super::xcost::uniform_counts();
+    eprintln!(
+        "{hash}: uniform reads {} seen / {} marked, {} branches marked, {} wave tests folded",
+        uni_after.0 - uni_before.0, uni_after.1 - uni_before.1, uni_after.2 - uni_before.2, uni_after.3 - uni_before.3
+    );
+    eprintln!(
+        "{hash} switches {switches}: legacy guards {} seen / {} left out; max/min fixes {} / {}; clamps {} / {}; {} -> {} bytes",
+        after.0.1 - before.0.1, after.0.2 - before.0.2, after.1.0 - before.1.0, after.1.1 - before.1.1,
+        after.1.2 - before.1.2, after.1.3 - before.1.3, off.dxil.len(), on.dxil.len()
+    );
+    if on.dxil == off.dxil {
+        eprintln!("{hash}: NO EVENT: the switches change nothing in this program");
+        return;
+    }
+    let typed = typed_entries(&dumpbin(&off.dxil));
+    let host = Host::new().expect("device");
+    let (root, off_pso) = host.compute_pipeline(&off).expect("the translation's pipeline");
+    let on_pso = host.compute_pipeline_with(&root, &on.dxil).expect("the switched translation's pipeline");
+    let planted = translate_switched(&container, (set.0, set.1, set.2, set.3 | super::xcost::SPEC_PLANT));
+    let plant_pso = (planted.dxil != on.dxil).then(|| host.compute_pipeline_with(&root, &planted.dxil).expect("the planted pipeline"));
+    let mut caught = false;
+    for mode in 0..modes {
+        let c = case(&typed, 64, 32, 300 + u64::from(mode), mode);
+        let a = run(&host, &root, &off, &[&off_pso], &c, 1, None);
+        let (_, wrote, _, _) = coverage(&a);
+        assert!(wrote > 0, "{hash} case {mode}: the translation wrote nothing");
+        let b = run(&host, &root, &off, &[&on_pso], &c, 1, None);
+        let d = compare(&a, &b, 0.0, 0.0);
+        eprintln!(
+            "{hash} case {mode}: switched vs translation: {} values, {wrote} written, {} differ in bits (largest {} last places), {} classes",
+            d.values, d.differ, d.max_ulp, d.classes
+        );
+        if !probe {
+            assert!(d.differ == 0, "{hash} case {mode}: the switched translation is not bit-equal");
+        }
+        if let Some(p) = &plant_pso {
+            let pr = run(&host, &root, &off, &[p], &c, 1, None);
+            let pd = compare(&a, &pr, 0.0, 0.0);
+            eprintln!("{hash} case {mode}: planted: {} differ", pd.differ);
+            caught |= pd.differ > 0;
+        }
+    }
+    if !probe {
+        assert!(plant_pso.is_some(), "{hash}: nothing planted (no site a pass left out): the comparison is not shown to see the sites");
+        assert!(caught, "{hash}: the planted form was never caught (absence of observation, not a pass)");
+    }
+    let big = case(&typed, 512, 256, 900, 0);
+    let reps: u32 = env("LARP_NATIVE_REPS").map_or(16, |r| r.parse().expect("reps"));
+    let med = |p: &ID3D12PipelineState| {
+        let mut v: Vec<f64> = (0..5).map(|_| run(&host, &root, &off, &[p], &big, reps, None).us).collect();
+        v.sort_by(f64::total_cmp);
+        v[2]
+    };
+    let (ta, tb) = (med(&off_pso), med(&on_pso));
+    eprintln!(
+        "{hash} card time (512x256), median of 5 x {reps}: translation {ta:.2} us, switches {switches} {tb:.2} us ({:.3}x){}",
+        ta / tb,
+        if probe { " [PROBE: not exact, an upper bound]" } else { "" }
+    );
+}
+
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR and LARP_EQUIV_SWITCHES: run by hand"]
+fn switches_34fb51b8_on_the_device() {
+    switches_on_the_device("34fb51b8a0312e82", &case_34fb, 5);
+}
+
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR and LARP_EQUIV_SWITCHES: run by hand"]
+fn switches_940c2635_on_the_device() {
+    switches_on_the_device("940c2635dc1312f4", &case_gi, 4);
+}
+
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR and LARP_EQUIV_SWITCHES: run by hand"]
+fn switches_2dc364df_on_the_device() {
+    switches_on_the_device("2dc364df5d3278b8", &case_gi, 4);
+}
+
+/// GPU-RECOMPILE-1 item 4: DC-NATIVE-2's natives against the translation at ZERO tolerance,
+/// with the size of every difference (the observer DC-NATIVE-3 found blind below 2^-7).
+#[test]
+#[ignore = "the title's programs, named by LARP_NATIVE_DIR: run by hand"]
+fn natives_dc2_exactness_at_zero_tolerance() {
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    type CaseFn = fn(&BTreeMap<(u32, u32), Ty>, u32, u32, u64, u32) -> Case;
+    let programs: [(&str, CaseFn, u32); 3] =
+        [("34fb51b8a0312e82", case_34fb, 5), ("940c2635dc1312f4", case_gi, 4), ("2dc364df5d3278b8", case_gi, 4)];
+    let host = Host::new().expect("device");
+    for (hash, case, modes) in programs {
+        let container = std::fs::read(dir().join(format!("{hash}.cdxil"))).expect("container");
+        let t = translate_as_launched(&container);
+        let typed = typed_entries(&dumpbin(&t.dxil));
+        let (root, t_pso) = host.compute_pipeline(&t).expect("the translation's pipeline");
+        for (form, defs) in [("fused", &[][..]), ("exact", &["NATIVE_EXACT"][..])] {
+            let pso = host.compute_pipeline_with(&root, &native(hash, defs)).expect("a native pipeline");
+            for mode in 0..modes {
+                let c = case(&typed, 64, 32, 100 + u64::from(mode), mode);
+                let a = run(&host, &root, &t, &[&t_pso], &c, 1, None);
+                let b = run(&host, &root, &t, &[&pso], &c, 1, None);
+                let d = compare(&a, &b, 0.0, 0.0);
+                eprintln!(
+                    "{hash} {form} case {mode}: {} values, {} differ in bits, largest {} last places, {} classes",
+                    d.values, d.differ, d.max_ulp, d.classes
+                );
+            }
+        }
+    }
 }

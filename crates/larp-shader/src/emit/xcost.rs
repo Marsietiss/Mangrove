@@ -25,6 +25,17 @@
 //! - `LARP_LEGACY_MUL_PROVE` ([`legacy_mul_prove`]): `1` runs the clean-up pass that
 //!   drops a legacy multiply's zero guard where it proves the plain product has the same
 //!   bits for every input (`bitcode/legacy.rs`).
+//! - `LARP_MAXMIN_PROVE` ([`maxmin_prove`], GPU-RECOMPILE-1): `1` runs the clean-up pass
+//!   that drops the max/min two-zeros fix where it proves the fix gives the host's own
+//!   result for every input (`bitcode/spec.rs`).
+//! - `LARP_CLAMP_PROVE` ([`clamp_prove`], GPU-RECOMPILE-1): `1` runs the clean-up pass that
+//!   drops a buffer offset's clamp `UMin(x, K)` where it proves `x <= K` for every input
+//!   (`bitcode/spec.rs`; the clamp's purpose, no out-of-range access, is kept).
+//! - `LARP_UNIFORM` ([`uniform_recover`], GPU-RECOMPILE-1): `1` recovers the console's
+//!   scalar work: values proved the same in every lane of a wave (reads of read-only views
+//!   at invariant addresses, branches and wave tests on invariant values) are marked uniform
+//!   with `WaveReadLaneFirst` so the host keeps them in its uniform registers and branches
+//!   once per wave (`bitcode/uniform.rs`; exact: each marked value is the value itself).
 //! - `LARP_XLATE_LOADS` ([`xlate_loads`]): clean-up passes over raw buffer reads, from
 //!   the open upstream pull request 3145 (`bitcode/opt.rs`, `coalesce_raw_loads` and the
 //!   dominated reads in `merge`): `wide` (bit 1), adjacent one-dword reads of one view at
@@ -446,16 +457,96 @@ pub fn f16_native() -> u8 {
         return f16;
     }
     static FORM: OnceLock<u8> = OnceLock::new();
-    *FORM.get_or_init(|| parse_f16(std::env::var("LARP_F16_NATIVE").ok().as_deref()))
+    let form = *FORM.get_or_init(|| parse_f16(std::env::var("LARP_F16_NATIVE").ok().as_deref()));
+    // `LARP_NATIVE_IR`: a listed program's narrowings take the exact add form.
+    if form == F16_BITS && native_ir_current() { F16_ADD } else { form }
 }
 
-/// `LARP_LEGACY_MUL_PROVE` set and not `0`.
+/// `LARP_LEGACY_MUL_PROVE` set and not `0` (or the program being translated is listed in
+/// `LARP_NATIVE_IR`).
 pub fn legacy_mul_prove() -> bool {
     if let Some((_, legacy, _)) = overridden() {
         return legacy;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on(std::env::var("LARP_LEGACY_MUL_PROVE").ok().as_deref()))
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_LEGACY_MUL_PROVE").ok().as_deref())) || native_ir_current()
+}
+
+/// `LARP_NATIVE_IR` (GPU-RECOMPILE-1): a comma list of programs (hashes as the layer names
+/// them, 16 hex digits, or a prefix of at least 8) whose translation is made with every
+/// exact pass of the translator on: the legacy-multiply guard proof, the max/min fix proof,
+/// the buffer-clamp proof, the uniform recovery (`LARP_UNIFORM`), the dominated rereads
+/// (`LARP_XLATE_LOADS=dom`), and the f16 add form where `LARP_F16_NATIVE` is unset (each
+/// exact by construction: the program's own translation with only provably identical values
+/// replaced, so it keeps the translation's operations and their rounding). It is the native
+/// form made from the translator's IR, per program, with no decompiler. Not in
+/// `crate::SWITCHES`: it enters only the listed programs' keys (`by_hash::rules_for`, with
+/// the code of the passes), so every other program keeps its kept translation. Unset or
+/// empty: no program listed, byte-identical translations and keys.
+pub fn native_ir_listed(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(t) = NATIVE_IR_OVERRIDE.get() {
+        return t == h;
+    }
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| parse_native_ir(std::env::var("LARP_NATIVE_IR").ok().as_deref()));
+    if list.is_empty() || h == 0 {
+        return false;
+    }
+    let name = format!("{h:016x}");
+    list.iter().any(|p| name.starts_with(p.as_str()))
+}
+
+pub(crate) fn parse_native_ir(v: Option<&str>) -> Vec<String> {
+    v.unwrap_or("")
+        .split([',', ' ', ';'])
+        .map(|p| p.trim().trim_start_matches("0x").to_ascii_lowercase())
+        .filter(|p| (8..=16).contains(&p.len()) && p.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect()
+}
+
+/// Listed programs translated with the exact passes since the start (distinct; a positive
+/// control: 0 with programs listed means none of them was translated, not that none ran).
+static NATIVE_IR_SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+/// Whether the program being translated on this thread is listed in `LARP_NATIVE_IR`.
+fn native_ir_current() -> bool {
+    let h = super::by_hash::current_hash();
+    if !native_ir_listed(h) {
+        return false;
+    }
+    if let Ok(mut seen) = NATIVE_IR_SEEN.lock() {
+        seen.get_or_insert_with(Default::default).insert(h);
+    }
+    true
+}
+
+/// Distinct `LARP_NATIVE_IR` programs translated with the exact passes since the start.
+pub fn native_ir_count() -> usize {
+    NATIVE_IR_SEEN.lock().map_or(0, |s| s.as_ref().map_or(0, |s| s.len()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_IR_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, `LARP_NATIVE_IR` lists exactly `hash` on this thread.
+#[cfg(test)]
+pub(crate) struct NativeIrOverride(Option<u64>);
+
+#[cfg(test)]
+impl NativeIrOverride {
+    pub(crate) fn set(hash: u64) -> Self {
+        Self(NATIVE_IR_OVERRIDE.replace(Some(hash)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for NativeIrOverride {
+    fn drop(&mut self) {
+        NATIVE_IR_OVERRIDE.set(self.0);
+    }
 }
 
 /// `LARP_XLATE_LOADS`'s passes ([`LOADS_WIDE`], [`LOADS_DOM`]).
@@ -464,7 +555,122 @@ pub fn xlate_loads() -> u32 {
         return loads;
     }
     static BITS: OnceLock<u32> = OnceLock::new();
-    *BITS.get_or_init(|| parse_loads(std::env::var("LARP_XLATE_LOADS").ok().as_deref()))
+    let bits = *BITS.get_or_init(|| parse_loads(std::env::var("LARP_XLATE_LOADS").ok().as_deref()));
+    // `LARP_NATIVE_IR`: a listed program's dominated rereads give the earlier read's value
+    // (exact: the same place, no write between).
+    if native_ir_current() { bits | LOADS_DOM } else { bits }
+}
+
+/// `LARP_MAXMIN_PROVE` and `LARP_CLAMP_PROVE` (GPU-RECOMPILE-1, `bitcode/spec.rs`), as
+/// bits of [`SpecOverride`].
+pub const SPEC_MAXMIN: u32 = 1;
+pub const SPEC_CLAMP: u32 = 2;
+/// `LARP_UNIFORM` as a bit of [`SpecOverride`].
+pub const SPEC_UNIFORM: u32 = 4;
+/// Tests only, never a switch (the device differential's controls; read through
+/// [`spec_test_bits`], 0 outside tests): every legacy-multiply guard left out, proved or
+/// not (an upper bound of the guard's cost on the card, NOT exact; needs
+/// `LARP_LEGACY_MUL_PROVE`'s pass to run).
+pub const SPEC_PROBE_LEGACY: u32 = 1 << 8;
+/// Tests only: every max/min fix left out, proved or not (upper bound, NOT exact).
+pub const SPEC_PROBE_MAXMIN: u32 = 1 << 9;
+/// Tests only: each site a pass leaves out is also made wrong (the must-fail control).
+pub const SPEC_PLANT: u32 = 1 << 16;
+
+#[cfg(test)]
+thread_local! {
+    static SPEC_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, `LARP_MAXMIN_PROVE` / `LARP_CLAMP_PROVE` read as the bits given on this
+/// thread, and the test-only probe and plant bits are set.
+#[cfg(test)]
+pub(crate) struct SpecOverride(Option<u32>);
+
+#[cfg(test)]
+impl SpecOverride {
+    pub(crate) fn set(bits: u32) -> Self {
+        Self(SPEC_OVERRIDE.replace(Some(bits)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SpecOverride {
+    fn drop(&mut self) {
+        SPEC_OVERRIDE.set(self.0);
+    }
+}
+
+#[cfg(test)]
+fn spec_overridden() -> Option<u32> {
+    SPEC_OVERRIDE.get()
+}
+
+#[cfg(not(test))]
+fn spec_overridden() -> Option<u32> {
+    None
+}
+
+/// The test-only probe and plant bits ([`SPEC_PROBE_LEGACY`], [`SPEC_PROBE_MAXMIN`],
+/// [`SPEC_PLANT`]); always 0 outside tests.
+pub fn spec_test_bits() -> u32 {
+    spec_overridden().unwrap_or(0) & !(SPEC_MAXMIN | SPEC_CLAMP | SPEC_UNIFORM)
+}
+
+/// `LARP_MAXMIN_PROVE` set and not `0`.
+pub fn maxmin_prove() -> bool {
+    if let Some(bits) = spec_overridden() {
+        return bits & SPEC_MAXMIN != 0;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_MAXMIN_PROVE").ok().as_deref())) || native_ir_current()
+}
+
+/// `LARP_CLAMP_PROVE` set and not `0`.
+pub fn clamp_prove() -> bool {
+    if let Some(bits) = spec_overridden() {
+        return bits & SPEC_CLAMP != 0;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_CLAMP_PROVE").ok().as_deref())) || native_ir_current()
+}
+
+/// `LARP_UNIFORM` set and not `0` (or the program being translated is listed in
+/// `LARP_NATIVE_IR`).
+pub fn uniform_recover() -> bool {
+    if let Some(bits) = spec_overridden() {
+        return bits & SPEC_UNIFORM != 0;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_UNIFORM").ok().as_deref())) || native_ir_current()
+}
+
+/// Whether `bitcode/uniform.rs`'s code runs (`LARP_UNIFORM`).
+pub fn uniform_code_runs() -> bool {
+    uniform_recover()
+}
+
+/// (reads seen by `LARP_UNIFORM`'s pass, read components marked uniform, branches marked,
+/// wave tests folded) since the start; 0 seen when off.
+pub fn uniform_counts() -> (u64, u64, u64, u64) {
+    super::bitcode::uniform::counts()
+}
+
+/// Whether `bitcode/legacy.rs`'s code runs: its own pass, or `LARP_MAXMIN_PROVE`'s,
+/// which reads its facts (the file is in the translator's key exactly then).
+pub fn legacy_code_runs() -> bool {
+    legacy_mul_prove() || maxmin_prove()
+}
+
+/// Whether `bitcode/spec.rs`'s code runs (`LARP_MAXMIN_PROVE` or `LARP_CLAMP_PROVE`).
+pub fn spec_code_runs() -> bool {
+    maxmin_prove() || clamp_prove()
+}
+
+/// (max/min fixes seen by `LARP_MAXMIN_PROVE`'s pass, left out, buffer clamps seen by
+/// `LARP_CLAMP_PROVE`'s pass, left out) since the start; 0 seen when off.
+pub fn spec_counts() -> (u64, u64, u64, u64) {
+    super::bitcode::spec::counts()
 }
 
 pub(crate) fn parse_f16(v: Option<&str>) -> u8 {
@@ -517,6 +723,22 @@ mod tests {
         assert_eq!(parse_loads(Some("255")), LOADS_ALL);
     }
 
+    #[test]
+    fn native_ir_lists_parse() {
+        assert!(parse_native_ir(None).is_empty());
+        assert!(parse_native_ir(Some("")).is_empty());
+        assert_eq!(parse_native_ir(Some("87df99711607dd60, 0xDF4B2C77")), vec!["87df99711607dd60", "df4b2c77"]);
+        // Too short, too long, not hex: ignored (a typo lists nothing rather than everything).
+        assert!(parse_native_ir(Some("87df,87df99711607dd6000,zzzzzzzz")).is_empty());
+    }
+
+    /// `LARP_NATIVE_IR` is not a global switch of the key: it enters the listed programs'
+    /// keys only (`by_hash::rules_for`).
+    #[test]
+    fn native_ir_is_not_a_global_switch() {
+        assert!(!crate::SWITCHES.contains(&"LARP_NATIVE_IR"));
+    }
+
     /// The switches decided per program are switches of the cache key, and the three whose
     /// effect is known only after translation are not among them (they stay in every
     /// program's key).
@@ -525,7 +747,7 @@ mod tests {
         for name in PER_PROGRAM {
             assert!(crate::SWITCHES.contains(name), "{name} is not in larp_shader::SWITCHES");
         }
-        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS"] {
+        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS", "LARP_MAXMIN_PROVE", "LARP_CLAMP_PROVE", "LARP_UNIFORM"] {
             assert!(!PER_PROGRAM.contains(&name), "{name} is decided only after translation");
         }
     }
@@ -541,7 +763,7 @@ mod tests {
     /// Every switch is part of what a kept translation was made with.
     #[test]
     fn every_switch_is_in_the_cache_key() {
-        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS", "LARP_MESH_LOOP"] {
+        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS", "LARP_MESH_LOOP", "LARP_MAXMIN_PROVE", "LARP_CLAMP_PROVE", "LARP_UNIFORM"] {
             assert!(crate::SWITCHES.contains(&name), "{name} is not in larp_shader::SWITCHES");
         }
     }

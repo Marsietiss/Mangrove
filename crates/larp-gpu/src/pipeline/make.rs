@@ -2033,6 +2033,32 @@ fn progress() {
                     if let Some(report) = crate::shader_cache::key_report() {
                         tracing::info!("shader cache per-program key: {report}");
                     }
+                    // GPU-RECOMPILE-1: what the exact passes did in the translations made in
+                    // this run. A translation taken from the shader cache runs no pass, so 0
+                    // seen with a warm cache is no observation, not no site.
+                    {
+                        use larp_shader::emit::xcost as x;
+                        if x::maxmin_prove() || x::clamp_prove() || x::legacy_mul_prove() || x::uniform_recover() || std::env::var_os("LARP_NATIVE_IR").is_some() {
+                            let (_, legacy_seen, legacy_proven) = x::counts();
+                            let (fix_seen, fix_proven, clamp_seen, clamp_proven) = x::spec_counts();
+                            let (uniform_reads, uniform_marked, uniform_branches, uniform_folded) = x::uniform_counts();
+                            tracing::info!(
+                                legacy_seen,
+                                legacy_proven,
+                                fix_seen,
+                                fix_proven,
+                                clamp_seen,
+                                clamp_proven,
+                                uniform_reads,
+                                uniform_marked,
+                                uniform_branches,
+                                uniform_folded,
+                                native_ir_programs = x::native_ir_count(),
+                                translated_this_run = shader_cache_misses,
+                                "exact passes (LARP_LEGACY_MUL_PROVE / LARP_MAXMIN_PROVE / LARP_CLAMP_PROVE / LARP_UNIFORM / LARP_NATIVE_IR) in the translations made this run (cache hits run none)"
+                            );
+                        }
+                    }
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),

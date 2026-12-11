@@ -301,6 +301,18 @@ pub fn run(
         u8::from(larp_shader::emit::xcost::legacy_mul_prove()),
         larp_shader::emit::xcost::xlate_loads()
     );
+    let (fix_seen, fix_proven, clamp_seen, clamp_proven) = larp_shader::emit::xcost::spec_counts();
+    println!(
+        "             max/min fixes {fix_seen} seen, {fix_proven} left out (LARP_MAXMIN_PROVE={}); buffer clamps          {clamp_seen} seen, {clamp_proven} left out (LARP_CLAMP_PROVE={}); 0 seen when off;          {} LARP_NATIVE_IR programs translated with every exact pass",
+        u8::from(larp_shader::emit::xcost::maxmin_prove()),
+        u8::from(larp_shader::emit::xcost::clamp_prove()),
+        larp_shader::emit::xcost::native_ir_count()
+    );
+    let (uni_reads, uni_marked, uni_branches, uni_folded) = larp_shader::emit::xcost::uniform_counts();
+    println!(
+        "uniform      {uni_reads} reads seen, {uni_marked} read values marked uniform, {uni_branches} branches marked uniform, {uni_folded} wave tests folded (LARP_UNIFORM={} or LARP_NATIVE_IR; 0 seen when off)",
+        u8::from(larp_shader::emit::xcost::uniform_recover())
+    );
     println!(
         "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
          without a live lane leaves at, {} every lane goes on past; listed with --list); {} \

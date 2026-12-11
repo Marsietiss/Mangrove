@@ -510,14 +510,33 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
-    rules_digest(
+    let d = rules_digest(
         h,
         program.as_ref(),
         r,
         super::host_uses_wave32(),
         #[cfg(test)]
         None,
-    )
+    );
+    native_ir_keyed(h, d)
+}
+
+/// GPU-RECOMPILE-1: a program listed in `LARP_NATIVE_IR` (`xcost::native_ir_listed`) is
+/// translated with the exact passes, so its key takes a tag, the f16 form and the passes'
+/// code; any other program's digest is `d` as it was.
+pub(super) fn native_ir_keyed(h: u64, d: [u8; 32]) -> [u8; 32] {
+    if !super::xcost::native_ir_listed(h) {
+        return d;
+    }
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(b"LARP_NATIVE_IR:legacy,maxmin,clamp,uniform,dom,f16-add");
+    for text in [include_str!("bitcode/legacy.rs"), include_str!("bitcode/spec.rs"), include_str!("bitcode/uniform.rs")] {
+        let text = crate::key_text(text);
+        k.update(&(text.len() as u64).to_le_bytes());
+        k.update(text.as_bytes());
+    }
+    *k.finalize().as_bytes()
 }
 
 fn rules_digest(

@@ -829,6 +829,12 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            // `LARP_UNIFORM` adds `WaveReadLaneFirst` to programs that had no wave op: the
+            // flag must then be declared (the validator: "Flags must match usage"). Off, the
+            // pass adds nothing and this does not run.
+            if used.wave_ops && crate::emit::xcost::uniform_recover() {
+                self.flags |= flags::WAVE_OPS;
+            }
         }
         // Native 16-bit types where a 16-bit float is left (`LARP_F16_NATIVE=1`); no
         // module has one otherwise, and nothing changes for it.

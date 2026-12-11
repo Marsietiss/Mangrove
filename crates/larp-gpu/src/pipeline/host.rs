@@ -867,18 +867,28 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
+        // DC-NATIVE-3: each stage's code, a native graphics program's where one is listed and switched on
+        // (`crate::native::graphics_code`); else, and always for compute, the translation's bytes as before.
+        // The name on disk below hashes these bytes, so only pipelines with a native stage get new names.
+        let picked: Vec<(&[u8], Option<usize>)> = stages
+            .iter()
+            .map(|&(s, _, quad)| match translation(s, quad) {
+                Some(t) if compute.is_none() => crate::native::graphics_code(&s.hash, s.stage, quad, &t.host.dxil),
+                t => (code_slice(t), None),
+            })
+            .collect();
+        let natives: Vec<usize> = picked.iter().filter_map(|p| p.1).collect();
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            picked.get(i).map(|p| p.0).filter(|c| !c.is_empty()).map_or(D3D12_SHADER_BYTECODE::default(), |c| {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: c.as_ptr().cast(),
+                    BytecodeLength: c.len(),
+                }
+            })
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| picked.get(i).map_or(&[][..], |p| p.0);
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -966,6 +976,11 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
+                    // DC-NATIVE-3: refused with a native stage: made again with the translation's code.
+                    if !natives.is_empty() {
+                        natives.iter().for_each(|&i| crate::native::graphics_refused(i));
+                        return Self::new(shaders, Some(g), quad);
+                    }
                     return None;
                 }
             };
@@ -1087,6 +1102,11 @@ impl HostPipeline {
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
+                // DC-NATIVE-3: refused with a native stage: made again with the translation's code.
+                if !natives.is_empty() {
+                    natives.iter().for_each(|&i| crate::native::graphics_refused(i));
+                    return Self::new(shaders, Some(g), quad);
+                }
                 return None;
             }
         };

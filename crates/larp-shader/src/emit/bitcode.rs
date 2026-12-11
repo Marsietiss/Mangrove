@@ -11,6 +11,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub mod legacy;
 pub mod opt;
 mod pairs;
+pub mod spec;
+pub mod uniform;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).

@@ -528,9 +528,33 @@ impl Module {
         if crate::emit::xcost::legacy_mul_prove() && self.prove_legacy_muls().proven > 0 {
             dead_clean = false;
         }
+        // `LARP_MAXMIN_PROVE` / `LARP_CLAMP_PROVE` (`bitcode/spec.rs`, GPU-RECOMPILE-1); off,
+        // nothing here runs. A fix or clamp left out leaves its compare unread: dead pass again.
+        if crate::emit::xcost::maxmin_prove() && self.prove_maxmin_fixes().proven > 0 {
+            dead_clean = false;
+        }
+        if crate::emit::xcost::clamp_prove() && self.prove_clamps().proven > 0 {
+            dead_clean = false;
+        }
+        // `LARP_UNIFORM` (`bitcode/uniform.rs`, GPU-RECOMPILE-1); off, nothing here runs. It
+        // may declare `waveReadLaneFirst`: the dead pass then reads the effects afresh.
+        let mut declared = false;
+        if crate::emit::xcost::uniform_recover() {
+            let funcs = self.funcs.len();
+            if self.uniform_recover().changed() {
+                dead_clean = false;
+            }
+            declared = self.funcs.len() != funcs;
+        }
         if passes & DEAD != 0 {
             if !dead_clean {
-                let effects = effects.as_deref().expect("effects computed");
+                let fresh;
+                let effects = if declared {
+                    fresh = self.effects();
+                    &fresh[..]
+                } else {
+                    effects.as_deref().expect("effects computed")
+                };
                 self.drop_dead_insts(effects);
             }
             self.drop_unused_functions();

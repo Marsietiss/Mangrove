@@ -164,7 +164,7 @@ const SCOPED: &[&str] = &[
     "emit/sites/plan.rs",
 ];
 /// LARP-CACHE-KEY-2: translator files only a switch reaches (`larp_shader::switched_sources`).
-const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "emit/mesh_split.rs", "emit/mesh_repack.rs"];
+const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "emit/mesh_split.rs", "emit/mesh_repack.rs", "emit/bitcode/spec.rs", "emit/bitcode/uniform.rs"];
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
     "emit/cache_key_tests.rs",
@@ -490,6 +490,67 @@ fn switched_code_is_reached_only_under_its_switch() {
     assert!(found.iter().any(|(n, l)| n == "emit/lower.rs" && l.contains("legacy::counts")), "the planted reach was not seen");
 }
 
+/// GPU-RECOMPILE-1: the lines outside the switched files (and the modules only tests
+/// compile) that reach into `emit/bitcode/spec.rs`.
+fn spec_reaches(texts: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, text) in texts {
+        if SWITCHED.contains(&name.as_str()) || AUX.contains(&name.as_str()) {
+            continue;
+        }
+        for line in larp_shader::key_text(text).lines() {
+            let l = line.trim();
+            if l.starts_with("//") {
+                continue;
+            }
+            if l.contains("spec::") || l.contains("mod spec") || l.contains("prove_maxmin_fixes") || l.contains("prove_clamps") || l.contains("fix_is_identity") || l.contains("umax(") {
+                out.push((name.clone(), l.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// GPU-RECOMPILE-1: `emit/bitcode/spec.rs` is reached only at its known sites: its module
+/// line, its two passes each under its switch, and the report's counts; so it is in the
+/// key exactly when `LARP_MAXMIN_PROVE` or `LARP_CLAMP_PROVE` runs it, and `legacy.rs`
+/// (whose facts the max/min pass reads) is in the key when either of its two users runs.
+/// Must fail: a planted reach from the lowering is named.
+#[test]
+fn spec_code_is_reached_only_under_its_switches() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let mut texts: Vec<(String, String)> = files
+        .iter()
+        .map(|p| (p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(p).unwrap()))
+        .collect();
+    let mut expected: Vec<(String, String)> = [
+        ("emit/bitcode.rs", "pub mod spec;"),
+        ("emit/bitcode/opt.rs", "if crate::emit::xcost::maxmin_prove() && self.prove_maxmin_fixes().proven > 0 {"),
+        ("emit/bitcode/opt.rs", "if crate::emit::xcost::clamp_prove() && self.prove_clamps().proven > 0 {"),
+        ("emit/xcost.rs", "super::bitcode::spec::counts()"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    expected.sort();
+    let mut found = spec_reaches(&texts);
+    found.sort();
+    assert_eq!(found, expected, "a new reach into a switched file: audit the key");
+    let switched = larp_shader::switched_sources();
+    let spec = switched.iter().find(|s| s.2 == std::fs::read_to_string(src.join("emit/bitcode/spec.rs")).unwrap());
+    assert!(spec.is_some(), "spec.rs is not in switched_sources");
+    // legacy.rs's accessor runs with the max/min pass too (the pass reads its facts).
+    let legacy = switched.iter().find(|s| s.2 == std::fs::read_to_string(src.join("emit/bitcode/legacy.rs")).unwrap()).unwrap();
+    assert_eq!(legacy.1(), larp_shader::emit::xcost::legacy_mul_prove() || larp_shader::emit::xcost::maxmin_prove());
+    let lower = texts.iter_mut().find(|(n, _)| n == "emit/lower.rs").unwrap();
+    lower.1.push_str("\nfn planted() { let _ = super::bitcode::spec::counts(); }\n");
+    let found = spec_reaches(&texts);
+    assert!(found.iter().any(|(n, l)| n == "emit/lower.rs" && l.contains("spec::counts")), "the planted reach was not seen");
+}
+
 /// LARP-CACHE-KEY-2: a switched file is in the digest only with its code running: off, an
 /// edit of it leaves the digest (so the key) as it is; on, the edit changes it (must fail),
 /// and on and off are different digests.
@@ -518,4 +579,64 @@ fn a_switched_file_is_in_the_key_only_when_its_switch_runs_it() {
     let running = accessor();
     let expect = if running { on } else { off };
     assert_eq!(&expect, larp_shader::translator_digest());
+}
+
+/// GPU-RECOMPILE-1: the lines outside the switched files (and the modules only tests
+/// compile) that reach into `emit/bitcode/uniform.rs`.
+fn uniform_reaches(texts: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, text) in texts {
+        if SWITCHED.contains(&name.as_str()) || AUX.contains(&name.as_str()) {
+            continue;
+        }
+        for line in larp_shader::key_text(text).lines() {
+            let l = line.trim();
+            if l.starts_with("//") {
+                continue;
+            }
+            if l.contains("uniform::") || l.contains("mod uniform") || l.contains(".uniform_recover()") || l.contains("invariant_insts") {
+                out.push((name.clone(), l.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// GPU-RECOMPILE-1: `emit/bitcode/uniform.rs` is reached only at its known sites: its
+/// module line, its pass under `LARP_UNIFORM` (the line before the call is the gate), and
+/// the report's counts; so it is in the key exactly when its switch runs it. Must fail: a
+/// planted reach from the lowering is named.
+#[test]
+fn uniform_code_is_reached_only_under_its_switch() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let mut texts: Vec<(String, String)> = files
+        .iter()
+        .map(|p| (p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(p).unwrap()))
+        .collect();
+    let mut expected: Vec<(String, String)> = [
+        ("emit/bitcode.rs", "pub mod uniform;"),
+        ("emit/bitcode/opt.rs", "if self.uniform_recover().changed() {"),
+        ("emit/xcost.rs", "super::bitcode::uniform::counts()"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    expected.sort();
+    let mut found = uniform_reaches(&texts);
+    found.sort();
+    assert_eq!(found, expected, "a new reach into a switched file: audit the key");
+    let opt = &texts.iter().find(|(n, _)| n == "emit/bitcode/opt.rs").unwrap().1;
+    let lines: Vec<&str> = opt.lines().map(str::trim).collect();
+    let at = lines.iter().position(|l| l.contains("self.uniform_recover()")).unwrap();
+    assert!(lines[..at].iter().rev().take(3).any(|l| l.starts_with("if crate::emit::xcost::uniform_recover() {")), "the pass is not under its switch");
+    let switched = larp_shader::switched_sources();
+    let entry = switched.iter().find(|s| s.2 == std::fs::read_to_string(src.join("emit/bitcode/uniform.rs")).unwrap());
+    assert!(entry.is_some_and(|e| e.0 == "LARP_UNIFORM"), "uniform.rs is not in switched_sources under LARP_UNIFORM");
+    let lower = texts.iter_mut().find(|(n, _)| n == "emit/lower.rs").unwrap();
+    lower.1.push_str("\nfn planted() { let _ = super::bitcode::uniform::counts(); }\n");
+    let found = uniform_reaches(&texts);
+    assert!(found.iter().any(|(n, l)| n == "emit/lower.rs" && l.contains("uniform::counts")), "the planted reach was not seen");
 }

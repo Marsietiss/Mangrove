@@ -13,6 +13,10 @@
 //!   disassembly; every heap handle of the program traces to one);
 //! - `LARP_EQUIV_REPLACEMENT`: the replacement's container (compiled as the build does);
 //! - `LARP_EQUIV_PLANTED`: a replacement that must give other bytes;
+//! - `LARP_EQUIV_PREPASS`, `LARP_EQUIV_PLANTED_PREPASS`: a constant-bank native's prepass (DC-NATIVE-3;
+//!   run before every dispatch of the replacement) and its must-fail form; `LARP_EQUIV_KONST_DWORD`
+//!   (default 6) the user-data dword of the constants' slot;
+//! - `LARP_EQUIV_REPS` (default 64): dispatches per timed batch (5 batches; 256 for DC-NATIVE-3);
 //! - `LARP_EQUIV_GROUPS` (default 16): groups dispatched;
 //! - `LARP_EQUIV_RUNS` (default 4): runs of the translation that find its own races;
 //! - `LARP_EQUIV_ULP` (default 0): last places a float may differ by (counted; see the test);
@@ -173,7 +177,28 @@ struct Run {
 }
 
 fn run(host: &Host, shader: &HostShader, list: &[Entry], groups: u32, reps: u32) -> Result<Run, String> {
+    run_with(host, shader, None, list, groups, reps)
+}
+
+/// DC-NATIVE-3: a constant-bank native's dispatch-uniform values, `KONST_BYTES` at most, written by its
+/// one-thread prepass through a raw view in `KONST_UAV` and read by the program through a constant view
+/// of the same bytes in `KONST_CBV`; the user-data dword `konst_dword()` names the slot each reads
+/// (larp-gpu native.rs `konst_region`, draw.rs `native_konst_record`: the game's order).
+const KONST_BYTES: u32 = 4096;
+const KONST_UAV: u32 = 8;
+const KONST_CBV: u32 = 9;
+
+/// `LARP_EQUIV_KONST_DWORD` (default 6): the user-data dword of the constants' slot.
+fn konst_dword() -> usize {
+    env("LARP_EQUIV_KONST_DWORD").map_or(6, |d| d.parse().expect("konst dword"))
+}
+
+/// [`run`], with a prepass (compiled with the program's root signature) dispatched as one group before
+/// every dispatch of the program, as the game does: prepass writes the region, a transition makes it
+/// constant-buffer readable, the program reads it, a transition returns it.
+fn run_with(host: &Host, shader: &HostShader, prepass: Option<&[u8]>, list: &[Entry], groups: u32, reps: u32) -> Result<Run, String> {
     let (root, pso) = host.compute_pipeline(shader)?;
+    let pre = prepass.map(|d| host.compute_pipeline_with(&root, d)).transpose()?;
     let device = &host.device;
     let e = |e: windows::core::Error| e.to_string();
     // SAFETY: D3D12 calls on live objects with valid descriptions; every resource outlives
@@ -285,6 +310,24 @@ fn run(host: &Host, shader: &HostShader, list: &[Entry], groups: u32, reps: u32)
             }
         }
         let lists = upload(device, &list_words);
+        let konst = if pre.is_some() {
+            let k = buffer(device, u64::from(KONST_BYTES), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: KONST_BYTES / 4, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+                },
+            };
+            device.CreateUnorderedAccessView(&k, None, Some(&uav), at(KONST_UAV));
+            device.CreateConstantBufferView(
+                Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: k.GetGPUVirtualAddress(), SizeInBytes: KONST_BYTES }),
+                at(KONST_CBV),
+            );
+            Some(k)
+        } else {
+            None
+        };
         // Root parameters: user data, then the root views in register order.
         cl.SetDescriptorHeaps(&[Some(heap.clone())]);
         cl.SetComputeRootSignature(&root);
@@ -316,6 +359,12 @@ fn run(host: &Host, shader: &HostShader, list: &[Entry], groups: u32, reps: u32)
             };
         }
         cl.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+        if pre.is_some() {
+            let k = konst_dword();
+            if k >= ud.len() || shader.user_data.iter().any(|u| u.index as usize == k) {
+                return Err(format!("user-data dword {k} is not free in this program's {} dwords", ud.len()));
+            }
+        }
         let stamps: ID3D12QueryHeap = {
             let mut q: Option<ID3D12QueryHeap> = None;
             device
@@ -335,7 +384,19 @@ fn run(host: &Host, shader: &HostShader, list: &[Entry], groups: u32, reps: u32)
                     },
                 }]);
             }
-            cl.Dispatch(groups, 1, 1);
+            if let (Some(pre), Some(k)) = (&pre, &konst) {
+                let at_k = konst_dword() as u32;
+                cl.SetComputeRoot32BitConstant(0, KONST_UAV, at_k);
+                cl.SetPipelineState(pre);
+                cl.Dispatch(1, 1, 1);
+                cl.ResourceBarrier(&[transition(k, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);
+                cl.SetComputeRoot32BitConstant(0, KONST_CBV, at_k);
+                cl.SetPipelineState(&pso);
+                cl.Dispatch(groups, 1, 1);
+                cl.ResourceBarrier(&[transition(k, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            } else {
+                cl.Dispatch(groups, 1, 1);
+            }
         }
         cl.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
         cl.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamp_back, 0);
@@ -394,6 +455,7 @@ fn run(host: &Host, shader: &HostShader, list: &[Entry], groups: u32, reps: u32)
             outputs.push((n, bytes));
         }
         drop(keep);
+        drop(konst);
         Ok(Run { outputs, us })
     }
 }
@@ -666,6 +728,11 @@ fn equiv_replacement_writes_what_the_translation_writes() {
     assert!(list.iter().any(|e| e.kind.written()), "no written view listed");
     let host = Host::new().expect("device");
     let with = |path: &str| HostShader { dxil: std::fs::read(path).expect("replacement"), ..translated.clone() };
+    // DC-NATIVE-3: a constant-bank native runs its prepass first (LARP_EQUIV_PREPASS, the `prepass`
+    // variant); LARP_EQUIV_PLANTED_PREPASS (NATIVE_PREPASS + NATIVE_PLANTED=1: every value's low bit
+    // flipped) must then be caught with the good program, the control that the constants are read.
+    let prepass: Option<Vec<u8>> = env("LARP_EQUIV_PREPASS").map(|p| std::fs::read(p).expect("prepass"));
+    let pre = prepass.as_deref();
     let t = run(&host, &translated, &list, groups, 1).expect("the translation");
     // The positive control that the program ran and wrote: texels the translation
     // changed from what the views held.
@@ -713,7 +780,7 @@ fn equiv_replacement_writes_what_the_translation_writes() {
     // against a translation whose operations carry no precise mark, so the driver may
     // fuse its multiply-adds (one rounding where the replacement has two). Counted.
     let ulp: u32 = env("LARP_EQUIV_ULP").map_or(0, |u| u.parse().expect("ulp"));
-    let r = run(&host, &with(&replacement), &list, groups, 1).expect("the replacement");
+    let r = run_with(&host, &with(&replacement), pre, &list, groups, 1).expect("the replacement");
     let diff = differences(t, &r, &list, &skip, ulp);
     eprintln!(
         "compared {} written views, {} bytes, {racy_total} racing texels left out; {} texels differ within {ulp} last places (largest {})",
@@ -724,10 +791,18 @@ fn equiv_replacement_writes_what_the_translation_writes() {
     );
     assert!(diff.beyond.is_empty(), "the replacement differs from the translation: {:#?}", diff.beyond);
     if let Some(planted) = env("LARP_EQUIV_PLANTED") {
-        let p = run(&host, &with(&planted), &list, groups, 1).expect("the planted replacement");
+        let p = run_with(&host, &with(&planted), pre, &list, groups, 1).expect("the planted replacement");
         let diff = differences(t, &p, &list, &skip, ulp);
         eprintln!("planted: {:?}", diff.beyond);
         assert!(!diff.beyond.is_empty(), "a planted wrong replacement was not caught: the comparison does not see the outputs");
+        if pre.is_some() {
+            let bad = env("LARP_EQUIV_PLANTED_PREPASS").expect("LARP_EQUIV_PLANTED_PREPASS: the must-fail prepass of a constant-bank native");
+            let bad = std::fs::read(bad).expect("planted prepass");
+            let p = run_with(&host, &with(&replacement), Some(&bad), &list, groups, 1).expect("the planted prepass");
+            let diff = differences(t, &p, &list, &skip, ulp);
+            eprintln!("planted prepass: {:?}", diff.beyond);
+            assert!(!diff.beyond.is_empty(), "a planted wrong prepass was not caught: the program does not read the constants");
+        }
     } else {
         panic!("LARP_EQUIV_PLANTED names the must-fail replacement: without it the comparison is not shown to see anything");
     }
@@ -737,7 +812,7 @@ fn equiv_replacement_writes_what_the_translation_writes() {
     let (mut a, mut b) = (Vec::new(), Vec::new());
     for _ in 0..5 {
         a.push(run(&host, &translated, &list, groups, reps).expect("timing").us);
-        b.push(run(&host, &with(&replacement), &list, groups, reps).expect("timing").us);
+        b.push(run_with(&host, &with(&replacement), pre, &list, groups, reps).expect("timing").us);
     }
     let med = |v: &mut Vec<f64>| {
         v.sort_by(f64::total_cmp);
@@ -745,7 +820,152 @@ fn equiv_replacement_writes_what_the_translation_writes() {
     };
     let (ta, tb) = (med(&mut a), med(&mut b));
     eprintln!(
-        "card time a dispatch of {groups} groups, median of 5 x {reps}: translation {ta:.2} us, replacement {tb:.2} us ({:.2}x); runs {a:.2?} / {b:.2?}",
+        "card time a dispatch of {groups} groups (replacement: prepass included when set), median of 5 x {reps}: translation {ta:.2} us, replacement {tb:.2} us ({:.2}x); runs {a:.2?} / {b:.2?}",
         ta / tb
+    );
+}
+
+/// GPU-RECOMPILE-1: translator switches as `LARP_EQUIV_SWITCHES` names them, a comma list
+/// of `legacy`, `maxmin`, `clamp`, `f16=<form>`, `loads=<bits>` (unnamed = off), read as
+/// (f16 form, legacy, loads, spec bits).
+pub(super) fn switch_set(text: &str) -> (u8, bool, u32, u32) {
+    let (mut f16, mut legacy, mut loads, mut spec) = (super::xcost::F16_BITS, false, 0u32, 0u32);
+    for part in text.split([',', '+', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, value) = part.split_once('=').unwrap_or((part, "1"));
+        match name {
+            "legacy" => legacy = value != "0",
+            "maxmin" => spec |= super::xcost::SPEC_MAXMIN,
+            "clamp" => spec |= super::xcost::SPEC_CLAMP,
+            "uniform" => spec |= super::xcost::SPEC_UNIFORM,
+            // the `LARP_NATIVE_IR` form: every exact pass
+            "ir" => {
+                legacy = true;
+                spec |= super::xcost::SPEC_MAXMIN | super::xcost::SPEC_CLAMP | super::xcost::SPEC_UNIFORM;
+                loads |= super::xcost::LOADS_DOM;
+                f16 = super::xcost::F16_ADD;
+            }
+            "f16" => f16 = super::xcost::parse_f16(Some(value)),
+            "loads" => loads = super::xcost::parse_loads(Some(value)),
+            "probe-legacy" => {
+                legacy = true;
+                spec |= super::xcost::SPEC_PROBE_LEGACY;
+            }
+            "probe-maxmin" => spec |= super::xcost::SPEC_MAXMIN | super::xcost::SPEC_PROBE_MAXMIN,
+            other => panic!("LARP_EQUIV_SWITCHES: unknown switch {other}"),
+        }
+    }
+    (f16, legacy, loads, spec)
+}
+
+/// The program translated as a launch translates it with switches `set` on this thread.
+fn translate_switched(container: &str, set: (u8, bool, u32, u32)) -> HostShader {
+    let _o = super::xcost::Override::set(set.0, set.1, set.2);
+    let _s = super::xcost::SpecOverride::set(set.3);
+    translate_as_launched(container)
+}
+
+/// GPU-RECOMPILE-1: the translation with translator switches on against the translation
+/// with every switch off, on the device, every written byte compared (as
+/// [`equiv_replacement_writes_what_the_translation_writes`], whose inputs and views it
+/// takes), then both timed. The switches leave the program's interface as it is, so both
+/// run with one root signature.
+///
+/// - `LARP_EQUIV_SWITCHES`: the switches on ([`switch_set`]), e.g. `legacy,maxmin,clamp`.
+///   The must-fail control is the same set with each site a pass left out made wrong
+///   (`xcost::SPEC_PLANT`): it must differ, or the comparison is not shown to see the sites
+///   (a set that leaves nothing out of this program is reported and not compared: no event,
+///   said as such). A `probe-*` entry (tests only) leaves out every site of a pattern
+///   whether proved or not: NOT exact; its run prints the differences and the time and
+///   asserts nothing about equality (the upper bound of what the pattern costs).
+#[test]
+#[ignore = "a title's program and translator switches, named by LARP_EQUIV_*: run by hand on the device"]
+fn equiv_switches_write_what_the_translation_writes() {
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(container), Some(views), Some(switches)) =
+        (env("LARP_EQUIV_CONTAINER"), env("LARP_EQUIV_VIEWS"), env("LARP_EQUIV_SWITCHES"))
+    else {
+        panic!("LARP_EQUIV_CONTAINER, LARP_EQUIV_VIEWS and LARP_EQUIV_SWITCHES name the program, its views and the switches");
+    };
+    let set = switch_set(&switches);
+    let probe = set.3 & (super::xcost::SPEC_PROBE_LEGACY | super::xcost::SPEC_PROBE_MAXMIN) != 0;
+    let groups: u32 = env("LARP_EQUIV_GROUPS").map_or(16, |g| g.parse().expect("groups"));
+    let off = translate_switched(&container, (super::xcost::F16_BITS, false, 0, 0));
+    let before = (super::xcost::counts(), super::xcost::spec_counts());
+    let uni_before = super::xcost::uniform_counts();
+    let on = translate_switched(&container, set);
+    let after = (super::xcost::counts(), super::xcost::spec_counts());
+    let uni_after = super::xcost::uniform_counts();
+    eprintln!(
+        "uniform reads {} seen / {} marked, {} branches marked, {} wave tests folded",
+        uni_after.0 - uni_before.0, uni_after.1 - uni_before.1, uni_after.2 - uni_before.2, uni_after.3 - uni_before.3
+    );
+    eprintln!(
+        "switches {switches}: legacy guards {} seen / {} left out; max/min fixes {} / {}; clamps {} / {}; {} -> {} bytes of DXIL",
+        after.0.1 - before.0.1,
+        after.0.2 - before.0.2,
+        after.1.0 - before.1.0,
+        after.1.1 - before.1.1,
+        after.1.2 - before.1.2,
+        after.1.3 - before.1.3,
+        off.dxil.len(),
+        on.dxil.len()
+    );
+    if on.dxil == off.dxil {
+        eprintln!("NO EVENT: the switches change nothing in this program (nothing compared, nothing timed)");
+        return;
+    }
+    let list = entries(&std::fs::read_to_string(&views).expect("views"));
+    assert!(list.iter().any(|e| e.kind.written()), "no written view listed");
+    // Phase lines: run2 (12-10 23:56) ended six arms with exit code 1 and no panic text at
+    // different points (U_Lim: an outside kill or the driver); the last phase line says where.
+    eprintln!("phase: device");
+    let host = Host::new().expect("device");
+    eprintln!("phase: translation runs");
+    let runs: u32 = env("LARP_EQUIV_RUNS").map_or(4, |r| r.parse().expect("runs"));
+    let mut all = Vec::new();
+    for _ in 0..runs.max(1) {
+        all.push(run(&host, &off, &list, groups, 1).expect("the translation"));
+    }
+    let skip = unstable(&all);
+    let t = &all[0];
+    let written: usize = t.outputs.iter().map(|(_, b)| b.len() / 16).sum();
+    let racy: usize = skip.iter().map(|v| v.iter().filter(|u| **u).count()).sum();
+    assert!(racy < written, "every written texel races: nothing stable left to compare");
+    let ulp: u32 = env("LARP_EQUIV_ULP").map_or(0, |u| u.parse().expect("ulp"));
+    let r = run(&host, &on, &list, groups, 1).expect("the switched translation");
+    let diff = differences(t, &r, &list, &skip, ulp);
+    eprintln!(
+        "compared {} written views, {written} texels, {racy} racing left out; {} texels differ beyond {ulp} last places, {} within (largest {})",
+        t.outputs.len(),
+        diff.beyond.len(),
+        diff.near,
+        diff.near_max
+    );
+    if !probe {
+        assert!(diff.beyond.is_empty(), "the switched translation differs from the translation: {:#?}", diff.beyond);
+        let planted = translate_switched(&container, (set.0, set.1, set.2, set.3 | super::xcost::SPEC_PLANT));
+        assert_ne!(planted.dxil, on.dxil, "nothing planted: no site a pass left out (the f16 / loads switches have no plant here: use equiv_replacement_writes_what_the_translation_writes with LARP_EQUIV_PLANTED)");
+        eprintln!("phase: planted run");
+        let p = run(&host, &planted, &list, groups, 1).expect("the planted translation");
+        let pd = differences(t, &p, &list, &skip, ulp);
+        eprintln!("planted: {} texels differ", pd.beyond.len());
+        assert!(!pd.beyond.is_empty(), "the planted form was not caught: the sites left out do not reach the compared outputs with these inputs (absence of observation, not a pass)");
+    }
+    let reps: u32 = env("LARP_EQUIV_REPS").map_or(64, |r| r.parse().expect("reps"));
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for round in 0..5 {
+        eprintln!("phase: timing round {round}");
+        a.push(run(&host, &off, &list, groups, reps).expect("timing").us);
+        b.push(run(&host, &on, &list, groups, reps).expect("timing").us);
+    }
+    let med = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let (ta, tb) = (med(&mut a), med(&mut b));
+    eprintln!(
+        "card time a dispatch of {groups} groups, median of 5 x {reps}: translation {ta:.2} us, switches {switches} {tb:.2} us ({:.3}x){}; runs {a:.2?} / {b:.2?}",
+        ta / tb,
+        if probe { " [PROBE: not exact, an upper bound of the pattern's cost]" } else { "" }
     );
 }

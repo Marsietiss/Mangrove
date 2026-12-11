@@ -155,19 +155,42 @@ fn natives(root: &Path) {
         println!("cargo:rerun-if-changed={}", path.display());
         let stem = path.file_stem().and_then(|s| s.to_str()).expect("a native source's name");
         let (hash, stage) = stem.split_once('.').expect("<hash>.compute.hlsl");
-        assert!(stage == "compute" && hash.len() == 16, "{}: native programs are <16 hex>.compute.hlsl", path.display());
+        // DC-NATIVE-3: pixel and mesh programs too (src/native.rs `GRAPHICS`): the fused and exact variants only
+        // (a graphics stage has no check mode), compiled for their stage's target.
+        let target = match stage {
+            "compute" => "cs_6_6",
+            "pixel" => "ps_6_6",
+            "mesh" => "ms_6_6",
+            _ => "",
+        };
+        assert!(!target.is_empty() && hash.len() == 16, "{}: native programs are <16 hex>.<compute|pixel|mesh>.hlsl", path.display());
         let src_text = std::fs::read_to_string(path).unwrap_or_default();
-        let variants: &[(&str, &[&str])] = if src_text.contains("// native: texel-check") { &TEXEL_VARIANTS } else { &VARIANTS };
+        const GRAPHICS_VARIANTS: [(&str, &[&str]); 2] = [("fused", &[]), ("exact", &["NATIVE_EXACT"])];
+        let variants: &[(&str, &[&str])] = if stage != "compute" {
+            &GRAPHICS_VARIANTS
+        } else if src_text.contains("// native: texel-check") {
+            &TEXEL_VARIANTS
+        } else {
+            &VARIANTS
+        };
+        // DC-NATIVE-3 (`// native: prepass`): a one-thread variant that fills the program's constant
+        // region before its `1` / `check` variants run (src/native.rs `konst_region`).
+        let prepass: &[(&str, &[&str])] =
+            if stage == "compute" && src_text.contains("// native: prepass") { &[("prepass", &["NATIVE_PREPASS"])] } else { &[] };
+        // DC-NATIVE-3 (`// native: all-gis`): every variant -Gis. Code generated from the translation's
+        // DXIL keeps the translation's arithmetic only with every operation precise (LARP-SHADER-1:
+        // without -Gis ~500 texels of 915ed81e differ).
+        let all_gis = src_text.contains("// native: all-gis");
         // `// native: exact-gis`: the exact variants compile with every operation precise (-Gis),
         // the zero-optimization control; the fused variants keep -O3 (the 915ed81e lesson: precise
         // marks stop fusion and cost speed).
         let exact_gis = src_text.contains("// native: exact-gis");
-        for &(variant, defines) in variants {
+        for &(variant, defines) in variants.iter().chain(prepass) {
             for heap in HEAPS {
                 let to = dir.join(format!("{hash}-{variant}-{heap}.dxil"));
                 let mut command = std::process::Command::new(&dxc);
-                command.args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-enable-16bit-types", "-O3", "-Qstrip_reflect", "-Qstrip_debug"]);
-                if exact_gis && defines.contains(&"NATIVE_EXACT") {
+                command.args(["-nologo", "-T", target, "-E", "main", "-HV", "2021", "-enable-16bit-types", "-O3", "-Qstrip_reflect", "-Qstrip_debug"]);
+                if all_gis || (exact_gis && defines.contains(&"NATIVE_EXACT")) {
                     command.arg("-Gis");
                 }
                 command.arg(format!("-DLARP_VIEW_HEAP_SIZE={heap}u"));

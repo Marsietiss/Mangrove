@@ -427,6 +427,21 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
+/// DC-NATIVE-3: a native program's prepass wrote `size` bytes of `buffer` from `offset` as unordered
+/// access (compute); the program that follows reads them as constants (compute). One buffer barrier
+/// on the range: the order and the visibility of the prepass's writes to the constant reads.
+pub(crate) fn written_for_constants(list: &crate::host::HostList, buffer: &ID3D12Resource, offset: u64, size: u64) {
+    const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+    let barrier = [Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER],
+        resource: buffer.as_raw(),
+        offset,
+        size,
+    }];
+    record(&list.list7, &[], &barrier, &[]);
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),

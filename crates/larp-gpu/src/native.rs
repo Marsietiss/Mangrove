@@ -81,6 +81,11 @@ impl Mode {
     pub(crate) fn checks(self) -> bool {
         matches!(self, Mode::Check | Mode::CheckExact)
     }
+    /// DC-NATIVE-3: whether this mode's variant reads the prepass's constant buffer (the
+    /// `exact` variants of a program with a prepass are its group-shared control: no prepass).
+    pub(crate) fn konst(self) -> bool {
+        matches!(self, Mode::Fused | Mode::Check)
+    }
 }
 
 /// The tolerance of check mode for the fused form, in last places of an output half (the
@@ -116,6 +121,17 @@ pub(crate) struct Contract {
     pub(crate) threads: [u32; 3],
     /// The immediate samplers it declares (the four words of each `s<n>`).
     pub(crate) samplers: &'static [[u32; 4]],
+    /// DC-NATIVE-3: `Some(n)`: the translation must declare `n` immediate samplers, their words not
+    /// compared. Only for native code GENERATED from the translation's own DXIL
+    /// (tools/native-gen): it samples through the translation's root signature (the same object,
+    /// `pso`), so its `s<n>` are the translation's by construction; the count guards a translator
+    /// that numbers them otherwise. `None`: `samplers` word for word.
+    pub(crate) sampler_count: Option<usize>,
+    /// DC-NATIVE-3: `Some(dword)`: the program's `1` / `check` variants read their dispatch-uniform
+    /// values from a constant buffer a one-thread `prepass` variant fills first ([`konst_region`]);
+    /// the slot (a raw UAV for the prepass, a CBV for the program) goes in user-data dword `dword`,
+    /// one the translation does not read. `None`: no prepass.
+    pub(crate) konst: Option<u32>,
     /// The root parameter slots that must hold a bound, indexed table at the dispatch.
     pub(crate) tables: &'static [u8],
     /// How its check mode compares.
@@ -141,6 +157,8 @@ pub(crate) static NATIVES: &[Native] = &[
             threads: [16, 16, 1],
             samplers: &[],
             tables: &[0],
+            sampler_count: None,
+            konst: None,
             check: CheckKind::Half { tol_ulp: FUSED_TOL_ULP },
         },
     },
@@ -157,6 +175,8 @@ pub(crate) static NATIVES: &[Native] = &[
             threads: [8, 4, 1],
             samplers: &[[146, 12582912, 335544320, 0], [146, 12582912, 340787200, 0]],
             tables: &[0, 1],
+            sampler_count: None,
+            konst: None,
             check: CheckKind::Texel { dword: 6, tol_rel: 0.0078125, tol_abs: 0.0078125 },
         },
     },
@@ -173,6 +193,8 @@ pub(crate) static NATIVES: &[Native] = &[
             threads: [8, 4, 1],
             samplers: &[[146, 12582912, 340787200, 0], [438, 12582912, 407896064, 0]],
             tables: &[0, 1],
+            sampler_count: None,
+            konst: None,
             check: CheckKind::Texel { dword: 7, tol_rel: 0.0078125, tol_abs: 0.0078125 },
         },
     },
@@ -186,10 +208,43 @@ pub(crate) static NATIVES: &[Native] = &[
             threads: [8, 4, 1],
             samplers: &[[146, 12582912, 340787200, 0], [438, 12582912, 407896064, 0]],
             tables: &[0, 1],
+            sampler_count: None,
+            konst: None,
             check: CheckKind::Texel { dword: 7, tol_rel: 0.0078125, tol_abs: 0.0078125 },
         },
     },
+    // DC-NATIVE-3: the volumetric scattering gathers (CS_Gather_Classified_19 / _3 / _2, one source,
+    // one class each; INDIRECT over their class's tiles, in parts of 65,535 groups with the group base
+    // in dword 7). GENERATED from the translation's DXIL (tools/native-gen): the translation's
+    // arithmetic statement for statement (every variant -Gis), its dispatch-uniform values computed
+    // once by a prepass into a constant buffer (dword 6); `exact` = the group-shared form (control).
+    // Check: bit for bit (tolerance 0), the check word in dword 3. Interface MEASURED 22:1x 12-10
+    // (`shader replaced ... interface=` of the combined translator): user data 4:0/Table 5:1/Table
+    // 7:0/Other(260), t252 t253, samplers s0..s7.
+    Native { hash: "87df99711607dd60", switch: "LARP_NATIVE_87DF9971", contract: FOG_WAVE },
+    Native { hash: "915ed81ea580a276", switch: "LARP_NATIVE_915ED81E", contract: FOG_WAVE },
+    Native { hash: "8bbcbda6008eaa37", switch: "LARP_NATIVE_8BBCBDA6", contract: FOG_8X4 },
 ];
+
+/// DC-NATIVE-3: the gathers' interface (sec. 2 of notes/current/DC-NATIVE-3.md); 87df9971 and
+/// 915ed81e are one console wave a group (32 x 1), 8bbcbda6 a tile of 8 x 4.
+const FOG_USER_DATA: &[(u32, RootType, u8, u32)] = &[
+    (4, RootType::Table, 0, 0),
+    (5, RootType::Table, 1, 0),
+    (7, RootType::Other(larp_shader::emit::USER_GROUP_BASE), 0, 0),
+];
+const FOG_WAVE: Contract = Contract {
+    user_data: FOG_USER_DATA,
+    root_srvs: &[larp_shader::emit::SLOT_TABLES, larp_shader::emit::SLOT_SHIFTS],
+    half_places: &[],
+    threads: [32, 1, 1],
+    samplers: &[],
+    tables: &[0, 1],
+    sampler_count: Some(8),
+    konst: Some(6),
+    check: CheckKind::Texel { dword: 3, tol_rel: 0.0, tol_abs: 0.0 },
+};
+const FOG_8X4: Contract = Contract { threads: [8, 4, 1], ..FOG_WAVE };
 
 /// Why a dispatch of a native candidate ran the translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,11 +269,13 @@ pub(crate) enum Refusal {
     Scratch,
     /// Check mode: the dispatch's groups do not fit the scratch.
     TooLarge,
+    /// DC-NATIVE-3: the prepass's constant region or its two slots could not be had.
+    Konst,
 }
 
-const REFUSALS: usize = 9;
+const REFUSALS: usize = 10;
 const REFUSAL_NAMES: [&str; REFUSALS] =
-    ["interface", "replaced", "pipeline", "table", "no view", "format", "shape", "scratch", "too large"];
+    ["interface", "replaced", "pipeline", "table", "no view", "format", "shape", "scratch", "too large", "constants"];
 
 /// Per program: candidates, native, checked, refused by reason.
 struct Counts {
@@ -278,7 +335,10 @@ pub(crate) fn interface_holds(c: &Contract, t: &larp_shader::emit::HostShader) -
         && t.root_uavs.is_empty()
         && t.root_indexed_views.is_empty()
         && half == want_half
-        && t.samplers == c.samplers
+        && match c.sampler_count {
+            Some(n) => t.samplers.len() == n,
+            None => t.samplers == c.samplers,
+        }
 }
 
 /// A dispatch's candidate program: its index, when its switch is on and the pipeline is a
@@ -456,6 +516,42 @@ pub(crate) fn scratch() -> Option<ID3D12Resource> {
         .map(|s| s.buffer.clone())
 }
 
+// --- The prepass's constants (DC-NATIVE-3) ------------------------------------------------------
+
+/// One prepass's region: room for 1024 dwords (tools/native-gen asserts a program fits), a whole
+/// number of 256-byte constant-buffer placements.
+pub(crate) const KONST_BYTES: u64 = 4096;
+/// Regions in the ring. A region is written again 4096 native dispatches later; between, every
+/// list in which the earlier main pass read it has run (a list boundary orders all its accesses
+/// before the next list's, and a frame holds a few such dispatches), so no read of a region
+/// overlaps its next write. Within one list the regions of consecutive dispatches differ.
+const KONST_REGIONS: u64 = 4096;
+
+static KONST: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+static KONST_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// The next region of the constants ring (a card buffer, `Pool::Diagnostics`, made at the first
+/// ask): the buffer and the region's byte offset.
+pub(crate) fn konst_region() -> Option<(ID3D12Resource, u64)> {
+    let buffer = KONST
+        .get_or_init(|| crate::host::host()?.uav_buffer(crate::hostmem::Pool::Diagnostics, KONST_BYTES * KONST_REGIONS))
+        .clone()?;
+    let n = KONST_NEXT.fetch_add(1, Relaxed) % KONST_REGIONS;
+    Some((buffer, n * KONST_BYTES))
+}
+
+/// A prepass made ready for one dispatch (`draw.rs` `native_konst`): its PSO, the region of the
+/// ring it fills, the two slots naming that region (a raw UAV for the prepass, a CBV for the
+/// program) and the user-data dword that carries them.
+pub(crate) struct Konst {
+    pub(crate) prepass: ID3D12PipelineState,
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) uav: u32,
+    pub(crate) cbv: u32,
+    pub(crate) dword: u32,
+}
+
 /// Whether a dispatch of `x` by `y` groups fits the scratch.
 pub(crate) fn fits(x: u32, y: u32) -> bool {
     RECORDS * RECORD_BYTES + u64::from(x) * u64::from(y) * GROUP_BYTES <= SCRATCH_BYTES
@@ -581,6 +677,7 @@ fn report(force: bool) {
     if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
+    graphics_report();
     let mut c = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
     read_records(&mut c, now);
     let s = std::mem::take(&mut c.seen);
@@ -643,9 +740,226 @@ fn report(force: bool) {
     }
 }
 
+// ---- DC-NATIVE-3: graphics stages ----------------------------------------------------------------------------
+
+/// A native graphics program: stage `stage` (`pixel` or `mesh`) of program `hash`, run in every host pipeline that
+/// contains it (`pipeline::host::HostPipeline::new`). Only that stage's code bytes change: the root signature, every
+/// binding and the graphics state stay the translation's (the native is generated from the translation, so it binds
+/// what the translation binds). A pipeline's name on disk hashes its stages' code (`pipeline::blobs::name`), so a
+/// switch turned on rebuilds only the pipelines that contain its program, never the others and never the shader
+/// cache. No check mode: a pixel program cannot run beside its translation in one pipeline (an in-game check needs a
+/// second draw into scratch targets: I_Lim, cost); the gate is the device differential. `LARP_NATIVE_<HASH>=0|1|exact`,
+/// read at launch, default 0 = the translation's bytes = the pipelines and their names as before.
+pub(crate) struct GraphicsNative {
+    pub(crate) hash: &'static str,
+    pub(crate) stage: &'static str,
+    pub(crate) switch: &'static str,
+}
+
+/// Empty until the first graphics program passes its device differential (note DC-NATIVE-3 sec. 3: the decompile
+/// route stops at two constructs SPIRV-Cross's HLSL output cannot write, I_Lim of that tool).
+pub(crate) static GRAPHICS: &[GraphicsNative] = &[];
+
+/// What [`graphics_code`] decided for one stage of one pipeline being made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphicsPick {
+    /// No native program is listed for this stage's program (not a candidate).
+    NotListed,
+    /// Candidate, switch off.
+    Off,
+    /// Candidate, its quad-mask variant (the translation's own variant of the pixel stage): not replaced.
+    Quad,
+    /// Candidate, no variant built for this heap size, or a check mode asked (graphics have none).
+    Missing,
+    /// Candidate, the driver refused the pipeline with the native code earlier: the translation's from then on.
+    Failed,
+    /// Candidate, the native code runs.
+    Native,
+}
+
+struct GraphicsCounts {
+    candidates: AtomicU64,
+    native: AtomicU64,
+    off: AtomicU64,
+    quad: AtomicU64,
+    missing: AtomicU64,
+    failed: AtomicU64,
+    /// Pipelines the driver refused with the native code (each then made again with the translation's).
+    refused: AtomicU64,
+}
+
+static GRAPHICS_COUNTS: [GraphicsCounts; GRAPHICS.len()] = [const {
+    GraphicsCounts {
+        candidates: AtomicU64::new(0),
+        native: AtomicU64::new(0),
+        off: AtomicU64::new(0),
+        quad: AtomicU64::new(0),
+        missing: AtomicU64::new(0),
+        failed: AtomicU64::new(0),
+        refused: AtomicU64::new(0),
+    }
+}; GRAPHICS.len()];
+
+static GRAPHICS_FAILED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The switch of graphics program `i`, read once: `1`/`exact` run; a check mode is not offered (logged, off).
+fn graphics_mode(i: usize) -> Mode {
+    static MODES: OnceLock<Vec<Mode>> = OnceLock::new();
+    MODES.get_or_init(|| {
+        GRAPHICS
+            .iter()
+            .map(|n| {
+                let m = Mode::parse(std::env::var(n.switch).ok().as_deref());
+                if m.checks() {
+                    tracing::warn!(program = n.hash, switch = n.switch, "native graphics: no check mode, the translation runs");
+                    return Mode::Off;
+                }
+                if m != Mode::Off {
+                    tracing::info!(program = n.hash, stage = n.stage, switch = n.switch, mode = ?m, "native graphics: on");
+                }
+                m
+            })
+            .collect()
+    })[i]
+}
+
+/// The pure choice behind [`graphics_code`], over a table, a program list and the switches given.
+fn graphics_pick(
+    table: &[GraphicsNative],
+    programs: &[(&str, &str, u32, &'static [u8])],
+    mode: impl Fn(usize) -> Mode,
+    failed: &[usize],
+    heap: u32,
+    hash: &str,
+    stage: &str,
+    quad: bool,
+) -> (Option<usize>, GraphicsPick, Option<&'static [u8]>) {
+    let Some(i) = table.iter().position(|n| n.hash == hash && n.stage == stage) else {
+        return (None, GraphicsPick::NotListed, None);
+    };
+    let m = mode(i);
+    if m == Mode::Off {
+        return (Some(i), GraphicsPick::Off, None);
+    }
+    if quad {
+        return (Some(i), GraphicsPick::Quad, None);
+    }
+    if failed.contains(&i) {
+        return (Some(i), GraphicsPick::Failed, None);
+    }
+    match programs.iter().find(|(h, v, s, _)| *h == hash && *v == m.variant() && *s == heap) {
+        Some((.., d)) => (Some(i), GraphicsPick::Native, Some(*d)),
+        None => (Some(i), GraphicsPick::Missing, None),
+    }
+}
+
+/// The code a stage of a host pipeline being made runs: the native program's when one is listed for it, switched
+/// on, built for the view heap in use and not refused by the driver before; else `translated` (the same bytes as
+/// before: the default path is byte-identical). Every listed program's pipelines are counted (candidates = native +
+/// off + quad + missing + failed). Returns the program's index when its native code was chosen.
+pub(crate) fn graphics_code<'a>(hash: &str, stage: &str, quad: bool, translated: &'a [u8]) -> (&'a [u8], Option<usize>) {
+    if GRAPHICS.is_empty() {
+        return (translated, None);
+    }
+    let failed = GRAPHICS_FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let heap = larp_shader::emit::view_heap_limit().wrapping_add(1);
+    let (i, pick, code) = graphics_pick(GRAPHICS, PROGRAMS, graphics_mode, &failed, heap, hash, stage, quad);
+    let Some(i) = i else { return (translated, None) };
+    let k = &GRAPHICS_COUNTS[i];
+    k.candidates.fetch_add(1, Relaxed);
+    // The admission line prints from here too: with only graphics natives on, no compute candidate would print it.
+    report(false);
+    match pick {
+        GraphicsPick::Native => {
+            k.native.fetch_add(1, Relaxed);
+            return (code.unwrap_or(translated), Some(i));
+        }
+        GraphicsPick::Off => k.off.fetch_add(1, Relaxed),
+        GraphicsPick::Quad => k.quad.fetch_add(1, Relaxed),
+        GraphicsPick::Missing => k.missing.fetch_add(1, Relaxed),
+        GraphicsPick::Failed => k.failed.fetch_add(1, Relaxed),
+        GraphicsPick::NotListed => 0,
+    };
+    (translated, None)
+}
+
+/// The driver refused a pipeline made with graphics program `i`'s native code: from now on its pipelines take the
+/// translation's code (the caller makes this one again). Counted and logged.
+pub(crate) fn graphics_refused(i: usize) {
+    GRAPHICS_COUNTS[i].refused.fetch_add(1, Relaxed);
+    // The pipeline's native pick was counted; it is made again with the translation's code, which counts it as failed.
+    GRAPHICS_COUNTS[i].native.fetch_sub(1, Relaxed);
+    GRAPHICS_COUNTS[i].candidates.fetch_sub(1, Relaxed);
+    let mut f = GRAPHICS_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if !f.contains(&i) {
+        f.push(i);
+        tracing::warn!(program = GRAPHICS[i].hash, stage = GRAPHICS[i].stage, "native graphics: the driver refused a pipeline with it; the translation runs from now on");
+    }
+}
+
+/// One line per listed graphics program whose switch is on: pipelines made = native + each reason the translation ran.
+fn graphics_report() {
+    for (i, n) in GRAPHICS.iter().enumerate() {
+        if graphics_mode(i) == Mode::Off {
+            continue;
+        }
+        let k = &GRAPHICS_COUNTS[i];
+        let (c, nat, off, quad, miss, fail, refused) = (
+            k.candidates.load(Relaxed),
+            k.native.load(Relaxed),
+            k.off.load(Relaxed),
+            k.quad.load(Relaxed),
+            k.missing.load(Relaxed),
+            k.failed.load(Relaxed),
+            k.refused.load(Relaxed),
+        );
+        let unaccounted = c as i64 - (nat + off + quad + miss + fail) as i64;
+        tracing::info!(
+            "native graphics {} {} ({:?}): pipelines {c} = native {nat} + translation [off {off}, quad {quad}, no variant {miss}, refused before {fail}], unaccounted {unaccounted}; driver refusals {refused}",
+            n.hash,
+            n.stage,
+            graphics_mode(i)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DC-NATIVE-3 graphics: the choice per stage, every outcome reachable, and the default is the translation's.
+    #[test]
+    fn graphics_pick_outcomes() {
+        static CODE: [u8; 4] = [1, 2, 3, 4];
+        let table = [GraphicsNative { hash: "00000000000000aa", stage: "pixel", switch: "LARP_NATIVE_TEST_AA" }];
+        let programs: [(&str, &str, u32, &'static [u8]); 1] = [("00000000000000aa", "fused", 1_000_000, &CODE)];
+        let on = |_: usize| Mode::Fused;
+        let off = |_: usize| Mode::Off;
+        let pick = |mode: &dyn Fn(usize) -> Mode, failed: &[usize], heap: u32, hash: &str, stage: &str, quad: bool| {
+            let (i, p, d) = graphics_pick(&table, &programs, mode, failed, heap, hash, stage, quad);
+            (i, p, d.map(|d| d.len()))
+        };
+        assert_eq!(pick(&on, &[], 1_000_000, "00000000000000bb", "pixel", false), (None, GraphicsPick::NotListed, None));
+        assert_eq!(pick(&on, &[], 1_000_000, "00000000000000aa", "mesh", false), (None, GraphicsPick::NotListed, None));
+        assert_eq!(pick(&off, &[], 1_000_000, "00000000000000aa", "pixel", false), (Some(0), GraphicsPick::Off, None));
+        assert_eq!(pick(&on, &[], 1_000_000, "00000000000000aa", "pixel", true), (Some(0), GraphicsPick::Quad, None));
+        assert_eq!(pick(&on, &[0], 1_000_000, "00000000000000aa", "pixel", false), (Some(0), GraphicsPick::Failed, None));
+        assert_eq!(pick(&on, &[], 2_097_152, "00000000000000aa", "pixel", false), (Some(0), GraphicsPick::Missing, None));
+        assert_eq!(pick(&|_| Mode::Exact, &[], 1_000_000, "00000000000000aa", "pixel", false), (Some(0), GraphicsPick::Missing, None));
+        assert_eq!(pick(&on, &[], 1_000_000, "00000000000000aa", "pixel", false), (Some(0), GraphicsPick::Native, Some(4)));
+    }
+
+    /// The shipping table: with nothing listed, every stage keeps the translation's bytes, the same slice.
+    #[test]
+    fn graphics_default_is_the_translation() {
+        let t = [9u8, 8, 7];
+        let (code, i) = graphics_code("df4b2c7798c14c90", "mesh", false, &t);
+        assert!(std::ptr::eq(code, &t[..]) && i.is_none());
+        for n in GRAPHICS {
+            assert!(matches!(n.stage, "pixel" | "mesh"), "{}: graphics natives are pixel or mesh", n.hash);
+            assert!(NATIVES.iter().all(|c| c.switch != n.switch), "{}: a switch of its own", n.switch);
+        }
+    }
 
     #[test]
     fn switch_values() {
@@ -669,7 +983,8 @@ mod tests {
                 CheckKind::Half { .. } => &["fused", "exact", "check", "check-exact", "compare", "compare-exact"],
                 CheckKind::Texel { .. } => &["fused", "exact", "check", "check-exact"],
             };
-            for v in variants {
+            let prepass: &[&str] = if n.contract.konst.is_some() { &["prepass"] } else { &[] };
+            for v in variants.iter().chain(prepass) {
                 for heap in [1_000_000u32, 2_097_152] {
                     let d = PROGRAMS.iter().find(|(h, w, s, _)| *h == n.hash && *w == *v && *s == heap);
                     let d = d.unwrap_or_else(|| panic!("{} {v} {heap}: not built", n.hash));
@@ -753,7 +1068,57 @@ mod tests {
     #[test]
     fn every_refusal_is_named() {
         assert_eq!(REFUSAL_NAMES.len(), REFUSALS);
-        assert_eq!(Refusal::TooLarge as usize, REFUSALS - 1);
+        assert_eq!(Refusal::Konst as usize, REFUSALS - 1);
+    }
+
+    /// DC-NATIVE-3: the gathers' contract is what the combined translator gives them (MEASURED, the
+    /// `shader replaced ... interface=` line): tables at dwords 4/5, the group base at 7, eight
+    /// samplers; the prepass dword (6) and the check dword (3) are read by no translation of them;
+    /// another sampler count or a moved group base is refused.
+    #[test]
+    fn fog_contract_refuses_another_layout() {
+        for (k, n) in NATIVES.iter().enumerate().filter(|(_, n)| n.contract.konst.is_some()) {
+            let c = &n.contract;
+            let mut t = larp_shader::emit::HostShader {
+                stage: larp_shader::HwStage::Cs,
+                dxil: Vec::new(),
+                user_data: vec![
+                    larp_shader::emit::UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+                    larp_shader::emit::UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+                    larp_shader::emit::UserData { index: 7, slot: 0, root: RootType::Other(larp_shader::emit::USER_GROUP_BASE), dword: 0 },
+                ],
+                samplers: vec![[k as u32, 0, 0, 0]; 8],
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: vec![larp_shader::emit::SLOT_TABLES, larp_shader::emit::SLOT_SHIFTS],
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            };
+            assert!(interface_holds(c, &t), "{}", n.hash);
+            let CheckKind::Texel { dword, tol_rel, tol_abs } = c.check else { panic!("{} checks texels", n.hash) };
+            assert_eq!((tol_rel, tol_abs), (0.0, 0.0), "{}: bit for bit", n.hash);
+            for free in [dword, c.konst.expect("konst")] {
+                assert!(!t.user_data.iter().any(|u| u.index == free), "{}: dword {free} is read by the translation", n.hash);
+            }
+            assert_ne!(dword, c.konst.expect("konst"));
+            t.samplers.pop();
+            assert!(!interface_holds(c, &t), "{}: seven samplers", n.hash);
+            t.samplers.push([0; 4]);
+            t.user_data[2].index = 6;
+            assert!(!interface_holds(c, &t), "{}: the group base at another dword", n.hash);
+        }
+    }
+
+    #[test]
+    fn konst_modes() {
+        assert!(Mode::Fused.konst() && Mode::Check.konst());
+        assert!(!Mode::Exact.konst() && !Mode::CheckExact.konst() && !Mode::Off.konst());
+        assert_eq!(KONST_BYTES % 256, 0);
     }
 
     #[test]

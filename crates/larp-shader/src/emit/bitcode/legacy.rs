@@ -360,6 +360,13 @@ impl Module {
 
     /// The pass: every guard proved needless reads as its product.
     pub(crate) fn prove_legacy_muls(&mut self) -> Proved {
+        // Tests only (GPU-RECOMPILE-1, `xcost::SPEC_*`, 0 outside tests): `SPEC_PROBE_LEGACY`
+        // leaves out every guard, proved or not (an upper bound of the guard's cost, NOT
+        // exact); `SPEC_PLANT` makes each product left bare a sum (the must-fail control).
+        let bits = crate::emit::xcost::spec_test_bits();
+        let probe = bits & crate::emit::xcost::SPEC_PROBE_LEGACY != 0;
+        let plant = bits & crate::emit::xcost::SPEC_PLANT != 0;
+        let mut planted: Vec<(u32, V, V)> = Vec::new();
         let reached = self.reached();
         let mut memo = HashMap::new();
         let mut repl: HashMap<u32, V> = HashMap::new();
@@ -373,14 +380,20 @@ impl Module {
                 found.guards += 1;
                 let (fa, fb) = (self.fact(a, &mut memo, 0), self.fact(bb, &mut memo, 0));
                 let ok = (!ta || exact_when_zero(fa, fb)) && (!tb || exact_when_zero(fb, fa));
-                if ok {
+                if ok || probe {
                     found.proven += 1;
                     repl.insert(s, product);
+                    if plant && let V::Inst(m) = product {
+                        planted.push((m, a, bb));
+                    }
                 }
             }
         }
         SEEN.fetch_add(u64::from(found.guards), Relaxed);
         PROVEN.fetch_add(u64::from(found.proven), Relaxed);
+        for (m, a, b) in planted {
+            self.insts[m as usize].op = Op::Bin(Bin::Add, a, b);
+        }
         if repl.is_empty() {
             return found;
         }
