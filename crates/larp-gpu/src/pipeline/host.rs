@@ -965,11 +965,18 @@ impl HostPipeline {
         let state = format!("{state}{}", crate::omm::pipeline_tag());
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            // GPU-RECOMPILE-3 route 1: the split form's amplification stage (`split_amp`; none
+            // for every other mesh program: name and stream as before).
+            let amp = mesh.and_then(|m| split_amp(&m.hash));
+            let name = match amp {
+                Some(a) => super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1), a], &state),
+                None => super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state),
+            };
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let amp_code = amp.map(|a| D3D12_SHADER_BYTECODE { pShaderBytecode: a.as_ptr().cast(), BytecodeLength: a.len() });
+            let pso = match mesh_pipeline(&host.device, &root, amp_code, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1380,6 +1387,18 @@ fn graphics_depth_bounds_pipeline(
     }
 }
 
+/// The amplification stage of a mesh program in the split form (GPU-RECOMPILE-3 route 1,
+/// `LARP_MESH_REPACK=split`): its `Shader` hash ends `-split<K>` or `-splitl<K>`
+/// (`crate::pipeline::split_shader`), K the sub-groups a console group runs as. None for any
+/// other program.
+pub(crate) fn split_amp(hash: &str) -> Option<&'static [u8]> {
+    let (_, tail) = hash.rsplit_once("-split")?;
+    let tail = tail.strip_prefix('l').unwrap_or(tail);
+    let digits = tail.find(|c: char| !c.is_ascii_digit()).unwrap_or(tail.len());
+    let k: u32 = tail[..digits].parse().ok()?;
+    larp_shader::emit::split_amplification(k)
+}
+
 /// A mesh pipeline from the title's graphics state: the pipeline-state
 /// stream form (no input layout).
 ///
@@ -1390,6 +1409,7 @@ fn graphics_depth_bounds_pipeline(
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
+    amp: Option<D3D12_SHADER_BYTECODE>,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
@@ -1412,8 +1432,23 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
+    /// The stream with an amplification stage before it (the split form).
+    #[repr(C)]
+    struct WithAmp<S> {
+        amp: Sub<D3D12_SHADER_BYTECODE>,
+        rest: S,
+    }
+    fn go<S>(device: &ID3D12Device, amp: Option<D3D12_SHADER_BYTECODE>, stream: S, name: &str) -> windows::core::Result<ID3D12PipelineState> {
+        match amp {
+            Some(a) => stream_pipeline(device, &mut WithAmp { amp: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, a), rest: stream }, name, "mesh"),
+            None => {
+                let mut stream = stream;
+                stream_pipeline(device, &mut stream, name, "mesh")
+            }
+        }
+    }
     let build = |depth: Sub<_>| {
-        let mut stream = Stream {
+        let stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
@@ -1429,10 +1464,10 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        go(device, amp, stream, name)
     };
     if depth_bounds {
-        let mut stream = Stream {
+        let stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
@@ -1448,7 +1483,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        go(device, amp, stream, name)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }

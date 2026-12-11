@@ -1,0 +1,4 @@
+# LARP_MESH_REPACK=variant (GPU-RECOMPILE-2 route 1): the meshlet record layout per mesh program, from a census run
+# (LARP_MESH_REPACK=census on an exe with b13c03dc) decoded by tools/native-gen/census_records.py --table.
+# A program not listed keeps its own translation in every draw (the variant never binds it).
+# hash8 root entry base stride vc_off pc_off voff_off poff_off pscale records max_v max_p fit64

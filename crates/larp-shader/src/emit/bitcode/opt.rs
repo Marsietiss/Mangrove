@@ -338,16 +338,16 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
-fn opposite(p: u8) -> u8 {
+pub(super) fn opposite(p: u8) -> u8 {
     match p {
         0..=15 => 15 - p,
         pred::EQ => pred::NE,
@@ -546,6 +546,42 @@ impl Module {
             }
             declared = self.funcs.len() != funcs;
         }
+        // GPU-RECOMPILE-2 (`bitcode/latency.rs`, `bitcode/remat.rs`); off, nothing here runs.
+        // Each leaves the reads or values it made again unread: the dead pass runs again.
+        // `LARP_SINK` first: values moved down to their readers; `LARP_LOAD_SPEC` may then
+        // issue a guarded read above its branch again (the latency trade, chosen per program
+        // by `LARP_RECOMPILE=best`).
+        if crate::emit::xcost::sink_code_runs() {
+            let plant = crate::emit::xcost::spec_test_bits() & crate::emit::xcost::SPEC_PLANT != 0;
+            let s = self.sink(crate::emit::xcost::sink_forms(), plant);
+            if s.sunk + s.moved > 0 {
+                dead_clean = false;
+            }
+        }
+        if crate::emit::xcost::latency_code_runs() {
+            let plant = crate::emit::xcost::spec_test_bits() & crate::emit::xcost::SPEC_PLANT != 0;
+            if crate::emit::xcost::load_spec() && self.load_spec(plant).moved > 0 {
+                dead_clean = false;
+            }
+            // a read made for the next step makes its components phis, whose dependent
+            // reads can then be made for the next step too: up to three rounds
+            let form = crate::emit::xcost::loop_prefetch_form();
+            if form != 0 {
+                // form 3 keeps to its register budget: one round (a later round would add more)
+                for _ in 0..(if form >= 3 { 1 } else { 3 }) {
+                    if self.loop_prefetch(plant, form).moved == 0 {
+                        break;
+                    }
+                    dead_clean = false;
+                }
+            }
+        }
+        if crate::emit::xcost::remat_code_runs() {
+            let plant = crate::emit::xcost::spec_test_bits() & crate::emit::xcost::SPEC_PLANT != 0;
+            if self.remat(crate::emit::xcost::remat_forms(), plant).made > 0 {
+                dead_clean = false;
+            }
+        }
         if passes & DEAD != 0 {
             if !dead_clean {
                 let fresh;
@@ -586,7 +622,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -1001,7 +1037,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -1360,7 +1396,7 @@ impl Module {
     /// all end in one; a back edge not yet walked begins a new region at the loop's
     /// head, and a write (a store, an atomic, a barrier) begins one after it. Region
     /// ids: a block's number, or the number of blocks plus the write's instruction.
-    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+    pub(super) fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
         let n = self.blocks.len();
         let mut entry: Vec<usize> = (0..n).collect();
         let mut exit = vec![None; n];

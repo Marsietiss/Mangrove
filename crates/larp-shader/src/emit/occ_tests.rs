@@ -12,7 +12,8 @@
 //!   `<label> ms <mesh container> <pixel container>` (mesh and pixel pipeline;
 //!   zero positions: the pixel program rarely runs), `<label> vs <vertex container>
 //!   <pixel container>`, or `<label> fs <pixel container>` (the pixel program under
-//!   a full-target triangle from [`host::stub_vs_positioned`]);
+//!   a full-target triangle from [`host::stub_vs_positioned`]), or `<label> fv <pixel
+//!   container>` (the same, its float inputs fed from the position: they differ per pixel);
 //! - `LARP_OCC_SECS` (default 6): how long the loop runs;
 //! - `LARP_OCC_GROUPS` (default 2048): groups a dispatch, mesh groups a dispatch, or
 //!   triangles a vertex draw;
@@ -139,10 +140,11 @@ fn job(host: &Host, line: &str, groups: u32) -> Result<Job, String> {
             let stride = host::vertex_stride(&vs.dxil)?;
             (root, pso, false, st, views, Some(ps.dxil.clone()), Call::Draw { vertices: 3 * groups, stride })
         }
-        ("fs", [p]) => {
+        ("fs" | "fv", [p]) => {
             let ps = translate_as_launched(p)?;
             made(vec![&ps])?;
-            let vs = host::stub_vs_positioned(&ps)?;
+            // fv: every float input of the pixel program varies across the target (x / y)
+            let vs = if kind == "fv" { host::stub_vs_varying(&ps)? } else { host::stub_vs_positioned(&ps)? };
             let (root, pso) = host.pipeline(&vs, &ps)?;
             let views = root_views(&[&vs, &ps]);
             let st = vec![1, ps.user_data_dwords().max(1)];
@@ -278,6 +280,10 @@ struct Bench {
     ud_pattern: bool,
     /// The seed of the views' buffer and the user data ([`pattern_seeded`]; 0: [`pattern`]).
     seed: u32,
+    /// User-data dwords of the first stage set to these values (dword, value) over the rest.
+    ud_set: Vec<(u32, u32)>,
+    /// Root views of these slots bound at this byte of the input buffer (slot, byte), not at 0.
+    root_at: Vec<(u8, u64)>,
 }
 
 impl Bench {
@@ -342,7 +348,7 @@ impl Bench {
                 );
             }
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            let mut b = Bench { device, queue, alloc, cl, heap, samplers, input, uav, fence, fenced: std::cell::Cell::new(0), ud_pattern: false, seed: 0 };
+            let mut b = Bench { device, queue, alloc, cl, heap, samplers, input, uav, fence, fenced: std::cell::Cell::new(0), ud_pattern: false, seed: 0, ud_set: Vec::new(), root_at: Vec::new() };
             if fill {
                 b.fill(0);
             }
@@ -383,6 +389,21 @@ impl Bench {
         }
     }
 
+    /// `bytes` copied into the input buffer at byte `at` (over what is there).
+    unsafe fn overlay(&self, at: u64, bytes: &[u8]) {
+        unsafe {
+            let n = (bytes.len() as u64).max(4);
+            let up = buffer(&self.device, n, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+            up.Unmap(0, None);
+            self.begin();
+            self.cl.CopyBufferRegion(&self.input, at, &up, 0, bytes.len() as u64);
+            self.submit();
+        }
+    }
+
     unsafe fn begin(&self) {
         unsafe {
             self.alloc.Reset().unwrap();
@@ -420,15 +441,23 @@ impl Bench {
                 cl.SetGraphicsRootSignature(&j.root);
             }
             for (p, &dwords) in j.stages.iter().enumerate() {
-                let ud: Vec<u32> = (0..dwords).map(|k| if self.ud_pattern { pattern_seeded(0x4000_0000 + k, self.seed) } else { 0 }).collect();
+                let mut ud: Vec<u32> = (0..dwords).map(|k| if self.ud_pattern { pattern_seeded(0x4000_0000 + k, self.seed) } else { 0 }).collect();
+                if p == 0 {
+                    for &(k, v) in &self.ud_set {
+                        if let Some(w) = ud.get_mut(k as usize) {
+                            *w = v;
+                        }
+                    }
+                }
                 if j.compute {
                     cl.SetComputeRoot32BitConstants(p as u32, dwords, ud.as_ptr().cast(), 0);
                 } else {
                     cl.SetGraphicsRoot32BitConstants(p as u32, dwords, ud.as_ptr().cast(), 0);
                 }
             }
-            for &(p, _slot, kind) in &j.views {
-                let (z, u) = (self.input.GetGPUVirtualAddress(), self.uav.GetGPUVirtualAddress());
+            for &(p, slot, kind) in &j.views {
+                let at = self.root_at.iter().find(|r| r.0 == slot && kind == 1).map_or(0, |r| r.1);
+                let (z, u) = (self.input.GetGPUVirtualAddress() + at, self.uav.GetGPUVirtualAddress());
                 match (j.compute, kind) {
                     (true, 0) => cl.SetComputeRootConstantBufferView(p, z),
                     (true, 1) => cl.SetComputeRootShaderResourceView(p, z),
@@ -1655,10 +1684,28 @@ fn occ_programs() {
                 "vertex" => "Vs",
                 other => panic!("stage {other:?} of {path}"),
             };
+            let before = (super::xcost::remat_counts(), super::xcost::latency_counts(), super::xcost::latency_refusals());
+            let sink_before = super::xcost::sink_counts();
             match translate_as_launched(path) {
                 Ok(t) => std::fs::write(format!("{dir}/{hash}.{letter}.dxil"), &t.dxil).expect("write"),
                 Err(e) => eprintln!("{path}: NOT TRANSLATED: {e}"),
             }
+            // GPU-RECOMPILE-2: what the routes did to this program (the per-program admission line)
+            let (rm, lat, refused) = (super::xcost::remat_counts(), super::xcost::latency_counts(), super::xcost::latency_refusals());
+            let new_refusals: Vec<(&str, u64)> = refused
+                .iter()
+                .map(|&(k, v)| (k, v - before.2.iter().find(|x| x.0 == k).map_or(0, |x| x.1)))
+                .filter(|x| x.1 > 0)
+                .collect();
+            eprintln!(
+                "{hash}.{letter}: remat {} seen / {} copies; load spec {} seen / {} moved; loop {} seen / {} next-step reads; refused {new_refusals:?}",
+                rm.0 - before.0.0, rm.1 - before.0.1, lat.0 - before.1.0, lat.1 - before.1.1, lat.2 - before.1.2, lat.3 - before.1.3
+            );
+            let sk = super::xcost::sink_counts();
+            eprintln!(
+                "{hash}.{letter}: sink {} candidates / {} to another block / {} down in their block",
+                sk.0 - sink_before.0, sk.1 - sink_before.1, sk.2 - sink_before.2
+            );
         }
         if secs == 0.0 {
             return;
@@ -1676,8 +1723,12 @@ fn occ_programs() {
     // off form's, or the per-marker method is reading neighbours).
     let ab_mode = env("LARP_OCC_AB");
     let ab = ab_mode.is_some();
+    // `LARP_OCC_AB=sw:<set>` (GPU-RECOMPILE-2): any translator switch set as
+    // `LARP_EQUIV_SWITCHES` names it (`equiv_tests::switch_set`), e.g. `sw:remat`.
+    let sw_set: Option<(u8, bool, u32, u32)> = ab_mode.as_deref().and_then(|m| m.strip_prefix("sw:")).map(super::equiv_tests::switch_set);
     let sw: Option<(u8, bool, u32)> = match ab_mode.as_deref() {
         None | Some("mesh") => None,
+        Some(m) if m.starts_with("sw:") => sw_set.map(|s| (s.0, s.1, s.2)),
         Some("f16=1") => Some((super::xcost::F16_NATIVE, false, 0)),
         Some("f16=2") => Some((super::xcost::F16_ADD, false, 0)),
         Some("prove") => Some((super::xcost::F16_BITS, true, 0)),
@@ -1687,6 +1738,14 @@ fn occ_programs() {
         Some(other) => panic!("LARP_OCC_AB={other}: not a known form"),
     };
     let off = (super::xcost::F16_BITS, false, 0);
+    // `sw:probe-decl64` (GPU-RECOMPILE-2 route 1): the on form's mesh stage at the 64/64 declaration
+    // `LARP_MESH_REPACK` drives (registers and warps a SM at 64/64 vs the program's own 128/128).
+    let decl64_of = |spec: u32| {
+        (
+            super::xcost::RepackOverride::set(if spec & super::xcost::SPEC_PROBE_DECL64 != 0 { super::xcost::REPACK_ON } else { super::xcost::REPACK_OFF }),
+            super::xcost::MeshOverride::set(if spec & super::xcost::SPEC_PROBE_MESHLOOP != 0 { super::xcost::MESH_LOOP } else { super::xcost::MESH_OFF }),
+        )
+    };
     let (mut reached, mut same) = (0u32, 0u32);
     let mut jobs = Vec::new();
     for line in std::fs::read_to_string(&jobs_file).expect("jobs").lines().map(str::trim) {
@@ -1696,13 +1755,15 @@ fn occ_programs() {
         if let Some(on) = sw {
             // Does the switch reach any stage of this job? Compare each stage's DXIL.
             let changes = line.split_whitespace().skip(2).filter(|p| *p != "-").any(|p| {
-                let a = { let _o = super::xcost::Override::set(off.0, off.1, off.2); translate_as_launched(p).map(|t| t.dxil) };
-                let b = { let _o = super::xcost::Override::set(on.0, on.1, on.2); translate_as_launched(p).map(|t| t.dxil) };
+                let a = { let _o = super::xcost::Override::set(off.0, off.1, off.2); let _s = super::xcost::SpecOverride::set(0); translate_as_launched(p).map(|t| t.dxil) };
+                let b = { let _o = super::xcost::Override::set(on.0, on.1, on.2); let _s = super::xcost::SpecOverride::set(sw_set.map_or(0, |s| s.3)); let _r = decl64_of(sw_set.map_or(0, |s| s.3)); translate_as_launched(p).map(|t| t.dxil) };
                 matches!((a, b), (Ok(a), Ok(b)) if a != b)
             });
             if changes { reached += 1 } else { same += 1 }
-            for (form, suffix) in [(off, ""), (on, if changes { "~sw" } else { "~same" })] {
+            for (form, spec, suffix) in [(off, 0, ""), (on, sw_set.map_or(0, |s| s.3), if changes { "~sw" } else { "~same" })] {
                 let _o = super::xcost::Override::set(form.0, form.1, form.2);
+                let _s = super::xcost::SpecOverride::set(spec);
+                let _r = decl64_of(spec);
                 match job(&host, line, groups) {
                     Ok(mut j) => {
                         j.label.push_str(suffix);
@@ -1926,6 +1987,8 @@ struct GraphicsKit {
     tap_bytes: u64,
     tap_slot: u32,
     size: u32,
+    /// The full-target triangle (`fs` / `fv` jobs: four floats a vertex).
+    vb: ID3D12Resource,
 }
 
 impl GraphicsKit {
@@ -1952,11 +2015,33 @@ impl GraphicsKit {
             sentinel_up.Map(0, None, Some(&mut p)).unwrap();
             std::slice::from_raw_parts_mut(p.cast::<u32>(), (tap_bytes / 4) as usize).fill(SENTINEL);
             sentinel_up.Unmap(0, None);
-            GraphicsKit { rtv_heap, dsv_heap, rstep, stats_heap, stats_back, stamps, stamps_back, hz, sentinel_up, tap_bytes, tap_slot, size }
+            let triangle: [f32; 12] = [-1.0, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0];
+            let vb = buffer(&b.device, 48, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+            let mut p = std::ptr::null_mut();
+            vb.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(triangle.as_ptr().cast::<u8>(), p.cast::<u8>(), 48);
+            vb.Unmap(0, None);
+            GraphicsKit { rtv_heap, dsv_heap, rstep, stats_heap, stats_back, stamps, stamps_back, hz, sentinel_up, tap_bytes, tap_slot, size, vb }
         }
     }
 
-    /// SAFETY: as [`GraphicsKit::new`]; `j` is a mesh job.
+    /// One call of the job: its mesh groups, or (`fs` / `fv`) the full-target triangle.
+    /// SAFETY: as [`GraphicsKit::new`], inside a list begun by `b`.
+    unsafe fn call(&self, b: &Bench, j: &Job) {
+        unsafe {
+            match j.call {
+                Call::Mesh(g) => b.cl.DispatchMesh(g, 1, 1),
+                Call::Draw { vertices: 3, stride: 16 } => {
+                    let view = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: self.vb.GetGPUVirtualAddress(), SizeInBytes: 48, StrideInBytes: 16 };
+                    b.cl.IASetVertexBuffers(0, Some(&[view]));
+                    b.cl.DrawInstanced(3, 1, 0, 0);
+                }
+                _ => panic!("{}: neither a mesh job nor a full-target pixel job", j.label),
+            }
+        }
+    }
+
+    /// SAFETY: as [`GraphicsKit::new`]; `j` is a mesh job or a full-target pixel job (`fs` / `fv`).
     unsafe fn draw(&self, b: &Bench, j: &Job, reps: u32) -> Drawn {
         unsafe {
             let size = self.size;
@@ -2017,9 +2102,8 @@ impl GraphicsKit {
                 b.cl.ClearDepthStencilView(*d, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0, 0, None);
             }
             b.bind(j, &rtvs, dsv.as_ref(), size);
-            let Call::Mesh(g) = j.call else { panic!("{}: not a mesh job", j.label) };
             b.cl.BeginQuery(&self.stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
-            b.cl.DispatchMesh(g, 1, 1);
+            self.call(b, j);
             b.cl.EndQuery(&self.stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
             b.cl.ResolveQueryData(&self.stats_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, 1, &self.stats_back, 0);
             b.submit();
@@ -2027,7 +2111,10 @@ impl GraphicsKit {
             self.stats_back.Map(0, None, Some(&mut p)).unwrap();
             let st = *p.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>();
             self.stats_back.Unmap(0, None);
-            let stats = [st.MSInvocations, st.MSPrimitives, st.CInvocations, st.CPrimitives, st.PSInvocations];
+            let stats = match j.call {
+                Call::Mesh(_) => [st.MSInvocations, st.MSPrimitives, st.CInvocations, st.CPrimitives, st.PSInvocations],
+                _ => [st.VSInvocations, st.IAPrimitives, st.CInvocations, st.CPrimitives, st.PSInvocations],
+            };
             let back = buffer(&b.device, self.tap_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false).unwrap();
             b.begin();
             b.cl.CopyBufferRegion(&back, 0, &tap, 0, self.tap_bytes);
@@ -2045,11 +2132,16 @@ impl GraphicsKit {
             let us = (reps > 0).then(|| {
                 b.begin();
                 b.bind(j, &rtvs, dsv.as_ref(), size);
+                // A marker around the timed calls (metadata 0: a UTF-16 string): the profiler's
+                // ranges by form (xtitle.py reads labels rd-<form>).
+                let name: Vec<u16> = j.label.encode_utf16().chain(std::iter::once(0)).collect();
+                b.cl.BeginEvent(0, Some(name.as_ptr().cast()), 2 * name.len() as u32);
                 b.cl.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 for _ in 0..reps {
-                    b.cl.DispatchMesh(g, 1, 1);
+                    self.call(b, j);
                 }
                 b.cl.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                b.cl.EndEvent();
                 b.cl.ResolveQueryData(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.stamps_back, 0);
                 b.submit();
                 let mut p = std::ptr::null_mut();
@@ -2080,7 +2172,10 @@ impl GraphicsKit {
 ///   `LARP_OCC_SEEDS`, default 4, until it does); its pixel program is EXERCISED only where
 ///   off ran pixels (`PSInvocations` > 0), and that is printed: a pair whose pixels never
 ///   ran has its pixel program NOT OBSERVED (absence of observation, not a pass);
-/// - the planted form must differ in every counted job (the must-fail control);
+/// - the planted form must differ in every counted job (the must-fail control); a mesh plant
+///   not seen on the first seed is looked for on later seeds, each of which compares the
+///   switched form too (exact on every compared seed); a plant whose mesh code equals the
+///   switched code has no site and is reported so (must-fail NOT SHOWN, still a failure);
 /// - then both timed: `LARP_OCC_ROUNDS` (default 5) rounds of `LARP_OCC_REPS` (default 16)
 ///   calls, median card time a call.
 /// A set that changes neither stage's translation is reported NO EVENT and not compared.
@@ -2089,12 +2184,27 @@ impl GraphicsKit {
 #[test]
 #[ignore = "a title's mesh + pixel programs named by LARP_OCC_JOBS: run by hand on the device"]
 fn occ_switches_graphics_equivalence() {
-    use super::xcost::{F16_BITS, Override, SPEC_PLANT, SPEC_PROBE_LEGACY, SPEC_PROBE_MAXMIN, SpecOverride};
+    use super::xcost::{F16_BITS, MESH_LOOP, MESH_OFF, MeshOverride, Override, RepackOverride, REPACK_OFF, REPACK_ON, SPEC_PLANT, SPEC_PROBE_DECL64, SPEC_PROBE_LEGACY, SPEC_PROBE_MAXMIN, SPEC_PROBE_MESHLOOP, SpecOverride};
     let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let jobs_file = env("LARP_OCC_JOBS").expect("LARP_OCC_JOBS names the job list");
     let switches = env("LARP_EQUIV_SWITCHES").unwrap_or_else(|| "ir".to_owned());
     let set = super::equiv_tests::switch_set(&switches);
-    let probe = set.3 & (SPEC_PROBE_LEGACY | SPEC_PROBE_MAXMIN) != 0;
+    let probe = set.3 & (SPEC_PROBE_LEGACY | SPEC_PROBE_MAXMIN | SPEC_PROBE_DECL64) != 0;
+    // `probe-meshloop` alone is exact (LARP_MESH_LOOP is a 0-ULP rewrite, LARP-SHADER-2): it is
+    // checked as an exact arm; with `probe-decl64` it is a probe like that one.
+    // `probe-decl64` (GPU-RECOMPILE-2 route 1): the mesh stage at the 64/64 declaration the repack
+    // drives; every other form (off included) at the program's own declaration.
+    let repack_of = |bits: u32| {
+        (
+            RepackOverride::set(if bits & SPEC_PROBE_DECL64 != 0 { REPACK_ON } else { REPACK_OFF }),
+            // the plant of a mesh-loop arm is the loop's own planted wrong form
+            MeshOverride::set(match (bits & SPEC_PROBE_MESHLOOP != 0, bits & SPEC_PLANT != 0) {
+                (true, true) => super::xcost::MESH_PLANTED,
+                (true, false) => MESH_LOOP,
+                _ => MESH_OFF,
+            }),
+        )
+    };
     let off_set = (F16_BITS, false, 0u32, 0u32);
     let plant_set = (set.0, set.1, set.2, set.3 | SPEC_PLANT);
     let groups: u32 = env("LARP_OCC_GROUPS").map_or(256, |s| s.parse().expect("groups"));
@@ -2107,15 +2217,23 @@ fn occ_switches_graphics_equivalence() {
     const TAP_SLOT: u32 = HEAP - 10;
     let tap_before = super::xcost::TAP.replace(Some(TAP_SLOT));
     let (mut counted, mut same, mut caught, mut pixels_seen, mut skipped, mut racy) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    let (mut px_counted, mut px_same, mut px_caught, mut px_unobserved) = (0u32, 0u32, 0u32, 0u32);
+    let differs = |a: &Drawn, z: &Drawn| -> usize {
+        let pic: usize = a.pictures.iter().zip(&z.pictures).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).sum();
+        let tap = a.tap.iter().zip(&z.tap).filter(|(p, q)| p != q).count();
+        pic + tap + usize::from(a.stats != z.stats)
+    };
     let mut bad = Vec::new();
     let made = |s: (u8, bool, u32, u32), line: &str| -> Result<Job, String> {
         let _o = Override::set(s.0, s.1, s.2);
         let _s = SpecOverride::set(s.3);
+        let _r = repack_of(s.3);
         job(&host, line, groups)
     };
     let code = |s: (u8, bool, u32, u32), c: &str| -> Result<Vec<u8>, String> {
         let _o = Override::set(s.0, s.1, s.2);
         let _s = SpecOverride::set(s.3);
+        let _r = repack_of(s.3);
         translate_as_launched(c).map(|t| t.dxil)
     };
     // SAFETY: see `Bench`.
@@ -2130,6 +2248,8 @@ fn occ_switches_graphics_equivalence() {
             }
             let label = f[0];
             let before = (super::xcost::counts(), super::xcost::spec_counts(), super::xcost::uniform_counts());
+            let rl_before = (super::xcost::remat_counts(), super::xcost::latency_counts());
+            let sk_before = super::xcost::sink_counts();
             let changed = match (code(off_set, f[2]), code(set, f[2]), code(off_set, f[3]), code(set, f[3])) {
                 (Ok(mo), Ok(mn), Ok(po), Ok(pn)) => [mo != mn, po != pn],
                 (a, b2, c, d) => {
@@ -2144,6 +2264,103 @@ fn occ_switches_graphics_equivalence() {
                 after.0.1 - before.0.1, after.0.2 - before.0.2, after.1.0 - before.1.0, after.1.1 - before.1.1, after.1.2 - before.1.2, after.1.3 - before.1.3,
                 after.2.0 - before.2.0, after.2.1 - before.2.1, after.2.2 - before.2.2, after.2.3 - before.2.3, changed[0], changed[1]
             );
+            let rl = (super::xcost::remat_counts(), super::xcost::latency_counts());
+            eprintln!(
+                "{label}: remat {} seen / {} copies / {} left alone; latency {} reads seen / {} issued above their branch, {} loop reads seen / {} next-step reads (both stages, off + on)",
+                rl.0.0 - rl_before.0.0, rl.0.1 - rl_before.0.1, rl.0.2 - rl_before.0.2,
+                rl.1.0 - rl_before.1.0, rl.1.1 - rl_before.1.1, rl.1.2 - rl_before.1.2, rl.1.3 - rl_before.1.3
+            );
+            eprintln!("{label}: latency refusals since the start: {:?}", super::xcost::latency_refusals());
+            let sk = super::xcost::sink_counts();
+            eprintln!(
+                "{label}: sink {} candidates / {} to another block / {} down in their block (both stages, off + on); refusals since the start {:?}",
+                sk.0 - sk_before.0, sk.1 - sk_before.1, sk.2 - sk_before.2, super::xcost::sink_refusals()
+            );
+            // The PIXEL stage (GPU-RECOMPILE-2, amendment a): the mesh draw clips every
+            // primitive or covers no sample (PSInvocations 0 in every run4 arm), so the pixel
+            // program is drawn on its own under the full-target triangle with inputs that
+            // differ per pixel (`fv`), off twice (a race is not counted), switched, planted.
+            if changed[1] {
+                let pline = format!("{label}-px fv {}", f[3]);
+                match (made(off_set, &pline), made(set, &pline), made(plant_set, &pline)) {
+                    (Ok(a), Ok(z), Ok(p)) => {
+                        let pj = [a, z, p];
+                        let mut pd: Vec<Drawn> = Vec::new();
+                        let mut pseed = 0;
+                        for seed in 0..seeds.max(1) {
+                            if b.seed != seed {
+                                b.fill(seed);
+                            }
+                            pseed = seed;
+                            pd = vec![kit.draw(&b, &pj[0], 0), kit.draw(&b, &pj[0], 0), kit.draw(&b, &pj[1], 0), kit.draw(&b, &pj[2], 0)];
+                            if pd[0].pictures.iter().any(|x| x.iter().any(|&v| v != 0)) {
+                                break;
+                            }
+                        }
+                        let ran = pd[0].stats[4];
+                        let lit: usize = pd[0].pictures.iter().map(|x| x.iter().filter(|&&v| v != 0).count()).sum();
+                        let planted_same_code = code(plant_set, f[3]).ok() == code(off_set, f[3]).ok();
+                        if ran == 0 || lit == 0 {
+                            eprintln!("{label}: PIXEL NOT OBSERVED: {ran} pixels ran, {lit} target bytes not zero on {seeds} seed(s)");
+                            px_unobserved += 1;
+                            if !probe {
+                                bad.push(format!("{label}: pixel stage NOT OBSERVED ({ran} pixels, {lit} bytes lit)"));
+                            }
+                        } else if differs(&pd[0], &pd[1]) > 0 {
+                            eprintln!("{label}: pixel off differs from itself (a race): NOT COUNTED");
+                            racy += 1;
+                        } else {
+                            px_counted += 1;
+                            let (d_on, d_planted) = (differs(&pd[0], &pd[2]), differs(&pd[0], &pd[3]));
+                            eprintln!(
+                                "{label}: PIXEL seed {pseed}; stats (vertices, prims, clip in, clip out, pixels) off {:?} on {:?} planted {:?}; {lit} target bytes not zero; pixel program EXERCISED; differing from off: on {d_on}, planted {d_planted}{}",
+                                pd[0].stats, pd[2].stats, pd[3].stats,
+                                if planted_same_code { " (the plant has no site in this pixel program)" } else { "" }
+                            );
+                            if d_on == 0 {
+                                px_same += 1;
+                            } else if !probe {
+                                bad.push(format!("{label}: the switched PIXEL program differs from the translation in {d_on} places"));
+                            }
+                            if d_planted > 0 {
+                                px_caught += 1;
+                            } else if !probe {
+                                bad.push(format!(
+                                    "{label}: the planted PIXEL form was not caught{}",
+                                    if planted_same_code { " (no plant site in the pixel program: must-fail NOT SHOWN)" } else { " (its sites do not reach the targets)" }
+                                ));
+                            }
+                            let (mut ta, mut tb) = (Vec::new(), Vec::new());
+                            for _ in 0..rounds.max(1) {
+                                ta.push(kit.draw(&b, &pj[0], reps.max(1)).us.unwrap_or(f64::NAN));
+                                tb.push(kit.draw(&b, &pj[1], reps.max(1)).us.unwrap_or(f64::NAN));
+                            }
+                            let med = |v: &mut Vec<f64>| {
+                                v.sort_by(f64::total_cmp);
+                                v[v.len() / 2]
+                            };
+                            let (a, z) = (med(&mut ta), med(&mut tb));
+                            eprintln!(
+                                "{label}: PIXEL card time a full-target call ({size}x{size}), median of {rounds} x {reps}: translation {a:.2} us, switches {switches} {z:.2} us ({:.3}x){}",
+                                a / z,
+                                if probe { " [PROBE: not exact]" } else { "" }
+                            );
+                        }
+                    }
+                    (a, z, p) => {
+                        eprintln!("{label}: PIXEL NOT RUN: {:?}", [a.err(), z.err(), p.err()]);
+                        if !probe {
+                            bad.push(format!("{label}: pixel stage not run (pipeline not made)"));
+                        }
+                    }
+                }
+            } else {
+                eprintln!("{label}: pixel translation byte-identical under {switches} (the pixel stage cannot differ)");
+            }
+            if !changed[0] && changed[1] {
+                eprintln!("{label}: mesh translation byte-identical under {switches}: mesh stage not compared");
+                continue;
+            }
             if changed == [false, false] {
                 eprintln!("{label}: NO EVENT: the switches change neither stage (nothing compared, nothing timed)");
                 skipped += 1;
@@ -2157,55 +2374,87 @@ fn occ_switches_graphics_equivalence() {
                     continue;
                 }
             };
-            let mut drawn: Vec<Drawn> = Vec::new();
-            let mut seed_used = 0;
+            // Seeds 0.. in order. The first seed whose off form writes a value and does not race is
+            // compared as before. When the plant is not caught there, later seeds are tried too
+            // (GPU-RECOMPILE-2 run2: mesh plants of sink / prefetch=3 / remat not caught on the
+            // first seed): the switched form must equal off on EVERY compared seed (exactness is
+            // checked on more inputs, never fewer), and the must-fail control needs one input
+            // where the plant shows.
+            let mut first: Option<(u32, [[u64; 5]; 3], usize)> = None;
+            let (mut d_on, mut d_planted, mut race, mut compared) = (0usize, 0usize, 0usize, 0u32);
+            let mut plant_seed: Option<u32> = None;
             for seed in 0..seeds.max(1) {
                 if b.seed != seed {
                     b.fill(seed);
                 }
-                seed_used = seed;
-                drawn = vec![kit.draw(&b, &jobs[0], 0), kit.draw(&b, &jobs[0], 0), kit.draw(&b, &jobs[1], 0), kit.draw(&b, &jobs[2], 0)];
-                if drawn[0].tap.iter().any(|&x| x != SENTINEL && x != 0) {
+                let mut drawn: Vec<Drawn> = Vec::new();
+                for (k, form) in [(0, "off"), (0, "off again"), (1, "switched"), (2, "planted")] {
+                    // phase lines: a draw that takes the device down names its form
+                    eprintln!("{label}: phase: mesh draw, {form}, seed {seed}");
+                    drawn.push(kit.draw(&b, &jobs[k], 0));
+                }
+                let values = drawn[0].tap.iter().filter(|&&x| x != SENTINEL && x != 0).count();
+                if values == 0 {
+                    continue;
+                }
+                let r = differs(&drawn[0], &drawn[1]);
+                if r > 0 {
+                    race += r;
+                    if first.is_none() {
+                        break; // the first seed with values races: not counted (as before)
+                    }
+                    continue;
+                }
+                compared += 1;
+                let (on, planted) = (differs(&drawn[0], &drawn[2]), differs(&drawn[0], &drawn[3]));
+                d_on += on;
+                if planted > 0 && plant_seed.is_none() {
+                    plant_seed = Some(seed);
+                    d_planted = planted;
+                }
+                if first.is_none() {
+                    first = Some((seed, [drawn[0].stats, drawn[2].stats, drawn[3].stats], values));
+                }
+                if plant_seed.is_some() {
                     break;
                 }
             }
-            let differs = |a: &Drawn, z: &Drawn| -> usize {
-                let pic: usize = a.pictures.iter().zip(&z.pictures).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).sum();
-                let tap = a.tap.iter().zip(&z.tap).filter(|(p, q)| p != q).count();
-                pic + tap + usize::from(a.stats != z.stats)
+            let Some((seed_used, st, values)) = first else {
+                if race > 0 {
+                    eprintln!("{label}: off differs from itself in {race} places (a race): NOT COUNTED");
+                    racy += 1;
+                } else {
+                    eprintln!("{label}: off wrote no output value other than zero on {seeds} seed(s): NOT COUNTED");
+                    skipped += 1;
+                }
+                continue;
             };
-            let values = drawn[0].tap.iter().filter(|&&x| x != SENTINEL && x != 0).count();
-            if values == 0 {
-                eprintln!("{label}: off wrote no output value other than zero on {seeds} seed(s): NOT COUNTED");
-                skipped += 1;
-                continue;
-            }
-            let race = differs(&drawn[0], &drawn[1]);
-            if race > 0 {
-                eprintln!("{label}: off differs from itself in {race} places (a race): NOT COUNTED");
-                racy += 1;
-                continue;
-            }
             counted += 1;
-            let pixels = drawn[0].stats[4];
+            let pixels = st[0][4];
             if pixels > 0 {
                 pixels_seen += 1;
             }
-            let (d_on, d_planted) = (differs(&drawn[0], &drawn[2]), differs(&drawn[0], &drawn[3]));
+            let plant_no_site = code(plant_set, f[2]).ok() == code(set, f[2]).ok();
             eprintln!(
-                "{label}: seed {seed_used}; stats (mesh lanes, mesh prims, clip in, clip out, pixels) off {:?} on {:?} planted {:?}; {values} output dwords not zero; pixel program {}; differing from off: on {d_on}, planted {d_planted}",
-                drawn[0].stats, drawn[2].stats, drawn[3].stats,
-                if pixels > 0 { "EXERCISED" } else { "NOT OBSERVED (no pixel ran: only the mesh stage is compared)" }
+                "{label}: seed {seed_used}; stats (mesh lanes, mesh prims, clip in, clip out, pixels) off {:?} on {:?} planted {:?}; {values} output dwords not zero; pixel program {}; seeds compared {compared}; differing from off: on {d_on}, planted {d_planted} ({}){}",
+                st[0], st[1], st[2],
+                if pixels > 0 { "EXERCISED" } else { "NOT OBSERVED (no pixel ran: only the mesh stage is compared)" },
+                plant_seed.map_or_else(|| "on no seed".to_owned(), |s| format!("seed {s}")),
+                if plant_no_site { " (the plant has no site in this mesh program)" } else { "" }
             );
             if d_on == 0 {
                 same += 1;
             } else if !probe {
-                bad.push(format!("{label}: the switched pair differs from the translation in {d_on} places"));
+                bad.push(format!("{label}: the switched pair differs from the translation in {d_on} places over {compared} seed(s)"));
             }
             if d_planted > 0 {
                 caught += 1;
             } else if !probe {
-                bad.push(format!("{label}: the planted form was not caught (the sites left out do not reach the compared outputs: absence of observation)"));
+                bad.push(if plant_no_site {
+                    format!("{label}: the planted mesh form equals the switched one (no plant site in the mesh program: must-fail NOT SHOWN)")
+                } else {
+                    format!("{label}: the planted form was not caught on {compared} seed(s) (the sites left out do not reach the compared outputs: absence of observation)")
+                });
             }
             // timing: rounds of reps calls each, alternating
             let (mut ta, mut tb) = (Vec::new(), Vec::new());
@@ -2227,11 +2476,515 @@ fn occ_switches_graphics_equivalence() {
     }
     super::xcost::TAP.set(tap_before);
     println!(
-        "graphics switches {switches}: {counted} counted ({pixels_seen} with pixels run), {same} same as off, planted caught in {caught}, {racy} racing (not counted), {skipped} not run / no event / blank"
+        "graphics switches {switches}: mesh stage {counted} counted ({pixels_seen} with pixels run), {same} same as off, planted caught in {caught}; pixel stage {px_counted} counted, {px_same} same as off, planted caught in {px_caught}, {px_unobserved} NOT OBSERVED; {racy} racing (not counted), {skipped} not run / no event / blank"
     );
-    assert!(counted > 0, "no pair was compared: the check proves nothing");
+    assert!(counted + px_counted > 0, "no pair was compared: the check proves nothing");
     assert!(bad.is_empty(), "{bad:#?}");
     if !probe {
         assert!(caught == counted, "the planted form was caught in {caught} of {counted}");
     }
+}
+
+/// GPU-RECOMPILE-2 route 1 on the TITLE's data: one hot mesh program fed a meshlet record buffer
+/// and the vertex buffer it was drawn with in the game (census run m-census2 dumps), drawn
+///   A  as the program is (its own 128/128 declaration) on the title's records,
+///   B  the same program on the records split in order into runs of <=64 vertices / <=64
+///      primitives ([`super::mesh_repack::split_title`]), as many groups as runs,
+///   C  the 64/64 variant (`LARP_MESH_REPACK` declaration, [`super::mesh_repack::REPACK_MAX`]) on
+///      the split records: route 1's firing form,
+///   P  the 64/64 variant on the split records with ONE global vertex index planted wrong
+///      (the must-fail control),
+/// each repeated over `R` copies of the draw (the program picks record `group mod count`).
+/// Compared, bit for bit, in the title's own terms rather than by lane: every vertex output
+/// value a lane writes (the tap, [`super::xcost::TAP`]) keyed by the GLOBAL vertex index the
+/// record names for that lane (a vertex written twice must be written the same), and every
+/// emitted primitive as its three global vertex indices, in draw order. A form is exact when
+/// its vertex map and its triangle list equal A's; P must differ. Then each form is timed
+/// (`LARP_OCC_ROUNDS` rounds of `LARP_OCC_REPS` calls, median card time a call).
+///
+/// The input buffer: the pattern, the vertex buffer at 4 MB (root view `LARP_RD_VIEW`, default
+/// 3), the record buffer at 8 MB named by list dword `LARP_RD_LIST` (`BYTES_IN_HEAP`), every other
+/// list dword 0..256 naming its own 4 KB of the pattern in the heap view; user data zero but
+/// `LARP_RD_UD` (`dword=value,..`: the table's list base, 32 x the list dword of entry 0).
+/// `LARP_RD_MESH`, `LARP_RD_PIXEL` (containers), `LARP_RD_RECORDS`, `LARP_RD_BLOB` (dumps),
+/// `LARP_RD_GROUPS` (default 8192: groups a draw at most, R = that / runs).
+/// `cargo test -p larp-shader --lib occ_mesh_title_split -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore = "a title mesh program and its census dumps named by LARP_RD_*: run by hand on the device"]
+fn occ_mesh_title_split() {
+    use super::mesh_repack::{parse_title, split_padded, split_title, title_triangles, write_title, TitleMeshlets, REPACK_MAX};
+    use super::xcost::{F16_BITS, MESH_OFF, MeshOverride, Override, RepackOverride, REPACK_OFF, REPACK_ON, SpecOverride, SplitPlant};
+    use std::collections::BTreeMap;
+    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let need = |k: &str| env(k).unwrap_or_else(|| panic!("{k} is needed"));
+    let (mesh, pixel) = (need("LARP_RD_MESH"), need("LARP_RD_PIXEL"));
+    // LARP_RD_RECORDS=- (the wave split of a program that reads no meshlet record table, e.g.
+    // 56a8: its data is the dumped view alone): a stand-in record of 3 vertices / 1 primitive so
+    // the record forms still build; only A, S, L and Q are judged then.
+    let raw = env("LARP_RD_RECORDS").as_deref() == Some("-");
+    let records = if raw {
+        write_title(&TitleMeshlets { flags: 0, records: vec![super::mesh_repack::TitleRecord { hi: 0, w2: 0, w3: 0, refs: vec![0, 1, 2], prims: vec![1 << 7 | 2 << 14] }] })
+    } else {
+        std::fs::read(need("LARP_RD_RECORDS")).expect("records dump")
+    };
+    let blob = std::fs::read(need("LARP_RD_BLOB")).expect("vertex dump");
+    let list: u32 = need("LARP_RD_LIST").parse().expect("list dword");
+    let view: u8 = env("LARP_RD_VIEW").map_or(3, |s| s.parse().expect("view slot"));
+    let mut ud: Vec<(u32, u32)> = env("LARP_RD_UD")
+        .map(|s| s.split(',').filter(|x| !x.is_empty()).map(|x| { let (k, v) = x.split_once('=').expect("dword=value"); (k.parse().unwrap(), v.parse().unwrap()) }).collect())
+        .unwrap_or_default();
+    let most: u32 = env("LARP_RD_GROUPS").map_or(8192, |s| s.parse().expect("groups"));
+    let size: u32 = env("LARP_OCC_SIZE").map_or(512, |s| s.parse().expect("size"));
+    let reps: u32 = env("LARP_OCC_REPS").map_or(16, |s| s.parse().expect("reps"));
+    let rounds: u32 = env("LARP_OCC_ROUNDS").map_or(5, |s| s.parse().expect("rounds"));
+    let title = parse_title(&records).expect("the record buffer is not the decoded layout");
+    let split = split_title(&title, REPACK_MAX as usize, REPACK_MAX as usize);
+    assert_eq!(title_triangles(&split), title_triangles(&title), "the split changed the triangle list (CPU)");
+    // the plant: the first split run's first vertex names its second vertex's global index
+    let mut planted = split.clone();
+    let pr = planted.records.iter().position(|r| r.refs.len() > 1 && r.refs[0] != r.refs[1]).expect("a run with two vertices");
+    planted.records[pr].refs[0] = planted.records[pr].refs[1];
+    // LARP_RD_ROOT_CONSTS = "<title root slot>=<v0>,<v1>,..": the census's root constants, put at
+    // the console user-data dwords the translation maps them to (`HostShader::user_data`).
+    if let Some(rc) = env("LARP_RD_ROOT_CONSTS") {
+        let ms = {
+            let _o = Override::set(F16_BITS, false, 0);
+            translate_as_launched(&mesh).expect("translates")
+        };
+        let (slot, vals) = rc.split_once('=').expect("slot=values");
+        let slot: u8 = slot.parse().expect("slot");
+        let vals: Vec<u32> = vals.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().expect("value")).collect();
+        for u in &ms.user_data {
+            if u.slot == slot && u.root == crate::native::RootType::Constants {
+                if let Some(&v) = vals.get(u.dword as usize) {
+                    ud.push((u.index, v));
+                }
+            }
+        }
+        println!("user data from root {slot} constants {vals:?}: {ud:?} (program's map {:?})",
+            ms.user_data.iter().map(|u| (u.index, u.slot, u.dword)).collect::<Vec<_>>());
+    }
+    // GPU-RECOMPILE-3 route 1, the split form: every record cut into exactly K in-order runs
+    // (degenerate padding), K mesh groups per console group through the amplification stage.
+    // An instance-packed draw (user dword 13 bits 29..31 = s > 0): the records are not cut; the
+    // split form lowers s by d (K = 2^d sub-groups of 2^(s-d) instances each), the least d that
+    // brings every record's 2^(s-d) instances within 64/64 (d <= 2).
+    // LARP_RD_FORM=wave: the wave split (`translate_split64_wave`): records as they are, K = 2,
+    // sub-group j = console wave j (programs whose record is not group mod count, e.g. 56a8).
+    let wave = env("LARP_RD_FORM").as_deref() == Some("wave");
+    // LARP_RD_FORM=loop: route 2 alone (`translate_mesh_loop`): the program's own form (128/128,
+    // its own groups, records as they are) with the mesh loop forced; S = L = that form, Q = its
+    // planted form (MESH_PLANTED). The form of the loop-only family (56a8 / 0a2e).
+    let loop_only = env("LARP_RD_FORM").as_deref() == Some("loop");
+    // LARP_RD_FORM=switches: a translator switch set (LARP_EQUIV_SWITCHES, `equiv_tests::switch_set`,
+    // the GPU-RECOMPILE-2 arms) on the program's own form: S = L = the set, Q = the set planted
+    // (`SPEC_PLANT`); the mesh plants that synthetic data never reaches (run2g: terrain-b / livery
+    // 'not caught on 4 seeds') are looked for on the title's data.
+    let switches = (env("LARP_RD_FORM").as_deref() == Some("switches")).then(|| {
+        let t = env("LARP_EQUIV_SWITCHES").expect("LARP_RD_FORM=switches needs LARP_EQUIV_SWITCHES");
+        (t.clone(), super::equiv_tests::switch_set(&t))
+    });
+    let loop_only = loop_only || switches.is_some();
+    let shift = if wave || loop_only { 0 } else { ud.iter().find(|u| u.0 == super::lower::SPLIT_SHIFT_INDEX).map_or(0, |u| u.1 >> 29) };
+    // The game's plan (larp-gpu mesh_repack::split_plan): d = 1 with s >= 2 and the half group
+    // within 64/64, the only exact shift form. LARP_RD_SHIFT_D = d forces another d as a
+    // must-fail twin (s = 1, or d = 2: the forms behind the black/white skin): its S and L must
+    // DIFFER from A, judged inverted.
+    let forced_d: Option<u32> = env("LARP_RD_SHIFT_D").map(|v| v.parse().expect("LARP_RD_SHIFT_D"));
+    let shift_d = if shift == 0 {
+        0
+    } else if let Some(d) = forced_d {
+        assert!((1..=shift).contains(&d), "LARP_RD_SHIFT_D {d} outside 1..={shift}");
+        println!("LARP_RD_SHIFT_D={d}: a form the game never runs (must-fail twin): S and L must DIFFER");
+        d
+    } else {
+        assert!(
+            shift >= 2 && title.records.iter().all(|r| (r.refs.len() << (shift - 1)) <= 64 && (r.prims.len() << (shift - 1)) <= 64),
+            "instance-packed at s {shift}: the game keeps the program's own form here (no exact shift form)"
+        );
+        1
+    };
+    let (padded, k) = if loop_only {
+        (title.clone(), 1usize)
+    } else if wave {
+        (title.clone(), 2usize)
+    } else if shift == 0 {
+        split_padded(&title, REPACK_MAX as usize, REPACK_MAX as usize, 4).expect("a record needs more than 4 runs: the split form refuses this draw")
+    } else {
+        (title.clone(), 1usize << shift_d)
+    };
+    println!("instance shift s {shift}: split form {}", if loop_only { "route 2 alone: the program's own form with the mesh loop forced (S = L; Q its plant)".to_owned() } else if wave { "the wave split (K 2, records as they are; L = S, no loop)".to_owned() } else if shift == 0 { "cuts the records".to_owned() } else { format!("lowers s by {shift_d} (K {k}), records as they are") });
+    let (n, ns) = (title.records.len() as u32, split.records.len() as u32);
+    let np = padded.records.len() as u32;
+    let copies = (most / ns.max(np)).max(1);
+    // the mesh groups the split forms' tap holds: K per console group (the cut: K x n padded
+    // records, np = K n; the instance shift: K = 2^d sub-groups of the n records; the wave split:
+    // the tap keeps console numbering, one group each; loop-only: the console's own groups)
+    let split_groups = if loop_only || wave { n * copies } else if shift_d > 0 { k as u32 * n * copies } else { np * copies };
+    println!("split form: K {k}, padded records {np} (= K x {n}), padding runs {}", np - ns);
+    let fits = |m: &TitleMeshlets| m.records.iter().filter(|r| r.refs.len() <= 64 && r.prims.len() <= 64).count();
+    println!(
+        "title records {n} ({} fit 64/64; vertices {}, primitives {}); split runs {ns} (all fit: {}; vertices {}); copies {copies}: groups A {} / split {}",
+        fits(&title), title.records.iter().map(|r| r.refs.len()).sum::<usize>(), title.records.iter().map(|r| r.prims.len()).sum::<usize>(),
+        fits(&split) == split.records.len(), split.records.iter().map(|r| r.refs.len()).sum::<usize>(), n * copies, ns * copies
+    );
+    const TAP_SLOT: u32 = HEAP - 10;
+    const BLOB_AT: u64 = 4 << 20;
+    const REC_AT: u64 = 8 << 20;
+    let host = Host::new().expect("device");
+    launch_waves(&host);
+    let tap_before = super::xcost::TAP.replace(Some(TAP_SLOT));
+    let made = |decl64: bool, groups: u32, tag: &str| -> Job {
+        let _o = Override::set(F16_BITS, false, 0);
+        let _s = SpecOverride::set(0);
+        let _r = (RepackOverride::set(if decl64 { REPACK_ON } else { REPACK_OFF }), MeshOverride::set(MESH_OFF));
+        job(&host, &format!("rd-{tag}-{} ms {mesh} {pixel}", if decl64 { "decl64" } else { "off" }), groups).expect("job")
+    };
+    let code = |decl64: bool| {
+        let _o = Override::set(F16_BITS, false, 0);
+        let _r = RepackOverride::set(if decl64 { REPACK_ON } else { REPACK_OFF });
+        translate_as_launched(&mesh).expect("translates").dxil
+    };
+    assert_ne!(code(false), code(true), "the 64/64 variant equals the program: route 1 does not fire on it");
+    // The split form's job: amplification stage K over `as_groups` console groups, the split
+    // translation (`loop_`: split-loop; `plant`: the translation drops j, every sub-group reads
+    // sub-record 0: must be caught).
+    let split_job = |loop_: bool, plant: bool, as_groups: u32| -> Job {
+        let _o = Override::set(F16_BITS, false, 0);
+        let _s = SpecOverride::set(0);
+        let _m = MeshOverride::set(MESH_OFF);
+        let _p = SplitPlant::set(plant);
+        super::shader::set_view_heap_limit(HEAP - 1);
+        super::shader::set_view_title_limit(TITLE_LIMIT);
+        let bytes = std::fs::read(&mesh).expect("mesh container");
+        let ms = if wave { super::translate_split64_wave(&bytes) } else if shift_d == 0 { super::translate_split64(&bytes, loop_) } else { super::translate_split64_shift(&bytes, loop_, shift_d) }
+            .unwrap_or_else(|e| panic!("the split form does not translate: {e}"));
+        let ps = if pixel == "-" { host::stub_ps() } else { translate_as_launched(&pixel).expect("pixel translates") };
+        let amp = super::split_amplification(k as u32).expect("K 1..4");
+        let (root, pso) = host.mesh_pipeline_amp(amp, &ms, &ps).expect("split pipeline");
+        let views = root_views(&[&ms, &ps]);
+        let stages = vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
+        let (targets, dsv) = host::targets(&ps.dxil).expect("targets");
+        let label = format!("rd-{}-split{}{} {mesh}", if plant { "Q" } else if loop_ { "L" } else { "S" }, if loop_ { "-loop" } else { "" }, if plant { "-planted" } else { "" });
+        Job { label, root, pso, compute: false, stages, views, targets, dsv, call: Call::Mesh(as_groups), ticks: Vec::new() }
+    };
+    // Route 2 alone: the program's own translation with the loop forced (the game's entry,
+    // `translate_mesh_loop`), no amplification stage; `plant`: its planted form.
+    let loop_job = |plant: bool, groups: u32| -> Job {
+        if let Some((name, set)) = &switches {
+            let bits = if plant { set.3 | super::xcost::SPEC_PLANT } else { set.3 };
+            let _o = Override::set(set.0, set.1, set.2);
+            let _s = SpecOverride::set(bits);
+            let _r = (RepackOverride::set(REPACK_OFF), MeshOverride::set(MESH_OFF));
+            let line = format!("rd-{}-sw:{name}{} ms {mesh} {pixel}", if plant { "Q" } else { "S" }, if plant { "-planted" } else { "" });
+            return job(&host, &line, groups).expect("switched job");
+        }
+        let _o = Override::set(F16_BITS, false, 0);
+        let _s = SpecOverride::set(0);
+        super::shader::set_view_heap_limit(HEAP - 1);
+        super::shader::set_view_title_limit(TITLE_LIMIT);
+        let bytes = std::fs::read(&mesh).expect("mesh container");
+        let ms = super::translate_mesh_loop(&bytes, plant).unwrap_or_else(|e| panic!("the loop form does not translate: {e}"));
+        let own = super::translate(&bytes).expect("translates");
+        assert_ne!(ms.dxil, own.dxil, "the loop pass left the program: route 2 alone does not fire on it");
+        let ps = if pixel == "-" { host::stub_ps() } else { translate_as_launched(&pixel).expect("pixel translates") };
+        let (root, pso) = host.mesh_pipeline(&ms, &ps).expect("loop pipeline");
+        let views = root_views(&[&ms, &ps]);
+        let stages = vec![ms.user_data_dwords().max(1), ps.user_data_dwords().max(1)];
+        let (targets, dsv) = host::targets(&ps.dxil).expect("targets");
+        let label = format!("rd-{}-meshloop{} {mesh}", if plant { "Q" } else { "S" }, if plant { "-planted" } else { "" });
+        Job { label, root, pso, compute: false, stages, views, targets, dsv, call: Call::Mesh(groups), ticks: Vec::new() }
+    };
+    /// (global vertex -> its 60 output dwords, triangles in order, lanes that wrote a vertex /
+    /// a primitive, lanes past their record's counts that wrote, global vertices written twice
+    /// differently, lanes within the counts that wrote nothing)
+    struct Canon {
+        /// (instance = group / records, global vertex) -> its outputs: a vertex is the same only
+        /// within one instance (the instance's transform differs).
+        verts: BTreeMap<(u32, u32), Vec<u32>>,
+        tris: Vec<[u32; 4]>,
+        wrote: (u64, u64),
+        stray: u64,
+        clash: u64,
+        missing: u64,
+        values: u64,
+    }
+    let canon = |tap: &[u32], m: &TitleMeshlets, groups: u32| -> Canon {
+        let mut c = Canon { verts: BTreeMap::new(), tris: Vec::new(), wrote: (0, 0), stray: 0, clash: 0, missing: 0, values: 0 };
+        let n = m.records.len() as u32;
+        for g in 0..groups {
+            let r = &m.records[(g % n) as usize];
+            for t in 0..128usize {
+                let at = (g as usize * 128 + t) * 64;
+                let (v, p) = (&tap[at..at + 60], &tap[at + 60..at + 64]);
+                let (wv, wp) = (v.iter().any(|&x| x != SENTINEL), p.iter().any(|&x| x != SENTINEL));
+                c.values += v.iter().filter(|&&x| x != SENTINEL && x != 0).count() as u64;
+                if t < r.refs.len() {
+                    if wv {
+                        c.wrote.0 += 1;
+                        let e = c.verts.entry((g / n, u32::from(r.refs[t]))).or_insert_with(|| v.to_vec());
+                        c.clash += u64::from(e.as_slice() != v);
+                    } else {
+                        c.missing += 1;
+                    }
+                } else {
+                    c.stray += u64::from(wv);
+                }
+                if t < r.prims.len() {
+                    if wp {
+                        c.wrote.1 += 1;
+                        let g = |x: u32| r.refs.get(x as usize).map_or(u32::MAX, |&y| u32::from(y));
+                        c.tris.push([p[0].wrapping_sub(t as u32), g(p[1]), g(p[2]), g(p[3])]);
+                    } else {
+                        c.missing += 1;
+                    }
+                } else {
+                    c.stray += u64::from(wp);
+                }
+            }
+        }
+        c
+    };
+    let mut bad: Vec<String> = Vec::new();
+    // SAFETY: see `Bench`.
+    unsafe {
+        // LARP_RD_FILL: "zero" (inputs zero but the dumps), a seed number (`Bench::fill`, with
+        // LARP_OCC_MAGIC markers from MAGIC_FROM on), default the pattern of seed 0.
+        let fill = env("LARP_RD_FILL");
+        let mut b = Bench::new(&host, fill.is_none());
+        match fill.as_deref() {
+            None | Some("zero") => {}
+            Some(s) => b.fill(s.parse().expect("LARP_RD_FILL seed")),
+        }
+        b.ud_set = ud.clone();
+        b.root_at = vec![(view, BLOB_AT)];
+        b.overlay(BLOB_AT, &blob);
+        // LARP_RD_POKE = "<list dword>@<byte offset>=<value>[;..]": a load the program makes past
+        // the 16 MB input (a6a6's instance total: table root 0 entry 86 at byte
+        // (ud13 & 0x7ffffff) * 4 = ~41 MB; the translation clamps a wrapped offset, so the input
+        // cannot be reached by a base) reads 0 and draws nothing. That list dword gets a heap
+        // slot of its own: a raw view of an upload buffer holding the value at that byte. "<value>"
+        // may be "all" (groups << s, in bits 15..31 as the program reads it: `>> 15`) or "cut"
+        // (5 less: the last group partial, the clamp exercised).
+        const POKE_SLOT: u32 = 999_900;
+        // (list dword, list word, the buffer)
+        let mut pokes: Vec<(u32, u32, ID3D12Resource)> = Vec::new();
+        for (pi, p) in env("LARP_RD_POKE").unwrap_or_default().split(';').filter(|x| !x.is_empty()).enumerate() {
+            let (at, v) = p.split_once('=').expect("dword@offset=value");
+            let (d, off) = at.split_once('@').expect("dword@offset");
+            let (d, off): (u32, u64) = (d.parse().expect("list dword"), off.parse().expect("byte offset"));
+            let total = u64::from(n * copies) << shift;
+            let v: u32 = match v {
+                "all" => (total.min(0x1ffff) << 15) as u32,
+                "cut" => (total.saturating_sub(5).min(0x1ffff) << 15) as u32,
+                x => x.parse().expect("value"),
+            };
+            let size = (off + 16).next_multiple_of(1 << 16);
+            let up = buffer(&b.device, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false).unwrap();
+            let mut q = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut q)).unwrap();
+            std::ptr::write_bytes(q.cast::<u8>(), 0, size as usize);
+            q.cast::<u8>().add(off as usize).cast::<u32>().write_unaligned(v);
+            up.Unmap(0, None);
+            let slot = POKE_SLOT + pi as u32;
+            // The translation reads a heap-slot list word's base from the shifts view (t253, the
+            // input at byte 0) at byte 4 x slot: 0 there, so the program's byte offset is the one
+            // it computes (t3 read the pattern there, every group's instance end was garbage and
+            // every group came out dead: one culled primitive, no vertex).
+            b.overlay(u64::from(slot) * 4, &0u32.to_le_bytes());
+            let step = b.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = b.heap.GetCPUDescriptorHandleForHeapStart();
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: (size / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            };
+            b.device.CreateShaderResourceView(&up, Some(&raw), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot as usize * step });
+            println!("poke: list dword {d} = heap slot {slot}: a {size}-byte view with {v:#x} (>> 15 = {}) at byte {off}", v >> 15);
+            pokes.push((d, slot, up));
+        }
+        let mut words = Vec::with_capacity(256 * 4);
+        for i in 0..256u32 {
+            let w = if i == list {
+                0x8000_0000 | (REC_AT >> 4) as u32
+            } else if let Some(p) = pokes.iter().find(|p| p.0 == i) {
+                p.1
+            } else {
+                0x8000_0000 | ((2 << 20) + 4096 * i) >> 4
+            };
+            words.extend_from_slice(&w.to_le_bytes());
+        }
+        b.overlay(0, &words);
+        let kit = GraphicsKit::new(&b, size, (n * copies).max(ns * copies).max(split_groups), TAP_SLOT);
+        // (name, form: 0 own 128/128, 1 own 64/64, 2 split, 3 split-loop, 4 split with j dropped,
+        // fed records, claimed records, mesh groups the canon reads)
+        let forms: [(&str, u8, &TitleMeshlets, &TitleMeshlets, u32); 7] = [
+            ("A off, title records", 0, &title, &title, n * copies),
+            ("B off, split records", 0, &split, &split, ns * copies),
+            ("C 64/64, split records (route 1)", 1, &split, &split, ns * copies),
+            ("P 64/64, split records, one index planted wrong", 1, &planted, &split, ns * copies),
+            ("S split form: AS-K + 64-thread program, padded records (route 1)", 2, &padded, &padded, split_groups),
+            ("L split-loop form: S + MESH_LOOP 2 x 32 (routes 1+2)", 3, &padded, &padded, split_groups),
+            ("Q split form, translation planted (sub-group j dropped)", 4, &padded, &padded, split_groups),
+        ];
+        let mut got: Vec<(Canon, Drawn, f64)> = Vec::new();
+        for (name, form, fed, claimed, groups) in forms {
+            let bytes = write_title(fed);
+            b.overlay(REC_AT, &bytes);
+            let j = match form {
+                0 | 1 => made(form == 1, groups, &name[..1]),
+                _ if loop_only => loop_job(form == 4, n * copies),
+                _ => split_job(form == 3, form == 4, n * copies),
+            };
+            let first = kit.draw(&b, &j, 0);
+            let again = kit.draw(&b, &j, 0);
+            if first.tap != again.tap {
+                bad.push(format!("{name}: the tap differs between two draws (a race): not comparable"));
+            }
+            let mut us: Vec<f64> = (0..rounds.max(1)).map(|_| kit.draw(&b, &j, reps.max(1)).us.unwrap()).collect();
+            us.sort_by(f64::total_cmp);
+            let med = us[us.len() / 2];
+            let c = canon(&first.tap, claimed, groups);
+            println!(
+                "{name}: groups {groups}, lanes wrote {} vertices / {} primitives, {} (instance, global vertex) pairs, {} triangles, nonzero values {}, past-count writes {}, vertices written twice differently {}, lanes that wrote nothing {}; stats (lanes, prims, clip in, clip out, pixels) {:?}; card {med:.2} us a call (min {:.2}, {} rounds x {reps})",
+                c.wrote.0, c.wrote.1, c.verts.len(), c.tris.len(), c.values, c.stray, c.clash, c.missing, first.stats, us[0], us.len()
+            );
+            got.push((c, first, med));
+        }
+        // The verdict: the GEOMETRY each form draws, independent of how lanes and groups map to
+        // records (it holds for instance-packed groups and any record selection): in group order,
+        // each written primitive as the three output-hashes of the vertices its local indices name
+        // in its own group, zero-area ones (three equal vertices) left out. Equal in order = the
+        // same triangles with the same vertex outputs, in the same order.
+        struct Geo {
+            tris: Vec<[u64; 3]>,
+            /// primitives naming a vertex its group did not write
+            dangling: u64,
+            /// primitives written (any), degenerate left out
+            degenerate: u64,
+            /// primitives whose three indices are one vertex: they cannot cover a pixel whatever
+            /// the vertex holds (a dead group's culled primitive, indices 0, 0, 0, IR fe66
+            /// %15858-%15874); counted apart, not judged (a split form adds one per dead sub-group)
+            collapsed: u64,
+        }
+        let geometry = |tap: &[u32], groups: u32| -> Geo {
+            let mut g = Geo { tris: Vec::new(), dangling: 0, degenerate: 0, collapsed: 0 };
+            let hv = |at: usize| -> Option<u64> {
+                let v = &tap[at..at + 60];
+                if v.iter().all(|&x| x == SENTINEL) {
+                    return None;
+                }
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &x in v {
+                    h = (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3);
+                }
+                Some(h)
+            };
+            for grp in 0..groups as usize {
+                for t in 0..128usize {
+                    let at = (grp * 128 + t) * 64;
+                    let p = &tap[at + 60..at + 64];
+                    if p.iter().all(|&x| x == SENTINEL) {
+                        continue;
+                    }
+                    if p[1] == p[2] && p[2] == p[3] {
+                        g.collapsed += 1;
+                        continue;
+                    }
+                    let c = [p[1], p[2], p[3]].map(|i| if i < 128 { hv((grp * 128 + i as usize) * 64) } else { None });
+                    match c {
+                        [Some(x), Some(y), Some(z)] => {
+                            if x == y && y == z {
+                                g.degenerate += 1;
+                            } else {
+                                g.tris.push([x, y, z]);
+                            }
+                        }
+                        _ => g.dangling += 1,
+                    }
+                }
+            }
+            g
+        };
+        let geos: Vec<Geo> = got.iter().zip(&forms).map(|((_, d, _), f)| geometry(&d.tap, f.4)).collect();
+        let a = &got[0].0;
+        let ga = &geos[0];
+        println!("A geometry: {} covering triangles, {} zero-area, {} naming an unwritten vertex, {} with one index three times", ga.tris.len(), ga.degenerate, ga.dangling, ga.collapsed);
+        if ga.tris.is_empty() || a.values == 0 {
+            bad.push(format!("A drew {} covering triangles ({} nonzero output values): NOT EXERCISED", ga.tris.len(), a.values));
+        }
+        if a.clash != 0 {
+            println!("A: {} (instance, vertex) pairs written twice differently (record canon; informative: instance-packed groups break its assumption)", a.clash);
+        }
+        let want_v = u64::from(copies) * title.records.iter().map(|r| r.refs.len() as u64).sum::<u64>();
+        if a.wrote.0 != want_v || a.missing != 0 || a.stray != 0 {
+            println!("A (record canon, informative): {} vertex lanes wrote, one record a group says {want_v}; {} missing, {} past the counts: groups are not one record each here", a.wrote.0, a.missing, a.stray);
+        }
+        let first_diff = |x: &Geo| ga.tris.iter().zip(&x.tris).position(|(p, q)| p != q).unwrap_or(ga.tris.len().min(x.tris.len()));
+        // C (the 64/64 declaration on cut records) is a probe of the record cut: the shift form
+        // cuts no record, so for it C is informative only (printed, not judged)
+        let judged: &[(usize, &str)] = if raw || loop_only {
+            &[(4, "S"), (5, "L")]
+        } else if shift_d > 0 {
+            &[(1, "B"), (4, "S"), (5, "L")]
+        } else {
+            &[(1, "B"), (2, "C"), (4, "S"), (5, "L")]
+        };
+        if raw {
+            println!("LARP_RD_RECORDS=-: B, C and P run on a stand-in record and are not judged");
+        }
+        if let Some((name, set)) = &switches {
+            // the switched and planted forms must differ from off in the code, or there is no event
+            let tr = |bits: u32| {
+                let _o = Override::set(set.0, set.1, set.2);
+                let _s = SpecOverride::set(bits);
+                let _r = (RepackOverride::set(REPACK_OFF), MeshOverride::set(MESH_OFF));
+                translate_as_launched(&mesh).expect("translates").dxil
+            };
+            let (on, pl) = (tr(set.3), tr(set.3 | super::xcost::SPEC_PLANT));
+            println!("LARP_RD_FORM=switches {name}: S = L = the switched form, Q its plant; mesh code changed by the set {}, plant differs from the set {}", on != code(false), pl != on);
+            if on == code(false) {
+                println!("{name}: the set does not change this mesh program: NO EVENT (not a pass)");
+            }
+            if pl == on {
+                bad.push(format!("{name}: the plant leaves the mesh code as the set makes it: must-fail NOT SHOWN"));
+            }
+        } else if loop_only {
+            println!("LARP_RD_FORM=loop: S = L = the loop-only form (route 2 alone), Q its plant; B, C and P (record cuts) are not this form and are not judged");
+        }
+        for &(k, name) in judged {
+            let gx = &geos[k];
+            let same = gx.tris == ga.tris;
+            println!("{name} vs A: GEOMETRY {} ({} vs {} covering triangles, first difference at {}; zero-area {} vs {}, dangling {} vs {}, one-index {} vs {}); record canon: vertex map {}, clashes {}; card {:.2} vs {:.2} us = {:.3}x",
+                if same { "EQUAL" } else { "DIFFERS" }, gx.tris.len(), ga.tris.len(), first_diff(gx), gx.degenerate, ga.degenerate, gx.dangling, ga.dangling, gx.collapsed, ga.collapsed,
+                if got[k].0.verts == a.verts { "equal" } else { "differs" }, got[k].0.clash, got[k].2, got[0].2, got[0].2 / got[k].2);
+            let exact = same && gx.dangling == ga.dangling;
+            if forced_d.is_some() && shift > 0 && (name == "S" || name == "L") {
+                if exact {
+                    bad.push(format!("{name}: the forced form came out exact: the must-fail twin cannot fail here"));
+                } else {
+                    println!("{name}: must-fail twin CAUGHT (the forced form differs)");
+                }
+            } else if !exact {
+                bad.push(format!("{name}: geometry not exact on the title's data"));
+            }
+            let pix = got[0].1.pictures.iter().zip(&got[k].1.pictures).map(|(p, q)| p.iter().zip(q).filter(|(u, v)| u != v).count()).sum::<usize>();
+            println!("{name} vs A: target bytes differing {pix} (pixels ran: A {}, {name} {})", got[0].1.stats[4], got[k].1.stats[4]);
+        }
+        let plants: &[(usize, &str)] = if raw || loop_only { &[(6, "Q (split translation planted: j dropped)")] } else { &[(3, "P (planted run index)"), (6, "Q (split translation planted: j dropped)")] };
+        for &(k, name) in plants {
+            let caught = geos[k].tris != ga.tris;
+            println!("{name} vs A: {} (geometry {}, first difference at {})", if caught { "CAUGHT" } else { "NOT CAUGHT" }, if caught { "differs" } else { "equal" }, first_diff(&geos[k]));
+            if !caught {
+                bad.push(format!("{name} was not caught: the comparison cannot fail"));
+            }
+        }
+        println!("TIMING card us a call: A {:.2} | C(probe 64/64 on split records) {:.2} | S split {:.2} ({:.3}x) | L split-loop {:.2} ({:.3}x)",
+            got[0].2, got[2].2, got[4].2, got[0].2 / got[4].2, got[5].2, got[0].2 / got[5].2);
+    }
+    super::xcost::TAP.set(tap_before);
+    assert!(bad.is_empty(), "{bad:#?}");
 }

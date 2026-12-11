@@ -154,15 +154,55 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// `maxmin_prove()` and `prove_clamps()` under `clamp_prove()`, and by `xcost::spec_counts`.
 /// `emit/bitcode/uniform.rs` is reached only by `uniform_recover()` under
 /// `xcost::uniform_recover()` (`LARP_UNIFORM`), and by `xcost::uniform_counts`.
+/// GPU-RECOMPILE-2: `emit/bitcode/remat.rs` only by `remat()` under `xcost::remat_code_runs()`
+/// (`LARP_REMAT`) and by `xcost::remat_counts`; `emit/bitcode/latency.rs` only by
+/// `load_spec()` / `loop_prefetch()` under `xcost::latency_code_runs()` (`LARP_LOAD_SPEC`,
+/// `LARP_LOOP_PREFETCH`) and by `xcost::latency_counts`; `emit/bitcode/sink.rs` only by
+/// `sink()` under `xcost::sink_code_runs()` (`LARP_SINK`) and by `xcost::sink_counts`.
 pub fn switched_sources() -> &'static [(&'static str, fn() -> bool, &'static str)] {
     &[
         ("LARP_LEGACY_MUL_PROVE", emit::xcost::legacy_code_runs, include_str!("emit/bitcode/legacy.rs")),
         ("LARP_MESH_DECL_BOUNDS", emit::xcost::decl_bounds_on, include_str!("emit/mesh_bounds.rs")),
         ("LARP_MESH_SPLIT_GROUPS", emit::xcost::split_groups_on, include_str!("emit/mesh_split.rs")),
-        ("LARP_MESH_REPACK", emit::xcost::repack_on, include_str!("emit/mesh_repack.rs")),
+        // only `on` runs it in a program's own translation (`repack_changes_own`); the other
+        // forms' entries take it in their own key ([`repack_form_source`])
+        ("LARP_MESH_REPACK", emit::xcost::repack_changes_own, include_str!("emit/mesh_repack.rs")),
         ("LARP_MAXMIN_PROVE", emit::xcost::spec_code_runs, include_str!("emit/bitcode/spec.rs")),
         ("LARP_UNIFORM", emit::xcost::uniform_code_runs, include_str!("emit/bitcode/uniform.rs")),
+        ("LARP_REMAT", emit::xcost::remat_code_runs, include_str!("emit/bitcode/remat.rs")),
+        // both GPU-RECOMPILE-2 latency switches (`LARP_LOAD_SPEC`, `LARP_LOOP_PREFETCH`) run this file,
+        // and `LARP_SINK` runs its read helpers (`lat_read`, `lat_heap_view`, `lat_float_data`)
+        ("LARP_LOAD_SPEC", emit::xcost::latency_file_runs, include_str!("emit/bitcode/latency.rs")),
+        ("LARP_SINK", emit::xcost::sink_code_runs, include_str!("emit/bitcode/sink.rs")),
     ]
+}
+
+/// `emit/mesh_repack.rs`, the code the 64/64 forms of `LARP_MESH_REPACK` (`variant`, `split`,
+/// `split-loop`: `translate_decl64`, `translate_split64*`) run: in the key of those forms'
+/// entries, not in the translator's digest under them (GPU-RECOMPILE-3 priority 0b).
+pub fn repack_form_source() -> &'static str {
+    include_str!("emit/mesh_repack.rs")
+}
+
+/// The value switch `name` set to `value` (`None`: unset) takes in a cache or pipeline key:
+/// `value`, except where that value leaves every program's own translation as the switch
+/// unset does, which is keyed as unset: `LARP_MESH_REPACK` at a form other than `on`
+/// ([`emit::xcost::repack_form_changes_own`]). So turning such a switch on keeps every key
+/// (no program is translated or made again), and turning it off again finds them all.
+pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    let value = value?;
+    if name.eq_ignore_ascii_case("LARP_MESH_REPACK") {
+        let form = emit::xcost::parse_repack(value.to_str());
+        if !emit::xcost::repack_form_changes_own(form) {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+/// [`key_value`] of this run's value of `name`.
+pub fn switch_key_value(name: &str) -> Option<std::ffi::OsString> {
+    key_value(name, std::env::var_os(name))
 }
 
 /// LARP-CACHE-KEY-2: the translator's identity in a kept translation's key when
@@ -228,4 +268,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MAXMIN_PROVE",
     "LARP_CLAMP_PROVE",
     "LARP_UNIFORM",
+    "LARP_REMAT",
+    "LARP_LOAD_SPEC",
+    "LARP_LOOP_PREFETCH",
+    "LARP_SINK",
 ];

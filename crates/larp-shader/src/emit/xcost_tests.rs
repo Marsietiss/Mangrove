@@ -1027,6 +1027,71 @@ fn native_ir_runs_the_exact_passes_for_the_listed_program_only() {
     assert!(super::xcost::native_ir_count() > 0, "the positive control did not count the listed program");
 }
 
+/// `LARP_RECOMPILE=best`: the listed program is translated with its chosen set, byte for
+/// byte as that set given as switches translates it (the set the device differential and
+/// timing measured), any other program exactly as before; only the listed key changes.
+#[test]
+fn best_runs_the_chosen_set_for_the_listed_program_only() {
+    use super::xcost::{BestOverride, Override, SpecOverride, parse_set};
+    let w = maxmin_program(true, F_1_0);
+    let off = translate(&w);
+    assert!(fixes(&off.dxil) > 0, "the fix is not in the translation (positive control)");
+    let h: u64 = 0x0FED_CBA9_8765_4321;
+    let set = parse_set("maxmin,clamp,remat=2", false).unwrap();
+    let switched = {
+        let _o = Override::set(set.0, set.1, set.2);
+        let _s = SpecOverride::set(set.3);
+        let _e = super::by_hash::enter_hash(h);
+        translate(&w)
+    };
+    assert_eq!(fixes(&switched.dxil), 0, "the set given as switches kept the fix");
+    let before = super::xcost::best_count();
+    let listed = {
+        let _b = BestOverride::set(h, set);
+        let _e = super::by_hash::enter_hash(h);
+        translate(&w)
+    };
+    assert_eq!(listed.dxil, switched.dxil, "best's form is not the measured set's form");
+    assert!(super::xcost::best_count() > before || super::xcost::best_count() > 0, "the positive control did not count the listed program");
+    let other = {
+        let _b = BestOverride::set(h, set);
+        let _e = super::by_hash::enter_hash(h ^ 1);
+        translate(&w)
+    };
+    assert_eq!(other.dxil, off.dxil, "an unlisted program changed");
+    let d = [9u8; 32];
+    let _b = BestOverride::set(h, set);
+    assert_ne!(super::by_hash::best_keyed(h, d), d, "the listed program's key did not change");
+    assert_eq!(super::by_hash::best_keyed(h ^ 1, d), d, "an unlisted program's key changed");
+}
+
+/// The shipped table parses whole (a line left out would silently keep a program's
+/// translation), lists no program twice, and holds exact sets only (no probe).
+#[test]
+fn best_table_parses_whole() {
+    let lines = super::xcost::BEST_TABLE.lines().filter(|l| !l.split('#').next().unwrap_or("").trim().is_empty()).count();
+    let parsed = super::xcost::parse_best(super::xcost::BEST_TABLE);
+    assert_eq!(parsed.len(), lines, "a table line does not parse");
+    let mut hashes: Vec<u64> = parsed.iter().map(|e| e.0).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    assert_eq!(hashes.len(), parsed.len(), "a program is listed twice");
+    for (h, set) in parsed {
+        assert_eq!(set.3 & (super::xcost::SPEC_PROBE_LEGACY | super::xcost::SPEC_PROBE_MAXMIN | super::xcost::SPEC_PLANT), 0, "{h:016x}: not exact");
+    }
+}
+
+#[test]
+fn parse_set_refuses_unknown_names_and_probes_outside_tests() {
+    use super::xcost::parse_set;
+    assert!(parse_set("maxmin,bogus", true).is_err());
+    assert!(parse_set("probe-maxmin", false).is_err());
+    assert!(parse_set("probe-maxmin", true).is_ok());
+    assert_eq!(parse_set("", false).unwrap(), (super::xcost::F16_BITS, false, 0, 0));
+    assert_eq!(parse_set("ir,loads=wide", false).unwrap().2, super::xcost::LOADS_ALL);
+    assert!(!crate::SWITCHES.contains(&"LARP_RECOMPILE"), "best enters the listed programs' keys only");
+}
+
 // ---- on the devices ----
 
 #[cfg(windows)]

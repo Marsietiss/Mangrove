@@ -288,7 +288,9 @@ fn build_hash(per_program: bool) -> [u8; 32] {
             }
             hash.update(name.as_bytes());
             hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
+            // a value that leaves every program's own translation as unset is keyed as unset
+            // (`larp_shader::key_value`: LARP_MESH_REPACK's split forms; GPU-RECOMPILE-3 0b)
+            if let Some(value) = larp_shader::switch_key_value(name) {
                 hash.update(value.as_encoded_bytes());
             }
             hash.update(&[0]);
@@ -345,7 +347,7 @@ fn program_key(container: &[u8]) -> [u8; 32] {
         }
         .fetch_add(1, Ordering::Relaxed);
     }
-    program_switches(admitted.as_ref().map(|a| &a[..]), |name| std::env::var_os(name))
+    program_switches(admitted.as_ref().map(|a| &a[..]), larp_shader::switch_key_value)
 }
 
 // CACHE-KEY{ (LARP-CACHE-KEY-2: from here to the closing mark, the part of this file that
@@ -382,6 +384,86 @@ pub(crate) fn host_shader_spec(container: &[u8], facts: &[(u32, u32)]) -> Result
     cached(
         cache,
         "shader-spec.dxil",
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &larp_shader::emit::rules_for(container),
+        Some(&digest),
+        false,
+        container,
+        translate,
+    )
+}
+
+/// The digest of a `LARP_MESH_REPACK` form's entries: its tag and `emit/mesh_repack.rs`
+/// (`larp_shader::repack_form_source`, as the key takes text), which those forms run and which
+/// the translator's digest leaves out under them (GPU-RECOMPILE-3 priority 0b).
+fn form_digest(tag: &str) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(tag.as_bytes());
+    let source = larp_shader::key_text(larp_shader::repack_form_source());
+    hash.update(&(source.len() as u64).to_le_bytes());
+    hash.update(source.as_bytes());
+    *hash.finalize().as_bytes()
+}
+
+/// The per-draw 64/64 variant of a mesh program's translation (`LARP_MESH_REPACK=variant`,
+/// GPU-RECOMPILE-2; `larp_shader::emit::translate_decl64`): an entry of its own beside the
+/// program's translation (its own file name and digest), so the general entry is untouched.
+pub(crate) fn host_shader_decl64(container: &[u8]) -> Result<HostShader, String> {
+    let digest = form_digest("larp-mesh-repack-variant-decl64");
+    let translate = |c: &[u8]| larp_shader::emit::translate_decl64(c).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else { return translate(container) };
+    cached(
+        cache,
+        "shader-ms64.dxil",
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &larp_shader::emit::rules_for(container),
+        Some(&digest),
+        false,
+        container,
+        translate,
+    )
+}
+
+/// The split form of a mesh program's translation (`LARP_MESH_REPACK=split|split-loop`,
+/// GPU-RECOMPILE-3 route 1; `larp_shader::emit::translate_split64`): an entry of its own beside
+/// the program's translation, one per form, so the general entry is untouched.
+/// `d` > 0: the instance-packed form (`larp_shader::emit::translate_split64_shift`).
+pub(crate) fn host_shader_split64(container: &[u8], loop_passes: bool, d: u32) -> Result<HostShader, String> {
+    let tag = format!("larp-mesh-repack-split64{}-d{d}", if loop_passes { "-loop" } else { "" });
+    let file: &'static str = match (loop_passes, d) {
+        (_, crate::mesh_repack::LOOP_D) => "shader-ms-loop.dxil",
+        (false, 0) => "shader-ms-split.dxil",
+        (true, 0) => "shader-ms-splitl.dxil",
+        (false, crate::mesh_repack::WAVE_D) => "shader-ms-splitw.dxil",
+        (true, crate::mesh_repack::WAVE_D) => "shader-ms-splitlw.dxil",
+        (false, 1) => "shader-ms-splitd1.dxil",
+        (true, 1) => "shader-ms-splitld1.dxil",
+        (false, _) => "shader-ms-splitd2.dxil",
+        (true, _) => "shader-ms-splitld2.dxil",
+    };
+    let digest = form_digest(&tag);
+    let translate = |c: &[u8]| {
+        if d == crate::mesh_repack::LOOP_D {
+            // route 2 alone: the program's own form, the mesh loop forced
+            larp_shader::emit::translate_mesh_loop(c, false)
+        } else if d == crate::mesh_repack::WAVE_D {
+            // the wave split does not loop (`translate_split64_wave`)
+            larp_shader::emit::translate_split64_wave(c)
+        } else if d == 0 {
+            larp_shader::emit::translate_split64(c, loop_passes)
+        } else {
+            larp_shader::emit::translate_split64_shift(c, loop_passes, d)
+        }
+            .map_err(|e| e.to_string())
+    };
+    let Some(cache) = CACHE.get() else { return translate(container) };
+    cached(
+        cache,
+        file,
         build(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
@@ -985,6 +1067,33 @@ mod key_tests {
         assert_ne!(program_switches(None, unset), program_switches(None, set), "undecided must stay in the key");
         assert_eq!(program_switches(None, set), program_switches(Some(&inn), set));
         assert_ne!(program_switches(Some(&out), set), program_switches(Some(&inn), set));
+    }
+
+    /// GPU-RECOMPILE-3 priority 0b: `LARP_MESH_REPACK=split|split-loop|census|variant` leave a
+    /// program's per-program key as unset does (they change no program's own translation),
+    /// `on` changes it (the must-fail twin); the split forms' own entries key on their tag and
+    /// on `emit/mesh_repack.rs` (planted without the source, the digest differs).
+    #[test]
+    fn repack_split_keeps_every_programs_key_and_keys_its_own_forms() {
+        let inn = vec![true; larp_shader::emit::xcost::PER_PROGRAM.len()];
+        let with = |v: Option<&'static str>| {
+            program_switches(Some(&inn), move |name| {
+                larp_shader::key_value(name, if name == "LARP_MESH_REPACK" { v.map(std::ffi::OsString::from) } else { None })
+            })
+        };
+        let off = with(None);
+        for v in ["split", "split-loop", "census", "variant"] {
+            assert_eq!(with(Some(v)), off, "{v} changed a program's key");
+        }
+        assert_ne!(with(Some("on")), off, "must fail: `on` lowers mesh programs in place");
+        let tags = ["larp-mesh-repack-split64-d0", "larp-mesh-repack-split64-loop-d0", "larp-mesh-repack-split64-d9", "larp-mesh-repack-variant-decl64"];
+        let digests: Vec<[u8; 32]> = tags.iter().map(|t| form_digest(t)).collect();
+        for (i, d) in digests.iter().enumerate() {
+            assert_ne!(*d, *blake3::hash(tags[i].as_bytes()).as_bytes(), "{}: the form's digest leaves emit/mesh_repack.rs out", tags[i]);
+            for e in &digests[i + 1..] {
+                assert_ne!(d, e, "two forms share entries");
+            }
+        }
     }
 
     /// (d) An entry of the key as before is never read as a per-program one, nor the other

@@ -558,7 +558,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        match std::env::var_os(name) {
+        match larp_shader::switch_key_value(name) {
             Some(value) => {
                 let value = value.as_encoded_bytes();
                 hash.update(&[1]);
@@ -640,6 +640,9 @@ fn affects_blobs(key: &OsStr) -> bool {
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
         .filter(|(key, _)| affects_blobs(key))
+        // a translator switch at a value that leaves every program as unset is left out as
+        // unset (`larp_shader::key_value`: LARP_MESH_REPACK's split forms, GPU-RECOMPILE-3 0b)
+        .filter(|(key, value)| larp_shader::key_value(&key.to_string_lossy(), Some(value.clone())).is_some())
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
         .collect();
     env.sort();
@@ -813,6 +816,27 @@ mod tests {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// GPU-RECOMPILE-3 priority 0b (12-11 21:2x, MEASURED: the off launch after a split-loop
+    /// launch of the same exe queued 52,019 pipelines): `LARP_MESH_REPACK` at a form that
+    /// changes no program's own translation leaves the manifest's environment and settings as
+    /// unset; `on` stays in (must fail).
+    #[test]
+    fn repack_split_forms_keep_the_manifest() {
+        let env = |v: Option<&str>| {
+            blob_env(
+                v.map(|v| (OsString::from("LARP_MESH_REPACK"), OsString::from(v)))
+                    .into_iter()
+                    .chain([(OsString::from("LARP_RESOLUTION"), OsString::from("1920x1080"))]),
+            )
+        };
+        let off = env(None);
+        for v in ["split", "split-loop", "census", "variant", "4", "5"] {
+            assert_eq!(env(Some(v)), off, "LARP_MESH_REPACK={v} changed the manifest");
+        }
+        assert_ne!(env(Some("on")), off, "must fail: `on` changes mesh programs");
+        assert_ne!(env(Some("1")), off, "must fail: `1` is `on`");
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

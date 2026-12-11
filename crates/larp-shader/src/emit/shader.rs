@@ -266,6 +266,8 @@ pub(crate) struct Mesh {
     pub max_primitives: u32,
     /// 1 lines, 2 triangles.
     pub topology: u8,
+    /// Bytes of the amplification payload it reads (0: none; `LARP_MESH_REPACK=split`, 8).
+    pub payload: u32,
 }
 
 /// What a geometry shader declares: triangles in, triangle strips out on
@@ -1108,7 +1110,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        mesh.payload,
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];

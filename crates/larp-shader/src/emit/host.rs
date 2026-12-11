@@ -402,11 +402,39 @@ impl Host {
         Ok((root, pso))
     }
 
+    /// A mesh pipeline with an amplification stage `amp` (GPU-RECOMPILE-3 split form: the stage
+    /// reads no root parameter), else as [`Host::mesh_pipeline`].
+    pub fn mesh_pipeline_amp(
+        &self,
+        amp: &[u8],
+        ms: &HostShader,
+        ps: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let root = self.root_signature_for(&[
+            (ms, D3D12_SHADER_VISIBILITY_MESH),
+            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
+        ])?;
+        let pso = self.mesh_pipeline_stream(&root, amp, &ms.dxil, &ps.dxil)?;
+        Ok((root, pso))
+    }
+
     /// A mesh pipeline with the given root signature: the pipeline-state
     /// stream form, with the targets [`Host::pipeline_with`] would use.
     pub fn mesh_pipeline_with(
         &self,
         root: &ID3D12RootSignature,
+        ms: &[u8],
+        ps: &[u8],
+    ) -> Result<ID3D12PipelineState, String> {
+        self.mesh_pipeline_stream(root, &[], ms, ps)
+    }
+
+    /// [`Host::mesh_pipeline_with`] with an amplification stage (`amp`; empty: none, the
+    /// stream's default).
+    fn mesh_pipeline_stream(
+        &self,
+        root: &ID3D12RootSignature,
+        amp: &[u8],
         ms: &[u8],
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
@@ -416,6 +444,7 @@ impl Host {
         #[repr(C)]
         struct Stream {
             root: Sub<*mut std::ffi::c_void>,
+            amp: Sub<D3D12_SHADER_BYTECODE>,
             ms: Sub<D3D12_SHADER_BYTECODE>,
             ps: Sub<D3D12_SHADER_BYTECODE>,
             blend: Sub<D3D12_BLEND_DESC>,
@@ -458,6 +487,7 @@ impl Host {
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
                 root.as_raw(),
             ),
+            amp: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, if amp.is_empty() { D3D12_SHADER_BYTECODE::default() } else { code(amp) }),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(ms)),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(ps)),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
@@ -566,7 +596,22 @@ pub fn stub_vs_positioned(ps: &HostShader) -> Result<HostShader, String> {
         usage: 0b1111,
         half: false,
     };
-    Ok(stub_with(false, outputs, Some(position)))
+    Ok(stub_with(false, outputs, Some(position), false))
+}
+
+/// [`stub_vs_positioned`], with every float output that is not the position fed from the
+/// input position's x or y (component `(column + element) % 2`) instead of zero: under the
+/// full-target triangle a pixel program sees inputs that differ per pixel (GPU-RECOMPILE-2's
+/// pixel-stage differential; integer outputs stay zero, they are not interpolated).
+pub fn stub_vs_varying(ps: &HostShader) -> Result<HostShader, String> {
+    let inputs = sig(&ps.dxil, FourCC::ISG1)?;
+    let mut outputs: Vec<SigElement> = inputs.into_iter().filter(|e| matches!(e.kind, 0 | 3 | 6 | 7)).collect();
+    if !outputs.iter().any(|e| e.kind == 3) {
+        let row = outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+        outputs.push(SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(row), col: 0, cols: 4, usage: 0, half: false });
+    }
+    let position = SigElement { name: "POSITION".into(), index: 0, kind: 0, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 0b1111, half: false };
+    Ok(stub_with(false, outputs, Some(position), true))
 }
 
 /// The targets a pipeline with pixel shader `ps` renders to, as
@@ -673,12 +718,12 @@ pub fn probe_ps(ms: &[u8]) -> Result<HostShader, String> {
 }
 
 fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
-    stub_with(pixel, outputs, None)
+    stub_with(pixel, outputs, None, false)
 }
 
 /// [`stub`]; with `position`, the shader's only input element, whose four
 /// floats the `SV_Position` output takes.
-fn stub_with(pixel: bool, outputs: Vec<SigElement>, position: Option<SigElement>) -> HostShader {
+fn stub_with(pixel: bool, outputs: Vec<SigElement>, position: Option<SigElement>, varying: bool) -> HostShader {
     use super::bitcode::{Attr, Term};
     let mut s = super::shader::Shader::new(pixel);
     let b = s.entry;
@@ -686,8 +731,9 @@ fn stub_with(pixel: bool, outputs: Vec<SigElement>, position: Option<SigElement>
     s.inputs.extend(position);
     for (id, e) in outputs.iter().enumerate() {
         for col in 0..e.cols {
-            let (suffix, zero) = if from_input && e.kind == 3 {
-                let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let (suffix, zero) = if from_input && (e.kind == 3 || (varying && e.comp == 9)) {
+                let from = if e.kind == 3 { col } else { (u32::from(col) + id as u32) as u8 % 2 };
+                let args = [s.m.i32(0), s.m.i32(0), s.m.i8(from), s.m.undef(s.t.i32)];
                 (".f32", s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args))
             } else if e.comp == 9 {
                 (".f32", s.m.f32(0))

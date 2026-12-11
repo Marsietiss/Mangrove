@@ -8,7 +8,7 @@
 #   DC2  = folder of <hash>.cdxil for 34fb51b8, 940c2635, 2dc364df (W\builds\larp-dc-native-2\cont)
 #   OUT  = folder for the logs
 #   LOCK = the build lock command (e.g. "python -I <W>/tools/lock.py run --kind test --owner GPU-RECOMPILE-1 --")
-#   GROUPS (fog, default 4096), REPS (fog, default 256)
+#   FOG_GROUPS (fog, default 4096; not GROUPS: bash sets that to the user's group ids, 197121 here, which ran run4's fog arms at 197121 groups), REPS (fog, default 256)
 # The game must not be up (the timing shares the card; DC-NATIVE-3 run1/run2 were bimodal with it).
 # usage: FOG=... DC2=... OUT=... LOCK="..." tools/native-gen/recompile_device_test.sh
 set -uo pipefail
@@ -45,7 +45,7 @@ for h in 87df99711607dd60 915ed81ea580a276 8bbcbda6008eaa37; do
     for fill in 1 s2; do
       tag="fog-$h-${set//,/+}-$fill"
       step "$tag" env LARP_EQUIV_CONTAINER="$FOG/containers/$h.compute.cdxil" LARP_EQUIV_VIEWS="$FOG/fog.equiv-views.txt" \
-        LARP_EQUIV_SWITCHES="$set" LARP_EQUIV_FILL="$fill" LARP_EQUIV_GROUPS="${GROUPS:-4096}" LARP_EQUIV_REPS="${REPS:-256}" \
+        LARP_EQUIV_SWITCHES="$set" LARP_EQUIV_FILL="$fill" LARP_EQUIV_GROUPS="${FOG_GROUPS:-4096}" LARP_EQUIV_REPS="${REPS:-256}" \
         $LOCK cargo test -p larp-shader --lib equiv_switches_write_what_the_translation_writes -- --ignored --nocapture --test-threads=1
     done
   done

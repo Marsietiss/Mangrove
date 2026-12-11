@@ -829,32 +829,7 @@ fn equiv_replacement_writes_what_the_translation_writes() {
 /// of `legacy`, `maxmin`, `clamp`, `f16=<form>`, `loads=<bits>` (unnamed = off), read as
 /// (f16 form, legacy, loads, spec bits).
 pub(super) fn switch_set(text: &str) -> (u8, bool, u32, u32) {
-    let (mut f16, mut legacy, mut loads, mut spec) = (super::xcost::F16_BITS, false, 0u32, 0u32);
-    for part in text.split([',', '+', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
-        let (name, value) = part.split_once('=').unwrap_or((part, "1"));
-        match name {
-            "legacy" => legacy = value != "0",
-            "maxmin" => spec |= super::xcost::SPEC_MAXMIN,
-            "clamp" => spec |= super::xcost::SPEC_CLAMP,
-            "uniform" => spec |= super::xcost::SPEC_UNIFORM,
-            // the `LARP_NATIVE_IR` form: every exact pass
-            "ir" => {
-                legacy = true;
-                spec |= super::xcost::SPEC_MAXMIN | super::xcost::SPEC_CLAMP | super::xcost::SPEC_UNIFORM;
-                loads |= super::xcost::LOADS_DOM;
-                f16 = super::xcost::F16_ADD;
-            }
-            "f16" => f16 = super::xcost::parse_f16(Some(value)),
-            "loads" => loads = super::xcost::parse_loads(Some(value)),
-            "probe-legacy" => {
-                legacy = true;
-                spec |= super::xcost::SPEC_PROBE_LEGACY;
-            }
-            "probe-maxmin" => spec |= super::xcost::SPEC_MAXMIN | super::xcost::SPEC_PROBE_MAXMIN,
-            other => panic!("LARP_EQUIV_SWITCHES: unknown switch {other}"),
-        }
-    }
-    (f16, legacy, loads, spec)
+    super::xcost::parse_set(text, true).unwrap_or_else(|e| panic!("LARP_EQUIV_SWITCHES: {e}"))
 }
 
 /// The program translated as a launch translates it with switches `set` on this thread.
@@ -892,9 +867,23 @@ fn equiv_switches_write_what_the_translation_writes() {
     let off = translate_switched(&container, (super::xcost::F16_BITS, false, 0, 0));
     let before = (super::xcost::counts(), super::xcost::spec_counts());
     let uni_before = super::xcost::uniform_counts();
+    let (rm_before, lat_before) = (super::xcost::remat_counts(), super::xcost::latency_counts());
+    let sink_before = super::xcost::sink_counts();
     let on = translate_switched(&container, set);
+    let sink = super::xcost::sink_counts();
+    eprintln!(
+        "sink: {} candidates, {} moved to another block, {} moved down in their block; refusals since the start {:?}",
+        sink.0 - sink_before.0, sink.1 - sink_before.1, sink.2 - sink_before.2, super::xcost::sink_refusals()
+    );
     let after = (super::xcost::counts(), super::xcost::spec_counts());
     let uni_after = super::xcost::uniform_counts();
+    let (rm, lat) = (super::xcost::remat_counts(), super::xcost::latency_counts());
+    eprintln!(
+        "remat: {} values read in another block, {} copies made, {} reading blocks left alone; latency: {} reads seen, {} issued above their branch, {} loop reads seen, {} next-step reads issued",
+        rm.0 - rm_before.0, rm.1 - rm_before.1, rm.2 - rm_before.2,
+        lat.0 - lat_before.0, lat.1 - lat_before.1, lat.2 - lat_before.2, lat.3 - lat_before.3
+    );
+    eprintln!("latency refusals since the start: {:?}", super::xcost::latency_refusals());
     eprintln!(
         "uniform reads {} seen / {} marked, {} branches marked, {} wave tests folded",
         uni_after.0 - uni_before.0, uni_after.1 - uni_before.1, uni_after.2 - uni_before.2, uni_after.3 - uni_before.3

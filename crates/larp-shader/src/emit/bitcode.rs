@@ -13,6 +13,9 @@ pub mod opt;
 mod pairs;
 pub mod spec;
 pub mod uniform;
+pub mod latency;
+pub mod remat;
+pub mod sink;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -903,6 +906,136 @@ impl Module {
         self.blocks[exit].term = Some(Term::Ret);
         let first = self.i32(u32::from(planted));
         self.set_phi(pass, vec![(first, 0), (next, latch)]);
+        Ok(())
+    }
+
+    /// GPU-RECOMPILE-3 route 1 (`LARP_MESH_REPACK=split`): the program as one of the `k` mesh
+    /// groups an amplification stage launches for console group `g` (payload `{g, k}`, 8 bytes,
+    /// `emit::split_amplification`), on meshlet records split into runs of <=64 vertices /
+    /// <=64 primitives with each console record cut into exactly `k` records in order
+    /// (`mesh_repack::pad_title`). Every group id the program reads becomes `g * k + j` (`j` the
+    /// group id the amplification launch gives), so group `g`'s record `(g mod n)` becomes
+    /// records `k (g mod n) + j` of the `k n` records, and its instance `g / n` stays. The caller
+    /// declares 64 threads: lanes 64..127 of a console group have nothing to export when its
+    /// counts are <=64, and a program with no group memory, no barrier, no thread id but the
+    /// flat index and no store but its outputs gives them nothing else to do (each host wave
+    /// of 32 keeps its lanes, so wave operations see the same lanes).
+    ///
+    /// `planted` (tests only) drops `j` (`g * k`): every sub-group reads its group's first run,
+    /// a wrong form the device differential must catch.
+    /// `taps` (tests only): the raw stores the harness's tap made (`Lower::tap`), the only
+    /// writes past the outputs let through.
+    /// `wave` (the wave split, `lower::with_split64_wave`): the group id reads (x) become the
+    /// payload's g, and the lowering's own reads of component y (its sub-group j) become the
+    /// mesh group's id x (j of the K = 2 the amplification stage launched); `planted`: j read
+    /// as 0 (both sub-groups run console wave 0).
+    pub(crate) fn mesh_split(&mut self, planted: bool, taps: usize, wave: bool) -> Result<(), &'static str> {
+        if self.globals.iter().any(|g| g.space == 3) {
+            return Err("thread-group shared memory");
+        }
+        const WRITES: &[&str] = &[
+            "dx.op.bufferStore",
+            "dx.op.rawBufferStore",
+            "dx.op.textureStore",
+            "dx.op.atomic",
+            "dx.op.bufferUpdateCounter",
+            "dx.op.writeSamplerFeedback",
+        ];
+        let reached = self.reached();
+        let mut groups = Vec::new();
+        let mut waves = Vec::new();
+        let mut flat = false;
+        let mut raw_stores = 0usize;
+        for blk in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).map(|(_, b)| b) {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                        // (no group memory: a store is to a private array, which no other lane reads)
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name.starts_with("dx.op.groupId") {
+                            match args.get(1).and_then(|&a| self.int_value(a)) {
+                                Some(0) => groups.push(i),
+                                Some(1) if wave => waves.push(i),
+                                _ => return Err("a group id other than x"),
+                            }
+                        } else if name.starts_with("dx.op.flattenedThreadIdInGroup") {
+                            flat = true;
+                        } else if name.starts_with("dx.op.threadId") || name.starts_with("dx.op.barrier") {
+                            return Err("a thread id other than the flat index, or a barrier");
+                        } else if name.starts_with("dx.op.getMeshPayload") {
+                            return Err("a payload already read");
+                        } else if name.starts_with("dx.op.rawBufferStore") {
+                            raw_stores += 1;
+                        } else if WRITES.iter().any(|w| name.starts_with(w)) {
+                            return Err("a write other than the outputs");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if raw_stores > taps {
+            return Err("a write other than the outputs");
+        }
+        if !flat {
+            return Err("no flat thread index read");
+        }
+        if groups.is_empty() && !wave {
+            return Err("no group id read: the records are not picked by the group");
+        }
+        if wave && waves.is_empty() {
+            return Err("the wave split: no wave index read");
+        }
+        // The payload, read at the top of the entry block: g * k + j.
+        let i32t = self.int(32);
+        let payload_ty = self.named_struct("struct.LarpSplit", vec![i32t, i32t]);
+        let payload_ptr = self.ptr(payload_ty);
+        let get_ty = self.func_ty(payload_ptr, vec![i32t]);
+        let get = self.function("dx.op.getMeshPayload.struct.LarpSplit", get_ty, Some(Attr::NoUnwind), false);
+        let Op::Call(group_fn, mut group_args) = self.insts[groups.first().or(waves.first()).copied().unwrap() as usize].op.clone() else { unreachable!() };
+        // (the mesh group's own id x: j)
+        group_args[1] = self.i32(0);
+        let first = self.insts.len() as u32;
+        let code = self.i32(170);
+        let p = self.call(0, get, vec![code]);
+        let zero = self.i32(0);
+        let one = self.i32(1);
+        let i32p = self.ptr(i32t);
+        let gp = self.push(0, i32p, Op::Gep(payload_ty, p, vec![zero, zero]));
+        let kp = self.push(0, i32p, Op::Gep(payload_ty, p, vec![zero, one]));
+        let g = self.load(0, gp);
+        let k = self.load(0, kp);
+        let j = self.push(0, i32t, Op::Call(group_fn, group_args));
+        let (group, sub) = if wave {
+            (g, if planted { zero } else { j })
+        } else {
+            let base = self.bin(0, Bin::Mul, g, k);
+            (if planted { base } else { self.bin(0, Bin::Add, base, j) }, j)
+        };
+        let made: Vec<u32> = (first..self.insts.len() as u32).collect();
+        // to the top of the entry block, before anything reads a group id
+        self.blocks[0].body.retain(|i| !made.contains(i));
+        let rest = std::mem::take(&mut self.blocks[0].body);
+        self.blocks[0].body = made.clone();
+        self.blocks[0].body.extend(rest);
+        let olds: Vec<V> = groups.iter().map(|&i| V::Inst(i)).collect();
+        let wave_olds: Vec<V> = waves.iter().map(|&i| V::Inst(i)).collect();
+        for i in 0..self.insts.len() as u32 {
+            if !made.contains(&i) {
+                map_operands(&mut self.insts[i as usize].op, |v| {
+                    if olds.contains(v) {
+                        *v = group;
+                    } else if wave_olds.contains(v) {
+                        *v = sub;
+                    }
+                });
+            }
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|i| !groups.contains(i) && !waves.contains(i));
+        }
         Ok(())
     }
 

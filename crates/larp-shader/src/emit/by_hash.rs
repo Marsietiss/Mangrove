@@ -530,7 +530,32 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         #[cfg(test)]
         None,
     );
-    native_ir_keyed(h, d)
+    best_keyed(h, native_ir_keyed(h, d))
+}
+
+/// GPU-RECOMPILE-2: a program listed in `LARP_RECOMPILE=best`'s table (`xcost::best_set`) is
+/// translated with its chosen set, so its key takes a tag, the set and the code of every
+/// pass a set can run; any other program's digest is `d` as it was.
+pub(super) fn best_keyed(h: u64, d: [u8; 32]) -> [u8; 32] {
+    let Some(set) = super::xcost::best_set(h) else {
+        return d;
+    };
+    let mut k = blake3::Hasher::new();
+    k.update(&d);
+    k.update(format!("LARP_RECOMPILE=best:{set:?}").as_bytes());
+    for text in [
+        include_str!("bitcode/legacy.rs"),
+        include_str!("bitcode/spec.rs"),
+        include_str!("bitcode/uniform.rs"),
+        include_str!("bitcode/remat.rs"),
+        include_str!("bitcode/latency.rs"),
+        include_str!("bitcode/sink.rs"),
+    ] {
+        let text = crate::key_text(text);
+        k.update(&(text.len() as u64).to_le_bytes());
+        k.update(text.as_bytes());
+    }
+    *k.finalize().as_bytes()
 }
 
 /// GPU-RECOMPILE-1: a program listed in `LARP_NATIVE_IR` (`xcost::native_ir_listed`) is

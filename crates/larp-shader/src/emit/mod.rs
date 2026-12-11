@@ -385,6 +385,79 @@ pub fn translate_spec(container: &[u8], facts: &[(u32, u32)]) -> Result<HostShad
     lower::with_spec_facts(facts, || translate(container))
 }
 
+/// The per-draw 64/64 variant of a mesh program's translation (`LARP_MESH_REPACK=variant`,
+/// GPU-RECOMPILE-2 route 1): the declaration lowered to 64 vertices / 64 primitives where
+/// `mesh_repack::admits` takes the program (`lower::with_decl64`); any other program, or one
+/// it does not admit, translates byte-identical to [`translate`]. Exact only for a draw whose
+/// groups all carry <=64 vertices and <=64 primitives: `larp_gpu::mesh_repack` binds it only
+/// after checking the draw's meshlet records.
+pub fn translate_decl64(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_decl64(|| translate(container))
+}
+
+/// The split form of a mesh program's translation (`LARP_MESH_REPACK=split`, GPU-RECOMPILE-3
+/// route 1): the 64/64 declaration, 64 threads, and its group read from the payload of the
+/// amplification stage [`split_amplification`] (`g * k + j`: console group `g`, sub-group `j` of
+/// `k`); `loop_passes` also runs the 64 threads as one wave of 32 looping twice. Exact only for a
+/// draw whose meshlet records were cut, in order, into exactly `k` records each of <=64 vertices
+/// and <=64 primitives (`larp_gpu::mesh_repack` binds it only then, with that buffer in place of
+/// the title's). An error where the program is not one the split admits (group memory, a
+/// barrier, a write other than its outputs, not a 128-thread group, the declaration not lowered):
+/// the host keeps the program's own.
+pub fn translate_split64(container: &[u8], loop_passes: bool) -> Result<HostShader, ShaderError> {
+    lower::with_split64(if loop_passes { 2 } else { 1 }, || translate(container))
+}
+
+/// [`translate_split64`] for an instance-packed draw: user dword 13's shift field lowered by `d`
+/// (K = 2^d sub-groups each draw 2^(s-d) of the console group's 2^s instances; the records are
+/// not cut). GPU-RECOMPILE-3 route 1, the form for a6a6 / c894.
+pub fn translate_split64_shift(container: &[u8], loop_passes: bool, d: u32) -> Result<HostShader, ShaderError> {
+    lower::with_split64_shift(if loop_passes { 2 } else { 1 }, d, || translate(container))
+}
+
+/// The wave split of a mesh program (GPU-RECOMPILE-3 route 1, the form for programs that do not
+/// pick their record by the group id, e.g. 56a8): K = 2 mesh groups of 64 threads per console
+/// group (amplification stage k2), sub-group j being console wave j; records not cut.
+pub fn translate_split64_wave(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_split64_wave(|| translate(container))
+}
+
+/// Route 2 alone (GPU-RECOMPILE-3, the loop-only family of `LARP_MESH_REPACK=split-loop`: 56a8 /
+/// 0a2e, whose records are not group mod count so no split is exact): the program's own
+/// translation (its 128/128 declaration, its own group) with `LARP_MESH_LOOP`'s loop forced on,
+/// the 128 console threads run as waves of 32 looping (`bitcode::Module::mesh_loop`), fewer live
+/// registers. A program the loop pass leaves translates byte-identical to [`translate`] (the
+/// caller compares). `planted` (tests): the loop's planted wrong form.
+pub fn translate_mesh_loop(container: &[u8], planted: bool) -> Result<HostShader, ShaderError> {
+    // the planted form exists in test builds only; elsewhere `planted` asks for nothing more
+    #[cfg(test)]
+    let form = if planted { xcost::MESH_PLANTED } else { xcost::MESH_LOOP };
+    #[cfg(not(test))]
+    let form = {
+        let _ = planted;
+        xcost::MESH_LOOP
+    };
+    xcost::with_mesh_loop_forced(form, || translate(container))
+}
+
+/// `(made, refused)` split forms ([`translate_split64`]) so far.
+pub fn split64_counts() -> (u64, u64) {
+    lower::split64_counts()
+}
+
+/// The amplification program of a split mesh draw (GPU-RECOMPILE-3 route 1): one thread a
+/// group, console group `g` launching `k` mesh groups with the payload `{g, k}` (8 bytes, what
+/// [`translate_split64`]'s program reads). Built with dxc from `split_as/split_as.hlsl`; `k` 1 to 4.
+pub fn split_amplification(k: u32) -> Option<&'static [u8]> {
+    match k {
+        1 => Some(include_bytes!("split_as/k1.dxil")),
+        2 => Some(include_bytes!("split_as/k2.dxil")),
+        3 => Some(include_bytes!("split_as/k3.dxil")),
+        4 => Some(include_bytes!("split_as/k4.dxil")),
+        _ => None,
+    }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels

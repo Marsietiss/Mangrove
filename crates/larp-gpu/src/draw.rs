@@ -364,6 +364,11 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
+    /// `LARP_MESH_REPACK=split` (GPU-RECOMPILE-3 route 1): the cut record buffer the mesh draw
+    /// being prepared binds in place of its table entry (`mesh_repack::split_select`); None off.
+    split_bind: Option<crate::mesh_repack::SplitBind>,
+    /// The stage whose lists are being built is the split draw's mesh stage.
+    split_here: bool,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -2499,6 +2504,8 @@ impl State {
         use crate::host::Reuse;
         let State {
             hud_radar_group,
+            split_bind,
+            split_here,
             pipeline,
             heaps,
             graphics,
@@ -2560,6 +2567,8 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *hud_radar_group = 0;
+        *split_bind = None;
+        *split_here = false;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -3333,12 +3342,83 @@ impl State {
         }
     }
 
+    /// The host pipeline a mesh dispatch runs with under `LARP_MESH_REPACK=variant`
+    /// (GPU-RECOMPILE-2 route 1): the mesh program's 64/64 variant when the meshlet records its
+    /// layout names (a descriptor table root's entry) all fit 64/64 (`mesh_repack::select`);
+    /// `p` otherwise. Off: `p`, nothing read.
+    fn decl64_select<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+        if !crate::mesh_repack::variant_on() || !p.mesh {
+            return p;
+        }
+        let Some((idx, stage)) = p.stages.iter().enumerate().find(|(_, s)| s.shader.stage == "mesh") else {
+            return p;
+        };
+        let shift = stage
+            .translated()
+            .host
+            .user_data
+            .iter()
+            .find(|u| u.index == crate::mesh_repack::SPLIT_SHIFT_DWORD)
+            .map(|u| self.user_value(false, u.slot, u.root, u.dword));
+        let roots = self.roots_ref(false);
+        let resolve = |root: u32, entry: u32| -> Option<(u64, u64)> {
+            match roots.get(root as usize)? {
+                Root::Table(t) => {
+                    let view = crate::descriptor::view(*t + u64::from(entry) * 32)?;
+                    crate::descriptor::host::buffer_range(&view)
+                }
+                _ => None,
+            }
+        };
+        crate::mesh_repack::select(self.pipeline as usize, idx, &stage.shader, shift, resolve).unwrap_or(p)
+    }
+
+    /// The host pipeline a mesh dispatch runs with under `LARP_MESH_REPACK=split|split-loop`
+    /// (GPU-RECOMPILE-3 route 1): the program's split form, with `self.split_bind` set to the cut
+    /// record buffer its table entry is bound to (`mesh_repack::split_select`); `p` otherwise.
+    /// Off: `p`, nothing read.
+    fn split_choose<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+        self.split_bind = None;
+        if !crate::mesh_repack::split_on() || !p.mesh {
+            return p;
+        }
+        let Some((idx, stage)) = p.stages.iter().enumerate().find(|(_, s)| s.shader.stage == "mesh") else {
+            return p;
+        };
+        let t = stage.translated();
+        let shift = t
+            .host
+            .user_data
+            .iter()
+            .find(|u| u.index == crate::mesh_repack::SPLIT_SHIFT_DWORD)
+            .map(|u| self.user_value(false, u.slot, u.root, u.dword));
+        let roots = self.roots_ref(false);
+        let resolve = |root: u32, entry: u32| -> Option<(u64, u64)> {
+            match roots.get(root as usize)? {
+                Root::Table(t) => {
+                    let view = crate::descriptor::view(*t + u64::from(entry) * 32)?;
+                    crate::descriptor::host::buffer_range(&view)
+                }
+                _ => None,
+            }
+        };
+        match crate::mesh_repack::split_select(self.pipeline as usize, idx, &stage.shader, shift, resolve) {
+            Some((hp, bind)) => {
+                self.split_bind = Some(bind);
+                hp
+            }
+            None => p,
+        }
+    }
+
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        // A split binding stands for the one mesh draw that chose it (`split_choose`).
+        self.split_bind = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -3359,6 +3439,8 @@ impl State {
         }
         let p = self.quad_pipeline(p);
         let p = self.spec_select(p);
+        let p = if mesh { self.decl64_select(p) } else { p };
+        let p = if mesh { self.split_choose(p) } else { p };
         if !self.bind(list, p, false) {
             return false;
         }
@@ -3623,6 +3705,7 @@ impl State {
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
+            self.split_here = !compute && self.split_bind.is_some() && stage.shader.stage == "mesh";
             let list_view = if plan.lists {
                 match self.table_lists(list, t, plan, compute, &mut made) {
                     Some(view) => Some(view),
@@ -5866,7 +5949,7 @@ impl State {
     /// vertex-index loads hit). Rate-limited per program (one a minute); every census-target
     /// program that draws emits a line, so zero lines = not observed. No layout needed: the
     /// layout is recovered FROM these lines after the run.
-    fn mesh_repack_census(&mut self, groups: u32) {
+    fn mesh_repack_census(&mut self, groups: Option<u32>) {
         if !crate::mesh_repack::census_mode() {
             return;
         }
@@ -5880,13 +5963,28 @@ impl State {
             return;
         }
         let roots = self.roots_ref(false);
-        let user_data = match stage.user_data {
+        let (user_data, user_data_why) = match stage.user_data {
             Some((param, _)) => match roots.get(param as usize) {
-                Some(Root::Constants(c)) => c.clone(),
-                _ => Vec::new(),
+                Some(Root::Constants(c)) if !c.is_empty() => (c.clone(), String::new()),
+                Some(Root::Constants(_)) => (Vec::new(), format!("root {param} holds no constants")),
+                Some(Root::Table(_)) => (Vec::new(), format!("root {param} is a table, not constants")),
+                Some(Root::View(..)) => (Vec::new(), format!("root {param} is a view, not constants")),
+                Some(Root::None) => (Vec::new(), format!("root {param} is not set")),
+                None => (Vec::new(), format!("root {param} is past the {} roots bound", roots.len())),
             },
-            None => Vec::new(),
+            None => (Vec::new(), "the mesh stage maps no user-data root".to_owned()),
         };
+        let describe_roots = roots
+            .iter()
+            .enumerate()
+            .map(|(k, r)| match r {
+                Root::None => format!("{k}:none"),
+                Root::Table(a) => format!("{k}:table@{a:#x}"),
+                Root::Constants(c) => format!("{k}:constants={:?}", &c[..c.len().min(64)]),
+                Root::View(a, n) => format!("{k}:view@{a:#x}+{n}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut buffers = Vec::new();
         for &(title_param, slot) in stage.root_srvs.iter().chain(stage.root_cbvs.iter()) {
             if let Some(&Root::View(address, size)) = roots.get(slot as usize) {
@@ -5904,11 +6002,51 @@ impl State {
                 });
             }
         }
+        // GPU-RECOMPILE-2: every other root view of the signature too (title_param 254 = a root
+        // the stage does not map): m-census 12-11 recorded only the stage's SRV, the vertex
+        // attribute blob; the meshlet records (MESH-ALLOC-2: s[0:3] from user data 0xc0) were
+        // not among the recorded buffers. Copies only for hot programs (bounded).
+        let hot = crate::mesh_repack::is_hot(&hash);
+        if hot {
+            for (slot, r) in roots.iter().enumerate() {
+                if let Root::View(address, size) = *r
+                    && !buffers.iter().any(|b| b.slot == slot as u32)
+                {
+                    buffers.push(crate::mesh_repack::BufferFact {
+                        title_param: 254,
+                        slot: slot as u32,
+                        address,
+                        size,
+                        desc: format!("va={address:#x} size={size} (a root the mesh stage does not map)"),
+                        first_dwords: crate::mesh_repack::first_dwords(address, size),
+                    });
+                }
+                // the buffer views of a table's first 16 descriptors (32 bytes each: the console
+                // program's user-data descriptor loads at 0xa0 / 0xc0 / 0x180 are entries 5 / 6 / 12)
+                // (title_param 253 = table entry; slot = root * 100 + entry)
+                if let Root::Table(table) = *r {
+                    for e in 0..16u64 {
+                        let Some(view) = crate::descriptor::view(table + e * 32) else { continue };
+                        let Some((address, size)) = crate::descriptor::host::buffer_range(&view) else { continue };
+                        buffers.push(crate::mesh_repack::BufferFact {
+                            title_param: 253,
+                            slot: slot as u32 * 100 + e as u32,
+                            address,
+                            size,
+                            desc: format!("va={address:#x} size={size} (table root {slot} entry {e})"),
+                            first_dwords: crate::mesh_repack::first_dwords(address, size),
+                        });
+                    }
+                }
+            }
+        }
         crate::mesh_repack::record_census(&crate::mesh_repack::CensusFacts {
-            hot: crate::mesh_repack::is_hot(&hash),
+            hot,
             hash,
             groups,
             user_data,
+            user_data_why,
+            roots: describe_roots,
             buffers,
             planted: false,
         });
@@ -5926,7 +6064,7 @@ impl State {
         }
         // LARP_MESH_REPACK=census: record the raw runtime facts of this mesh draw (no
         // layout needed); the layout is recovered from these lines after the run.
-        self.mesh_repack_census(x);
+        self.mesh_repack_census(Some(x));
         // LARP_MESH_SPLIT_GROUPS: one meshlet -> two mesh groups (the split shader
         // emits half the primitives a group, reading meshlet groupId>>1).
         let x = if larp_shader::emit::xcost::split_groups() { x.saturating_mul(2) } else { x };
@@ -6312,7 +6450,14 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            // `LARP_MESH_REPACK=split`: the split mesh stage reads its records from the cut buffer
+            // at this table's entry (a list of its own, the entry's word a raw view of it).
+            let split_entry = self
+                .split_bind
+                .as_ref()
+                .filter(|b| self.split_here && b.root == slot)
+                .and_then(|b| Some((b.entry, b.buf.clone()?)));
+            if twins.is_empty() && viewed.is_empty() && reach as usize <= len && split_entry.is_none() {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -6355,6 +6500,18 @@ impl State {
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
+                }
+                if let Some((entry, buf)) = split_entry {
+                    let at = start + entry as usize;
+                    if words.len() <= at {
+                        words.resize(at + 1, host.title_null());
+                    }
+                    let Some(index) = self.single(heap_key, host) else {
+                        crate::mesh_repack::split_no_slot();
+                        return None;
+                    };
+                    host.raw_at(index, &buf.buffer, 0, buf.len);
+                    words[at] = index;
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }

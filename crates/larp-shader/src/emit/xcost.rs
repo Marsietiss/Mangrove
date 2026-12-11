@@ -36,6 +36,32 @@
 //!   at invariant addresses, branches and wave tests on invariant values) are marked uniform
 //!   with `WaveReadLaneFirst` so the host keeps them in its uniform registers and branches
 //!   once per wave (`bitcode/uniform.rs`; exact: each marked value is the value itself).
+//! - `LARP_REMAT` ([`remat_forms`], GPU-RECOMPILE-2): register pressure. `1` makes compares
+//!   and `i1` logic again in each block that reads them where their operands are live
+//!   anyway, so a guard made once is not held across the program; `2` also casts and
+//!   integer ALU with a constant operand (`bitcode/remat.rs`; exact: the same operation
+//!   of the same operands).
+//! - `LARP_LOAD_SPEC` ([`load_spec`], GPU-RECOMPILE-2): latency. `1` issues reads of
+//!   read-only views above the branches that guard them, where the view is read on every
+//!   path already and nothing is written in between, so dependent reads overlap
+//!   (`bitcode/latency.rs`; exact: the same read of the same place, its value used where
+//!   it was).
+//! - `LARP_LOOP_PREFETCH` ([`loop_prefetch`], GPU-RECOMPILE-2): latency. `1` issues a loop's
+//!   next-step reads of read-only views during the current step (software pipelining over
+//!   the march steps; `bitcode/latency.rs`; exact as `LARP_LOAD_SPEC`). `2` also takes
+//!   reads of read-only views into a next-step address (a gather whose place comes from a
+//!   table read in the step) and loops whose only writes are stores through UAV views
+//!   (the fog march stores its slice each step); see `bitcode/latency.rs` for what that
+//!   rests on.
+//!   `3` is form 2 within a register budget: at most `PREFETCH_BUDGET` (16) values a loop
+//!   held for the next step, dependent-read roots first, one round (form 2 held ~190 and
+//!   timed 0.61-0.67x on the fog).
+//! - `LARP_SINK` ([`sink_forms`], GPU-RECOMPILE-2): register pressure, live-range shortening.
+//!   `1` moves instructions without effect down to the block that dominates their reads (in
+//!   no deeper loop), or down to their first read in their own block, where that frees at
+//!   least the registers it lengthens; `2` also moves reads of read-only heap views past no
+//!   write (load reordering) (`bitcode/sink.rs`; exact: the same instruction on the same
+//!   values, on every path that reads it).
 //! - `LARP_XLATE_LOADS` ([`xlate_loads`]): clean-up passes over raw buffer reads, from
 //!   the open upstream pull request 3145 (`bitcode/opt.rs`, `coalesce_raw_loads` and the
 //!   dominated reads in `merge`): `wide` (bit 1), adjacent one-dword reads of one view at
@@ -296,6 +322,18 @@ impl Drop for SplitOverride {
 pub const REPACK_OFF: u8 = 0;
 pub const REPACK_ON: u8 = 1;
 pub const REPACK_CENSUS: u8 = 2;
+/// `variant` (GPU-RECOMPILE-2 route 1): no data repack; a mesh draw whose bound meshlet records
+/// all fit 64/64 (a per-program layout table, checked per buffer) binds the program's 64/64
+/// translation (`emit::translate_decl64`); every other draw keeps the program's own.
+pub const REPACK_VARIANT: u8 = 3;
+/// `split` (GPU-RECOMPILE-3 route 1): a hot mesh draw whose records the runtime cuts into runs of
+/// <=64 vertices / <=64 primitives, exactly `k` a record, runs the program's split form
+/// (`emit::translate_split64`: 64/64, 64 threads) behind the amplification stage
+/// `emit::split_amplification(k)`, with the cut records bound in place of the title's.
+pub const REPACK_SPLIT: u8 = 4;
+/// `split-loop`: as [`REPACK_SPLIT`], the split form's 64 threads run as one wave of 32 looping
+/// twice (`LARP_MESH_LOOP`'s form on the split program).
+pub const REPACK_SPLIT_LOOP: u8 = 5;
 
 /// Mesh programs `LARP_MESH_REPACK` lowered to 64/64, and kept at their declaration
 /// (counted by [`count_repack`]).
@@ -342,6 +380,9 @@ pub(crate) fn parse_repack(v: Option<&str>) -> u8 {
     match v.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("1") | Some("on") | Some("repack") => REPACK_ON,
         Some("census") | Some("2") => REPACK_CENSUS,
+        Some("variant") | Some("3") => REPACK_VARIANT,
+        Some("split") | Some("4") => REPACK_SPLIT,
+        Some("split-loop") | Some("5") => REPACK_SPLIT_LOOP,
         _ => REPACK_OFF,
     }
 }
@@ -366,10 +407,29 @@ pub fn repack_on() -> bool {
     repack() != REPACK_OFF
 }
 
+/// Whether `LARP_MESH_REPACK`'s form `form` can change any program's OWN translation
+/// ([`super::translate`]): only `on` (the declaration lowered in place, `lower.rs`, behind
+/// `repack_lowers()`). `census` observes; `variant`, `split` and `split-loop` make other forms
+/// (`translate_decl64`, `translate_split64*`, `translate_mesh_loop`) in cache entries of their
+/// own, keyed by their own tag and [`crate::repack_form_source`], and leave every program's own
+/// translation byte-identical to off. GPU-RECOMPILE-3 priority 0b (12-11 21:2x, MEASURED: the
+/// same exe's `split-loop` and off launches had translator c3a5b13e.. vs ece4a6ad.. and the off
+/// launch queued 52,019 pipelines): such a form stays out of every key.
+pub fn repack_form_changes_own(form: u8) -> bool {
+    form == REPACK_ON
+}
+
+/// [`repack_form_changes_own`] of this run's form: whether `emit/mesh_repack.rs` runs in a
+/// program's own translation (`crate::switched_sources`).
+pub fn repack_changes_own() -> bool {
+    repack_form_changes_own(repack())
+}
+
 /// Whether the repack can change `native`: a mesh program (the declaration it lowers and
-/// the data it repacks are a mesh program's alone).
+/// the data it repacks are a mesh program's alone), and only under a form that changes a
+/// program's own translation ([`repack_form_changes_own`]).
 pub fn repack_may_change(native: &crate::native::NativeProgram) -> bool {
-    matches!(native.io, crate::native::StageIo::Ms(_))
+    repack_changes_own() && matches!(native.io, crate::native::StageIo::Ms(_))
 }
 
 /// For each of [`PER_PROGRAM`], in order, whether it can change the translation of the
@@ -431,10 +491,28 @@ impl Drop for MeshOverride {
     }
 }
 
+thread_local! {
+    /// GPU-RECOMPILE-3 route 2 alone (`super::translate_mesh_loop`, the loop-only family of
+    /// `LARP_MESH_REPACK=split-loop`): this translation runs `LARP_MESH_LOOP`'s form whatever the
+    /// switch says. None: the switch decides.
+    static MESH_FORCE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `LARP_MESH_LOOP` read as `form` on this thread (the loop-only translation).
+pub(crate) fn with_mesh_loop_forced<R>(form: u8, f: impl FnOnce() -> R) -> R {
+    let old = MESH_FORCE.replace(Some(form));
+    let r = f();
+    MESH_FORCE.set(old);
+    r
+}
+
 /// `LARP_MESH_LOOP`'s form ([`MESH_OFF`], [`MESH_LOOP`]).
 pub fn mesh_loop() -> u8 {
     #[cfg(test)]
     if let Some(form) = MESH_OVERRIDE.get() {
+        return form;
+    }
+    if let Some(form) = MESH_FORCE.get() {
         return form;
     }
     static FORM: OnceLock<u8> = OnceLock::new();
@@ -459,7 +537,14 @@ pub fn f16_native() -> u8 {
     static FORM: OnceLock<u8> = OnceLock::new();
     let form = *FORM.get_or_init(|| parse_f16(std::env::var("LARP_F16_NATIVE").ok().as_deref()));
     // `LARP_NATIVE_IR`: a listed program's narrowings take the exact add form.
-    if form == F16_BITS && native_ir_current() { F16_ADD } else { form }
+    if form == F16_BITS && native_ir_current() {
+        return F16_ADD;
+    }
+    // `LARP_RECOMPILE=best`: the program's chosen form (the f16 form only where unset)
+    match best_current() {
+        Some(b) if form == F16_BITS => b.0,
+        _ => form,
+    }
 }
 
 /// `LARP_LEGACY_MUL_PROVE` set and not `0` (or the program being translated is listed in
@@ -469,7 +554,7 @@ pub fn legacy_mul_prove() -> bool {
         return legacy;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on(std::env::var("LARP_LEGACY_MUL_PROVE").ok().as_deref())) || native_ir_current()
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_LEGACY_MUL_PROVE").ok().as_deref())) || native_ir_current() || best_current().is_some_and(|b| b.1)
 }
 
 /// `LARP_NATIVE_IR` (GPU-RECOMPILE-1): a comma list of programs (hashes as the layer names
@@ -558,6 +643,7 @@ pub fn xlate_loads() -> u32 {
     let bits = *BITS.get_or_init(|| parse_loads(std::env::var("LARP_XLATE_LOADS").ok().as_deref()));
     // `LARP_NATIVE_IR`: a listed program's dominated rereads give the earlier read's value
     // (exact: the same place, no write between).
+    let bits = bits | best_current().map_or(0, |b| b.2);
     if native_ir_current() { bits | LOADS_DOM } else { bits }
 }
 
@@ -567,6 +653,16 @@ pub const SPEC_MAXMIN: u32 = 1;
 pub const SPEC_CLAMP: u32 = 2;
 /// `LARP_UNIFORM` as a bit of [`SpecOverride`].
 pub const SPEC_UNIFORM: u32 = 4;
+/// `LARP_REMAT=1` / `=2` as bits of [`SpecOverride`] (GPU-RECOMPILE-2).
+pub const SPEC_REMAT_I1: u32 = 8;
+pub const SPEC_REMAT_CHEAP: u32 = 16;
+/// `LARP_LOAD_SPEC` and `LARP_LOOP_PREFETCH` as bits of [`SpecOverride`] (GPU-RECOMPILE-2).
+pub const SPEC_LOAD_SPEC: u32 = 32;
+pub const SPEC_PREFETCH: u32 = 64;
+/// `LARP_LOOP_PREFETCH=2` as a bit of [`SpecOverride`] (GPU-RECOMPILE-2).
+pub const SPEC_PREFETCH2: u32 = 128;
+/// The switch bits of [`SpecOverride`] (the rest are test-only probes and plants).
+const SPEC_SWITCHES: u32 = SPEC_MAXMIN | SPEC_CLAMP | SPEC_UNIFORM | SPEC_REMAT_I1 | SPEC_REMAT_CHEAP | SPEC_LOAD_SPEC | SPEC_PREFETCH | SPEC_PREFETCH2 | SPEC_SINK | SPEC_SINK_READS | SPEC_PREFETCH3;
 /// Tests only, never a switch (the device differential's controls; read through
 /// [`spec_test_bits`], 0 outside tests): every legacy-multiply guard left out, proved or
 /// not (an upper bound of the guard's cost on the card, NOT exact; needs
@@ -574,6 +670,19 @@ pub const SPEC_UNIFORM: u32 = 4;
 pub const SPEC_PROBE_LEGACY: u32 = 1 << 8;
 /// Tests only: every max/min fix left out, proved or not (upper bound, NOT exact).
 pub const SPEC_PROBE_MAXMIN: u32 = 1 << 9;
+/// `LARP_SINK=1` / `=2` as bits of [`SpecOverride`] (GPU-RECOMPILE-2).
+pub const SPEC_SINK: u32 = 1 << 10;
+pub const SPEC_SINK_READS: u32 = 1 << 11;
+/// `LARP_LOOP_PREFETCH=3` (form 2 within a register budget) as a bit of [`SpecOverride`].
+pub const SPEC_PREFETCH3: u32 = 1 << 12;
+/// Tests only (GPU-RECOMPILE-2 route 1): the mesh program translated at the 64/64 declaration
+/// `LARP_MESH_REPACK` drives (`RepackOverride`), on the harness's synthetic data: the timing
+/// ceiling of the output-allocation step, NOT exact where a group's counts pass 64.
+pub const SPEC_PROBE_DECL64: u32 = 1 << 13;
+/// Tests only (GPU-RECOMPILE-2 route 1): the mesh program translated with `LARP_MESH_LOOP` on
+/// (`MeshOverride`), alone or with [`SPEC_PROBE_DECL64`]: route 1 needs both the register and
+/// the output-allocation limit lifted (LARP-SHADER-2 B2: MESH_LOOP alone kept 6-9% occupancy).
+pub const SPEC_PROBE_MESHLOOP: u32 = 1 << 14;
 /// Tests only: each site a pass leaves out is also made wrong (the must-fail control).
 pub const SPEC_PLANT: u32 = 1 << 16;
 
@@ -614,7 +723,7 @@ fn spec_overridden() -> Option<u32> {
 /// The test-only probe and plant bits ([`SPEC_PROBE_LEGACY`], [`SPEC_PROBE_MAXMIN`],
 /// [`SPEC_PLANT`]); always 0 outside tests.
 pub fn spec_test_bits() -> u32 {
-    spec_overridden().unwrap_or(0) & !(SPEC_MAXMIN | SPEC_CLAMP | SPEC_UNIFORM)
+    spec_overridden().unwrap_or(0) & !SPEC_SWITCHES
 }
 
 /// `LARP_MAXMIN_PROVE` set and not `0`.
@@ -623,7 +732,7 @@ pub fn maxmin_prove() -> bool {
         return bits & SPEC_MAXMIN != 0;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on(std::env::var("LARP_MAXMIN_PROVE").ok().as_deref())) || native_ir_current()
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_MAXMIN_PROVE").ok().as_deref())) || native_ir_current() || best_bit(SPEC_MAXMIN)
 }
 
 /// `LARP_CLAMP_PROVE` set and not `0`.
@@ -632,7 +741,7 @@ pub fn clamp_prove() -> bool {
         return bits & SPEC_CLAMP != 0;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on(std::env::var("LARP_CLAMP_PROVE").ok().as_deref())) || native_ir_current()
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_CLAMP_PROVE").ok().as_deref())) || native_ir_current() || best_bit(SPEC_CLAMP)
 }
 
 /// `LARP_UNIFORM` set and not `0` (or the program being translated is listed in
@@ -642,7 +751,275 @@ pub fn uniform_recover() -> bool {
         return bits & SPEC_UNIFORM != 0;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on(std::env::var("LARP_UNIFORM").ok().as_deref())) || native_ir_current()
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_UNIFORM").ok().as_deref())) || native_ir_current() || best_bit(SPEC_UNIFORM)
+}
+
+/// `LARP_REMAT`'s forms (GPU-RECOMPILE-2, `bitcode/remat.rs`): `1` compares and `i1` logic,
+/// `2` also casts and integer ALU with a constant operand; unset, `0` or anything else: 0
+/// (off, nothing runs).
+pub fn remat_forms() -> u32 {
+    use super::bitcode::remat::{REMAT_CHEAP, REMAT_I1};
+    if let Some(bits) = spec_overridden() {
+        return (if bits & SPEC_REMAT_I1 != 0 { REMAT_I1 } else { 0 }) | (if bits & SPEC_REMAT_CHEAP != 0 { REMAT_I1 | REMAT_CHEAP } else { 0 });
+    }
+    static FORMS: OnceLock<u32> = OnceLock::new();
+    let forms = *FORMS.get_or_init(|| parse_remat(std::env::var("LARP_REMAT").ok().as_deref()));
+    forms | if best_bit(SPEC_REMAT_CHEAP) { REMAT_I1 | REMAT_CHEAP } else if best_bit(SPEC_REMAT_I1) { REMAT_I1 } else { 0 }
+}
+
+pub(crate) fn parse_remat(v: Option<&str>) -> u32 {
+    use super::bitcode::remat::{REMAT_CHEAP, REMAT_I1};
+    match v.map(str::trim) {
+        Some("1" | "i1") => REMAT_I1,
+        Some("2" | "cheap") => REMAT_I1 | REMAT_CHEAP,
+        _ => 0,
+    }
+}
+
+/// Whether `bitcode/remat.rs`'s code runs (`LARP_REMAT`).
+pub fn remat_code_runs() -> bool {
+    remat_forms() != 0
+}
+
+/// (values read in another block, copies made, reading blocks left alone) since the start;
+/// 0 seen when off.
+pub fn remat_counts() -> (u64, u64, u64) {
+    super::bitcode::remat::counts()
+}
+
+/// `LARP_SINK`'s forms (GPU-RECOMPILE-2, `bitcode/sink.rs`): `1` instructions without
+/// effect, `2` (or `reads`) also reads of read-only heap views; unset, `0` or anything else:
+/// 0 (off, nothing runs).
+pub fn sink_forms() -> u32 {
+    use super::bitcode::sink::{SINK_PURE, SINK_READS};
+    let of = |bits: u32| if bits & SPEC_SINK_READS != 0 { SINK_PURE | SINK_READS } else if bits & SPEC_SINK != 0 { SINK_PURE } else { 0 };
+    if let Some(bits) = spec_overridden() {
+        return of(bits);
+    }
+    static FORMS: OnceLock<u32> = OnceLock::new();
+    let forms = *FORMS.get_or_init(|| parse_sink(std::env::var("LARP_SINK").ok().as_deref()));
+    forms | if best_bit(SPEC_SINK_READS) { SINK_PURE | SINK_READS } else if best_bit(SPEC_SINK) { SINK_PURE } else { 0 }
+}
+
+pub(crate) fn parse_sink(v: Option<&str>) -> u32 {
+    use super::bitcode::sink::{SINK_PURE, SINK_READS};
+    match v.map(str::trim) {
+        Some("1" | "pure") => SINK_PURE,
+        Some("2" | "reads") => SINK_PURE | SINK_READS,
+        _ => 0,
+    }
+}
+
+/// Whether `bitcode/sink.rs`'s code runs (`LARP_SINK`).
+pub fn sink_code_runs() -> bool {
+    sink_forms() != 0
+}
+
+/// (candidates seen, moved to another block, moved down in their block) since the start; 0
+/// seen when off.
+pub fn sink_counts() -> (u64, u64, u64) {
+    super::bitcode::sink::counts()
+}
+
+/// `LARP_SINK` refusals since the start, by reason.
+pub fn sink_refusals() -> Vec<(&'static str, u64)> {
+    super::bitcode::sink::refusals()
+}
+
+/// `LARP_LOAD_SPEC` set and not `0` (GPU-RECOMPILE-2, `bitcode/latency.rs`).
+pub fn load_spec() -> bool {
+    if let Some(bits) = spec_overridden() {
+        return bits & SPEC_LOAD_SPEC != 0;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_on(std::env::var("LARP_LOAD_SPEC").ok().as_deref())) || best_bit(SPEC_LOAD_SPEC)
+}
+
+/// `LARP_LOOP_PREFETCH` set and not `0` (GPU-RECOMPILE-2, `bitcode/latency.rs`).
+pub fn loop_prefetch() -> bool {
+    loop_prefetch_form() != 0
+}
+
+/// `LARP_LOOP_PREFETCH`'s form: `2` (or `deps`) 2, any other value set and not `0` 1,
+/// unset 0 (GPU-RECOMPILE-2, `bitcode/latency.rs`).
+pub fn loop_prefetch_form() -> u32 {
+    if let Some(bits) = spec_overridden() {
+        return if bits & SPEC_PREFETCH3 != 0 { 3 } else if bits & SPEC_PREFETCH2 != 0 { 2 } else { u32::from(bits & SPEC_PREFETCH != 0) };
+    }
+    static FORM: OnceLock<u32> = OnceLock::new();
+    let form = *FORM.get_or_init(|| parse_prefetch(std::env::var("LARP_LOOP_PREFETCH").ok().as_deref()));
+    form.max(if best_bit(SPEC_PREFETCH3) { 3 } else if best_bit(SPEC_PREFETCH2) { 2 } else { u32::from(best_bit(SPEC_PREFETCH)) })
+}
+
+pub(crate) fn parse_prefetch(v: Option<&str>) -> u32 {
+    match v.map(str::trim) {
+        Some("2" | "deps") => 2,
+        Some("3" | "budget") => 3,
+        v => u32::from(parse_on(v)),
+    }
+}
+
+// ---- LARP_RECOMPILE=best (GPU-RECOMPILE-2, the user's 'best of both worlds') ----
+
+/// A switch set as the tests and the `best` table write it ([`parse_set`]): (f16 form,
+/// legacy proof, `LARP_XLATE_LOADS` bits, spec bits).
+pub type Set = (u8, bool, u32, u32);
+
+/// A switch set from its text: comma / `+` / space separated names, each optionally
+/// `=value`: `legacy`, `maxmin`, `clamp`, `uniform`, `ir` (the `LARP_NATIVE_IR` form: legacy,
+/// maxmin, clamp, uniform, dominated rereads, the f16 add form), `f16=<form>`,
+/// `loads=<wide|dom|all>`, `remat` / `remat=2`, `sink` / `sink=2`, `loadspec`, `prefetch` / `prefetch=2` / `prefetch=3`; with `probes`, also
+/// the test-only `probe-legacy` / `probe-maxmin` / `probe-decl64` / `probe-meshloop` (timing probes). An unknown name is an error.
+pub(crate) fn parse_set(text: &str, probes: bool) -> Result<Set, String> {
+    let (mut f16, mut legacy, mut loads, mut spec) = (F16_BITS, false, 0u32, 0u32);
+    for part in text.split([',', '+', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, value) = part.split_once('=').unwrap_or((part, "1"));
+        match name {
+            "legacy" => legacy = value != "0",
+            "maxmin" => spec |= SPEC_MAXMIN,
+            "clamp" => spec |= SPEC_CLAMP,
+            "uniform" => spec |= SPEC_UNIFORM,
+            "ir" => {
+                legacy = true;
+                spec |= SPEC_MAXMIN | SPEC_CLAMP | SPEC_UNIFORM;
+                loads |= LOADS_DOM;
+                f16 = F16_ADD;
+            }
+            "f16" => f16 = parse_f16(Some(value)),
+            "loads" => loads |= parse_loads(Some(value)),
+            "remat" => spec |= if value == "2" { SPEC_REMAT_CHEAP } else { SPEC_REMAT_I1 },
+            "loadspec" => spec |= SPEC_LOAD_SPEC,
+            "sink" => spec |= if value == "2" { SPEC_SINK_READS } else { SPEC_SINK },
+            "prefetch" => spec |= match value { "3" => SPEC_PREFETCH3, "2" => SPEC_PREFETCH2, _ => SPEC_PREFETCH },
+            "probe-legacy" if probes => {
+                legacy = true;
+                spec |= SPEC_PROBE_LEGACY;
+            }
+            "probe-maxmin" if probes => spec |= SPEC_MAXMIN | SPEC_PROBE_MAXMIN,
+            "probe-decl64" if probes => spec |= SPEC_PROBE_DECL64,
+            "probe-meshloop" if probes => spec |= SPEC_PROBE_MESHLOOP,
+            other => return Err(format!("unknown switch {other:?} in {text:?}")),
+        }
+    }
+    Ok((f16, legacy, loads, spec))
+}
+
+/// The table `LARP_RECOMPILE=best` reads (`emit/recompile_best.txt`, generated from the
+/// device timings by `tools/native-gen/recompile_best.py`): a program a line, `<16 hex
+/// digits> <set>` and the measured evidence after `#`. A program is listed only with the
+/// fastest combination that was bit-equal on the device (0 ULP, plant caught) and timed
+/// faster than its translation; a program not listed keeps its translation.
+pub const BEST_TABLE: &str = include_str!("recompile_best.txt");
+
+/// The table's entries; a line that does not parse is left out and said once.
+pub(crate) fn parse_best(text: &str) -> Vec<(u64, Set)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((h, set)) = line.split_once(char::is_whitespace) else { continue };
+        match (u64::from_str_radix(h.trim(), 16), parse_set(set, false)) {
+            (Ok(h), Ok(set)) if h != 0 => out.push((h, set)),
+            (h, set) => eprintln!("larp-shader: LARP_RECOMPILE table line {line:?} left out: {:?} {:?}", h.err(), set.err()),
+        }
+    }
+    out
+}
+
+/// `LARP_RECOMPILE=best`: each program listed in [`BEST_TABLE`] is translated with its
+/// chosen set (on top of whatever the global switches say); unset or any other value: no
+/// program changes. Not in `crate::SWITCHES`: it enters only the listed programs' keys
+/// (`by_hash::best_keyed`), so every other program keeps its kept translation.
+pub fn recompile_best_on() -> bool {
+    #[cfg(test)]
+    if let Some(t) = BEST_OVERRIDE.get() {
+        return t.is_some();
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("LARP_RECOMPILE").ok().as_deref().map(str::trim), Some("best")))
+}
+
+/// The chosen set of program `h` under `LARP_RECOMPILE=best`, if listed.
+pub fn best_set(h: u64) -> Option<Set> {
+    if h == 0 || !recompile_best_on() {
+        return None;
+    }
+    #[cfg(test)]
+    if let Some(Some((t, set))) = BEST_OVERRIDE.get() {
+        return (t == h).then_some(set);
+    }
+    static TABLE: OnceLock<std::collections::HashMap<u64, Set>> = OnceLock::new();
+    TABLE.get_or_init(|| parse_best(BEST_TABLE).into_iter().collect()).get(&h).copied()
+}
+
+/// Listed programs translated with their chosen set since the start (distinct; the positive
+/// control: 0 with `best` on means no listed program was translated, not that none ran).
+static BEST_SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+/// The chosen set of the program being translated on this thread, if any.
+fn best_current() -> Option<Set> {
+    let h = super::by_hash::current_hash();
+    let set = best_set(h)?;
+    if let Ok(mut seen) = BEST_SEEN.lock() {
+        seen.get_or_insert_with(Default::default).insert(h);
+    }
+    Some(set)
+}
+
+fn best_bit(bit: u32) -> bool {
+    best_current().is_some_and(|b| b.3 & bit != 0)
+}
+
+/// Distinct `LARP_RECOMPILE=best` programs translated with their chosen set since the start.
+pub fn best_count() -> usize {
+    BEST_SEEN.lock().map_or(0, |s| s.as_ref().map_or(0, |s| s.len()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEST_OVERRIDE: std::cell::Cell<Option<Option<(u64, Set)>>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, `LARP_RECOMPILE=best` is on with a table of exactly `hash -> set` on this thread.
+#[cfg(test)]
+pub(crate) struct BestOverride(Option<Option<(u64, Set)>>);
+
+#[cfg(test)]
+impl BestOverride {
+    pub(crate) fn set(hash: u64, set: Set) -> Self {
+        Self(BEST_OVERRIDE.replace(Some(Some((hash, set)))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for BestOverride {
+    fn drop(&mut self) {
+        BEST_OVERRIDE.set(self.0);
+    }
+}
+
+/// Whether `bitcode/latency.rs`'s code runs (`LARP_LOAD_SPEC` or `LARP_LOOP_PREFETCH`).
+pub fn latency_code_runs() -> bool {
+    load_spec() || loop_prefetch()
+}
+
+/// Whether any code of `bitcode/latency.rs` runs: its passes, or `LARP_SINK`, which reads
+/// its read helpers (so the file is in the key whenever either runs).
+pub fn latency_file_runs() -> bool {
+    latency_code_runs() || sink_code_runs()
+}
+
+/// (reads seen, reads issued above their branch, loop reads seen, next-step reads issued)
+/// since the start; 0 seen when off.
+pub fn latency_counts() -> (u64, u64, u64, u64) {
+    super::bitcode::latency::counts()
+}
+
+/// `LARP_LOAD_SPEC` / `LARP_LOOP_PREFETCH` refusals since the start, by reason.
+pub fn latency_refusals() -> Vec<(&'static str, u64)> {
+    super::bitcode::latency::refusals()
 }
 
 /// Whether `bitcode/uniform.rs`'s code runs (`LARP_UNIFORM`).
@@ -747,7 +1124,7 @@ mod tests {
         for name in PER_PROGRAM {
             assert!(crate::SWITCHES.contains(name), "{name} is not in larp_shader::SWITCHES");
         }
-        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS", "LARP_MAXMIN_PROVE", "LARP_CLAMP_PROVE", "LARP_UNIFORM"] {
+        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS", "LARP_MAXMIN_PROVE", "LARP_CLAMP_PROVE", "LARP_UNIFORM", "LARP_REMAT", "LARP_LOAD_SPEC", "LARP_LOOP_PREFETCH", "LARP_SINK"] {
             assert!(!PER_PROGRAM.contains(&name), "{name} is decided only after translation");
         }
     }
@@ -760,10 +1137,43 @@ mod tests {
         }
     }
 
+    /// GPU-RECOMPILE-3 priority 0b: `LARP_MESH_REPACK` at a form that leaves every program's own
+    /// translation as off (census, variant, split, split-loop) is keyed as unset, and the
+    /// translator's digest under it is the digest with the switch off; `on`, which lowers mesh
+    /// programs in place, stays in (the must-fail twin: were it keyed as unset, a program it
+    /// changes would be served its off entry).
+    #[test]
+    fn repack_forms_that_change_no_program_leave_every_key() {
+        use std::ffi::OsString;
+        for v in ["split", "split-loop", "4", "5", "census", "2", "variant", "3", "", "nonsense"] {
+            assert_eq!(crate::key_value("LARP_MESH_REPACK", Some(OsString::from(v))), None, "{v}");
+        }
+        for v in ["1", "on", "repack", " ON "] {
+            assert_eq!(crate::key_value("LARP_MESH_REPACK", Some(OsString::from(v))), Some(OsString::from(v)), "{v}: must stay in the key");
+        }
+        assert_eq!(crate::key_value("LARP_MESH_REPACK", None), None);
+        // other switches pass through, whatever their value
+        for name in ["LARP_MESH_LOOP", "LARP_REMAT", "LARP_SINK"] {
+            assert_eq!(crate::key_value(name, Some(OsString::from("split"))), Some(OsString::from("split")), "{name}");
+        }
+        // the translator's digest: split / split-loop / census / variant = off; on differs
+        let digest = |form: u8| {
+            let _o = RepackOverride::set(form);
+            crate::digest_of(crate::sources())
+        };
+        let off = digest(REPACK_OFF);
+        for form in [REPACK_SPLIT, REPACK_SPLIT_LOOP, REPACK_CENSUS, REPACK_VARIANT] {
+            assert_eq!(digest(form), off, "form {form} changed the translator's digest (every program's key)");
+            assert!(!repack_form_changes_own(form));
+        }
+        assert_ne!(digest(REPACK_ON), off, "must fail: `on` runs emit/mesh_repack.rs in the translation");
+        assert!(repack_form_changes_own(REPACK_ON));
+    }
+
     /// Every switch is part of what a kept translation was made with.
     #[test]
     fn every_switch_is_in_the_cache_key() {
-        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS", "LARP_MESH_LOOP", "LARP_MAXMIN_PROVE", "LARP_CLAMP_PROVE", "LARP_UNIFORM"] {
+        for name in ["LARP_F16_NATIVE", "LARP_LEGACY_MUL_PROVE", "LARP_XLATE_LOADS", "LARP_MESH_LOOP", "LARP_MAXMIN_PROVE", "LARP_CLAMP_PROVE", "LARP_UNIFORM", "LARP_REMAT", "LARP_LOAD_SPEC", "LARP_LOOP_PREFETCH", "LARP_SINK"] {
             assert!(crate::SWITCHES.contains(&name), "{name} is not in larp_shader::SWITCHES");
         }
     }

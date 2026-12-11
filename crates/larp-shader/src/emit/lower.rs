@@ -2540,6 +2540,93 @@ thread_local! {
     static SPEC_FACTS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// `LARP_MESH_REPACK=variant` (GPU-RECOMPILE-2 route 1): this translation is the per-draw 64/64
+    /// variant ([`with_decl64`]).
+    static DECL64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `LARP_MESH_REPACK=split` / `split-loop` (GPU-RECOMPILE-3 route 1): this translation is the
+    /// split form ([`with_split64`]): 0 not, 1 split, 2 split + the mesh loop of 2 passes, 3 the
+    /// wave split ([`with_split64_wave`]).
+    static SPLIT64: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Tests: the raw stores the harness's tap made in this translation (`Lower::tap`).
+    static TAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` as the split form of a mesh program ([`super::translate_split64`], GPU-RECOMPILE-3
+/// route 1): the 64/64 declaration ([`with_decl64`]), 64 threads, and every group id read as
+/// `g * k + j` from the amplification payload (`bitcode::Module::mesh_split`); `form` 2 also
+/// loops the 64 threads as one wave of 32 in 2 passes (`Module::mesh_loop`). A program the
+/// split pass refuses fails to translate (the host keeps its own).
+pub(super) fn with_split64<R>(form: u8, f: impl FnOnce() -> R) -> R {
+    with_split64_shift(form, 0, f)
+}
+
+/// [`with_split64`] for an instance-packed draw (user dword [`SPLIT_SHIFT_INDEX`]'s bits 29..31
+/// = s > 0: a console group draws 2^s instances of its record): the program reads that dword
+/// with s lowered by `d`, so group g*2^d + j (K = 2^d) draws the j-th 2^(s-d) of console group
+/// g's instances (base (g 2^d + j) << (s - d) = (g << s) + (j << (s - d))).
+pub(super) fn with_split64_shift<R>(form: u8, d: u32, f: impl FnOnce() -> R) -> R {
+    let old = SPLIT64.with(|c| c.replace(form));
+    let old_d = SPLIT_SHIFT.with(|c| c.replace(d));
+    TAPS.with(|c| c.set(0));
+    let r = with_decl64(f);
+    SPLIT64.with(|c| c.set(old));
+    SPLIT_SHIFT.with(|c| c.set(old_d));
+    r
+}
+
+/// The wave split of a mesh program (GPU-RECOMPILE-3 route 1, the form for programs that do not
+/// pick their record by the group id: 56a8, the list-picked family): each console group runs as
+/// two mesh groups of 64 threads (the amplification stage, K = 2, payload {g, 2}), sub-group j
+/// being console wave j: the group id reads g, the wave index (merged wave info) is j, the
+/// thread's vertex and primitive go to slot = its lane, and a primitive's corners are its
+/// console indices less 64 j, culled outside 0..64 (a primitive naming the other wave's vertex:
+/// that program is not exact in this form, which the harness's geometry verdict shows).
+pub(super) fn with_split64_wave<R>(f: impl FnOnce() -> R) -> R {
+    with_split64_shift(3, 0, f)
+}
+
+/// The user-data dword whose bits 29..31 pack 2^s instances into a group (the group-mod-count
+/// mesh programs, CODE: tools/native-gen/mesh_counts.py).
+pub const SPLIT_SHIFT_INDEX: u32 = 13;
+
+thread_local! {
+    /// [`with_split64_shift`]'s `d` (0: none).
+    static SPLIT_SHIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The split form asked of this translation ([`with_split64`]; 0 none).
+pub(super) fn split64_forced() -> u8 {
+    SPLIT64.with(std::cell::Cell::get)
+}
+
+/// Mesh programs the split form was made of, and refused (why, the last).
+static SPLIT_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SPLIT_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(made, refused)` split forms so far ([`with_split64`]).
+pub fn split64_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (SPLIT_MADE.load(Relaxed), SPLIT_REFUSED.load(Relaxed))
+}
+
+/// Runs `f` with a mesh program's declaration lowered to the 64/64 the repack drives
+/// ([`super::translate_decl64`]): the variant `larp_gpu::mesh_repack` binds for a draw whose
+/// bound meshlet records all carry <=64 vertices and <=64 primitives (checked on the
+/// records), so the declaration only reserves slots no group of that draw writes past.
+/// Every other translation is as before.
+pub(super) fn with_decl64<R>(f: impl FnOnce() -> R) -> R {
+    let old = DECL64.with(|c| c.replace(true));
+    let r = f();
+    DECL64.with(|c| c.set(old));
+    r
+}
+
+/// Whether this translation is the 64/64 variant ([`with_decl64`]).
+fn decl64_forced() -> bool {
+    DECL64.with(std::cell::Cell::get)
+}
+
 /// Runs `f` with the user-data dwords in `facts` (`(index, value)`) folded to
 /// constants where the program reads them ([`Lower::user_at`]): the clean-up
 /// passes (`opt.rs` FOLD/FACTS/DEAD) then propagate each constant through the
@@ -3081,6 +3168,7 @@ impl<'a> Lower<'a> {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
+                payload: 0,
             };
             // `LARP_MESH_DECL_BOUNDS` (DC-ARCH-1): the declared maxima down to a
             // proven bound on the request's counts, where the analysis proves one
@@ -3105,10 +3193,13 @@ impl<'a> Lower<'a> {
             // term is the dominant reservation the split cannot reach. The data repack
             // and the dispatch expansion are the runtime's; here the declaration drives
             // the per-group allocation. Off: nothing here runs (byte-identical).
-            let repack_lowers = super::xcost::repack_lowers()
+            // `LARP_MESH_REPACK=variant` (GPU-RECOMPILE-2): the per-draw 64/64 variant's translation
+            // lowers here alone (`with_decl64`); the program's own translation is untouched.
+            let forced = decl64_forced();
+            let repack_lowers = (forced || super::xcost::repack_lowers())
                 && super::mesh_repack::admits(ms.threads, decl.max_vertices, decl.max_primitives, ms.topology)
-                && (cfg!(test) || super::mesh_repack::layout_recovered());
-            if super::xcost::repack_on() {
+                && (forced || cfg!(test) || super::mesh_repack::layout_recovered());
+            if super::xcost::repack_on() || forced {
                 if repack_lowers {
                     decl.max_vertices = super::mesh_repack::REPACK_MAX;
                     decl.max_primitives = super::mesh_repack::REPACK_MAX;
@@ -4030,9 +4121,45 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // `LARP_MESH_REPACK=split` (GPU-RECOMPILE-3 route 1): the split form, 64 threads reading
+        // their group from the amplification payload (`bitcode::Module::mesh_split`); only in
+        // `super::translate_split64`, nothing here runs otherwise.
+        let split = split64_forced();
+        if split != 0 && self.s.mesh.is_some() {
+            use std::sync::atomic::Ordering::Relaxed;
+            #[cfg(test)]
+            let planted = super::xcost::split_plant();
+            #[cfg(not(test))]
+            let planted = false;
+            let threads = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+            let lowered = self.s.mesh.is_some_and(|m| m.max_vertices == super::mesh_repack::REPACK_MAX && m.max_primitives == super::mesh_repack::REPACK_MAX);
+            let result = if threads != 128 {
+                Err("not a console group of 128 threads")
+            } else if !lowered {
+                Err("the 64/64 declaration was not admitted")
+            } else {
+                self.s.m.mesh_split(planted, TAPS.with(std::cell::Cell::get), split == 3)
+            };
+            if let Err(why) = result {
+                SPLIT_REFUSED.fetch_add(1, Relaxed);
+                return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what: why }));
+            }
+            self.s.threads = Some([64, 1, 1]);
+            if let Some(m) = self.s.mesh.as_mut() {
+                m.payload = 8;
+            }
+            if split == 2 {
+                if let Err(why) = self.s.m.mesh_loop(2, false) {
+                    SPLIT_REFUSED.fetch_add(1, Relaxed);
+                    return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what: why }));
+                }
+                self.s.threads = Some([32, 1, 1]);
+            }
+            SPLIT_MADE.fetch_add(1, Relaxed);
+        }
         // `LARP_MESH_LOOP`: a mesh group of several host waves as one wave looping over
         // them (`bitcode::Module::mesh_loop`); off, nothing here runs.
-        if self.s.mesh.is_some() && super::xcost::mesh_loop() != super::xcost::MESH_OFF {
+        if split == 0 && self.s.mesh.is_some() && super::xcost::mesh_loop() != super::xcost::MESH_OFF {
             let threads = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
             #[cfg(test)]
             let planted = super::xcost::mesh_loop() == super::xcost::MESH_PLANTED;
@@ -4177,6 +4304,11 @@ impl<'a> Lower<'a> {
                 let f = self.mesh_thread();
                 let shift = self.s.m.i32(self.wave().trailing_zeros());
                 let w = self.s.m.bin(self.s.entry, Bin::LShr, f, shift);
+                // the wave split: this group is console wave j (`with_split64_wave`)
+                let w = match self.split_wave_j() {
+                    Some(j) => self.s.m.bin(self.s.entry, Bin::Add, w, j),
+                    None => w,
+                };
                 let k24 = self.s.m.i32(24);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
             }
@@ -4541,7 +4673,15 @@ impl<'a> Lower<'a> {
             59,
             &[h, row],
         );
-        self.s.m.extract(entry, r, index % 4)
+        let v = self.s.m.extract(entry, r, index % 4);
+        // The split form of an instance-packed draw ([`with_split64_shift`]): the shift field
+        // lowered by d. Nothing here otherwise.
+        let d = SPLIT_SHIFT.with(std::cell::Cell::get);
+        if d != 0 && split64_forced() != 0 && index == SPLIT_SHIFT_INDEX {
+            let by = self.s.m.i32(d << 29);
+            return self.s.m.bin(entry, Bin::Sub, v, by);
+        }
+        v
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -15130,6 +15270,7 @@ impl<'a> Lower<'a> {
     #[cfg(test)]
     fn tap(&mut self, dword: u32, v: V) {
         let Some(slot) = super::xcost::TAP.get() else { return };
+        TAPS.with(|c| c.set(c.get() + 1));
         let (c, i32t) = (self.cur, self.s.t.i32);
         let threads = self.s.threads.map_or(1, |t| t[0]);
         let flat = self.mesh_thread();
@@ -15138,6 +15279,16 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(threads);
         let t = self.s.m.bin(c, Bin::Mul, g, k);
         let t = self.s.m.bin(c, Bin::Add, t, flat);
+        // the wave split: sub-group j's lanes are console threads 64 j + lane (both sub-groups read
+        // group g), so the record stays the console thread's
+        let t = match self.split_wave_j() {
+            Some(j) => {
+                let k64 = self.s.m.i32(64);
+                let base = self.s.m.bin(c, Bin::Mul, j, k64);
+                self.s.m.bin(c, Bin::Add, t, base)
+            }
+            None => t,
+        };
         let k64 = self.s.m.i32(64 * 4);
         let at = self.s.m.bin(c, Bin::Mul, t, k64);
         let off = self.s.m.i32(dword * 4);
@@ -15153,6 +15304,17 @@ impl<'a> Lower<'a> {
         self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, v, v, v, v, one, four]);
     }
 
+    /// The wave split's sub-group j (`with_split64_wave`): the mesh group's own id, which the
+    /// split pass keeps (its x reads become the payload's g); read as component 1 here so the
+    /// pass tells them apart. None: not the wave split.
+    fn split_wave_j(&mut self) -> Option<V> {
+        if split64_forced() != 3 || self.s.mesh.is_none() {
+            return None;
+        }
+        let Val::I32(j) = self.compute_id("groupId.i32", 94, 1) else { unreachable!() };
+        Some(j)
+    }
+
     /// Whether `LARP_MESH_SPLIT_GROUPS` split this program (the original declaration
     /// admits it; the same test the declaration site used). Off: false, nothing remaps.
     fn mesh_split_active(&self) -> bool {
@@ -15163,8 +15325,7 @@ impl<'a> Lower<'a> {
             StageIo::Ms(ms) => {
                 // The repack lowers both terms itself (the data carries <=64v/<=64p a
                 // group, indices already local); the split must not remap on top of it.
-                if super::xcost::repack_lowers()
-                    && (cfg!(test) || super::mesh_repack::layout_recovered())
+                if (decl64_forced() || (super::xcost::repack_lowers() && (cfg!(test) || super::mesh_repack::layout_recovered())))
                     && super::mesh_repack::admits(ms.threads, ms.max_vertices, ms.max_primitives, ms.topology)
                 {
                     return false;
@@ -15240,6 +15401,15 @@ impl<'a> Lower<'a> {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
+            // the wave split: console wave j's vertices are this group's 0..64
+            let i = match self.split_wave_j() {
+                Some(j) => {
+                    let k64 = self.s.m.i32(64);
+                    let base = self.s.m.bin(c, Bin::Mul, j, k64);
+                    self.s.m.bin(c, Bin::Sub, i, base)
+                }
+                None => i,
+            };
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
@@ -15255,8 +15425,21 @@ impl<'a> Lower<'a> {
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         #[cfg(test)]
-        for (k, &a) in args.iter().enumerate() {
-            self.tap(60 + k as u32, a);
+        {
+            // the wave split: the corners tapped in console numbering (64 j + slot), as the tap
+            // keeps sub-group j's vertices at console threads 64 j + lane
+            let wave_j = self.split_wave_j();
+            for (k, &a) in args.iter().enumerate() {
+                let a = match wave_j {
+                    Some(j) if k > 0 => {
+                        let k64 = self.s.m.i32(64);
+                        let base = self.s.m.bin(c, Bin::Mul, j, k64);
+                        self.s.m.bin(c, Bin::Add, a, base)
+                    }
+                    _ => a,
+                };
+                self.tap(60 + k as u32, a);
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())

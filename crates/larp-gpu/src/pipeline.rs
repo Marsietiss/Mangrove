@@ -488,6 +488,119 @@ pub(crate) fn spec_shader(base: &Arc<Shader>, facts: &[(u32, u32)]) -> Option<Ar
     out
 }
 
+/// 64/64 variant shaders made (`LARP_MESH_REPACK=variant`, GPU-RECOMPILE-2), by container hash;
+/// `None` cached: the program does not translate as the variant (the program's own is used).
+static DECL64_SHADERS: Mutex<Option<HashMap<[u8; 32], Option<Arc<Shader>>>>> = Mutex::new(None);
+
+/// The `Shader` the 64/64 variant binds in place of mesh program `base`: the same container
+/// and stage, its translation `larp_shader::emit::translate_decl64`, hash `<hash>-ms64` (its
+/// own pipeline key, blob and card-time rows). `None` for a replacement's code, a program the
+/// variant does not change (the repack's admission refuses it: nothing to gain), or one that
+/// does not translate.
+pub(crate) fn decl64_shader(base: &Arc<Shader>) -> Option<Arc<Shader>> {
+    let general = base.translated()?;
+    if general.replaced {
+        return None;
+    }
+    let key = *blake3::hash(&base.container).as_bytes();
+    let mut made = DECL64_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let made = made.get_or_insert_with(HashMap::new);
+    if let Some(hit) = made.get(&key) {
+        return hit.clone();
+    }
+    let out = (|| {
+        use larp_shader::{Container, FourCC};
+        crate::descriptor::host::probe_view_limit();
+        let c = Container::parse(&base.container).map_err(|e| e.to_string())?;
+        let programs = match c.part(FourCC::DXIL) {
+            Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        let host = crate::shader_cache::host_shader_decl64(&base.container)?;
+        Ok::<_, String>(native_half(host, programs))
+    })();
+    let out = match out {
+        Ok(t) if t.host.dxil == general.host.dxil => {
+            tracing::info!(hash = %base.hash, "mesh_repack variant: the 64/64 translation equals the program's own (not admitted): none made");
+            None
+        }
+        Ok(t) => Some(Arc::new(Shader {
+            stage: base.stage,
+            hash: format!("{}-ms64", base.hash),
+            container: base.container.clone(),
+            translated: OnceLock::from(Some(t)),
+            quad: OnceLock::new(),
+        })),
+        Err(e) => {
+            tracing::warn!(hash = %base.hash, error = %e, "mesh_repack variant: the program does not translate at 64/64, its own is used");
+            None
+        }
+    };
+    made.insert(key, out.clone());
+    out
+}
+
+/// Split-form shaders made (`LARP_MESH_REPACK=split|split-loop`, GPU-RECOMPILE-3 route 1), by
+/// (container hash, K, loop); `None` cached: the program does not translate in the split form.
+static SPLIT_SHADERS: Mutex<Option<HashMap<([u8; 32], u32, bool, u32), Option<Arc<Shader>>>>> = Mutex::new(None);
+
+/// The `Shader` the split form binds in place of mesh program `base` for a draw whose records
+/// were cut into `k` runs each: the same container and stage, its translation
+/// `larp_shader::emit::translate_split64` (64 threads; `loop_passes`: 32 looping twice), hash
+/// `<hash>-split<K>` / `<hash>-splitl<K>`, which names the amplification stage the pipeline
+/// takes (`host::split_amp`). `None` for a replacement's code or one that does not translate.
+/// `d` > 0: the instance-packed form (K = 2^d; hash `<hash>-split<K>d<d>`).
+pub(crate) fn split_shader(base: &Arc<Shader>, k: u32, loop_passes: bool, d: u32) -> Option<Arc<Shader>> {
+    let general = base.translated()?;
+    if general.replaced || !(1..=4).contains(&k) {
+        return None;
+    }
+    let key = (*blake3::hash(&base.container).as_bytes(), k, loop_passes, d);
+    let mut made = SPLIT_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let made = made.get_or_insert_with(HashMap::new);
+    if let Some(hit) = made.get(&key) {
+        return hit.clone();
+    }
+    // The translation is the same for every K (K is the stage before it); the disk cache
+    // (`host_shader_split64`) holds it once.
+    let out = (|| {
+        use larp_shader::{Container, FourCC};
+        crate::descriptor::host::probe_view_limit();
+        let c = Container::parse(&base.container).map_err(|e| e.to_string())?;
+        let programs = match c.part(FourCC::DXIL) {
+            Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        let host = crate::shader_cache::host_shader_split64(&base.container, loop_passes, d)?;
+        Ok::<_, String>(native_half(host, programs))
+    })();
+    let out = match out {
+        Ok(t) => Some(Arc::new(Shader {
+            stage: base.stage,
+            // route 2 alone: no "-split" in the name, so `host::split_amp` gives no amplification stage
+            hash: if d == crate::mesh_repack::LOOP_D {
+                format!("{}-meshloop", base.hash)
+            } else {
+                format!(
+                    "{}-split{}{k}{}",
+                    base.hash,
+                    if loop_passes { "l" } else { "" },
+                    if d == crate::mesh_repack::WAVE_D { "w".to_owned() } else if d > 0 { format!("d{d}") } else { String::new() }
+                )
+            },
+            container: base.container.clone(),
+            translated: OnceLock::from(Some(t)),
+            quad: OnceLock::new(),
+        })),
+        Err(e) => {
+            tracing::warn!(hash = %base.hash, error = %e, "mesh_repack split: the program does not translate in the split form, its own is used");
+            None
+        }
+    };
+    made.insert(key, out.clone());
+    out
+}
+
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;

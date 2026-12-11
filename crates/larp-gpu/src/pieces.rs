@@ -229,6 +229,9 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// The title's re-fills of its bytes so far ([`filled`]); with `id`, what a reader that
+    /// checked the bytes once keys its answer by ([`generation`]).
+    fills: u32,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -734,6 +737,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                fills: 0,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -893,6 +897,7 @@ pub(crate) fn filled(system: usize, len: usize) {
             .into_iter()
             .filter_map(|address| {
                 let p = s.pieces.get_mut(&address)?;
+                p.fills = p.fills.wrapping_add(1);
                 #[cfg(feature = "diagnostics")]
                 if p.bound {
                     add(FILLED_BOUND, 1);
@@ -1030,6 +1035,19 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     }
     add(READS + reader as usize, 1);
     Some(p.system as u64 + (at - a))
+}
+
+/// What the bytes of the piece holding `at` are as of now (GPU-RECOMPILE-2, `mesh_repack`'s
+/// variant keys its record check by it): the piece's address, its making (`id`), the title's
+/// re-fills so far and whether a program was declared to write it (then the system copy is
+/// not what the card reads). None outside the range or where no piece is.
+pub(crate) fn generation(at: u64) -> Option<(u64, u64, u32, bool)> {
+    if !holds(at, 1) {
+        return None;
+    }
+    let g = state();
+    let (a, p) = g.as_ref().and_then(|s| s.at(at))?;
+    Some((*a, p.id, p.fills, p.written))
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
