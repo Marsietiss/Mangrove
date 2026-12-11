@@ -1443,6 +1443,12 @@ struct Hosted {
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
     casts: Box<[u32]>,
+    /// `LARP_CPU_HELP_TEXTURES` (CPU-HELP-2): where the making of its host
+    /// copy ahead of first use stands (`crate::cpuhelp` `A_*`), and the
+    /// helper's clock (µs) when it was queued or made ahead. Untouched with
+    /// the class off.
+    ahead: std::sync::atomic::AtomicU8,
+    ahead_us: std::sync::atomic::AtomicU64,
 }
 
 /// How a title texture came to be, for the texture events' counts.
@@ -1760,11 +1766,20 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
+    // `LARP_CPU_HELP_TEXTURES` (CPU-HELP-2): uses are counted (a use of a
+    // copy the helper is making waits for it here, timed).
+    let counting = make && crate::cpuhelp::tex_mode() != crate::cpuhelp::TexMode::Off;
+    let before = if counting { r.host.ahead.load(Relaxed) } else { 0 };
+    let waited_since = if counting { crate::cpuhelp::use_begins(before) } else { None };
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if counting && made.is_some() {
+        crate::cpuhelp::used(&r.host.ahead, &r.host.ahead_us, waited_since);
+    }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        let started = counting.then(std::time::Instant::now);
         let clear = r
             .host
             .clear
@@ -1782,6 +1797,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
+            if let Some(t) = started {
+                crate::cpuhelp::copy_made(&r.host.ahead, &r.host.ahead_us, before, None, t.elapsed());
+            }
             return None;
         };
         // Over the name `host_texture` gave it: the title's object, and the
@@ -1818,6 +1836,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             host.casts = casts;
         }
         COPIES_MADE.fetch_add(1, Relaxed);
+        if let Some(t) = started {
+            crate::cpuhelp::copy_made(&r.host.ahead, &r.host.ahead_us, before, Some(host.bytes), t.elapsed());
+        }
         let host = std::sync::Arc::new(host);
         // A texture of the title's events: filled whole from title memory
         // now (what its last event left there), ahead of the next
@@ -2309,7 +2330,101 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
     }
     let all = textures();
     let this = address as This;
-    (all.contains(&address) && object::add_ref_alive(this)).then_some(Held(this))
+    // Built only when pinned: `then_some(Held(..))` built (and dropped, so
+    // released) a `Held` on every refusal, a release of a reference never
+    // taken on a texture that may be freed (found by CPU-HELP-2's test of a
+    // refused pin, 12-11; the DLSS-RR pins were exposed to it too).
+    if all.contains(&address) && object::add_ref_alive(this) { Some(Held(this)) } else { None }
+}
+
+impl Held {
+    /// Lets the texture go, with what the release returns (0: this was its
+    /// last reference and it is freed now, on this thread).
+    pub(crate) fn release(self) -> u32 {
+        let this = self.0;
+        std::mem::forget(self);
+        resource_release(this)
+    }
+}
+
+/// CPU-HELP-2: the class state of title texture `this` (`crate::cpuhelp`
+/// `A_*`) and its clock, unless it is a buffer or the host refused it.
+/// `this` is alive (named by the title in a call, or pinned).
+pub(crate) fn ahead_cell<'a>(
+    this: This,
+) -> Option<(&'a std::sync::atomic::AtomicU8, &'a std::sync::atomic::AtomicU64)> {
+    let r = resource(this);
+    (r.desc.dimension != BUFFER && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed))
+        .then_some((&r.host.ahead, &r.host.ahead_us))
+}
+
+/// CPU-HELP-2: whether title texture `this` has its host copy; `None` while
+/// another thread holds its copy's lock (not waited for on the title's
+/// thread: asked again at its next naming).
+pub(crate) fn has_copy(this: This) -> Option<bool> {
+    match resource(this).host.made.try_lock() {
+        Ok(made) => Some(made.is_some()),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().is_some()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// CPU-HELP-2: the helper makes pinned title texture `this`'s host copy
+/// ahead of its first use, by the first use's own path ([`hosted`]).
+pub(crate) fn make_ahead(this: This) -> crate::cpuhelp::AheadMade {
+    use crate::cpuhelp::{A_AHEAD, A_USED, AheadMade};
+    let r = resource(this);
+    match hosted(this, true) {
+        None => AheadMade::Refused,
+        // Made by this call (the helper's making marks it made ahead), or
+        // by a first use that came first.
+        Some(_) if matches!(r.host.ahead.load(std::sync::atomic::Ordering::Relaxed), A_AHEAD | A_USED) => AheadMade::Made,
+        Some(_) => AheadMade::Already,
+    }
+}
+
+/// CPU-HELP-2's positive control (`LARP_CPU_HELP_PLANT=1`) and its tests: a
+/// title texture object as the title's creation makes one (64x64 RGBA8, at
+/// memory of its own, in the table of textures, one reference), never handed
+/// to the title.
+pub(crate) fn plant_texture() -> This {
+    const TEXTURE2D: u32 = 3;
+    const RGBA8: u32 = 28;
+    let desc = ResourceDesc {
+        dimension: TEXTURE2D,
+        alignment: 0,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: RGBA8,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0,
+    };
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+    // Its memory: 16 KB of its own for the run (a planted object is made
+    // twice a run at most).
+    let memory: &'static mut [u8] = Box::leak(vec![0u8; 64 * 64 * 4].into_boxed_slice());
+    let resource = new_resource(desc, heap, 0, Backing::Address(memory.as_mut_ptr()), 0, std::ptr::null(), &[]);
+    let this: This = Box::into_raw(resource).cast::<Object>().cast_const();
+    textures().insert(this as usize);
+    object::add_ref(this);
+    this
+}
+
+/// Tests: texture `this` as the host refusing it leaves it (its first use's
+/// path would create the host device, which tests must not).
+#[cfg(test)]
+pub(crate) fn refuse_for_test(this: This) {
+    resource(this).host.refused.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A title object's release, as the title's Release calls it: the references
+/// left.
+pub(crate) fn release_title_object(this: This) -> u32 {
+    resource_release(this)
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
@@ -2693,6 +2808,8 @@ fn new_resource(
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
             casts: casts.into(),
+            ahead: std::sync::atomic::AtomicU8::new(0),
+            ahead_us: std::sync::atomic::AtomicU64::new(0),
         },
     })
 }
@@ -2735,6 +2852,19 @@ impl Drop for Resource {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        // CPU-HELP-2: a texture queued to be made ahead leaves the queue
+        // (under its lock) before it is freed; one made ahead and never used
+        // is counted.
+        if self.desc.dimension != BUFFER {
+            let state = self.host.ahead.load(std::sync::atomic::Ordering::Relaxed);
+            if state != crate::cpuhelp::A_NONE {
+                crate::cpuhelp::texture_freed(
+                    std::ptr::from_ref::<Resource>(self) as usize,
+                    state,
+                    made.as_ref().map_or(0, |(h, _)| h.bytes),
+                );
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()

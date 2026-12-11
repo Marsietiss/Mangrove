@@ -56,6 +56,16 @@
 //!    every copy, resolve, tile copy and discard (sec. "Class 4" below);
 //!    `count` decides and counts but copies.
 //!
+//! 5. `LARP_CPU_HELP_TEXTURES=1|count|0` (CPU-HELP-2; default 1 with the
+//!    master): a title texture's host copy, made at its first use, is made
+//!    ahead on the helper from the title's list call that names it (a
+//!    barrier, a copy, a resolve), instead of on the thread that translates
+//!    the list (at every gameplay start the title's submitting thread, the
+//!    ~1.1 s no-present freeze). `count` counts and times the copies made at
+//!    first use and queues nothing. The class stops while available RAM is
+//!    under `LARP_CPU_HELP_TEXTURES_LOW_MB` (default: the memory class's
+//!    mark). Section "Class 6" below.
+//!
 //! Admission: every window with a candidate prints one line,
 //! `candidates = done + refused by reason` per class, and `unaccounted`, which
 //! is 0 unless a candidate left without an outcome; every 5 s a summary line
@@ -101,6 +111,17 @@ pub(crate) struct Switches {
     pub stream: bool,
     pub memory: bool,
     pub card: CardMode,
+    /// `LARP_CPU_HELP_TEXTURES` (CPU-HELP-2): title textures' host copies
+    /// counted, and made ahead on the helper ([`TexMode`]).
+    pub textures: TexMode,
+    /// `LARP_CPU_HELP_TEXTURES_LOW_MB`: under this available RAM the texture
+    /// class stops (default: the memory class's mark, `LARP_CPU_HELP_MEM_LOW_MB`).
+    pub tex_low_mb: u64,
+    /// `LARP_CPU_HELP_TEXTURES_MS`: the class's own cap of work a window
+    /// (µs; 0: none). Not the shared budget: the class's work is the title's
+    /// own, taken off its thread, and the shared budget is held at 0 at every
+    /// frame over 100 ms (MAX 12-11), which the load-in freeze is.
+    pub tex_cap_us: u64,
     pub mem_low_mb: u64,
     pub cache_floor_mb: u64,
     pub ahead: usize,
@@ -131,6 +152,27 @@ fn parse_card(v: Option<&str>) -> CardMode {
     }
 }
 
+/// What `LARP_CPU_HELP_TEXTURES` asks (CPU-HELP-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TexMode {
+    /// Nothing: no hook counts or queues (the old path).
+    Off,
+    /// The count lines only: title textures named in a list call are
+    /// counted, not queued; host copies made at first use are counted and
+    /// timed.
+    Count,
+    /// Counted, and made ahead on the helper.
+    Ahead,
+}
+
+fn parse_textures(v: Option<&str>) -> TexMode {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => TexMode::Off,
+        Some("count") => TexMode::Count,
+        _ => TexMode::Ahead,
+    }
+}
+
 fn parse_mb(v: Option<&str>, default: u64) -> u64 {
     v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
 }
@@ -153,6 +195,12 @@ fn switches_from(get: impl Fn(&str) -> Option<String>) -> Switches {
         stream: class("LARP_CPU_HELP_STREAM"),
         memory: class("LARP_CPU_HELP_MEM"),
         card: if on { parse_card(get("LARP_CPU_HELP_CARD").as_deref()) } else { CardMode::Off },
+        textures: if on { parse_textures(get("LARP_CPU_HELP_TEXTURES").as_deref()) } else { TexMode::Off },
+        tex_low_mb: parse_mb(
+            get("LARP_CPU_HELP_TEXTURES_LOW_MB").as_deref(),
+            parse_mb(get("LARP_CPU_HELP_MEM_LOW_MB").as_deref(), 4096),
+        ),
+        tex_cap_us: parse_mb(get("LARP_CPU_HELP_TEXTURES_MS").as_deref(), 0).saturating_mul(1000),
         mem_low_mb: parse_mb(get("LARP_CPU_HELP_MEM_LOW_MB").as_deref(), 4096),
         cache_floor_mb: parse_mb(get("LARP_CPU_HELP_CACHE_FLOOR_MB").as_deref(), 8192),
         ahead: parse_mb(get("LARP_CPU_HELP_AHEAD").as_deref(), 32).clamp(1, 512) as usize,
@@ -197,6 +245,17 @@ pub(crate) fn stream_on() -> bool {
 pub(crate) fn card_mode() -> CardMode {
     if on() { switches().card } else { CardMode::Off }
 }
+/// The texture class's mode (CPU-HELP-2); `Off` unless the master is on.
+/// One `OnceLock` load in the exe: it is asked at every host-copy use and
+/// at every texture a list call names.
+pub(crate) fn tex_mode() -> TexMode {
+    #[cfg(test)]
+    if let Some(s) = TEST_SWITCHES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return if s.on { s.textures } else { TexMode::Off };
+    }
+    static MODE: OnceLock<TexMode> = OnceLock::new();
+    *MODE.get_or_init(|| if on() { switches().textures } else { TexMode::Off })
+}
 
 // ---------------------------------------------------------------------------
 // Admission: per class, candidates = done + refused by reason.
@@ -208,7 +267,12 @@ pub(crate) const STREAM: usize = 2;
 pub(crate) const MEMORY: usize = 3;
 pub(crate) const CARD: usize = 4;
 pub(crate) const KEEP: usize = 5;
-const CLASSES: usize = 6;
+/// CPU-HELP-2: title textures named in a list call without a host copy.
+pub(crate) const TEXTURES: usize = 6;
+/// CPU-HELP-2: host copies of title textures made at their first use (not
+/// on the helper), by thread and by what the class had done with them.
+pub(crate) const FIRST_USE: usize = 7;
+const CLASSES: usize = 8;
 const SLOTS: usize = 12;
 
 /// Slot 0 is the candidates, slot 1 the done; the rest are the refusals.
@@ -243,7 +307,16 @@ const NAMES: [(&str, &[&str]); CLASSES] = [
     ),
     (
         "stream ahead",
-        &["candidates", "texture made ahead", "made already", "not made (transient or no memory)", "budget (still queued)", "queue full"],
+        &[
+            "candidates",
+            "texture made ahead",
+            "made already",
+            "not made (transient or no memory)",
+            "budget (still queued)",
+            "queue full",
+            "memory low (backed off)",
+            "a frame over 100 ms in the last 2 s (backed off)",
+        ],
     ),
     ("memory relief", &["low looks", "relieved", "cooldown", "nothing to give back"]),
     (
@@ -264,6 +337,34 @@ const NAMES: [(&str, &[&str]); CLASSES] = [
         ],
     ),
     ("keep graphics pipelines", &["made", "kept", "paused: not kept (memory low)"]),
+    (
+        "title textures ahead",
+        &[
+            "named in a list call without a host copy",
+            "made ahead",
+            "made already (a first use came first)",
+            "freed before made (never touched)",
+            "memory low: class stopped",
+            "count mode: not queued",
+            "queue full",
+            "the host refused it",
+            "still queued (not reached yet, or the class's cap)",
+        ],
+    ),
+    (
+        "title texture copies made at first use",
+        &[
+            "made at first use",
+            "on a list worker of ours",
+            "on a title thread: never named ahead",
+            "on a title thread: queued, the helper had not reached it",
+            "on a title thread: named while the class was stopped (memory low)",
+            "on a title thread: named in count mode",
+            "on a title thread: named when the queue was full",
+            "on another thread of ours",
+            "refused by the host",
+        ],
+    ),
 ];
 
 static WINDOW: [[AtomicU64; SLOTS]; CLASSES] = [const { [const { AtomicU64::new(0) }; SLOTS] }; CLASSES];
@@ -388,8 +489,14 @@ pub(crate) fn budget_us() -> u64 {
 static FRAME_SUM_US: AtomicU64 = AtomicU64::new(0);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FRAME_HITCHES: AtomicU64 = AtomicU64::new(0);
+/// Frames over 100 ms since the controller's last epoch, and the clock (µs)
+/// of the last one (the stream class backs off for [`BIG_HOLD_US`] after it).
+static FRAME_BIG: AtomicU64 = AtomicU64::new(0);
+static LAST_BIG_US: AtomicU64 = AtomicU64::new(0);
 static LAST_PRESENT_US: AtomicU64 = AtomicU64::new(0);
 const HITCH_US: u64 = 33_333;
+const BIG_US: u64 = 100_000;
+const BIG_HOLD_US: u64 = 2_000_000;
 
 fn clock_us() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -407,6 +514,10 @@ fn note_present() {
         if d > HITCH_US {
             FRAME_HITCHES.fetch_add(1, Relaxed);
         }
+        if d > BIG_US {
+            FRAME_BIG.fetch_add(1, Relaxed);
+            LAST_BIG_US.store(now, Relaxed);
+        }
     }
 }
 
@@ -417,13 +528,19 @@ fn note_present() {
 /// it with nothing else worse), and the processors idle on average across
 /// the whole machine (the helper takes core time from another thread only
 /// when none is idle).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 struct Sample {
     frames: u64,
     mean_ms: f64,
     hitches: u64,
     others_ms: f64,
     idle_cores: f64,
+    /// Frames over 100 ms in the epoch (MAX 12-11, run d5-on: the auto budget
+    /// climbed to 11-13 ms through a run with 15 of them; any one backs off).
+    big: u64,
+    /// Available RAM was under the memory mark (`LARP_CPU_HELP_MEM_LOW_MB`)
+    /// at the epoch's end (d5-on: 1.2-1.5 GB available with the budget up).
+    ram_low: bool,
 }
 
 impl Sample {
@@ -505,6 +622,23 @@ impl Auto {
 
     /// One epoch: a change of budget, if any.
     fn epoch(&mut self, s: Sample) -> Option<Change> {
+        // A frame over 100 ms, or RAM under the mark: down to 0 at once and
+        // held (judged before the frame count: a load's freeze is an epoch of
+        // few frames), whatever the probe or the reference say.
+        if s.big > 0 || s.ram_low {
+            let why = if s.big > 0 {
+                format!("backed off to 0: {} frames over 100 ms", s.big)
+            } else {
+                "backed off to 0: available RAM under the memory mark".to_owned()
+            };
+            if self.budget_us > 0 {
+                let before = self.reference.map(|r| r.1);
+                return Some(self.set(0, why, before, s, AUTO_HOLD));
+            }
+            self.hold = AUTO_HOLD;
+            self.settle = true;
+            return None;
+        }
         if s.frames < AUTO_MIN_FRAMES {
             return None;
         }
@@ -624,6 +758,8 @@ impl AutoRun {
         let sum = FRAME_SUM_US.swap(0, Relaxed);
         let frames = FRAME_COUNT.swap(0, Relaxed);
         let hitches = FRAME_HITCHES.swap(0, Relaxed);
+        let big = FRAME_BIG.swap(0, Relaxed);
+        let ram_low = available_mb().is_some_and(|a| a < switches().mem_low_mb);
         let cpu = cpu_times_us();
         let others_us = (cpu.0.saturating_sub(self.cpu.0)).saturating_sub(cpu.1.saturating_sub(self.cpu.1));
         self.cpu = cpu;
@@ -633,6 +769,8 @@ impl AutoRun {
             hitches,
             others_ms: others_us as f64 / frames.max(1) as f64 / 1000.0,
             idle_cores,
+            big,
+            ram_low,
         };
         let probing = self.auto.reference.is_some_and(|(at, _)| self.auto.budget_us > at) && !self.auto.settle;
         let planted = probing && PLANT_RISE.swap(false, Relaxed);
@@ -679,13 +817,20 @@ impl AutoRun {
 /// probe backs off. Whether both happened.
 fn auto_plant() -> bool {
     let mut a = Auto::new(4000);
-    let s = |ms: f64| Sample { frames: 100, mean_ms: ms, hitches: 0, others_ms: 10.0, idle_cores: 8.0 };
+    let s = |ms: f64| Sample { frames: 100, mean_ms: ms, hitches: 0, others_ms: 10.0, idle_cores: 8.0, ..Default::default() };
     a.epoch(s(25.0)); // settle
     a.epoch(s(25.0)); // reference
     let raised = a.epoch(s(25.0)).is_some_and(|c| c.to_us > c.from_us);
     a.epoch(s(25.0)); // settle
     let backed = a.epoch(s(25.0 * 1.25)).is_some_and(|c| c.to_us < c.from_us);
-    raised && backed
+    // CPU-HELP-2 (MAX 12-11, d5-on): one frame over 100 ms, and RAM under the
+    // mark, each take the budget to 0 at once, even in an epoch of few frames.
+    let mut b = Auto::new(4000);
+    b.budget_us = 3000;
+    let big = b.epoch(Sample { frames: 3, big: 1, ..s(25.0) }).is_some_and(|c| c.to_us == 0);
+    let mut m = Auto::new(4000);
+    let low = m.epoch(Sample { ram_low: true, ..s(25.0) }).is_some_and(|c| c.to_us == 0);
+    raised && backed && big && low
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +920,7 @@ fn start() {
         s.ahead,
         u8::from(s.plant),
     );
+    let helper_s = s.clone();
     let spawned = std::thread::Builder::new().name("larp-cpu-help".into()).spawn(move || {
         let (lowered, mask) = place_this_thread();
         tracing::info!(
@@ -783,10 +929,28 @@ fn start() {
             title_processors = format_args!("{:#x}", TITLE_MASK.load(Relaxed)),
             "cpu-help: the helper runs below the title's threads on the processors the title's are not bound to"
         );
-        run(s);
+        run(helper_s);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "cpu-help: the helper thread did not start; nothing is helped");
+    }
+    if s.textures == TexMode::Ahead {
+        let spawned = std::thread::Builder::new().name("larp-cpu-help-tex".into()).spawn(move || {
+            let (lowered, mask) = place_this_thread();
+            tracing::info!(
+                lowest_priority = lowered,
+                processors = format_args!("{mask:#x}"),
+                cap_ms = s.tex_cap_us as f64 / 1000.0,
+                low_mb = s.tex_low_mb,
+                "cpu-help title textures: the class's thread starts (woken by each texture a list call names; \
+                 LARP_CPU_HELP_TEXTURES_MS cap a window, 0 none; LARP_CPU_HELP_TEXTURES_LOW_MB stops it)"
+            );
+            tex_run(&s);
+        });
+        if let Err(e) = spawned {
+            TEX_DEAD.store(true, Relaxed);
+            tracing::warn!(error = %e, "cpu-help title textures: the class's thread did not start; nothing is made ahead");
+        }
     }
 }
 
@@ -798,6 +962,7 @@ const WINDOW_LINE_MAX: u64 = 20;
 static WINDOW_LINES: AtomicU64 = AtomicU64::new(0);
 
 fn run(s: Switches) {
+    IS_HELPER.with(|h| h.set(true));
     let mut seen_tick = 0u64;
     let mut last_summary = Instant::now();
     let mut keeper = Keeper::new();
@@ -808,6 +973,7 @@ fn run(s: Switches) {
     let mut memory = Memory::new();
     let started = Instant::now();
     let mut plants = Plants::new(s.plant);
+    let mut card_checked = s.card == CardMode::Off;
     loop {
         // Wait for the next present (or the idle window).
         let presented = {
@@ -840,12 +1006,33 @@ fn run(s: Switches) {
             keeper.step(&s);
         }
         if s.stream {
+            // Backed off (MAX 12-11, run d5-on: 18,905 made ahead with RAM at
+            // 1.2-1.5 GB and hitches worse): the queue is let go (the old path
+            // makes them where the bytes land), not worked.
+            if let Some(slot) = stream_backoff(s.mem_low_mb) {
+                let jobs: Vec<StreamJob> = STREAM_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+                for job in jobs {
+                    match job {
+                        StreamJob::Plant => timed(STREAM, || stream_job(StreamJob::Plant)),
+                        StreamJob::Hosted(_) => {
+                            candidate(STREAM, 1);
+                            outcome(STREAM, slot, 1);
+                        }
+                    }
+                }
+            }
             while left_us() > 0 {
                 let Some(job) = STREAM_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { break };
                 timed(STREAM, || stream_job(job));
             }
             let left = STREAM_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
             still_queued(STREAM, 4, left);
+        }
+        // The card class's positive control, once the host device is there
+        // (every run with the class on; the plant runs it again).
+        if !card_checked && crate::host::host_if_initialized().is_some() {
+            card_checked = true;
+            let _ = card_birth_plant();
         }
     }
 }
@@ -861,6 +1048,10 @@ fn timed<R>(class: usize, f: impl FnOnce() -> R) -> R {
 /// Ends the window that ran: its admission line (if it had a candidate) and
 /// its overrun line (if it passed the budget); starts the next.
 fn close_window(budget_us: u64, presented: bool) {
+    if tex_mode() == TexMode::Ahead {
+        let left = TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+        still_queued(TEXTURES, T_BUDGET, left);
+    }
     let used = USED_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
     let longest_class = LONGEST_CLASS.swap(usize::MAX, Relaxed);
@@ -869,6 +1060,7 @@ fn close_window(budget_us: u64, presented: bool) {
         WINDOWS_WITH_PRESENT.fetch_add(1, Relaxed);
     }
     let counts = take(&WINDOW, true);
+    tex_window_line(window);
     if overran(used, budget_us) {
         let n = OVERRUNS.fetch_add(1, Relaxed) + 1;
         if n <= OVERRUN_LINES || n % 100 == 0 {
@@ -902,7 +1094,7 @@ fn summary(keeper: &Keeper, memory: &Memory) {
     let parts: Vec<String> = (0..CLASSES).map(|c| part(c, &totals[c])).collect();
     tracing::info!(
         "cpu-help summary: budget {:.0} ms{}, windows {} ({} with a present), overruns {}, spent {:.1} ms in all; driver cache: {} views \
-         ({} MB: {}), last sweep {:.1} s ago; memory: available {} MB, low {}, reliefs {}; {}; queued now: pipelines {},          stream {}; since start: {}",
+         ({} MB: {}), last sweep {:.1} s ago; memory: available {} MB, low {}, reliefs {}; {}; queued now: pipelines {}, stream {}; since start: {}",
         budget_us() as f64 / 1000.0,
         if switches().auto { " (auto)" } else { "" },
         WINDOWS.load(Relaxed),
@@ -921,6 +1113,7 @@ fn summary(keeper: &Keeper, memory: &Memory) {
         QUEUED_NOW[STREAM].load(Relaxed),
         parts.join("; ")
     );
+    tex_summary();
 }
 
 // ---------------------------------------------------------------------------
@@ -941,7 +1134,45 @@ pub(crate) fn stream_ahead(hosted: &Arc<crate::texevents::Hosted>) {
     if !stream_on() || hosted.made().is_some() {
         return;
     }
+    // Backed off (memory under the mark, a frame over 100 ms in the last 2 s):
+    // not queued at all (the old path makes it where its bytes land).
+    if let Some(slot) = stream_slot(STREAM_LOW.load(Relaxed), LAST_BIG_US.load(Relaxed), clock_us()) {
+        candidate(STREAM, 1);
+        outcome(STREAM, slot, 1);
+        return;
+    }
     push_stream(StreamJob::Hosted(hosted.clone()));
+}
+
+const S_LOW: usize = 6;
+const S_BIG: usize = 7;
+static STREAM_LOW: AtomicBool = AtomicBool::new(false);
+
+/// Whether the stream class backs off now, and why (its admission slot):
+/// available RAM under the memory mark (going again over the mark plus
+/// 1024 MB), or a frame over 100 ms in the last 2 s.
+fn stream_backoff(mem_low_mb: u64) -> Option<usize> {
+    let was = STREAM_LOW.load(Relaxed);
+    let low = available_mb().map_or(was, |a| tex_low_next(was, a, mem_low_mb));
+    if low != was {
+        STREAM_LOW.store(low, Relaxed);
+        tracing::info!(
+            mark_mb = mem_low_mb,
+            "cpu-help stream ahead: {}",
+            if low { "BACKS OFF: available RAM under the memory mark" } else { "goes again: RAM over the mark plus 1024 MB" }
+        );
+    }
+    stream_slot(low, LAST_BIG_US.load(Relaxed), clock_us())
+}
+
+fn stream_slot(low: bool, last_big_us: u64, now_us: u64) -> Option<usize> {
+    if low {
+        Some(S_LOW)
+    } else if last_big_us != 0 && now_us.saturating_sub(last_big_us) < BIG_HOLD_US {
+        Some(S_BIG)
+    } else {
+        None
+    }
 }
 
 fn push_stream(job: StreamJob) {
@@ -976,6 +1207,601 @@ fn stream_job(job: StreamJob) {
                 outcome(STREAM, 3, 1);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Class 6 (CPU-HELP-2): title textures' host copies made ahead of first use.
+// ---------------------------------------------------------------------------
+//
+// A title texture's host copy is made at its first use (`crate::resource`
+// `Hosted`), on whichever thread uses it first. At every gameplay start that
+// was a title thread: 3 of 3 symbolized stall dumps of the ~1.1 s no-present
+// freeze (12-11) catch the title's submitting thread inside `queue::execute`
+// -> `list::thin` `Recording::wait` (it translates a list no worker had
+// begun) -> `barriers::read` -> `resource::hosted` -> `host_texture` ->
+// CreateCommittedResource3, with available RAM at 1.2-2.5 GB.
+//
+// The earliest safe point to know a texture will be used is the title's list
+// call that names it (`list::thin` writes the call down on the title's
+// recording thread; it is translated later, by a worker of ours or by the
+// submitting thread): a barrier (enhanced or legacy), a texture copy, a
+// resource copy or a resolve. Earlier points are not usable: the title
+// creates ~3,900 textures (9.2 GB on the host) before its world's first frame
+// and writes each one's views into its heap when it creates it
+// (`crate::descriptor` `WAITING`), so creation and descriptor writes name
+// every texture, of which a frame uses some hundreds; making them all would
+// put 9.2 GB on a card and a PC that are already short (`Hosted`'s note). A
+// texture named in a list call is used when that list is translated: its copy
+// is made either way, only earlier and on the helper.
+//
+// Lifetime: the queue holds texture addresses. A queued texture's `Drop` takes
+// its entry out under the queue's lock (and counts it "freed before made");
+// the helper takes an entry under the same lock and pins the texture there
+// (`resource::held_texture`: in the table of textures and a reference added
+// only while one is left), so it never follows the address of a texture that
+// was freed. A pinned texture the title releases meanwhile is freed by the
+// helper's release instead (counted).
+
+/// Where a title texture's making stands for this class (in its `Hosted`).
+pub(crate) const A_NONE: u8 = 0;
+pub(crate) const A_QUEUED: u8 = 1;
+pub(crate) const A_LOW: u8 = 2;
+pub(crate) const A_COUNT: u8 = 3;
+pub(crate) const A_FULL: u8 = 4;
+pub(crate) const A_MAKING: u8 = 5;
+/// Made by the helper, not used since.
+pub(crate) const A_AHEAD: u8 = 6;
+/// Made by the helper, used since.
+pub(crate) const A_USED: u8 = 7;
+/// Made at its first use (or had a copy when first named).
+pub(crate) const A_FIRST: u8 = 8;
+pub(crate) const A_REFUSED: u8 = 9;
+
+const T_MADE: usize = 1;
+const T_ALREADY: usize = 2;
+const T_FREED: usize = 3;
+const T_LOW: usize = 4;
+const T_COUNT: usize = 5;
+const T_FULL: usize = 6;
+const T_REFUSED: usize = 7;
+const T_BUDGET: usize = 8;
+
+const F_WORKER: usize = 1;
+const F_NEVER: usize = 2;
+const F_QUEUED: usize = 3;
+const F_LOW: usize = 4;
+const F_COUNT: usize = 5;
+const F_FULL: usize = 6;
+const F_OURS: usize = 7;
+const F_REFUSED: usize = 8;
+
+static TEX_QUEUE: Mutex<VecDeque<usize>> = Mutex::new(VecDeque::new());
+const TEX_CAP: usize = 8192;
+/// The texture class is stopped: available RAM under its mark.
+static TEX_LOW: AtomicBool = AtomicBool::new(false);
+static TEX_AVAIL_MB: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The helper thread (its makings are "ahead", not first uses).
+    static IS_HELPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn is_helper() -> bool {
+    IS_HELPER.with(std::cell::Cell::get)
+}
+
+/// Who made a copy: a title thread (a thread with no name of ours), a list
+/// worker of ours, another thread of ours, the helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Maker {
+    Title,
+    Worker,
+    Ours,
+    Helper,
+}
+
+fn maker_of(helper: bool, name: Option<&str>) -> Maker {
+    if helper {
+        return Maker::Helper;
+    }
+    match name {
+        None => Maker::Title,
+        Some(n) if n.starts_with("larp-list") => Maker::Worker,
+        Some(_) => Maker::Ours,
+    }
+}
+
+fn this_maker() -> Maker {
+    maker_of(is_helper(), std::thread::current().name())
+}
+
+/// Copies made, per maker kind (title thread, threads of ours at first use,
+/// the helper): count, bytes, µs summed, longest µs. Per window and per run.
+const K_TITLE: usize = 0;
+const K_OURS: usize = 1;
+const K_HELPER: usize = 2;
+static MADE_WIN: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+static MADE_TOT: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+/// First uses that waited for the helper's making: count, µs summed, longest.
+static WAITED_WIN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static WAITED_TOT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Copies made ahead and then used: count, µs from making to use summed,
+/// shortest (µs; u64::MAX for none).
+static MARGIN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(u64::MAX)];
+/// Copies made ahead and freed unused: count, bytes.
+static UNUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Pinned textures the title let go while the helper held them (freed by
+/// the helper's release).
+static FREED_BY_HELPER: AtomicU64 = AtomicU64::new(0);
+static TEX_LINES: AtomicU64 = AtomicU64::new(0);
+const TEX_LINE_MAX: u64 = 200;
+
+fn add_made(kind: usize, bytes: u64, us: u64) {
+    for m in [&MADE_WIN[kind], &MADE_TOT[kind]] {
+        m[0].fetch_add(1, Relaxed);
+        m[1].fetch_add(bytes, Relaxed);
+        m[2].fetch_add(us, Relaxed);
+        m[3].fetch_max(us, Relaxed);
+    }
+}
+
+/// A list call on the title's thread names texture `this` (alive: the title
+/// names it in the call). The first naming of a texture without a host copy
+/// is a candidate: queued for the helper (`Ahead`), or only counted.
+pub(crate) fn texture_named(this: crate::object::This) {
+    let mode = tex_mode();
+    if mode == TexMode::Off || this.is_null() {
+        return;
+    }
+    let Some((state, at_us)) = crate::resource::ahead_cell(this) else {
+        return;
+    };
+    // A texture is a candidate at its first naming; one refused then for
+    // memory or a full queue is offered again at a later naming once the
+    // class goes again (a candidate again).
+    let was = state.load(Relaxed);
+    let again = (was == A_LOW || was == A_FULL) && mode == TexMode::Ahead && !TEX_LOW.load(Relaxed);
+    if was != A_NONE && !again {
+        return;
+    }
+    match crate::resource::has_copy(this) {
+        // Another thread holds its copy's lock now: asked again at the next
+        // naming.
+        None => return,
+        // A copy made before the class could see it (made at creation, or at
+        // a use before any naming): not a candidate, not looked at again.
+        Some(true) => {
+            let _ = state.compare_exchange(was, A_FIRST, Relaxed, Relaxed);
+            return;
+        }
+        Some(false) => {}
+    }
+    let (next, slot) = match mode {
+        TexMode::Count => (A_COUNT, T_COUNT),
+        _ if TEX_LOW.load(Relaxed) => (A_LOW, T_LOW),
+        _ => {
+            let mut q = TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= TEX_CAP {
+                (A_FULL, T_FULL)
+            } else {
+                if state.compare_exchange(was, A_QUEUED, Relaxed, Relaxed).is_err() {
+                    return;
+                }
+                at_us.store(clock_us(), Relaxed);
+                q.push_back(this as usize);
+                drop(q);
+                // Counted a candidate when its outcome is known (the class's
+                // thread, or its `Drop`): a window's line adds up.
+                TEX_WAKE.notify_one();
+                return;
+            }
+        }
+    };
+    if was == A_NONE && state.compare_exchange(A_NONE, next, Relaxed, Relaxed).is_ok() {
+        candidate(TEXTURES, 1);
+        outcome(TEXTURES, slot, 1);
+    }
+}
+
+/// Wakes the class's thread ([`tex_run`]) when a texture is queued.
+static TEX_WAKE: Condvar = Condvar::new();
+/// The class's thread did not start (nothing is made ahead).
+static TEX_DEAD: AtomicBool = AtomicBool::new(false);
+/// The class thread's work (µs) in the current window and in all, for the
+/// lines (its own, not the shared budget's).
+static TEX_SPENT_WIN_US: AtomicU64 = AtomicU64::new(0);
+static TEX_SPENT_US: AtomicU64 = AtomicU64::new(0);
+
+/// The class's thread: woken by a queued texture (or every 50 ms, for its
+/// memory look), it makes the queued textures' host copies in queue order,
+/// at most `tex_cap_us` a window when that is set.
+fn tex_run(s: &Switches) {
+    IS_HELPER.with(|h| h.set(true));
+    let mut window = WINDOWS.load(Relaxed);
+    let mut used = 0u64;
+    loop {
+        {
+            let q = TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let full = s.tex_cap_us > 0 && used >= s.tex_cap_us && WINDOWS.load(Relaxed) == window;
+            if q.is_empty() || full {
+                let wait = if full { Duration::from_millis(2) } else { IDLE_WINDOW };
+                let _ = TEX_WAKE.wait_timeout(q, wait).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        tex_look_memory(s.tex_low_mb);
+        let now = WINDOWS.load(Relaxed);
+        if now != window {
+            window = now;
+            used = 0;
+        }
+        while s.tex_cap_us == 0 || used < s.tex_cap_us {
+            let t = Instant::now();
+            let worked = tex_step(&crate::resource::make_ahead);
+            let us = micros(t.elapsed());
+            if !worked {
+                break;
+            }
+            used += us;
+            TEX_SPENT_WIN_US.fetch_add(us, Relaxed);
+            TEX_SPENT_US.fetch_add(us, Relaxed);
+        }
+    }
+}
+
+/// What the helper's making of one texture came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AheadMade {
+    Made,
+    Already,
+    Refused,
+}
+
+/// Looks at the texture longest queued: pins it if it is alive and makes
+/// its host copy with `make` (in the exe `resource::make_ahead`, the same
+/// `hosted(this, true)` a first use calls). Whether there was one.
+fn tex_step(make: &dyn Fn(crate::object::This) -> AheadMade) -> bool {
+    let q = TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    tex_take(q, make)
+}
+
+fn tex_take(
+    mut q: std::sync::MutexGuard<'_, VecDeque<usize>>,
+    make: &dyn Fn(crate::object::This) -> AheadMade,
+) -> bool {
+    let Some(at) = q.pop_front() else {
+        return false;
+    };
+    candidate(TEXTURES, 1);
+    // Pinned under the queue's lock: a queued texture's `Drop` takes its
+    // entry out under it, so `at` is a texture not yet freed (its `Drop` may
+    // be waiting for this lock: `held_texture` then refuses it, as it has
+    // left the table of textures or has no reference left).
+    let Some(held) = crate::resource::held_texture(at) else {
+        drop(q);
+        outcome(TEXTURES, T_FREED, 1);
+        return true;
+    };
+    let this = held.get();
+    let let_go = |held: crate::resource::Held| {
+        if held.release() == 0 {
+            FREED_BY_HELPER.fetch_add(1, Relaxed);
+        }
+    };
+    let Some((state, _)) = crate::resource::ahead_cell(this) else {
+        // Refused by the host since it was queued.
+        drop(q);
+        outcome(TEXTURES, T_REFUSED, 1);
+        let_go(held);
+        return true;
+    };
+    // Queued -> making, or stopped for memory; any other state means a
+    // first use made its copy meanwhile (its state says so): not made again,
+    // its state left as it is.
+    let to = if TEX_LOW.load(Relaxed) { A_LOW } else { A_MAKING };
+    if state.compare_exchange(A_QUEUED, to, Relaxed, Relaxed).is_err() {
+        drop(q);
+        outcome(TEXTURES, T_ALREADY, 1);
+        let_go(held);
+        return true;
+    }
+    // (Let go before the making and the release: a `Drop` takes this lock.)
+    drop(q);
+    if to == A_LOW {
+        outcome(TEXTURES, T_LOW, 1);
+        let_go(held);
+        return true;
+    }
+    let slot = match make(this) {
+        AheadMade::Made => T_MADE,
+        AheadMade::Already => T_ALREADY,
+        AheadMade::Refused => {
+            state.store(A_REFUSED, Relaxed);
+            T_REFUSED
+        }
+    };
+    // A making that ended neither made ahead nor refused (a first use made
+    // it while the helper waited for its lock): its state is the first use's.
+    let _ = state.compare_exchange(A_MAKING, A_FIRST, Relaxed, Relaxed);
+    outcome(TEXTURES, slot, 1);
+    let_go(held);
+    true
+}
+
+/// A title texture's `Drop` (it is being freed, `state` its class state): a
+/// queued entry leaves the queue here, under its lock ("freed before made");
+/// a copy made ahead and never used is counted with its `bytes`.
+pub(crate) fn texture_freed(at: usize, state: u8, bytes: u64) {
+    match state {
+        A_QUEUED => {
+            let mut q = TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = q.iter().position(|&a| a == at) {
+                q.remove(i);
+                drop(q);
+                candidate(TEXTURES, 1);
+                outcome(TEXTURES, T_FREED, 1);
+            }
+        }
+        A_AHEAD => {
+            UNUSED[0].fetch_add(1, Relaxed);
+            UNUSED[1].fetch_add(bytes, Relaxed);
+        }
+        _ => {}
+    }
+}
+
+/// `resource::hosted` is about to lock a texture's copy to use it: the clock
+/// if the texture is queued or being made by the helper (if the use then
+/// finds the helper's copy, the time it took to get it is a wait for the
+/// helper: counted).
+pub(crate) fn use_begins(state: u8) -> Option<Instant> {
+    ((state == A_QUEUED || state == A_MAKING) && !is_helper()).then(Instant::now)
+}
+
+/// A use found the copy made (`waited_since`: it began while the helper was
+/// making it). The first use of a copy made ahead is counted with its margin.
+pub(crate) fn used(state: &std::sync::atomic::AtomicU8, at_us: &AtomicU64, waited_since: Option<Instant>) {
+    if is_helper() {
+        return;
+    }
+    if let Some(t) = waited_since.filter(|_| state.load(Relaxed) == A_AHEAD) {
+        let us = micros(t.elapsed());
+        for w in [&WAITED_WIN, &WAITED_TOT] {
+            w[0].fetch_add(1, Relaxed);
+            w[1].fetch_add(us, Relaxed);
+            w[2].fetch_max(us, Relaxed);
+        }
+    }
+    if state.load(Relaxed) == A_AHEAD && state.compare_exchange(A_AHEAD, A_USED, Relaxed, Relaxed).is_ok() {
+        let margin = clock_us().saturating_sub(at_us.load(Relaxed));
+        MARGIN[0].fetch_add(1, Relaxed);
+        MARGIN[1].fetch_add(margin, Relaxed);
+        MARGIN[2].fetch_min(margin, Relaxed);
+    }
+}
+
+/// `resource::hosted` made a texture's copy (`bytes`, in `took`), or the host
+/// refused it (`bytes` None): counted by who made it and, at a first use, by
+/// what the class had done with the texture (`before`, its state then).
+pub(crate) fn copy_made(
+    state: &std::sync::atomic::AtomicU8,
+    at_us: &AtomicU64,
+    before: u8,
+    bytes: Option<u64>,
+    took: Duration,
+) {
+    let maker = this_maker();
+    if maker == Maker::Helper {
+        if let Some(bytes) = bytes {
+            add_made(K_HELPER, bytes, micros(took));
+            at_us.store(clock_us(), Relaxed);
+            state.store(A_AHEAD, Relaxed);
+        }
+        return;
+    }
+    candidate(FIRST_USE, 1);
+    let Some(bytes) = bytes else {
+        outcome(FIRST_USE, F_REFUSED, 1);
+        return;
+    };
+    outcome(FIRST_USE, first_use_slot(maker, before), 1);
+    add_made(if maker == Maker::Title { K_TITLE } else { K_OURS }, bytes, micros(took));
+    state.store(A_FIRST, Relaxed);
+}
+
+/// The first-use reason: by thread, and on a title thread by what the class
+/// had done with the texture.
+fn first_use_slot(maker: Maker, before: u8) -> usize {
+    match maker {
+        Maker::Worker => F_WORKER,
+        Maker::Ours | Maker::Helper => F_OURS,
+        Maker::Title => match before {
+            A_QUEUED | A_MAKING => F_QUEUED,
+            A_LOW => F_LOW,
+            A_COUNT => F_COUNT,
+            A_FULL => F_FULL,
+            _ => F_NEVER,
+        },
+    }
+}
+
+/// The class's memory look, once a window: stopped under the mark, going
+/// again over the mark plus [`LOW_HYSTERESIS_MB`]; a mark of 0 never stops.
+fn tex_look_memory(low_mb: u64) {
+    if low_mb == 0 {
+        TEX_LOW.store(false, Relaxed);
+        return;
+    }
+    let Some(avail) = available_mb() else {
+        return;
+    };
+    TEX_AVAIL_MB.store(avail, Relaxed);
+    let was = TEX_LOW.load(Relaxed);
+    let now = tex_low_next(was, avail, low_mb);
+    if now != was {
+        TEX_LOW.store(now, Relaxed);
+        tracing::info!(
+            available_mb = avail,
+            mark_mb = low_mb,
+            queued = TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            "cpu-help title textures: the class {} (LARP_CPU_HELP_TEXTURES_LOW_MB)",
+            if now { "STOPS: RAM is under its mark" } else { "goes again: RAM is over its mark plus 1024 MB" }
+        );
+    }
+}
+
+fn tex_low_next(was: bool, avail_mb: u64, low_mb: u64) -> bool {
+    if was { avail_mb <= low_mb + LOW_HYSTERESIS_MB } else { avail_mb < low_mb }
+}
+
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 20) as f64
+}
+
+fn made_part(m: &[u64; 4]) -> String {
+    format!("{} ({:.1} MB, {:.1} ms in all, longest {:.1} ms)", m[0], mb(m[1]), m[2] as f64 / 1000.0, m[3] as f64 / 1000.0)
+}
+
+fn swap4(a: &[AtomicU64; 4]) -> [u64; 4] {
+    [a[0].swap(0, Relaxed), a[1].swap(0, Relaxed), a[2].swap(0, Relaxed), a[3].swap(0, Relaxed)]
+}
+
+fn load4(a: &[AtomicU64; 4]) -> [u64; 4] {
+    [a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed), a[3].load(Relaxed)]
+}
+
+/// The window's count line (CPU-HELP-2 task 1), when the window made a copy.
+fn tex_window_line(window: u64) {
+    if tex_mode() == TexMode::Off {
+        return;
+    }
+    let title = swap4(&MADE_WIN[K_TITLE]);
+    let ours = swap4(&MADE_WIN[K_OURS]);
+    let helper = swap4(&MADE_WIN[K_HELPER]);
+    let waited = [WAITED_WIN[0].swap(0, Relaxed), WAITED_WIN[1].swap(0, Relaxed), WAITED_WIN[2].swap(0, Relaxed)];
+    let spent = TEX_SPENT_WIN_US.swap(0, Relaxed);
+    if title[0] + ours[0] + helper[0] + waited[0] == 0 {
+        return;
+    }
+    let n = TEX_LINES.fetch_add(1, Relaxed) + 1;
+    if n <= TEX_LINE_MAX || n % 100 == 0 {
+        tracing::info!(
+            "cpu-help title textures window {window}: host copies made at first use on a title thread {}; at first use \
+             on threads of ours {}; made ahead by the helper {}; first uses that waited for the helper's making {} \
+             ({:.1} ms, longest {:.1} ms); the class's thread worked {:.1} ms; queued now {}; RAM available {} MB, class {}",
+            made_part(&title),
+            made_part(&ours),
+            made_part(&helper),
+            waited[0],
+            waited[1] as f64 / 1000.0,
+            waited[2] as f64 / 1000.0,
+            spent as f64 / 1000.0,
+            TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            TEX_AVAIL_MB.load(Relaxed),
+            tex_state(),
+        );
+    }
+}
+
+/// The class's state for its lines.
+fn tex_state() -> &'static str {
+    if tex_mode() == TexMode::Count {
+        "counting only"
+    } else if TEX_DEAD.load(Relaxed) {
+        "NOT RUNNING (its thread did not start)"
+    } else if TEX_LOW.load(Relaxed) {
+        "STOPPED (memory low)"
+    } else {
+        "going"
+    }
+}
+
+/// The run's count line, with the summary (every 5 s): printed whenever the
+/// class is on, so a zero is a count of no events, not a missing observer.
+fn tex_summary() {
+    let mode = tex_mode();
+    if mode == TexMode::Off {
+        return;
+    }
+    let margin_min = MARGIN[2].load(Relaxed);
+    tracing::info!(
+        "cpu-help title textures since start (LARP_CPU_HELP_TEXTURES={mode:?}): host copies made at first use on a \
+         title thread {}; at first use on threads of ours {}; made ahead by the helper {}; first uses that waited for \
+         the helper's making {} ({:.1} ms, longest {:.1} ms); made ahead and used {} (margin {:.1} ms on average, \
+         shortest {:.1} ms); made ahead and freed unused {} ({:.1} MB); freed by the helper's release (the title let go \
+         while pinned) {}; the class's thread worked {:.1} ms; queued now {}; RAM available {} MB, mark {} MB, class {}",
+        made_part(&load4(&MADE_TOT[K_TITLE])),
+        made_part(&load4(&MADE_TOT[K_OURS])),
+        made_part(&load4(&MADE_TOT[K_HELPER])),
+        WAITED_TOT[0].load(Relaxed),
+        WAITED_TOT[1].load(Relaxed) as f64 / 1000.0,
+        WAITED_TOT[2].load(Relaxed) as f64 / 1000.0,
+        MARGIN[0].load(Relaxed),
+        MARGIN[1].load(Relaxed) as f64 / 1000.0 / MARGIN[0].load(Relaxed).max(1) as f64,
+        if margin_min == u64::MAX { 0.0 } else { margin_min as f64 / 1000.0 },
+        UNUSED[0].load(Relaxed),
+        mb(UNUSED[1].load(Relaxed)),
+        FREED_BY_HELPER.load(Relaxed),
+        TEX_SPENT_US.load(Relaxed) as f64 / 1000.0,
+        TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        available_mb().unwrap_or(0),
+        switches().tex_low_mb,
+        tex_state(),
+    );
+}
+
+/// The texture plant (LARP_CPU_HELP_PLANT=1), in the shipping exe: two
+/// planted title textures named as a list call names them; one is released
+/// at once (it must be counted "freed before made" and never touched), the
+/// other must be made ahead by the helper, then used from a thread that is
+/// not the helper ("made ahead and used") and released at 20 s.
+struct TexPlant {
+    kept: Option<usize>,
+}
+
+impl TexPlant {
+    fn start(&mut self) {
+        if tex_mode() == TexMode::Off {
+            return;
+        }
+        let before = take(&TOTAL, false)[TEXTURES];
+        let (a, b) = (crate::resource::plant_texture(), crate::resource::plant_texture());
+        texture_named(a);
+        texture_named(b);
+        let left = crate::resource::release_title_object(b);
+        let after = take(&TOTAL, false)[TEXTURES];
+        tracing::info!(
+            named = after[0] - before[0],
+            freed_before_made = after[T_FREED] - before[T_FREED],
+            references_left = left,
+            mode = ?tex_mode(),
+            "cpu-help plant: two planted title textures named; one released before the helper reached it (with \
+             LARP_CPU_HELP_TEXTURES=1: named 2, freed before made 1, references left 0; with count: named 2, freed 0; \
+             with RAM under the class's mark both are 'memory low'); the other must be made ahead now ('made ahead' \
+             in the class's line)"
+        );
+        self.kept = Some(a as usize);
+    }
+
+    fn end(&mut self) {
+        let Some(a) = self.kept.take() else {
+            return;
+        };
+        let before = MARGIN[0].load(Relaxed);
+        let used = std::thread::Builder::new()
+            .spawn(move || crate::resource::host_side(a as crate::object::This).is_some())
+            .ok()
+            .and_then(|h| h.join().ok())
+            .unwrap_or(false);
+        let margins = MARGIN[0].load(Relaxed) - before;
+        let left = crate::resource::release_title_object(a as crate::object::This);
+        tracing::info!(
+            used,
+            made_ahead_then_used = margins,
+            references_left = left,
+            "cpu-help plant: the planted texture used from a thread that is not the helper (with \
+             LARP_CPU_HELP_TEXTURES=1: used true, made ahead then used 1; references left 0)"
+        );
     }
 }
 
@@ -1632,6 +2458,12 @@ static OURS_SEEN: AtomicU64 = AtomicU64::new(0);
 static OTHER_WRITES: AtomicU64 = AtomicU64::new(0);
 static STICKY_WRITES: AtomicU64 = AtomicU64::new(0);
 static SENDS_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Sends of ours that recorded at least one copy (each must be seen whole:
+/// the positive control every send of the shipping run carries).
+static SENDS_RECORDED: AtomicU64 = AtomicU64::new(0);
+/// The card class's start check ([`card_birth_plant`], run once with the
+/// class on, plant or not): 0 not run, 1 passed, 2 failed.
+static BIRTH_CHECK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// A send saw all its copies pass the hook, and none missed one since.
 static TRUSTED: AtomicBool = AtomicBool::new(false);
 /// The observer is not complete (a list of another method table, a missed
@@ -1648,6 +2480,10 @@ fn lose(why: &str) {
 /// A list method that writes the texture at `raw` was recorded.
 fn wrote(raw: usize, copy_texture: bool) {
     if raw == 0 {
+        return;
+    }
+    if raw == CHECK_RAW.load(Relaxed) {
+        CHECK_SEEN.fetch_add(1, Relaxed);
         return;
     }
     if IN_SEND.with(std::cell::Cell::get) {
@@ -1717,6 +2553,7 @@ type ResolveRegion = unsafe extern "system" fn(
     windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE,
 );
 
+#[derive(Clone, Copy)]
 struct Orig {
     copy_texture: CopyTexture,
     copy_resource: CopyResource,
@@ -1725,31 +2562,83 @@ struct Orig {
     discard: Discard,
     resolve_region: ResolveRegion,
 }
-/// How many method tables can be hooked: one per list type the driver
-/// gives its own table (direct and copy lists measured as two on the 5080,
-/// run d2-on 12-11: "a host list with another method table" at 2.6 s).
-const SEAL_SLOTS: usize = 8;
-/// The method tables hooked, in slot order (0: free). Each slot's table and
-/// originals are set before that table's entries point at the hooks.
-static SEAL_TABLES: [AtomicUsize; SEAL_SLOTS] = [const { AtomicUsize::new(0) }; SEAL_SLOTS];
-static ORIGS: [OnceLock<Orig>; SEAL_SLOTS] = [const { OnceLock::new() }; SEAL_SLOTS];
-/// A table could not be hooked (no free slot, not writable, a second
-/// interface of another object): every skip stops.
+/// The originals of every hooked method table, by the table's address: a
+/// hook calls those of the calling list's own table. Run d5-on (12-11,
+/// cba8ba5a) found the game's lists with a method table each on the heap (8
+/// tables 0x17a0 apart), which filled cba8ba5a's 8 table slots at 10:24:11
+/// and stopped the class for the run; there is no slot limit now, a table is
+/// known hooked by its own entries, and tables whose originals differ (one
+/// list type, several tables) each keep their own.
+static TABLE_ORIGS: std::sync::RwLock<Option<std::collections::HashMap<usize, Orig>>> = std::sync::RwLock::new(None);
+/// And the first originals seen per list type (`D3D12_COMMAND_LIST_TYPE`,
+/// from the list's own `GetType`): for a list whose table holds the hooks
+/// but was never sealed (a copy of a hooked table), counted
+/// ([`BY_TYPE_CALLS`]).
+const TYPE_SLOTS: usize = 8;
+static ORIGS: [OnceLock<Orig>; TYPE_SLOTS] = [const { OnceLock::new() }; TYPE_SLOTS];
+/// Hook calls that found no originals of their table and took their list
+/// type's; list types seen with tables of other originals.
+static BY_TYPE_CALLS: AtomicU64 = AtomicU64::new(0);
+static TYPES_WITH_OTHER_TABLES: AtomicU64 = AtomicU64::new(0);
+/// A table could not be hooked (not writable, a second interface of another
+/// object, a table that holds some of the hooks): every skip stops.
 static SEAL_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SEAL_LOCK: Mutex<()> = Mutex::new(());
+/// Tables hooked, lists sealed at their making (the device hook), and the
+/// first tables (for the summary).
+static TABLES_HOOKED: AtomicU64 = AtomicU64::new(0);
+static SEALED_AT_BIRTH: AtomicU64 = AtomicU64::new(0);
+static FIRST_TABLES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The host device's list creation methods hooked (0: not tried, 1: hooked,
+/// 2: could not be): every list the device makes after it is sealed at birth.
+static DEVICE_HOOK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// The slot of a hooked table, if it is one.
-fn seal_slot(table: usize) -> Option<usize> {
-    SEAL_TABLES.iter().position(|t| t.load(Relaxed) == table)
+/// The slot of list type `kind`.
+fn type_slot(kind: i32) -> usize {
+    usize::try_from(kind).ok().filter(|&k| k < TYPE_SLOTS).unwrap_or(TYPE_SLOTS - 1)
 }
 
-/// The originals of the table the calling list `this` uses.
-fn orig(this: *mut core::ffi::c_void) -> &'static Orig {
+/// The list type of list `this`, by its own method.
+///
+/// # Safety
+/// `this` is a live command list.
+unsafe fn list_type(this: *mut core::ffi::c_void) -> i32 {
+    use windows::Win32::Graphics::Direct3D12::ID3D12CommandList_Vtbl;
+    // SAFETY: a command list's table starts with ID3D12CommandList's.
+    unsafe {
+        let t = &**(this as *const *const ID3D12CommandList_Vtbl);
+        (t.GetType)(this).0
+    }
+}
+
+/// Whether the method table at `table` is hooked: its entries point at the
+/// hooks (the copy method is put in last, so it stands for all).
+///
+/// # Safety
+/// `table` is a command list's method table.
+unsafe fn table_hooked(table: usize) -> bool {
+    use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList1_Vtbl;
+    // SAFETY: as stated.
+    unsafe { (*(table as *const ID3D12GraphicsCommandList1_Vtbl)).base__.CopyTextureRegion as usize == hook_copy_texture as CopyTexture as usize }
+}
+
+/// The originals of the calling list `this`'s own table; else of its type
+/// (counted; if that type's tables differ, the observer is not complete).
+fn orig(this: *mut core::ffi::c_void) -> Orig {
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(this as *const usize) };
-    seal_slot(table)
-        .and_then(|i| ORIGS[i].get())
-        .expect("cpu-help card: a hook ran for a table that was not saved")
+    if let Some(o) =
+        TABLE_ORIGS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&table).copied())
+    {
+        return o;
+    }
+    BY_TYPE_CALLS.fetch_add(1, Relaxed);
+    if TYPES_WITH_OTHER_TABLES.load(Relaxed) > 0 {
+        lose("a hook ran for a table never sealed, of a list type whose tables differ");
+    }
+    // SAFETY: a hook is called with the list it was called on.
+    let kind = unsafe { list_type(this) };
+    *ORIGS[type_slot(kind)].get().expect("cpu-help card: a hook ran for a list type whose originals were not saved")
 }
 
 unsafe extern "system" fn hook_copy_texture(
@@ -1846,70 +2735,374 @@ pub(crate) fn seal_list(list: &windows::Win32::Graphics::Direct3D12::ID3D12Graph
     if card_mode() == CardMode::Off {
         return;
     }
+    hook_device();
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(list.as_raw() as *const usize) };
-    if seal_slot(table).is_some() {
+    // SAFETY: a list's method table.
+    if unsafe { table_hooked(table) } {
         return;
     }
     let _one = SEAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if seal_slot(table).is_some() {
+    // SAFETY: as above.
+    if unsafe { table_hooked(table) } {
         return;
     }
-    let Some(slot) = seal_slot(0) else {
-        SEAL_FAILED.store(true, Relaxed);
-        lose("more host list method tables than the observer has slots");
-        return;
-    };
     // The second interface's methods must be in the same table.
     if list.cast::<ID3D12GraphicsCommandList1>().map(|l| l.as_raw() != list.as_raw()).unwrap_or(true) {
         SEAL_FAILED.store(true, Relaxed);
         lose("the host list's second interface is another object");
         return;
     }
+    // SAFETY: a live list.
+    let kind = unsafe { list_type(list.as_raw()) };
     let size = size_of::<ID3D12GraphicsCommandList1_Vtbl>();
     // SAFETY: the table holds the second interface's methods (checked
-    // above); it is made writable, the originals saved in the slot, the
-    // slot published, and only then the entries replaced and its protection
-    // put back (a hook that runs at once finds its originals).
+    // above); it is made writable, the originals saved for the list's type,
+    // and only then the entries replaced (the copy method last: it marks the
+    // table hooked) and its protection put back (a hook that runs at once
+    // finds its originals).
     unsafe {
         let t = &mut *(table as *mut ID3D12GraphicsCommandList1_Vtbl);
-        // A table whose entries are already our hooks (memory shared with a
-        // hooked one) would call itself: refuse it.
-        if t.base__.CopyTextureRegion as usize == hook_copy_texture as usize {
-            SEAL_FAILED.store(true, Relaxed);
-            lose("a host list method table already points at the hooks");
-            return;
-        }
-        let mut old = 0;
-        if VirtualProtect(table as *const core::ffi::c_void, size, PAGE_READWRITE, &mut old) == 0 {
-            SEAL_FAILED.store(true, Relaxed);
-            lose("the host list's method table cannot be written");
-            return;
-        }
         let l0 = &t.base__;
-        let _ = ORIGS[slot].set(Orig {
+        let found = Orig {
             copy_texture: l0.CopyTextureRegion,
             copy_resource: l0.CopyResource,
             resolve: l0.ResolveSubresource,
             copy_tiles: l0.CopyTiles,
             discard: l0.DiscardResource,
             resolve_region: t.ResolveSubresourceRegion,
-        });
-        SEAL_TABLES[slot].store(table, Relaxed);
+        };
+        // A table that already holds some of the hooks (a copy of a table
+        // made while it was being hooked) would call itself.
+        if found.copy_resource as usize == hook_copy_resource as CopyResource as usize
+            || found.resolve as usize == hook_resolve as Resolve as usize
+            || found.discard as usize == hook_discard as Discard as usize
+        {
+            SEAL_FAILED.store(true, Relaxed);
+            lose("a host list method table already points at some of the hooks");
+            return;
+        }
+        let slot = type_slot(kind);
+        let new_type = ORIGS[slot].get().is_none();
+        let saved = ORIGS[slot].get_or_init(|| found);
+        if !saved.same(&found) && TYPES_WITH_OTHER_TABLES.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                list_type = kind,
+                table = format_args!("{table:#x}"),
+                "cpu-help card: a list type with method tables of other originals: each table keeps its own"
+            );
+        }
+        // Saved for this table before its entries point at the hooks (a hook
+        // that runs at once finds them); a table at a freed one's address
+        // (a list object's own table, reused) has its new originals.
+        TABLE_ORIGS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(table, found);
+        let mut old = 0;
+        if VirtualProtect(table as *const core::ffi::c_void, size, PAGE_READWRITE, &mut old) == 0 {
+            SEAL_FAILED.store(true, Relaxed);
+            lose("the host list's method table cannot be written");
+            return;
+        }
         let l0 = &mut t.base__;
-        l0.CopyTextureRegion = hook_copy_texture;
         l0.CopyResource = hook_copy_resource;
         l0.ResolveSubresource = hook_resolve;
         l0.CopyTiles = hook_copy_tiles;
         l0.DiscardResource = hook_discard;
         t.ResolveSubresourceRegion = hook_resolve_region;
+        t.base__.CopyTextureRegion = hook_copy_texture;
         VirtualProtect(table as *const core::ffi::c_void, size, old, &mut old);
+        if new_type {
+            tracing::info!(
+                list_type = kind,
+                copy_method = format_args!("{:#x}", found.copy_texture as usize),
+                module = %module_of(found.copy_texture as usize),
+                table = format_args!("{table:#x}"),
+                table_module = %module_of(table),
+                "cpu-help card: the originals of one more list type are saved (the copy method's module and the \
+                 table's: a table outside any module is one per list object)"
+            );
+        }
     }
+    let n = TABLES_HOOKED.fetch_add(1, Relaxed) + 1;
+    {
+        let mut first = FIRST_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        if first.len() < 4 {
+            first.push(table);
+        }
+    }
+    if n.is_power_of_two() {
+        tracing::info!(
+            table = format_args!("{table:#x}"),
+            tables = n,
+            "cpu-help card: the host lists' copy, resolve, tile copy and discard methods are watched (one more method table)"
+        );
+    }
+}
+
+/// The card class's positive control, in the shipping exe with the class on
+/// (run once by the helper when the host device is there, plant or not;
+/// again with LARP_CPU_HELP_PLANT=1): a list made on the host device now must
+/// be watched at birth, and a copy recorded on it must pass the hook (seen by
+/// its destination's address, so another thread's writes cannot stand in for
+/// it). `None` while it cannot run (no host device yet, a creation failed).
+fn card_birth_plant() -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    if card_mode() == CardMode::Off {
+        return None;
+    }
+    hook_device();
+    let device = crate::host::host_if_initialized().and_then(|h| h.device10())?;
+    let buffer = || -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 65_536,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
+            .ok()?;
+        made
+    };
+    let (from, to) = (buffer()?, buffer()?);
+    let ok = birth_check(device.cast().ok()?, &from, &to)?;
     tracing::info!(
-        table = format_args!("{table:#x}"),
-        slot,
-        "cpu-help card: the host lists' copy, resolve, tile copy and discard methods are watched (one more method table)"
+        passed = ok,
+        device_hook = DEVICE_HOOK.load(Relaxed),
+        "cpu-help card check: a list made on the host device now {} (with LARP_CPU_HELP_CARD on it must be watched at \
+         birth and its copy must pass the hook; failed: nothing is left out for the run)",
+        if ok { "is watched at birth and its copy passed the hook" } else { "is NOT watched at birth, or its copy did NOT pass the hook" }
     );
+    Some(ok)
+}
+
+/// Whether open list `list`'s table is hooked and a copy from `from` into
+/// `to` recorded on it passes the hook (seen by `to`'s address).
+fn check_list(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> bool {
+    use windows::core::Interface;
+    // SAFETY: a live list's table; a copy between two buffers of ours,
+    // recorded, never executed.
+    unsafe {
+        let watched = table_hooked(*(list.as_raw() as *const usize));
+        let _one = CHECK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        CHECK_RAW.store(to.as_raw() as usize, Relaxed);
+        let before = CHECK_SEEN.load(Relaxed);
+        list.CopyResource(to, from);
+        let passed = CHECK_SEEN.load(Relaxed) > before;
+        CHECK_RAW.store(0, Relaxed);
+        watched && passed
+    }
+}
+static CHECK_LOCK: Mutex<()> = Mutex::new(());
+
+/// The destination of the card check's copy, and the hook's passes of it.
+static CHECK_RAW: AtomicUsize = AtomicUsize::new(0);
+static CHECK_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// [`card_birth_plant`]'s list on `device`: watched at birth, and a copy
+/// into `to` seen by the hook. Recorded, never executed. Sets
+/// [`BIRTH_CHECK`]; a failure makes the observer incomplete.
+fn birth_check(
+    device: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: plain object creation (never executed).
+    let (allocator, list) = unsafe {
+        let allocator = device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+        let list = device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+        (allocator, list)
+    };
+    let ok = check_list(&list, from, to);
+    // SAFETY: an open list of ours.
+    let _ = unsafe { list.Close() };
+    drop((list, allocator));
+    BIRTH_CHECK.store(if ok { 1 } else { 2 }, Relaxed);
+    if !ok {
+        lose("the card check's new list was not watched at birth, or its copy did not pass the hook");
+    }
+    Some(ok)
+}
+
+/// The module that holds address `at` ("no module": heap memory).
+fn module_of(at: usize) -> String {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: a lookup by address; the count is left as it is.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            at as *const u16,
+            &mut module,
+        )
+    } != 0;
+    if !found {
+        return "no module".to_owned();
+    }
+    let mut name = [0u16; 260];
+    // SAFETY: our own buffer and its length.
+    let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+    let path = String::from_utf16_lossy(&name[..n.min(name.len())]);
+    path.rsplit('\\').next().unwrap_or("?").to_owned()
+}
+
+impl Orig {
+    fn same(&self, o: &Orig) -> bool {
+        self.copy_texture as usize == o.copy_texture as usize
+            && self.copy_resource as usize == o.copy_resource as usize
+            && self.resolve as usize == o.resolve as usize
+            && self.copy_tiles as usize == o.copy_tiles as usize
+            && self.discard as usize == o.discard as usize
+            && self.resolve_region as usize == o.resolve_region as usize
+    }
+}
+
+type CreateList = unsafe extern "system" fn(
+    *mut core::ffi::c_void,
+    u32,
+    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *const windows::core::GUID,
+    *mut *mut core::ffi::c_void,
+) -> windows::core::HRESULT;
+type CreateList1 = unsafe extern "system" fn(
+    *mut core::ffi::c_void,
+    u32,
+    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE,
+    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_FLAGS,
+    *const windows::core::GUID,
+    *mut *mut core::ffi::c_void,
+) -> windows::core::HRESULT;
+static ORIG_CREATE: OnceLock<(CreateList, CreateList1)> = OnceLock::new();
+
+/// A list the host device just made (`out`, an interface of it): sealed.
+///
+/// # Safety
+/// `out` is null or a live COM interface.
+unsafe fn sealed_at_birth(out: *mut core::ffi::c_void) {
+    use windows::core::Interface;
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: as stated; borrowed, then a list interface of it.
+    let list = unsafe { windows::core::IUnknown::from_raw_borrowed(&out) }
+        .and_then(|u| u.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>().ok());
+    if let Some(list) = list {
+        seal_list(&list);
+        SEALED_AT_BIRTH.fetch_add(1, Relaxed);
+    }
+}
+
+unsafe extern "system" fn hook_create_list(
+    this: *mut core::ffi::c_void,
+    mask: u32,
+    kind: windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE,
+    allocator: *mut core::ffi::c_void,
+    state: *mut core::ffi::c_void,
+    iid: *const windows::core::GUID,
+    out: *mut *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    let Some((create, _)) = ORIG_CREATE.get() else {
+        return windows::Win32::Foundation::E_FAIL;
+    };
+    // SAFETY: the call as it was made, to the method it was made for.
+    let hr = unsafe { create(this, mask, kind, allocator, state, iid, out) };
+    if hr.is_ok() && !out.is_null() {
+        // SAFETY: the method succeeded: `out` holds the new list.
+        unsafe { sealed_at_birth(*out) };
+    }
+    hr
+}
+
+unsafe extern "system" fn hook_create_list1(
+    this: *mut core::ffi::c_void,
+    mask: u32,
+    kind: windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_FLAGS,
+    iid: *const windows::core::GUID,
+    out: *mut *mut core::ffi::c_void,
+) -> windows::core::HRESULT {
+    let Some((_, create)) = ORIG_CREATE.get() else {
+        return windows::Win32::Foundation::E_FAIL;
+    };
+    // SAFETY: as above.
+    let hr = unsafe { create(this, mask, kind, flags, iid, out) };
+    if hr.is_ok() && !out.is_null() {
+        // SAFETY: as above.
+        unsafe { sealed_at_birth(*out) };
+    }
+    hr
+}
+
+/// The host device's list creation methods hooked, once: every list the
+/// device makes from then on is sealed at its making (lists of the frame
+/// generation's or of other layers' included, which never pass a
+/// `seal_list` of ours; with one table per list object they would not be
+/// watched otherwise).
+fn hook_device() {
+    if DEVICE_HOOK.load(Relaxed) != 0 {
+        return;
+    }
+    let Some(device) = crate::host::host_if_initialized().and_then(|h| h.device10()) else {
+        return;
+    };
+    hook_device_table(device);
+}
+
+fn hook_device_table(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device10) {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device10_Vtbl;
+    use windows::core::Interface;
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let _one = SEAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if DEVICE_HOOK.load(Relaxed) != 0 {
+        return;
+    }
+    // SAFETY: the device's method table, ID3D12Device10's (it holds
+    // ID3D12Device's and ID3D12Device4's); made writable, the originals
+    // saved, the entries replaced, the protection put back.
+    let ok = unsafe {
+        let table = *(device.as_raw() as *const usize);
+        let t = &mut *(table as *mut ID3D12Device10_Vtbl);
+        let d4 = &mut t.base__.base__.base__.base__.base__.base__;
+        let create1: CreateList1 = d4.CreateCommandList1;
+        let create: CreateList = d4.base__.base__.base__.base__.CreateCommandList;
+        let mut old = 0;
+        if create as usize == hook_create_list as CreateList as usize {
+            true
+        } else if VirtualProtect(table as *const core::ffi::c_void, size_of::<ID3D12Device10_Vtbl>(), PAGE_READWRITE, &mut old) == 0 {
+            false
+        } else {
+            let _ = ORIG_CREATE.set((create, create1));
+            d4.CreateCommandList1 = hook_create_list1;
+            d4.base__.base__.base__.base__.CreateCommandList = hook_create_list;
+            VirtualProtect(table as *const core::ffi::c_void, size_of::<ID3D12Device10_Vtbl>(), old, &mut old);
+            tracing::info!(
+                table = format_args!("{table:#x}"),
+                module = %module_of(table),
+                "cpu-help card: the host device's list creation is watched: every list it makes from now on is sealed at birth"
+            );
+            true
+        }
+    };
+    DEVICE_HOOK.store(if ok { 1 } else { 2 }, Relaxed);
+    if !ok {
+        tracing::warn!("cpu-help card: the host device's method table cannot be written: lists made by others are not sealed at birth");
+    }
 }
 
 /// The last upload recorded into each host copy (by the texture's address,
@@ -2010,6 +3203,9 @@ impl CardSend {
     /// one of this send's copies).
     pub(crate) fn seal(&mut self) -> Vec<usize> {
         let missed = self.recorded > 0 && OURS_SEEN.load(Relaxed).saturating_sub(self.seen_from) < self.recorded;
+        if self.recorded > 0 {
+            SENDS_RECORDED.fetch_add(1, Relaxed);
+        }
         if missed {
             lose("a copy of our own send did not pass the hook");
         } else if self.recorded > 0 && !INCOMPLETE.load(Relaxed) {
@@ -2077,16 +3273,36 @@ impl Drop for CardSend {
 
 /// The observer's state for the summary line.
 fn card_observer() -> String {
-    let tables: Vec<String> =
-        SEAL_TABLES.iter().map(|t| t.load(Relaxed)).filter(|&t| t != 0).map(|t| format!("{t:#x}")).collect();
+    let first: Vec<String> =
+        FIRST_TABLES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|t| format!("{t:#x}")).collect();
+    let types = ORIGS.iter().filter(|o| o.get().is_some()).count();
+    let tables = TABLES_HOOKED.load(Relaxed);
     format!(
-        "card observer: {}, {} sends seen whole, {} of our copies seen, {} writes outside our sends ({} into a watched \
-         texture: never left out again), {}",
-        match (SEAL_FAILED.load(Relaxed), tables.len()) {
-            (true, _) => format!("NOT all tables hooked ({} hooked: {})", tables.len(), tables.join(" ")),
+        "card observer: {} ({} list type(s), {} table(s) with other originals than their type's first, {} hook calls \
+         by the type's originals; first {}), device's list creation {} ({} lists sealed at birth), birth check {}, \
+         sends of ours that recorded copies {}, seen whole {}, {} of our copies seen, {} writes outside our sends ({} \
+         into a watched texture: never left out again), {}",
+        match (SEAL_FAILED.load(Relaxed), tables) {
+            (true, n) => format!("NOT all tables hooked ({n} hooked)"),
             (false, 0) => "no list hooked yet".to_string(),
-            (false, n) => format!("{n} table(s) hooked: {}", tables.join(" ")),
+            (false, n) => format!("{n} table(s) hooked"),
         },
+        types,
+        TYPES_WITH_OTHER_TABLES.load(Relaxed),
+        BY_TYPE_CALLS.load(Relaxed),
+        first.join(" "),
+        match DEVICE_HOOK.load(Relaxed) {
+            1 => "watched",
+            2 => "NOT watched (table not writable)",
+            _ => "not watched yet",
+        },
+        SEALED_AT_BIRTH.load(Relaxed),
+        match BIRTH_CHECK.load(Relaxed) {
+            1 => "PASSED (a new list watched at birth, its copy passed the hook)",
+            2 => "FAILED",
+            _ => "not run yet",
+        },
+        SENDS_RECORDED.load(Relaxed),
         SENDS_SEEN.load(Relaxed),
         OURS_SEEN.load(Relaxed),
         OTHER_WRITES.load(Relaxed),
@@ -2170,11 +3386,12 @@ struct Plants {
     on: bool,
     stage: u32,
     file: Option<(std::fs::File, isize, usize)>,
+    tex: TexPlant,
 }
 
 impl Plants {
     fn new(on: bool) -> Self {
-        Plants { on, stage: 0, file: None }
+        Plants { on, stage: 0, file: None, tex: TexPlant { kept: None } }
     }
 
     fn step(&mut self, since: Duration, keeper: &mut Keeper, memory: &mut Memory) {
@@ -2187,6 +3404,8 @@ impl Plants {
                 self.map_cache_plant(keeper);
                 crate::pipeline::make::ahead_plant();
                 push_stream(StreamJob::Plant);
+                self.tex.start();
+                let _ = card_birth_plant();
                 // The card decision on a planted same-bytes pair, and on the
                 // same pair once a write outside our sends was seen; the
                 // observer's marking path on a planted address.
@@ -2228,6 +3447,7 @@ impl Plants {
             }
             1 if since >= Duration::from_secs(20) => {
                 self.stage = 2;
+                self.tex.end();
                 // The planted view's pages taken out of the working set: the
                 // keeper must bring them back at its next sweep.
                 if let Some((_, _, base)) = &self.file {
@@ -2546,6 +3766,16 @@ mod tests {
     /// The tests below move the process-wide counters: one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
 
+    /// A copy method of a table of its own (the observer test): counts and
+    /// calls the driver's.
+    static FWD_REAL: OnceLock<CopyResource> = OnceLock::new();
+    static FWD_CALLS: AtomicU64 = AtomicU64::new(0);
+    unsafe extern "system" fn fwd_copy_resource(this: *mut core::ffi::c_void, to: *mut core::ffi::c_void, from: *mut core::ffi::c_void) {
+        FWD_CALLS.fetch_add(1, Relaxed);
+        // SAFETY: the driver's method, with the call as it was made.
+        unsafe { (FWD_REAL.get().expect("set before use"))(this, to, from) }
+    }
+
     fn on_switches(budget_ms: u64) -> Switches {
         let mut s = switches_from(env(&[("LARP_CPU_HELP", "1")]));
         s.budget_us = budget_ms * 1000;
@@ -2650,7 +3880,7 @@ mod tests {
                 };
                 seal_list(&list);
                 let table = *(list.as_raw() as *const usize);
-                assert!(seal_slot(table).is_some(), "list type {kind:?} (CreateCommandList1 {one}): its table {table:#x} is hooked");
+                assert!(table_hooked(table), "list type {kind:?} (CreateCommandList1 {one}): its table {table:#x} is hooked");
                 let before = OTHER_WRITES.load(Relaxed);
                 list.CopyResource(&to, &from);
                 assert_eq!(OTHER_WRITES.load(Relaxed) - before, 1, "list type {kind:?}: its copy passed the hook");
@@ -2659,6 +3889,86 @@ mod tests {
             }
         }
         assert!(!SEAL_FAILED.load(Relaxed), "every table was hooked");
+        // Run d5-on (12-11): a table per list object, more than cba8ba5a's 8
+        // slots. Twelve lists, each given a table of its own on the heap (a
+        // copy of its driver table, as the game's lists have), are all hooked
+        // and each one's copy passes the hook. (F) with cba8ba5a's slots the
+        // ninth table stopped the class.
+        let mut own_tables: Vec<Box<[usize]>> = Vec::new();
+        let mut lists = Vec::new();
+        let entries = size_of::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7_Vtbl>() / 8;
+        for i in 0..12 {
+            // SAFETY: plain object creation and recording (never executed);
+            // the list's table pointer is pointed at a copy of its table that
+            // outlives the list (dropped after it, below).
+            unsafe {
+                let kind = if i % 2 == 0 { D3D12_COMMAND_LIST_TYPE_DIRECT } else { D3D12_COMMAND_LIST_TYPE_COPY };
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).expect("allocator");
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).expect("list");
+                let driver = *(list.as_raw() as *const *const usize);
+                let mut own: Box<[usize]> = std::slice::from_raw_parts(driver, entries).into();
+                // Unhooked entries for the copy (the driver table may be hooked
+                // by the lists above): the originals of its type.
+                let o = *ORIGS[type_slot(list_type(list.as_raw()))].get().expect("originals of the type");
+                let t = &mut *(own.as_mut_ptr().cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList1_Vtbl>());
+                t.base__.CopyTextureRegion = o.copy_texture;
+                t.base__.CopyResource = o.copy_resource;
+                t.base__.ResolveSubresource = o.resolve;
+                t.base__.CopyTiles = o.copy_tiles;
+                t.base__.DiscardResource = o.discard;
+                t.ResolveSubresourceRegion = o.resolve_region;
+                // The last list's table has other originals than its type's
+                // first (a forwarder of its own, as a layer's per-object
+                // table may have): its hook must call its own table's.
+                let other = i == 11;
+                if other {
+                    let _ = FWD_REAL.set(o.copy_resource);
+                    t.base__.CopyResource = fwd_copy_resource;
+                }
+                *(list.as_raw() as *mut *const usize) = own.as_ptr();
+                assert!(!table_hooked(own.as_ptr() as usize));
+                // Not hooked yet: the card check on it fails (F of the check).
+                if i == 0 {
+                    assert!(!check_list(&list, &from, &to), "(F) the check passed on a list that is not watched");
+                }
+                seal_list(&list);
+                assert!(table_hooked(own.as_ptr() as usize), "(F) list {i}'s own table is not hooked");
+                let before = OTHER_WRITES.load(Relaxed);
+                let fwd = FWD_CALLS.load(Relaxed);
+                list.CopyResource(&to, &from);
+                assert_eq!(OTHER_WRITES.load(Relaxed) - before, 1, "list {i}: its copy passed the hook");
+                if other {
+                    assert_eq!(FWD_CALLS.load(Relaxed) - fwd, 1, "(F) the hook called its type's originals, not its table's");
+                    assert!(TYPES_WITH_OTHER_TABLES.load(Relaxed) > 0);
+                }
+                list.Close().expect("close");
+                own_tables.push(own);
+                lists.push((list, allocator));
+            }
+        }
+        assert!(!SEAL_FAILED.load(Relaxed), "(F) a table per list stopped the class");
+        drop(lists);
+        drop(own_tables);
+        // The device's list creation: a list made after the hook is sealed
+        // at birth, without a seal_list of ours.
+        let d10: ID3D12Device10 = device.cast().expect("Device10");
+        hook_device_table(&d10);
+        assert_eq!(DEVICE_HOOK.load(Relaxed), 1, "the device's table is writable");
+        let born = SEALED_AT_BIRTH.load(Relaxed);
+        // SAFETY: plain object creation (never executed).
+        unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("list");
+            assert!(table_hooked(*(list.as_raw() as *const usize)), "(F) a list made after the device hook is not watched");
+            let l1: ID3D12GraphicsCommandList =
+                device.cast::<ID3D12Device4>().expect("Device4").CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_FLAG_NONE).expect("list1");
+            assert!(table_hooked(*(l1.as_raw() as *const usize)));
+            list.Close().expect("close");
+        }
+        assert_eq!(SEALED_AT_BIRTH.load(Relaxed) - born, 2, "both creation methods seal at birth");
+        // The card class's start check, as the shipping helper runs it.
+        assert_eq!(birth_check(device.clone(), &from, &to), Some(true), "the card check passes on the rig's card");
+        assert_eq!(BIRTH_CHECK.load(Relaxed), 1);
         eprintln!(
             "cpu-help card test: method tables direct {:#x}, copy {:#x}, direct (CreateCommandList1) {:#x}: {}",
             tables[0],
@@ -2723,7 +4033,14 @@ mod tests {
         let s = switches_from(env(&[("LARP_CPU_HELP", "1"), ("LARP_CPU_HELP_MS", "auto"), ("LARP_CPU_HELP_MS_MAX", "3")]));
         assert!(s.auto && s.max_us == 3000 && s.budget_us == AUTO_START_US);
         assert!(!switches_from(env(&[("LARP_CPU_HELP", "1"), ("LARP_CPU_HELP_MS", "5")])).auto, "fixed stays fixed");
-        let at = |ms: f64, hitches: u64, idle: f64| Sample { frames: 100, mean_ms: ms, hitches, others_ms: 10.0, idle_cores: idle };
+        let at = |ms: f64, hitches: u64, idle: f64| Sample {
+            frames: 100,
+            mean_ms: ms,
+            hitches,
+            others_ms: 10.0,
+            idle_cores: idle,
+            ..Default::default()
+        };
         let mut a = Auto::new(3000);
         assert_eq!(a.epoch(at(25.0, 0, 8.0)), None, "the first epoch settles");
         assert_eq!(a.epoch(at(25.0, 0, 8.0)), None, "the reference");
@@ -2762,7 +4079,7 @@ mod tests {
         // spare; one hitch in an epoch; spare processors falling but still
         // above the floor.
         for (s, what) in [
-            (Sample { frames: 100, mean_ms: 25.0, hitches: 0, others_ms: 13.0, idle_cores: 8.0 }, "others up"),
+            (Sample { frames: 100, mean_ms: 25.0, hitches: 0, others_ms: 13.0, idle_cores: 8.0, ..Default::default() }, "others up"),
             (at(25.0, 1, 8.0), "one hitch"),
             (at(25.0, 0, 2.0), "fewer spare, above the floor"),
         ] {
@@ -2775,7 +4092,10 @@ mod tests {
         }
         // Too few frames (a menu, a load) are not judged.
         let mut d = Auto::new(8000);
-        assert_eq!(d.epoch(Sample { frames: 5, mean_ms: 400.0, hitches: 5, others_ms: 1.0, idle_cores: 0.0 }), None);
+        assert_eq!(
+            d.epoch(Sample { frames: 5, mean_ms: 400.0, hitches: 5, others_ms: 1.0, idle_cores: 0.0, ..Default::default() }),
+            None
+        );
         assert!(auto_plant(), "the shipping plant's run of epochs");
     }
 
@@ -2786,5 +4106,336 @@ mod tests {
         assert!(!s.memory);
         assert_eq!(parse_card(Some("count")), CardMode::Count);
         assert_eq!(parse_card(Some("skip")), CardMode::Skip);
+    }
+
+    // CPU-HELP-2: title textures made ahead. (F) marks the case that must
+    // fail or be refused.
+
+    fn tex_switches(mode: &str, low_mb: &str) -> Switches {
+        switches_from(env(&[
+            ("LARP_CPU_HELP", "1"),
+            ("LARP_CPU_HELP_TEXTURES", mode),
+            ("LARP_CPU_HELP_TEXTURES_LOW_MB", low_mb),
+        ]))
+    }
+
+    /// The class's state of a planted texture.
+    fn state_of(t: crate::object::This) -> u8 {
+        crate::resource::ahead_cell(t).map_or(u8::MAX, |(s, _)| s.load(Relaxed))
+    }
+
+    fn clear_tex() {
+        TEX_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        TEX_LOW.store(false, Relaxed);
+    }
+
+    #[test]
+    fn the_texture_class_is_on_with_the_master_and_count_or_0_say_otherwise() {
+        let s = switches_from(env(&[]));
+        assert_eq!(s.textures, TexMode::Off, "(F) off without the master");
+        let s = switches_from(env(&[("LARP_CPU_HELP", "1")]));
+        assert_eq!(s.textures, TexMode::Ahead);
+        assert_eq!(s.tex_low_mb, s.mem_low_mb, "the class stops at the memory class's mark by default");
+        let s = switches_from(env(&[("LARP_CPU_HELP", "1"), ("LARP_CPU_HELP_MEM_LOW_MB", "3000")]));
+        assert_eq!(s.tex_low_mb, 3000);
+        assert_eq!(tex_switches("count", "0").textures, TexMode::Count);
+        assert_eq!(tex_switches("0", "0").textures, TexMode::Off);
+        assert_eq!(tex_switches("off", "0").textures, TexMode::Off);
+        assert_eq!(tex_switches("1", "1500").tex_low_mb, 1500);
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(switches_from(env(&[("LARP_CPU_HELP", "0"), ("LARP_CPU_HELP_TEXTURES", "1")]))));
+        assert_eq!(tex_mode(), TexMode::Off, "(F) the class switch alone does not turn it on");
+        set_switches_for_test(None);
+    }
+
+    /// The lifetime rule: a texture freed while queued leaves the queue at
+    /// its `Drop`, is counted "freed before made", and the helper never makes
+    /// it (the maker panics if it is called).
+    #[test]
+    fn a_texture_freed_while_queued_is_counted_and_never_touched() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(tex_switches("1", "0")));
+        clear_tex();
+        let before = totals(TEXTURES);
+        let t = crate::resource::plant_texture();
+        texture_named(t);
+        assert_eq!(state_of(t), A_QUEUED);
+        assert_eq!(TEX_QUEUE.lock().unwrap().len(), 1);
+        assert_eq!(crate::resource::release_title_object(t), 0, "the title's last release frees it");
+        assert!(TEX_QUEUE.lock().unwrap().is_empty(), "(F) a freed texture left in the queue");
+        let maker = |_: crate::object::This| -> AheadMade { panic!("(F) the helper touched a freed texture") };
+        assert!(!tex_step(&maker), "nothing left to look at");
+        let after = totals(TEXTURES);
+        assert_eq!((after[0] - before[0], after[T_FREED] - before[T_FREED]), (1, 1));
+        check_accounted(&delta(&after, &before));
+        set_switches_for_test(None);
+    }
+
+    /// The same rule where the entry was taken before the `Drop` could take it
+    /// out: an address no texture of the table holds is refused by the pin
+    /// and never followed (a dangling address here would fault).
+    #[test]
+    fn an_entry_whose_texture_left_the_table_is_never_followed() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(tex_switches("1", "0")));
+        clear_tex();
+        let before = totals(TEXTURES);
+        // Not a texture of the table: never dereferenced, never released
+        // (F: the base's `held_texture` released it on refusal, an access
+        // violation here).
+        TEX_QUEUE.lock().unwrap().push_back(0x10);
+        let maker = |_: crate::object::This| -> AheadMade { panic!("(F) the helper followed a freed address") };
+        assert!(tex_step(&maker));
+        let after = totals(TEXTURES);
+        assert_eq!(after[T_FREED] - before[T_FREED], 1);
+        set_switches_for_test(None);
+    }
+
+    /// A live queued texture is pinned (a reference of the helper's while it
+    /// is made) and made by the maker; the class adds up.
+    #[test]
+    fn a_live_queued_texture_is_pinned_while_the_helper_makes_it() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(tex_switches("1", "0")));
+        clear_tex();
+        let before = totals(TEXTURES);
+        let t = crate::resource::plant_texture();
+        texture_named(t);
+        texture_named(t);
+        let seen = std::cell::Cell::new(0u32);
+        let maker = |this: crate::object::This| {
+            assert_eq!(this, t);
+            assert_eq!(state_of(this), A_MAKING);
+            // The title's reference and the helper's pin: a third makes 3.
+            seen.set(crate::object::add_ref(this));
+            crate::resource::release_title_object(this);
+            AheadMade::Made
+        };
+        assert!(tex_step(&maker));
+        assert_eq!(seen.get(), 3, "(F) the texture was not pinned while made");
+        let after = totals(TEXTURES);
+        assert_eq!(after[0] - before[0], 1, "named twice, one candidate");
+        assert_eq!(after[T_MADE] - before[T_MADE], 1);
+        check_accounted(&delta(&after, &before));
+        assert_eq!(crate::resource::release_title_object(t), 0);
+        set_switches_for_test(None);
+    }
+
+    /// A queued texture whose first use made its copy before the class's
+    /// thread reached it is counted "made already", never made again, and
+    /// keeps the first use's state (its later uses are not timed as waits).
+    #[test]
+    fn a_queued_texture_a_first_use_made_meanwhile_is_not_made_again() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(tex_switches("1", "0")));
+        clear_tex();
+        let before = totals(TEXTURES);
+        let t = crate::resource::plant_texture();
+        texture_named(t);
+        assert_eq!(state_of(t), A_QUEUED);
+        // The title's first use made it (what `copy_made` leaves).
+        crate::resource::ahead_cell(t).expect("a texture").0.store(A_FIRST, Relaxed);
+        let maker = |_: crate::object::This| -> AheadMade { panic!("(F) made again after a first use made it") };
+        assert!(tex_step(&maker));
+        assert_eq!(state_of(t), A_FIRST, "(F) its state was taken over by the helper");
+        assert!(use_begins(state_of(t)).is_none(), "(F) a later use would be timed as a wait");
+        let after = totals(TEXTURES);
+        assert_eq!((after[0] - before[0], after[T_ALREADY] - before[T_ALREADY]), (1, 1));
+        check_accounted(&delta(&after, &before));
+        assert_eq!(crate::resource::release_title_object(t), 0);
+        set_switches_for_test(None);
+    }
+
+    /// A texture refused while memory was low is offered again at a later
+    /// naming once the class goes again; one made or queued is not.
+    #[test]
+    fn a_texture_refused_for_memory_is_queued_at_a_later_naming_once_memory_is_back() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(tex_switches("1", "0")));
+        clear_tex();
+        let t = crate::resource::plant_texture();
+        TEX_LOW.store(true, Relaxed);
+        texture_named(t);
+        assert_eq!(state_of(t), A_LOW);
+        texture_named(t);
+        assert_eq!(state_of(t), A_LOW, "still low: not queued");
+        TEX_LOW.store(false, Relaxed);
+        texture_named(t);
+        assert_eq!(state_of(t), A_QUEUED, "(F) never offered again after the class stopped once");
+        texture_named(t);
+        assert_eq!(TEX_QUEUE.lock().unwrap().len(), 1, "(F) queued twice");
+        clear_tex();
+        assert_eq!(crate::resource::release_title_object(t), 0);
+        set_switches_for_test(None);
+    }
+
+    /// A texture the title lets go while the helper holds it is freed by the
+    /// helper's release (counted), not before.
+    #[test]
+    fn a_texture_the_title_lets_go_while_pinned_is_freed_by_the_helpers_release() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(tex_switches("1", "0")));
+        clear_tex();
+        let freed = FREED_BY_HELPER.load(Relaxed);
+        let t = crate::resource::plant_texture();
+        texture_named(t);
+        let maker = |this: crate::object::This| {
+            assert_eq!(crate::resource::release_title_object(this), 1, "(F) freed while pinned");
+            AheadMade::Made
+        };
+        assert!(tex_step(&maker));
+        assert_eq!(FREED_BY_HELPER.load(Relaxed) - freed, 1);
+        set_switches_for_test(None);
+    }
+
+    /// Memory low: the class stops (a naming and a queued item are refused
+    /// "memory low"); count mode queues nothing; a full queue refuses.
+    #[test]
+    fn the_class_stops_under_its_mark_counts_in_count_mode_and_refuses_a_full_queue() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(tex_switches("1", "0")));
+        clear_tex();
+        let before = totals(TEXTURES);
+        let (a, b) = (crate::resource::plant_texture(), crate::resource::plant_texture());
+        texture_named(a);
+        TEX_LOW.store(true, Relaxed);
+        texture_named(b);
+        assert_eq!(state_of(b), A_LOW, "(F) named and queued while memory is low");
+        let maker = |_: crate::object::This| -> AheadMade { panic!("(F) made while memory is low") };
+        assert!(tex_step(&maker));
+        assert_eq!(state_of(a), A_LOW);
+        let after = totals(TEXTURES);
+        assert_eq!(after[T_LOW] - before[T_LOW], 2);
+        check_accounted(&delta(&after, &before));
+        clear_tex();
+        // Count mode.
+        set_switches_for_test(Some(tex_switches("count", "0")));
+        let c = crate::resource::plant_texture();
+        texture_named(c);
+        assert_eq!(state_of(c), A_COUNT);
+        assert!(TEX_QUEUE.lock().unwrap().is_empty(), "(F) count mode queued");
+        // A full queue.
+        set_switches_for_test(Some(tex_switches("1", "0")));
+        let d = crate::resource::plant_texture();
+        TEX_QUEUE.lock().unwrap().extend(std::iter::repeat_n(0x10usize, TEX_CAP));
+        let before = totals(TEXTURES);
+        texture_named(d);
+        assert_eq!(state_of(d), A_FULL);
+        assert_eq!(totals(TEXTURES)[T_FULL] - before[T_FULL], 1);
+        clear_tex();
+        for t in [a, b, c, d] {
+            assert_eq!(crate::resource::release_title_object(t), 0);
+        }
+        // The mark's hysteresis: stops under it, goes again over it + 1024.
+        assert!(tex_low_next(false, 3999, 4000));
+        assert!(!tex_low_next(false, 4000, 4000), "(F) at the mark is not under it");
+        assert!(tex_low_next(true, 5024, 4000), "still stopped at the mark + 1024");
+        assert!(!tex_low_next(true, 5025, 4000));
+        set_switches_for_test(None);
+    }
+
+    /// A texture the host refuses: the helper's item is "the host refused
+    /// it" and its state says so; a texture the host refused since it was
+    /// queued is let go as refused without a making; a refused texture is no
+    /// candidate again. (The shipping maker, `resource::make_ahead`, runs the
+    /// first use's own `hosted`, which creates the host device: tests do not
+    /// call it; the exe's plant does, LARP_CPU_HELP_PLANT=1.)
+    #[test]
+    fn a_refusal_is_counted_and_a_refused_texture_is_no_candidate() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(tex_switches("1", "0")));
+        clear_tex();
+        let before = totals(TEXTURES);
+        let t = crate::resource::plant_texture();
+        texture_named(t);
+        assert!(tex_step(&|_| AheadMade::Refused));
+        assert_eq!(state_of(t), A_REFUSED);
+        let u = crate::resource::plant_texture();
+        texture_named(u);
+        crate::resource::refuse_for_test(u);
+        let maker = |_: crate::object::This| -> AheadMade { panic!("(F) made a texture the host refused") };
+        assert!(tex_step(&maker));
+        let after = totals(TEXTURES);
+        assert_eq!(after[T_REFUSED] - before[T_REFUSED], 2);
+        check_accounted(&delta(&after, &before));
+        crate::resource::refuse_for_test(t);
+        texture_named(t);
+        assert_eq!(totals(TEXTURES)[0], after[0], "(F) a refused texture named again counted");
+        for x in [t, u] {
+            assert_eq!(crate::resource::release_title_object(x), 0);
+        }
+        set_switches_for_test(None);
+    }
+
+    /// First uses (the count line): by thread, by what the class had done
+    /// with the texture, and a refusal by the host, through `copy_made` as
+    /// `hosted` calls it, on an unnamed thread (a title thread's kind).
+    #[test]
+    fn first_uses_are_counted_by_thread_and_by_what_the_class_had_done() {
+        assert_eq!(maker_of(false, None), Maker::Title);
+        assert_eq!(maker_of(false, Some("larp-list-3")), Maker::Worker);
+        assert_eq!(maker_of(false, Some("main")), Maker::Ours);
+        assert_eq!(maker_of(true, None), Maker::Helper);
+        assert_eq!(first_use_slot(Maker::Title, A_QUEUED), F_QUEUED, "(F) a queued texture counted as never named");
+        assert_eq!(first_use_slot(Maker::Title, A_MAKING), F_QUEUED);
+        assert_eq!(first_use_slot(Maker::Title, A_NONE), F_NEVER);
+        assert_eq!(first_use_slot(Maker::Title, A_LOW), F_LOW);
+        assert_eq!(first_use_slot(Maker::Title, A_COUNT), F_COUNT);
+        assert_eq!(first_use_slot(Maker::Title, A_FULL), F_FULL);
+        assert_eq!(first_use_slot(Maker::Worker, A_QUEUED), F_WORKER);
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = totals(FIRST_USE);
+        let title_before = MADE_TOT[K_TITLE][0].load(Relaxed);
+        std::thread::spawn(|| {
+            let (state, at) = (std::sync::atomic::AtomicU8::new(A_QUEUED), AtomicU64::new(0));
+            copy_made(&state, &at, A_QUEUED, Some(4096), Duration::from_millis(3));
+            assert_eq!(state.load(Relaxed), A_FIRST);
+            copy_made(&state, &at, A_NONE, None, Duration::from_millis(1));
+        })
+        .join()
+        .unwrap();
+        let after = totals(FIRST_USE);
+        assert_eq!(after[0] - before[0], 2);
+        assert_eq!(after[F_QUEUED] - before[F_QUEUED], 1, "(F) the title's first use of a queued texture not counted so");
+        assert_eq!(after[F_REFUSED] - before[F_REFUSED], 1);
+        assert_eq!(MADE_TOT[K_TITLE][0].load(Relaxed) - title_before, 1, "a refusal is no copy made");
+        check_accounted(&delta(&after, &before));
+        // The helper's making is not a first use: counted made ahead.
+        let helper_before = MADE_TOT[K_HELPER][0].load(Relaxed);
+        IS_HELPER.with(|h| h.set(true));
+        let (state, at) = (std::sync::atomic::AtomicU8::new(A_MAKING), AtomicU64::new(0));
+        copy_made(&state, &at, A_MAKING, Some(4096), Duration::from_millis(2));
+        IS_HELPER.with(|h| h.set(false));
+        assert_eq!(state.load(Relaxed), A_AHEAD);
+        assert_eq!(totals(FIRST_USE)[0], after[0], "(F) the helper's making counted as a first use");
+        assert_eq!(MADE_TOT[K_HELPER][0].load(Relaxed) - helper_before, 1);
+        // A later use finds it made ahead: counted with its margin, once.
+        let margins = MARGIN[0].load(Relaxed);
+        used(&state, &at, None);
+        used(&state, &at, None);
+        assert_eq!(MARGIN[0].load(Relaxed) - margins, 1);
+        assert_eq!(state.load(Relaxed), A_USED);
+    }
+
+    /// MAX 12-11 (run d5-on): the stream class backs off under the memory
+    /// mark and for 2 s after a frame over 100 ms; the auto budget goes to 0
+    /// at either (the shipping plant's epochs, `auto_plant`, include both).
+    #[test]
+    fn stream_ahead_and_the_auto_budget_back_off_on_low_ram_and_a_frame_over_100_ms() {
+        assert_eq!(stream_slot(true, 0, 10), Some(S_LOW));
+        assert_eq!(stream_slot(false, 1_000_000, 2_500_000), Some(S_BIG));
+        assert_eq!(stream_slot(false, 1_000_000, 3_000_001), None, "(F) still backed off 2 s after the hitch");
+        assert_eq!(stream_slot(false, 0, 5_000_000), None, "(F) backed off with no hitch ever");
+        let s = |big: u64, low: bool| Sample { frames: 100, mean_ms: 16.7, idle_cores: 8.0, big, ram_low: low, ..Default::default() };
+        let mut a = Auto::new(8000);
+        a.budget_us = 5000;
+        let c = a.epoch(s(1, false)).expect("a frame over 100 ms backs off");
+        assert_eq!(c.to_us, 0);
+        // Held at 0 while RAM stays low, even past the hold.
+        for _ in 0..(AUTO_HOLD + 3) {
+            assert_eq!(a.epoch(s(0, true)), None, "(F) raised while RAM is low");
+            assert_eq!(a.budget_us, 0);
+        }
+        assert!(auto_plant(), "the shipping plant covers the big hitch and the low RAM");
     }
 }

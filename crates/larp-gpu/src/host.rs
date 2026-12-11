@@ -9156,7 +9156,10 @@ impl Host {
         crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
         // LARP_CPU_HELP_CARD: the copies into host copies that hold their
         // bytes already are left out (`crate::cpuhelp` card class; none while
-        // it is off).
+        // it is off). The send's own list is watched first, whoever made it
+        // (one look at its table when it is; nothing while the class is off):
+        // the send's copies must pass the hook for the send to be seen whole.
+        crate::cpuhelp::seal_list(&list);
         let mut card = crate::cpuhelp::card_send_begin(&uploads);
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints

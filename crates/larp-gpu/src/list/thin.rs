@@ -723,7 +723,9 @@ macro_rules! plain {
         #[repr(u64)]
         enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
-            front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            let words = [$(Word::word($a)),*];
+            front(this).put(Plain::$op as u64, &words);
+            name_plain(Plain::$op as u64, &words);
         })*
         /// Whether `op` was one of them; made on `list`.
         #[inline]
@@ -897,8 +899,43 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     if !barriers.is_null() {
         front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+        if crate::cpuhelp::tex_mode() != crate::cpuhelp::TexMode::Off {
+            // SAFETY: the title passes `count` barriers.
+            for b in unsafe { std::slice::from_raw_parts(barriers, count as usize) } {
+                // A transition's and a UAV barrier's resource; an aliasing
+                // barrier's resource after.
+                match b.kind {
+                    0 | 2 => crate::cpuhelp::texture_named(b.first),
+                    1 => crate::cpuhelp::texture_named(b.second as usize as This),
+                    _ => {}
+                }
+            }
+        }
     }
     0
+}
+
+/// CPU-HELP-2 (`crate::cpuhelp` `texture_named`): the textures a call
+/// written down names, told on the title's thread so their host copies can
+/// be made ahead of the call's translation. Resource copies and resolves
+/// here; barriers and texture copies at their own calls.
+#[inline]
+fn name_plain(op: u64, words: &[u64]) {
+    let (a, b) = if op == Plain::COPY_RESOURCE as u64 || op == Plain::COPY_RESOURCE_X as u64 {
+        (0, 1)
+    } else if op == Plain::RESOLVE as u64 {
+        (0, 2)
+    } else {
+        return;
+    };
+    if crate::cpuhelp::tex_mode() == crate::cpuhelp::TexMode::Off {
+        return;
+    }
+    for i in [a, b] {
+        if let Some(&w) = words.get(i) {
+            crate::cpuhelp::texture_named(w as usize as This);
+        }
+    }
 }
 
 /// `D3D12_BARRIER_GROUP` as the title builds it (`crate::barriers`): its
@@ -951,6 +988,17 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let mut args = vec![u64::from(count), 1];
     args.extend_from_slice(&heads);
     front(this).put_with(BARRIER_GROUPS, &args, &blobs);
+    // CPU-HELP-2: the textures the texture barriers name (record bytes 24..32,
+    // `crate::barriers` `TextureRecord::resource`).
+    if crate::cpuhelp::tex_mode() != crate::cpuhelp::TexMode::Off {
+        for g in gs.iter().filter(|g| g.kind == 1) {
+            for i in 0..g.count as usize {
+                // SAFETY: the title passes `count` texture records of 64 bytes.
+                let resource = unsafe { g.records.add(i * 64 + 24).cast::<usize>().read_unaligned() };
+                crate::cpuhelp::texture_named(resource as This);
+            }
+        }
+    }
 }
 
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
@@ -1095,6 +1143,12 @@ extern "system" fn copy_texture_region(
 ) {
     if dst.is_null() || src.is_null() {
         return;
+    }
+    if crate::cpuhelp::tex_mode() != crate::cpuhelp::TexMode::Off {
+        // SAFETY: both checked non-null; the title passes copy locations.
+        let (d, s) = unsafe { ((*dst).resource, (*src).resource) };
+        crate::cpuhelp::texture_named(d);
+        crate::cpuhelp::texture_named(s);
     }
     let boxed = !source_box.is_null();
     front(this).put_with(
