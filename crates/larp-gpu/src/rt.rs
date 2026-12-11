@@ -168,7 +168,8 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    /// The counts buffer's mapping (read; written by the card).
+    /// The counts buffer's mapping (read; written by the card); 0 on the DEFAULT route
+    /// ([`CountsRoute::DeviceLocal`], upstream rc.4's), where no CPU reader is asked for.
     counts_data: usize,
     copies: Copies,
 }
@@ -245,17 +246,26 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let bytes = u64::from(dwords) * 4;
+    // Upstream rc.4 (1da3c203): the counts in a DEFAULT card buffer with no mapping where no
+    // CPU reader needs them ([`counts_heap_for`]). Our CPU readers: the diagnostics' report and
+    // samples, and the micromap path (`LARP_RT_OMM` asked: [`counts_dword`], [`counts_clear`]).
+    let heap = counts_heap_for(cfg!(feature = "diagnostics") || crate::omm::requested());
     let ((counts, data), route) = counts_buffer(
         crate::memcard::rt_counts_vram(),
-        || host.card_mapped_buffer_as(crate::hostmem::Pool::RayTracing, bytes, true),
-        || host.shared_buffer(crate::hostmem::Pool::RayTracing, bytes),
+        heap,
+        || host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES).map(|b| (b, std::ptr::null_mut())),
+        || host.card_mapped_buffer_as(crate::hostmem::Pool::RayTracing, COUNTS_BYTES, true),
+        || host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES),
     )?;
-    tracing::info!(route = route.words(), bytes, "host ray tracing counts buffer (LARP_RT_COUNTS_VRAM)");
+    tracing::info!(route = route.words(), bytes = COUNTS_BYTES, "host ray tracing counts buffer (LARP_RT_COUNTS_VRAM)");
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
+    if data.is_null() {
+        // The DEFAULT route: a committed buffer, made without CREATE_NOT_ZEROED, starts zeroed
+        // (as upstream relies on).
+    } else {
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+    }
     if route == CountsRoute::CardMapped {
         // Write-combined: the zeros out before any list adds to them.
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -282,21 +292,27 @@ fn make_ready() -> Option<Ready> {
 /// Where the counts buffer lies (`LARP_RT_COUNTS_VRAM`, `crate::memcard`). ON by default:
 /// MEASURED on an RTX 5080 (run b1910-memcard, Balanced, `LARP_CARD_TIMES`), the compute
 /// program 6d7fe774 that adds to the buffer went from 1.50 to 0.147 ms a frame (-1.35 ms)
-/// with it in card memory, the atomics no longer crossing the bus to system memory. Every
-/// route is a buffer the CPU maps, so the CPU readers of the counts (the diagnostics'
-/// report and the samples of the ray tracing sites, both `diagnostics` builds only:
-/// `Ready::counts_data`; and, with `LARP_RT_OMM`, the micromap path's [`counts_dword`],
-/// [`counts_clear`] and mailbox at [`OMM_AT_BYTES`]) read and write it as before; on the
-/// card route [`counts_clear`] fences its write-combined zeros ([`COUNTS_IN_CARD`]). (Upstream #2335 puts it in a default heap with
-/// no mapping, which leaves those readers without the card's counts.) `LARP_RT_COUNTS_VRAM=0`
-/// gives the system-memory route; a host with no card memory the CPU maps falls back to it
-/// too, and the route is logged.
+/// with it in card memory, the atomics no longer crossing the bus to system memory.
+/// Upstream rc.4 fixed the same thing (1da3c203, [`counts_heap_for`]): a DEFAULT card buffer
+/// with no mapping where no CPU reader needs the counts. With the switch on (the default)
+/// that is the route wherever it can be ([`CountsRoute::DeviceLocal`]); where a CPU reader
+/// is asked for (the diagnostics' report and the samples of the ray tracing sites, both
+/// `diagnostics` builds only: `Ready::counts_data`; and, with `LARP_RT_OMM`, the micromap
+/// path's [`counts_dword`], [`counts_clear`] and mailbox at [`OMM_AT_BYTES`]) the counts are
+/// in card memory the CPU maps ([`CountsRoute::CardMapped`]), and [`counts_clear`] fences its
+/// write-combined zeros ([`COUNTS_IN_CARD`]). `LARP_RT_COUNTS_VRAM=mapped` (or `2`) keeps the
+/// mapped card route always (ours before rc.4); `=0` gives the system-memory route; a host
+/// with no card memory the CPU maps falls back to it too, and the route is logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CountsRoute {
     /// Switch set to 0: system memory (CUSTOM, write-back, L0), as before.
     System,
-    /// Switch on: card memory the CPU maps (GPU_UPLOAD, or NVAPI CVV where that is how
-    /// the host gives it), with unordered access: the shaders' atomics stay on the card.
+    /// Switch on and no CPU reader: upstream rc.4's DEFAULT card buffer, not mapped
+    /// (`Ready::counts_data` 0): the shaders' atomics stay on the card.
+    DeviceLocal,
+    /// Switch on with a CPU reader, or `mapped`: card memory the CPU maps (GPU_UPLOAD, or
+    /// NVAPI CVV where that is how the host gives it), with unordered access: the shaders'
+    /// atomics stay on the card.
     CardMapped,
     /// Switch on (the default), but the host has no card memory the CPU maps (no ReBAR / GPU
     /// upload heaps): system memory, as before.
@@ -307,26 +323,37 @@ impl CountsRoute {
     pub(crate) fn words(self) -> &'static str {
         match self {
             CountsRoute::System => "system memory (switch set to 0)",
+            CountsRoute::DeviceLocal => "card memory, DEFAULT heap, not mapped (upstream rc.4 route; no CPU reader asked for)",
             CountsRoute::CardMapped => "card memory the CPU maps (GPU_UPLOAD), unordered access",
             CountsRoute::SystemFallback => "system memory (switch on, but no card memory the CPU maps: fell back)",
         }
     }
 }
 
-/// The counts buffer by its route: `card` is asked only with the switch on; `system`
-/// where the switch is off or `card` gave nothing.
+/// The counts buffer by its route: `device` (upstream's DEFAULT buffer) is asked only with the
+/// switch on and `heap` [`CountsHeap::DeviceLocal`] (no CPU reader); `card` with the switch on
+/// otherwise, or when `device` gave nothing; `system` where the switch is off or `card` gave
+/// nothing.
 fn counts_buffer<T>(
-    wanted: bool,
+    switch: crate::memcard::CountsVram,
+    heap: CountsHeap,
+    device: impl FnOnce() -> Option<T>,
     card: impl FnOnce() -> Option<T>,
     system: impl FnOnce() -> Option<T>,
 ) -> Option<(T, CountsRoute)> {
-    if wanted {
-        if let Some(made) = card() {
-            return Some((made, CountsRoute::CardMapped));
-        }
-        return system().map(|m| (m, CountsRoute::SystemFallback));
+    use crate::memcard::CountsVram;
+    if switch == CountsVram::Off {
+        return system().map(|m| (m, CountsRoute::System));
     }
-    system().map(|m| (m, CountsRoute::System))
+    if switch == CountsVram::On && heap == CountsHeap::DeviceLocal {
+        if let Some(made) = device() {
+            return Some((made, CountsRoute::DeviceLocal));
+        }
+    }
+    if let Some(made) = card() {
+        return Some((made, CountsRoute::CardMapped));
+    }
+    system().map(|m| (m, CountsRoute::SystemFallback))
 }
 
 /// The pool (in unordered access for good: it is written on some lists and read on others,
@@ -383,6 +410,32 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS + OMM_DWORDS;
+
+/// Byte size of the counts buffer (`u252`).
+const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
+
+/// Heap selection for `Ready::counts` (`u252`), upstream rc.4 (1da3c203).
+///
+/// Only `diagnostics` builds read `counts_data` on the CPU (every 5 s). Non-diagnostics
+/// builds bind `counts` exclusively as a GPU root UAV, so allocating it in device-local
+/// `DEFAULT` VRAM avoids PCIe L0 atomic serialization when full-screen RT replacement
+/// shaders (6 V-buffer passes) and `INSTANCES` execute `InterlockedAdd` on `u252`.
+/// (Here the argument is "a CPU reader is asked for": diagnostics, or `LARP_RT_OMM`, whose
+/// micromap path reads and clears its slots through the mapping; and `LARP_RT_COUNTS_VRAM`
+/// chooses between this and our routes: [`counts_buffer`].)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsHeap {
+    DeviceLocal,
+    CpuShared,
+}
+
+const fn counts_heap_for(diagnostics: bool) -> CountsHeap {
+    if diagnostics {
+        CountsHeap::CpuShared
+    } else {
+        CountsHeap::DeviceLocal
+    }
+}
 
 /// The dwords of the micromap path (`crate::omm`): from the byte [`OMM_AT_BYTES`], the bake's
 /// mailbox (8 dwords), the instance pass's counters (dwords 16 to 18: instances of a structure
@@ -1066,6 +1119,10 @@ static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 /// slots, once read; nothing of the card writes them then).
 pub(crate) fn counts_clear(at: u64, dwords: u64) {
     let Some(r) = made() else { return };
+    if r.counts_data == 0 {
+        // (the DEFAULT route, taken only where no CPU reader was asked for)
+        return;
+    }
     // SAFETY: the mapping of the counts buffer, COUNTS_DWORDS dwords, for the process's life.
     unsafe { clear_mapped(r.counts_data as *mut u8, u64::from(COUNTS_DWORDS) * 4, at, dwords, COUNTS_IN_CARD.load(Ordering::Relaxed)) }
 }
@@ -1113,6 +1170,10 @@ pub(crate) fn bottoms_changed() {
 /// tracing).
 pub(crate) fn counts_dword(at: u64) -> Option<u32> {
     let r = made()?;
+    if r.counts_data == 0 {
+        // (the DEFAULT route: not mapped)
+        return None;
+    }
     // SAFETY: the mapping of the counts buffer, of COUNTS_DWORDS dwords; the card writes it whole.
     unsafe { dword_mapped(r.counts_data as *const u8, u64::from(COUNTS_DWORDS) * 4, at) }
 }
@@ -5879,18 +5940,69 @@ mod live_parts_tests {
 mod counts_route_tests {
     use super::*;
 
-    #[test]
-    fn switch_off_never_asks_for_card_memory() {
-        let made = counts_buffer(false, || -> Option<u8> { panic!("card memory asked with the switch off") }, || Some(1));
-        assert_eq!(made, Some((1, CountsRoute::System)));
+    use crate::memcard::CountsVram;
+
+    fn no<T>(what: &'static str) -> impl FnOnce() -> Option<T> {
+        move || panic!("{what} asked")
     }
 
     #[test]
+    fn switch_off_never_asks_for_card_memory() {
+        for heap in [CountsHeap::DeviceLocal, CountsHeap::CpuShared] {
+            let made = counts_buffer(CountsVram::Off, heap, no("device"), no("card"), || Some(1u8));
+            assert_eq!(made, Some((1, CountsRoute::System)));
+        }
+    }
+
+    /// Upstream rc.4's fix wins on the default: no CPU reader -> its DEFAULT buffer.
+    #[test]
+    fn switch_on_without_a_cpu_reader_takes_upstreams_default_buffer() {
+        let made = counts_buffer(CountsVram::On, counts_heap_for(false), || Some(4u8), no("card"), no("system"));
+        assert_eq!(made, Some((4, CountsRoute::DeviceLocal)));
+        // (no DEFAULT buffer: the mapped card route, then system memory)
+        assert_eq!(counts_buffer(CountsVram::On, counts_heap_for(false), || None, || Some(5u8), no("system")), Some((5, CountsRoute::CardMapped)));
+        assert_eq!(counts_buffer(CountsVram::On, counts_heap_for(false), || None, || None, || Some(6u8)), Some((6, CountsRoute::SystemFallback)));
+    }
+
+    /// A CPU reader (diagnostics, `LARP_RT_OMM`) is never given the unmapped buffer.
+    #[test]
     fn switch_on_takes_card_memory_and_falls_back_to_system_memory() {
-        let made = counts_buffer(true, || Some(2u8), || -> Option<u8> { panic!("system memory asked with card memory") });
+        let made = counts_buffer(CountsVram::On, counts_heap_for(true), no("device"), || Some(2u8), no("system"));
         assert_eq!(made, Some((2, CountsRoute::CardMapped)));
-        assert_eq!(counts_buffer(true, || None, || Some(3u8)), Some((3, CountsRoute::SystemFallback)));
-        assert_eq!(counts_buffer::<u8>(true, || None, || None), None);
+        assert_eq!(counts_buffer(CountsVram::On, counts_heap_for(true), no("device"), || None, || Some(3u8)), Some((3, CountsRoute::SystemFallback)));
+        assert_eq!(counts_buffer::<u8>(CountsVram::On, counts_heap_for(true), no("device"), || None, || None), None);
+    }
+
+    /// `mapped`: our route before rc.4, whatever the readers.
+    #[test]
+    fn mapped_never_asks_for_the_default_buffer() {
+        for heap in [CountsHeap::DeviceLocal, CountsHeap::CpuShared] {
+            let made = counts_buffer(CountsVram::Mapped, heap, no("device"), || Some(7u8), no("system"));
+            assert_eq!(made, Some((7, CountsRoute::CardMapped)));
+        }
+    }
+
+    /// Upstream rc.4's test (1da3c203), kept.
+    #[test]
+    fn counts_buffer_uses_device_local_vram_without_diagnostics_and_covers_all_slots() {
+        use super::{
+            COUNT_DWORDS, COUNTS_BYTES, COUNTS_DWORDS, CountsHeap, POSITION_COUNTS, POSITION_COUNTS_AT,
+            counts_heap_for,
+        };
+
+        assert_eq!(counts_heap_for(false), CountsHeap::DeviceLocal);
+        assert_eq!(counts_heap_for(true), CountsHeap::CpuShared);
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics")), CountsHeap::DeviceLocal);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics")), CountsHeap::CpuShared);
+
+        // Buffer must cover both translated-site + instance-miss counters and the 16 replacement
+        // position counters starting at byte 34000 (RT_COUNTS_AT).
+        assert_eq!(COUNTS_BYTES, u64::from(COUNTS_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
+        assert_eq!(POSITION_COUNTS_AT * 4, 34000);
     }
 
     /// Whether what the CPU read of a counter is fresh: after a clear it reads 0, after
