@@ -2952,6 +2952,9 @@ pub(crate) struct ObjectUpload {
     /// in it.
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// What the CPU helper's card class found for it (`LARP_CPU_HELP_CARD`;
+    /// none while it is off).
+    pub(crate) card: Option<crate::cpuhelp::CardTag>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
@@ -3525,11 +3528,11 @@ fn feed_made(
             hash = Some(hash_runs(tiled, &runs));
         }
         for (resource, kind, host, layout, f, job_runs, first) in jobs {
-            // LARP_CPU_HELP_CARD: the same bytes as the last upload into a
-            // host copy the card cannot have written since: skipped with `1`
-            // (counted and uploaded with `count`). Off: not looked at.
+            // LARP_CPU_HELP_CARD: the digest of the bytes this upload copies;
+            // the send leaves the card's copy out where the host copy holds
+            // them already (`crate::host` `object_send`). Off: not looked at.
             let card = (crate::cpuhelp::card_mode() != crate::cpuhelp::CardMode::Off).then(|| {
-                crate::cpuhelp::card_look(
+                crate::cpuhelp::card_tag(
                     &host,
                     crate::texture::host_wrote(resource as usize),
                     first,
@@ -3538,25 +3541,13 @@ fn feed_made(
                     tiled,
                 )
             });
-            if let Some((crate::cpuhelp::CardVerdict::Skip, _)) = card {
-                // The host copy holds these bytes (the last upload's, queued
-                // before): fed as it is.
-                fed.push((resource, host));
-                continue;
-            }
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
-                if card.is_some() {
-                    crate::cpuhelp::card_fed(&host, None);
-                }
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
             if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
-                if card.is_some() {
-                    crate::cpuhelp::card_fed(&host, None);
-                }
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -3577,10 +3568,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
-            if let Some((_, digest)) = card {
-                crate::cpuhelp::card_fed(&host, digest);
-            }
+            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies, card }));
             fed.push((resource, host));
         }
     });
