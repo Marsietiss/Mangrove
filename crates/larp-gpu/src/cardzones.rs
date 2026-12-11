@@ -1324,6 +1324,7 @@ mod owner_landed_tests {
                 .device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
                 .unwrap();
+            crate::cpuhelp::seal_list(&list);
             list.Close().unwrap();
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             (allocator, list, fence)

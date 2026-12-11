@@ -257,7 +257,14 @@ impl Pending {
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
         // Made ahead by the CPU helper (`LARP_CPU_HELP`): kept like the drawn ones.
         let ahead = !compute && kept_under_commit_guard(self.ahead.load(Ordering::Relaxed), commit_low);
-        let always_keep = compute || keep_graphics_pipelines();
+        // LARP_KEEP_GRAPHICS_PIPELINES=1 pauses while the CPU helper's memory
+        // class says RAM is low (`LARP_CPU_HELP_MEM`; never while it is off).
+        let keep_all = keep_graphics_pipelines();
+        let paused = !compute && keep_all && crate::cpuhelp::keep_paused();
+        if keep_all && !compute && crate::cpuhelp::on() {
+            crate::cpuhelp::keep_noted(paused);
+        }
+        let always_keep = always_keep(compute, keep_all, paused);
         let guarded = keep_drawn || keep_quad || world || ahead;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
@@ -715,6 +722,24 @@ pub fn configure_graphics_pipeline_residency(keep: bool) {
 
 fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
+}
+
+/// Whether every graphics pipeline is kept (`LARP_KEEP_GRAPHICS_PIPELINES=1`).
+pub(crate) fn keeps_all_graphics() -> bool {
+    keep_graphics_pipelines()
+}
+
+/// Whether a made pipeline is kept whatever asks for it: a compute one, and a
+/// graphics one with `LARP_KEEP_GRAPHICS_PIPELINES=1` unless the CPU helper's
+/// memory class paused that (`paused`).
+pub(crate) fn always_keep(compute: bool, keep_all: bool, paused: bool) -> bool {
+    compute || (keep_all && !paused)
+}
+
+/// Whether a graphics pipeline made now is kept by the keep switch (the CPU
+/// helper's positive control).
+pub(crate) fn graphics_kept_now() -> bool {
+    always_keep(false, keep_graphics_pipelines(), crate::cpuhelp::keep_paused())
 }
 
 struct SystemCommit {

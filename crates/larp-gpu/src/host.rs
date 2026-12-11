@@ -9152,13 +9152,17 @@ impl Host {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
         crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
+        // LARP_CPU_HELP_CARD: the copies into host copies that hold their
+        // bytes already are left out (`crate::cpuhelp` card class; none while
+        // it is off).
+        let mut card = crate::cpuhelp::card_send_begin(&uploads);
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 crate::barriers::record_textures(&list, &to_copy);
-                for u in &uploads {
+                let copy = |u: &crate::texevents::ObjectUpload| {
                     for &(subresource, footprint) in &u.copies {
                         let to = D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&u.host.texture),
@@ -9172,6 +9176,22 @@ impl Host {
                         };
                         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                     }
+                };
+                for (i, u) in uploads.iter().enumerate() {
+                    if card.as_ref().is_some_and(|c| c.skip(i)) {
+                        continue;
+                    }
+                    copy(u);
+                    if let Some(c) = card.as_mut() {
+                        c.recorded(u.copies.len() as u64);
+                    }
+                }
+                // Held from here to the submission: a texture written
+                // outside our sends since the decision gets its copy after all.
+                if let Some(c) = card.as_mut() {
+                    for i in c.seal() {
+                        copy(&uploads[i]);
+                    }
                 }
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
@@ -9183,6 +9203,9 @@ impl Host {
                 Ok(())
             })()
         };
+        if let Some(c) = card {
+            c.sent(&uploads, sent.is_ok());
+        }
         if let Err(e) = sent {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }

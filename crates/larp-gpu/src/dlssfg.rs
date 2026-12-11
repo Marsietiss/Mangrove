@@ -1474,6 +1474,7 @@ impl Presenting {
                         let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        crate::cpuhelp::seal_list(&list);
                         list.Close()?;
                         Ok(OwnList {
                             allocator,

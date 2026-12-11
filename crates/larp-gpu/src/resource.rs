@@ -2568,6 +2568,9 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
+                // LARP_CPU_HELP_CARD: a committed host copy (no other resource
+                // shares its memory) may have same-bytes copies left out.
+                crate::cpuhelp::note_committed(&t);
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
                     crate::residency::set_resource(&host.device, &t, priority);

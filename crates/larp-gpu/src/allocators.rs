@@ -361,14 +361,23 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    let made: windows::core::Result<(Lease, ID3D12GraphicsCommandList)> =
+        open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) });
+    // LARP_CPU_HELP_CARD: the lists' writing methods are watched (once).
+    if let Ok((_, list)) = &made {
+        crate::cpuhelp::seal_list(list);
+    }
+    made
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
     use windows::core::Interface;
     // SAFETY: plain object creation.
-    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }?;
+    crate::cpuhelp::seal_list(&list);
+    Ok(list)
 }
 
 const USED: usize = 0;
