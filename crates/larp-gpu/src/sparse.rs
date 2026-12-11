@@ -79,6 +79,60 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+/// Paging gives idle chunks back at once (`LARP_STREAM_TRIM` with `chunks`,
+/// `crate::cpuhelp::stream`): while set, a mapped chunk with no user is
+/// unmapped at the next [`send`] whatever its idle time. Off (the default):
+/// [`IDLE_US`] as before.
+static HURRY: AtomicBool = AtomicBool::new(false);
+
+/// Chunks unmapped before [`IDLE_US`] because of [`HURRY`], and their bytes,
+/// since the start.
+static EARLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether an idle chunk whose last user went at `at` is unmapped at `now`
+/// (pure: the decision [`send`] makes).
+fn expired(at: u64, now: u64, hurry: bool) -> bool {
+    hurry || at + IDLE_US <= now
+}
+
+/// Sets or clears [`HURRY`]; set, the chunks idle now are unmapped at the
+/// next submission ([`send`] runs: they are pending). Returns the chunks idle
+/// and their bytes when it was set.
+pub(crate) fn hurry(on: bool) -> (u64, u64) {
+    HURRY.store(on, Ordering::Relaxed);
+    if !on {
+        return (0, 0);
+    }
+    let idle = idle_now();
+    PENDING.store(true, Ordering::Release);
+    idle
+}
+
+/// The mapped chunks with no user now, and their bytes (every class).
+pub(crate) fn idle_now() -> (u64, u64) {
+    let r = registry();
+    let (mut n, mut bytes) = (0, 0);
+    for e in r.buffers.values().filter(|e| !e.dead) {
+        for k in e.chunks.values() {
+            if k.mapped && k.users == 0 {
+                n += 1;
+                bytes += e.chunk;
+            }
+        }
+    }
+    (n, bytes)
+}
+
+/// Chunks unmapped early ([`HURRY`]) and their bytes, since the start.
+pub(crate) fn early() -> (u64, u64) {
+    (EARLY[0].load(Ordering::Relaxed), EARLY[1].load(Ordering::Relaxed))
+}
+
+/// Bytes of chunks with memory, every class (the memory line).
+pub(crate) fn held_bytes() -> u64 {
+    HELD.iter().map(|h| h.load(Ordering::Relaxed)).sum()
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -539,8 +593,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let hurry = HURRY.load(Ordering::Relaxed);
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if !expired(at, now, hurry) {
                 break;
             }
             idle.pop_front();
@@ -556,6 +611,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            if at + IDLE_US > now {
+                EARLY[0].fetch_add(1, Ordering::Relaxed);
+                EARLY[1].fetch_add(e.chunk, Ordering::Relaxed);
+            }
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -663,7 +722,17 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks};
+    use super::{IDLE_US, expired, geometry_whole_fits, round_up_to_chunk, span_chunks};
+
+    #[test]
+    fn an_idle_chunk_goes_at_once_only_while_paging_hurries_it() {
+        // Off: a chunk idle for less than IDLE_US stays mapped (F: the hurry
+        // must not leak into the default), one idle that long goes.
+        assert!(!expired(1_000, 1_000 + IDLE_US - 1, false));
+        assert!(expired(1_000, 1_000 + IDLE_US, false));
+        // On: the chunk that went idle this microsecond goes too.
+        assert!(expired(1_000, 1_000, true));
+    }
 
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {

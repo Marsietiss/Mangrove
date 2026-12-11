@@ -53,6 +53,21 @@
 //!   class gives back (kept arena pages, pipeline retention paused, the
 //!   driver-cache touch stopped) without waiting for the low mark, held until
 //!   paging stays under half the threshold for 10 s.
+//! - `LARP_STREAM_TRIM=mips,chunks,spares` (any of them; `1` = all three;
+//!   `count` = measured, nothing given back): at the same paging (reads over
+//!   `LARP_STREAM_MEM_READS` with available RAM under `LARP_STREAM_MEM_MB`)
+//!   gives back sooner what of ours is held for reuse and not in use:
+//!   `mips` the kept mip textures (`crate::mips`' store, least recently kept
+//!   first, down to `LARP_STREAM_TRIM_MIPS_MB`, default 0, and held under it
+//!   while paging lasts), `chunks` the mapped chunks of ray tracing's
+//!   structure memory, positions' pool and streamed geometry's buffers that
+//!   no structure or piece uses (`crate::sparse`: unmapped at the next
+//!   submission instead of after 2 s idle, and at once while paging lasts),
+//!   `spares` the empty heaps kept as each kind's spare (`crate::heaps`:
+//!   released now, none kept while paging lasts; three of the four kinds lie
+//!   in the PC's memory). Each trim is a line with what each gave back; the
+//!   5 s line carries their totals. Lifted when paging stays under half its
+//!   threshold for 10 s.
 
 use super::*;
 use std::collections::BTreeSet;
@@ -105,6 +120,39 @@ pub(crate) struct Help {
     pub mem: MemMode,
     pub mem_reads: u64,
     pub mem_mb: u64,
+    /// Bits of what paging gives back (`T_*`), and whether it does (`count`:
+    /// measured only).
+    pub trim: u8,
+    pub trim_give: bool,
+    pub trim_mips_mb: u64,
+}
+
+pub(crate) const T_MIPS: u8 = 1;
+pub(crate) const T_CHUNKS: u8 = 2;
+pub(crate) const T_SPARES: u8 = 4;
+const T_ALL: u8 = T_MIPS | T_CHUNKS | T_SPARES;
+
+fn parse_trim(v: Option<&str>) -> (u8, bool) {
+    let Some(v) = v.map(|v| v.trim().to_ascii_lowercase()) else {
+        return (0, false);
+    };
+    match v.as_str() {
+        "" | "0" | "off" | "false" | "no" => (0, false),
+        "count" => (T_ALL, false),
+        "1" | "all" | "on" => (T_ALL, true),
+        list => {
+            let mut bits = 0u8;
+            for part in list.split([',', '+', ' ']).filter(|p| !p.is_empty()) {
+                bits |= match part {
+                    "mips" => T_MIPS,
+                    "chunks" => T_CHUNKS,
+                    "spares" => T_SPARES,
+                    _ => 0,
+                };
+            }
+            (bits, bits != 0)
+        }
+    }
 }
 
 impl Help {
@@ -119,6 +167,9 @@ impl Help {
         mem: MemMode::Off,
         mem_reads: 0,
         mem_mb: 0,
+        trim: 0,
+        trim_give: false,
+        trim_mips_mb: 0,
     };
 }
 
@@ -159,6 +210,7 @@ pub(crate) fn help_from(get: impl Fn(&str) -> Option<String>, on: bool, mem_low_
     }
     let one = |k: &str| parse_master(get(k).as_deref());
     let (name, name_signals) = parse_name(get("LARP_STREAM_NAME").as_deref());
+    let (trim, trim_give) = parse_trim(get("LARP_STREAM_TRIM").as_deref());
     Help {
         queue: one("LARP_STREAM_QUEUE"),
         queue_bytes: parse_mb(get("LARP_STREAM_QUEUE_MB").as_deref(), 1024).max(1) << 20,
@@ -170,6 +222,9 @@ pub(crate) fn help_from(get: impl Fn(&str) -> Option<String>, on: bool, mem_low_
         mem: parse_mem(get("LARP_STREAM_MEM").as_deref()),
         mem_reads: parse_mb(get("LARP_STREAM_MEM_READS").as_deref(), 10_000),
         mem_mb: parse_mb(get("LARP_STREAM_MEM_MB").as_deref(), 4096),
+        trim,
+        trim_give,
+        trim_mips_mb: parse_mb(get("LARP_STREAM_TRIM_MIPS_MB").as_deref(), 0),
     }
 }
 
@@ -214,6 +269,15 @@ pub(crate) fn stream_mark_mb(mem_low_mb: u64) -> u64 {
 }
 
 /// The start line of what this task's switches ask.
+fn trim_list(bits: u8) -> String {
+    let v: Vec<&str> = [(T_MIPS, "kept mip textures"), (T_CHUNKS, "idle chunks"), (T_SPARES, "spare heaps")]
+        .iter()
+        .filter(|(b, _)| bits & b != 0)
+        .map(|&(_, n)| n)
+        .collect();
+    if v.is_empty() { "nothing".into() } else { v.join(", ") }
+}
+
 pub(super) fn start_line() {
     let h = help();
     if h == Help::OFF {
@@ -222,7 +286,7 @@ pub(super) fn start_line() {
     tracing::info!(
         "stream help (STREAM-HELP-1): LARP_STREAM_QUEUE={} (cap {} MB) LARP_STREAM_BACKOFF={} (floor {} MB) \
          LARP_STREAM_NAME={:?} (queue at: {}) LARP_STREAM_BOOST={} LARP_STREAM_MEM={:?} (paging {} hard reads/s under \
-         {} MB); the stream class {}, the texture class {:?}",
+         {} MB) LARP_STREAM_TRIM={} (gives back: {}; kept mips down to {} MB); the stream class {}, the texture class {:?}",
         u8::from(h.queue),
         h.queue_bytes >> 20,
         if h.floor { "floor" } else { "old (2 s after a frame over 100 ms, and the memory mark)" },
@@ -233,6 +297,9 @@ pub(super) fn start_line() {
         h.mem,
         h.mem_reads,
         h.mem_mb,
+        if h.trim == 0 { "0" } else if h.trim_give { "on" } else { "count" },
+        trim_list(h.trim),
+        h.trim_mips_mb,
         if stream_on() { "on" } else { "off" },
         tex_mode(),
     );
@@ -702,6 +769,11 @@ fn figures() -> Vec<(&'static str, i64)> {
     let (_, qbytes, ..) = queue_now();
     v.push(("stream queue (estimated)", (qbytes >> 20) as i64));
     v.push(("made ahead and freed unused", (UNUSED[1].load(Relaxed) >> 20) as i64));
+    v.push(("ray tracing and geometry chunks with memory", (crate::sparse::held_bytes() >> 20) as i64));
+    v.push(("of them idle (no structure or piece in them)", (crate::sparse::idle_now().1 >> 20) as i64));
+    let spares = crate::heaps::spares_now();
+    v.push(("empty heaps kept (card)", (spares[1] >> 20) as i64));
+    v.push(("empty heaps kept (PC)", (spares[3] >> 20) as i64));
     v
 }
 
@@ -727,8 +799,21 @@ fn change_of(from: &[(&'static str, i64)], name: &str, v: i64) -> i64 {
 /// The paging decision, pure: relieve when the system reads `reads` pages a
 /// second or more against the threshold with available RAM under the mark.
 pub(super) fn paging_relieves(reads: f64, avail_mb: u64, h: &Help) -> bool {
-    h.mem == MemMode::Relieve && reads >= h.mem_reads as f64 && avail_mb < h.mem_mb
+    h.mem == MemMode::Relieve && paging_seen(reads, avail_mb, h)
 }
+
+/// Paging seen (pure): reads at or over the threshold with available RAM
+/// under the mark, whatever `LARP_STREAM_MEM` says (the trim's trigger).
+pub(super) fn paging_seen(reads: f64, avail_mb: u64, h: &Help) -> bool {
+    reads >= h.mem_reads as f64 && avail_mb < h.mem_mb
+}
+
+/// A trim gave back and holds its ceilings (`LARP_STREAM_TRIM`), lifted
+/// with the paging hold.
+static TRIM_HOLDS: AtomicBool = AtomicBool::new(false);
+
+/// Trims on paging, and of them those that found nothing to give back.
+static TRIMS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Paging holds the low mark set (pipeline retention paused) until paging
 /// stays under half the threshold for 10 s.
@@ -766,7 +851,7 @@ impl Watch {
     /// Once every 5 s from the helper's loop.
     pub(super) fn step(&mut self, memory: &mut Memory) {
         let h = help();
-        if h.mem == MemMode::Off {
+        if h.mem == MemMode::Off && h.trim == 0 {
             return;
         }
         if self.last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
@@ -795,42 +880,58 @@ impl Watch {
         self.lines += 1;
         tracing::info!(
             "stream memory {} (LARP_STREAM_MEM={:?}), MB: available {avail}, system hard reads/s {reads:.0}, low mark {}, \
-             paging holds {}, reliefs on paging {}; {}; grew most over the last minute: {}",
+             paging holds {}, reliefs on paging {}; {}; {}; grew most over the last minute: {}",
             self.lines,
             h.mem,
             RAM_LOW.load(Relaxed),
             PAGING_HOLDS.load(Relaxed),
             self.reliefs,
             parts.join(", "),
+            trim_totals(&h),
             if grew.is_empty() { "nothing".into() } else { grew.join(", ") }
         );
         self.prev = figs;
     }
 
     fn paging(&mut self, reads: f64, avail: u64, h: &Help, memory: &mut Memory) {
-        if PAGING_HOLDS.load(Relaxed) {
+        if PAGING_HOLDS.load(Relaxed) || TRIM_HOLDS.load(Relaxed) {
             if reads < h.mem_reads as f64 / 2.0 {
                 let calm = *self.calm_since.get_or_insert_with(Instant::now);
                 if calm.elapsed() >= Duration::from_secs(10) {
                     PAGING_HOLDS.store(false, Relaxed);
+                    let trimmed = TRIM_HOLDS.swap(false, Relaxed);
+                    if trimmed {
+                        trim_lift();
+                    }
                     self.calm_since = None;
                     tracing::info!(
                         available_mb = avail,
-                        "stream memory: paging under half its threshold for 10 s: the low mark is the memory class's again"
+                        trim_lifted = trimmed,
+                        "stream memory: paging under half its threshold for 10 s: the low mark is the memory class's again \
+                         and the trim's ceilings are lifted (kept mips, idle chunks, spare heaps as before)"
                     );
                 }
             } else {
                 self.calm_since = None;
             }
         }
-        if !paging_relieves(reads, avail, h) {
+        if !paging_seen(reads, avail, h) {
             return;
         }
         if self.last_relief.is_some_and(|t| t.elapsed() < RELIEF_COOLDOWN) {
             return;
         }
+        if h.mem != MemMode::Relieve && h.trim == 0 {
+            return;
+        }
         self.last_relief = Some(Instant::now());
         self.calm_since = None;
+        if h.trim != 0 {
+            trim(reads, avail, h);
+        }
+        if !paging_relieves(reads, avail, h) {
+            return;
+        }
         PAGING_HOLDS.store(true, Relaxed);
         candidate(MEMORY, 1);
         let newly_low = set_low(true, avail, h.mem_mb, "paging (LARP_STREAM_MEM=1)");
@@ -838,6 +939,95 @@ impl Watch {
         self.reliefs += 1;
         memory.relieve(newly_low, given, format!("paging: system hard reads/s {reads:.0} with available {avail} MB < {} MB", h.mem_mb));
     }
+}
+
+/// One trim on paging (`LARP_STREAM_TRIM`): each population asked gives back
+/// (or, with `count`, says what it would), in one line.
+fn trim(reads: f64, avail: u64, h: &Help) {
+    let n = TRIMS[0].fetch_add(1, Relaxed) + 1;
+    let mut parts = Vec::new();
+    let mut total = 0u64;
+    if h.trim & T_MIPS != 0 {
+        let to = h.trim_mips_mb << 20;
+        if h.trim_give {
+            let (count, bytes) = crate::mips::give_back_kept(Some(to));
+            total += bytes;
+            parts.push(format!("kept mip textures dropped {count} ({} MB), held under {} MB", bytes >> 20, to >> 20));
+        } else {
+            let would = crate::mips::kept_bytes().saturating_sub(to);
+            total += would;
+            parts.push(format!("kept mip textures would drop {} MB (to {} MB)", would >> 20, to >> 20));
+        }
+    }
+    if h.trim & T_CHUNKS != 0 {
+        let (count, bytes) = if h.trim_give { crate::sparse::hurry(true) } else { crate::sparse::idle_now() };
+        total += bytes;
+        parts.push(format!(
+            "idle chunks {} {count} ({} MB){}",
+            if h.trim_give { "unmapped at the next submission" } else { "would be unmapped" },
+            bytes >> 20,
+            if h.trim_give { ", and at once while paging lasts" } else { "" }
+        ));
+    }
+    if h.trim & T_SPARES != 0 {
+        let v = if h.trim_give { crate::heaps::give_back_spares(true) } else { crate::heaps::spares_now() };
+        total += v[1] + v[3];
+        parts.push(format!(
+            "spare heaps {} card {} ({} MB), PC {} ({} MB){}",
+            if h.trim_give { "released" } else { "would be released" },
+            v[0],
+            v[1] >> 20,
+            v[2],
+            v[3] >> 20,
+            if h.trim_give { ", none kept while paging lasts" } else { "" }
+        ));
+    }
+    if total == 0 {
+        TRIMS[1].fetch_add(1, Relaxed);
+    }
+    if h.trim_give {
+        TRIM_HOLDS.store(true, Relaxed);
+    }
+    tracing::info!(
+        "stream trim {n} on paging (LARP_STREAM_TRIM={}): system hard reads/s {reads:.0}, available {avail} MB < {} MB: \
+         {}; {} MB in all",
+        if h.trim_give { "on" } else { "count" },
+        h.mem_mb,
+        parts.join(", "),
+        total >> 20
+    );
+}
+
+/// Paging over: the trim's ceilings lifted (the kept side's limit, the idle
+/// time, the spare heap are the defaults again).
+fn trim_lift() {
+    crate::mips::give_back_kept(None);
+    crate::sparse::hurry(false);
+    crate::heaps::give_back_spares(false);
+}
+
+/// The trim's totals for the 5 s line: trims, those with nothing to give,
+/// and what each population gave back since the start (`count`: nothing).
+fn trim_totals(h: &Help) -> String {
+    if h.trim == 0 {
+        return "trim off".into();
+    }
+    let (mips, mips_bytes) = crate::mips::paging_given();
+    let (early, early_bytes) = crate::sparse::early();
+    let spares = crate::heaps::spares_gone();
+    format!(
+        "trims on paging {} (with nothing to give {}), holds {}: kept mip textures given back {mips} ({} MB), idle \
+         chunks unmapped early {early} ({} MB), spare heaps released card {} ({} MB) PC {} ({} MB)",
+        TRIMS[0].load(Relaxed),
+        TRIMS[1].load(Relaxed),
+        TRIM_HOLDS.load(Relaxed),
+        mips_bytes >> 20,
+        early_bytes >> 20,
+        spares[0],
+        spares[1] >> 20,
+        spares[2],
+        spares[3] >> 20
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -849,6 +1039,25 @@ pub(super) fn plant() {
     let h = help();
     if h == Help::OFF {
         return;
+    }
+    if h.trim != 0 {
+        // The trim's give-back paths run with nothing asked of them (a
+        // ceiling of everything drops nothing; lifted again at once), and
+        // what each population holds now is read: the observers are armed.
+        let mips = crate::mips::give_back_kept(Some(u64::MAX));
+        crate::mips::give_back_kept(None);
+        let idle = crate::sparse::idle_now();
+        let spares = crate::heaps::spares_now();
+        tracing::info!(
+            kept_mips_mb = crate::mips::kept_bytes() >> 20,
+            dropped_by_a_ceiling_of_everything = mips.0,
+            chunks_with_memory_mb = crate::sparse::held_bytes() >> 20,
+            idle_chunks = idle.0,
+            empty_heaps_card = spares[0],
+            empty_heaps_pc = spares[2],
+            "stream trim plant: the give-back paths ran with nothing to give (dropped 0 expected) and the populations \
+             were read"
+        );
     }
     if h.name != NameMode::Off {
         let before = (SEEN[S_CREATE].load(Relaxed), FIRST_USES.load(Relaxed));
@@ -999,6 +1208,33 @@ mod tests {
         // (F) memory past the landing's end, or before its start, is not covered.
         assert_eq!(landed_in(0x7000_8000, 0x10000), None);
         assert_eq!(landed_in(0x6fff_f000, 0x100), None);
+    }
+
+    #[test]
+    fn the_trim_is_off_unless_asked_and_count_gives_nothing_back() {
+        assert_eq!(parse_trim(None), (0, false));
+        assert_eq!(parse_trim(Some("0")), (0, false));
+        assert_eq!(parse_trim(Some("count")), (T_ALL, false));
+        assert_eq!(parse_trim(Some("1")), (T_ALL, true));
+        assert_eq!(parse_trim(Some("mips,spares")), (T_MIPS | T_SPARES, true));
+        // (F) an unknown word asks nothing and gives nothing.
+        assert_eq!(parse_trim(Some("everything")), (0, false));
+        let all = env(&[("LARP_STREAM_TRIM", "1"), ("LARP_STREAM_TRIM_MIPS_MB", "64")]);
+        assert_eq!(help_from(&all, false, 4096).trim, 0);
+        let h = help_from(&all, true, 4096);
+        assert_eq!((h.trim, h.trim_give, h.trim_mips_mb), (T_ALL, true, 64));
+        assert_eq!(help_from(env(&[]), true, 4096).trim, 0);
+    }
+
+    #[test]
+    fn paging_is_seen_from_the_reads_and_the_mark_whatever_the_mem_switch() {
+        let h = Help { mem_reads: 10_000, mem_mb: 4096, ..Help::OFF };
+        assert!(paging_seen(20_000.0, 2000, &h));
+        // (F) reads under the threshold, or RAM over the mark: no paging.
+        assert!(!paging_seen(9_999.0, 2000, &h));
+        assert!(!paging_seen(20_000.0, 4096, &h));
+        // The memory class's relief still needs LARP_STREAM_MEM=1.
+        assert!(!paging_relieves(20_000.0, 2000, &h));
     }
 
     #[test]

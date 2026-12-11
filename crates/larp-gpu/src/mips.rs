@@ -1743,11 +1743,11 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.limit = paged_limit(kept_limit(None, kept_cap()), PAGING_CAP.load(Relaxed));
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = paged_limit(kept_limit(Some(f.target()), kept_cap()), PAGING_CAP.load(Relaxed));
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1760,6 +1760,22 @@ impl Store {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
+    }
+
+    /// Drops the least recently kept textures until no more than `to` bytes
+    /// are kept (paging, [`give_back_kept`]): the textures and bytes dropped.
+    fn give_back_to(&mut self, to: u64) -> (u64, u64) {
+        let sizes: Vec<u64> =
+            self.kept.values().filter_map(|n| self.by_name.get(n)).map(|s| s.bytes).collect();
+        let n = drops_for(&sizes, self.kept_bytes, to);
+        let frame = crate::frame::current();
+        let (mut count, mut bytes) = (0, 0);
+        for _ in 0..n {
+            let Some(b) = self.drop_oldest(frame) else { break };
+            count += 1;
+            bytes += b;
+        }
+        (count, bytes)
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -1783,6 +1799,53 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// Paging's ceiling on the kept textures (`LARP_STREAM_TRIM` with `mips`,
+/// `crate::cpuhelp::stream`): `u64::MAX` (the default) is none; set, the
+/// kept side holds no more than it while paging lasts.
+static PAGING_CAP: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The kept side's ceiling with paging's (pure): the lower of the two.
+fn paged_limit(limit: u64, paging: u64) -> u64 {
+    limit.min(paging)
+}
+
+/// How many of the kept textures, least recently kept first (`sizes`, of
+/// `kept` bytes in all), go so that no more than `to` bytes stay (pure).
+fn drops_for(sizes: &[u64], kept: u64, to: u64) -> usize {
+    let mut left = kept;
+    let mut n = 0;
+    for &b in sizes {
+        if left <= to {
+            break;
+        }
+        left = left.saturating_sub(b);
+        n += 1;
+    }
+    n
+}
+
+/// Paging (`crate::cpuhelp::stream`): `Some(to)` drops the kept textures
+/// down to `to` bytes now and holds the kept side under it until `None`
+/// lifts the ceiling. Returns the textures and bytes dropped.
+pub(crate) fn give_back_kept(to: Option<u64>) -> (u64, u64) {
+    PAGING_CAP.store(to.unwrap_or(u64::MAX), Relaxed);
+    let Some(to) = to else { return (0, 0) };
+    let given = with_mips(|m| m.store.give_back_to(to));
+    PAGING_GIVEN[0].fetch_add(given.0, Relaxed);
+    PAGING_GIVEN[1].fetch_add(given.1, Relaxed);
+    given
+}
+
+/// Kept textures dropped by paging and their bytes, since the start (at
+/// [`give_back_kept`]; those the ceiling drops later count as drops of the
+/// store's).
+static PAGING_GIVEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`PAGING_GIVEN`].
+pub(crate) fn paging_given() -> (u64, u64) {
+    (PAGING_GIVEN[0].load(Relaxed), PAGING_GIVEN[1].load(Relaxed))
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
@@ -1815,7 +1878,19 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{drops_for, kept_limit, paged_limit, parse_kept_cap};
+
+    #[test]
+    fn paging_drops_the_oldest_kept_textures_down_to_its_ceiling() {
+        // 4 textures, oldest first, 400 MB kept: down to 150 MB drops the
+        // first three (100+100+100 -> 100 left), not two (F: 200 > 150).
+        assert_eq!(drops_for(&[100, 100, 100, 100], 400, 150), 3);
+        assert_eq!(drops_for(&[100, 100, 100, 100], 400, 0), 4);
+        assert_eq!(drops_for(&[100, 100], 200, 500), 0);
+        // The ceiling: none (u64::MAX) leaves the store's limit as before.
+        assert_eq!(paged_limit(512 << 20, u64::MAX), 512 << 20);
+        assert_eq!(paged_limit(512 << 20, 0), 0);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {

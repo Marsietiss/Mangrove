@@ -50,7 +50,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -288,27 +288,104 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Paging keeps no spare (`LARP_STREAM_TRIM` with `spares`,
+/// `crate::cpuhelp::stream`): while set, a heap left empty is released even
+/// where it would be its kind's spare. Off (the default): one spare is kept.
+static NO_SPARE: AtomicBool = AtomicBool::new(false);
+
+/// Spare heaps released because of [`NO_SPARE`] (at [`give_back_spares`] or
+/// in [`put_back`] while it holds), and their bytes, by place (card, PC),
+/// since the start.
+static SPARES_GONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether an empty heap goes (pure: [`put_back`]'s decision): with another
+/// empty one of its kind (the spare stays), or with no spare kept at all.
+fn releases(no_spare: bool, other_empty: impl FnOnce() -> bool) -> bool {
+    no_spare || other_empty()
+}
+
+/// The empty heaps now (every kind), split card / PC: count and bytes.
+pub(crate) fn spares_now() -> [u64; 4] {
+    let pools = pools();
+    let mut v = [0u64; 4];
+    for (kind, pool) in pools.iter().enumerate() {
+        let n = pool.heaps.iter().flatten().filter(|h| h.empty()).count() as u64;
+        let at = if kind == Kind::Card as usize { 0 } else { 2 };
+        v[at] += n;
+        v[at + 1] += n * HEAP;
+    }
+    v
+}
+
+/// Sets or clears [`NO_SPARE`]; set, releases every empty heap now (each
+/// kind's spare), counted. Returns what went: card heaps, bytes, PC heaps,
+/// bytes.
+pub(crate) fn give_back_spares(on: bool) -> [u64; 4] {
+    NO_SPARE.store(on, Ordering::Relaxed);
+    if !on {
+        return [0; 4];
+    }
+    let mut gone: Vec<(usize, Heap)> = Vec::new();
+    {
+        let mut pools = pools();
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            for slot in pool.heaps.iter_mut() {
+                if slot.as_ref().is_some_and(Heap::empty) {
+                    gone.extend(slot.take().map(|h| (kind, h)));
+                }
+            }
+        }
+    }
+    let mut v = [0u64; 4];
+    // Dropped outside the lock: the host's release of the heaps.
+    for (kind, h) in gone {
+        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let at = if kind == Kind::Card as usize { 0 } else { 2 };
+        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        v[at] += 1;
+        v[at + 1] += HEAP;
+        drop(h);
+    }
+    for (i, n) in v.iter().enumerate() {
+        SPARES_GONE[i].fetch_add(*n, Ordering::Relaxed);
+    }
+    v
+}
+
+/// [`SPARES_GONE`]: card heaps, bytes, PC heaps, bytes since the start.
+pub(crate) fn spares_gone() -> [u64; 4] {
+    std::array::from_fn(|i| SPARES_GONE[i].load(Ordering::Relaxed))
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// "Heaps go back"), or with [`NO_SPARE`] set.
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
+        let empty = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
+        let other = empty && pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        if empty && releases(NO_SPARE.load(Ordering::Relaxed), || other) {
+            // (a spare: it went only because paging keeps none)
+            pool.heaps[heap].take().map(|h| (h, !other))
         } else {
             None
         }
     };
     // Dropped outside the lock: the host's release of the heap.
-    if let Some(h) = released {
+    if let Some((h, spare)) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        if spare {
+            let at = if kind == Kind::Card as usize { 0 } else { 2 };
+            SPARES_GONE[at].fetch_add(1, Ordering::Relaxed);
+            SPARES_GONE[at + 1].fetch_add(HEAP, Ordering::Relaxed);
+        }
         drop(h);
     }
 }
@@ -513,6 +590,16 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_heap_with_no_other_empty_stays_the_spare_unless_paging_keeps_none() {
+        // Off: the only empty heap of its kind stays (F: NO_SPARE must not
+        // leak into the default); with another empty one it goes.
+        assert!(!releases(false, || false));
+        assert!(releases(false, || true));
+        // On: it goes, spare or not.
+        assert!(releases(true, || false));
+    }
 
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {
