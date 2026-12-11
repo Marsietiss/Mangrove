@@ -7991,6 +7991,8 @@ impl Host {
                 let list: ID3D12GraphicsCommandList =
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                // LARP_CPU_HELP_CARD: these lists' writes are watched too.
+                crate::cpuhelp::seal_list(&list);
                 list.Close()?;
                 Ok((allocator, list))
             })()

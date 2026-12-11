@@ -282,6 +282,19 @@ pub(crate) fn outcome(class: usize, slot: usize, n: u64) {
     TOTAL[class][slot].fetch_add(n, Relaxed);
 }
 
+/// The items of `class` still queued at a window's end (slot `slot`): the
+/// window's line counts them; the run's totals do not (the same item waits
+/// through many windows: run d2-on 12-11 summed 50,859 "still queued"
+/// stream items from a queue of ~3), and the summary shows the queue now.
+pub(crate) fn still_queued(class: usize, slot: usize, n: u64) {
+    QUEUED_NOW[class].store(n, Relaxed);
+    if n > 0 {
+        WINDOW[class][0].fetch_add(n, Relaxed);
+        WINDOW[class][slot].fetch_add(n, Relaxed);
+    }
+}
+static QUEUED_NOW: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+
 /// Candidates that left without an outcome (the admission rule: must be 0).
 fn unaccounted(counts: &[u64]) -> i64 {
     counts[0] as i64 - counts[1..].iter().map(|&c| c as i64).sum::<i64>()
@@ -398,16 +411,19 @@ fn note_present() {
 }
 
 /// One epoch's measurement: frames, their mean present-to-present time,
-/// the hitches over 33 ms, and the processor time a frame of every thread
-/// of the process but the helper (the title's, the submitting and list
-/// threads, the workers): with the same work, more of it a frame means they
-/// ran slower (a shared core or cache).
+/// the hitches over 33 ms, the processor time a frame of every thread of
+/// the process but the helper (reported only: it follows the scene's work,
+/// and spinning threads inflate it; run d2-on 12-11 backed off 8 times on
+/// it with nothing else worse), and the processors idle on average across
+/// the whole machine (the helper takes core time from another thread only
+/// when none is idle).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Sample {
     frames: u64,
     mean_ms: f64,
     hitches: u64,
     others_ms: f64,
+    idle_cores: f64,
 }
 
 impl Sample {
@@ -448,6 +464,12 @@ const AUTO_MIN_FRAMES: u64 = 30;
 const AUTO_HOLD: u32 = 5;
 const AUTO_START_US: u64 = 1000;
 const AUTO_STEP_US: u64 = 1000;
+/// A probe is judged on hitches only from this many in its epoch (one in
+/// ~170 frames is noise at a standing spawn: run d2-on 12-11).
+const AUTO_MIN_HITCHES: u64 = 2;
+/// Under this many idle processors on average the machine has no spare
+/// core: a probe that takes it there backs off.
+const AUTO_SPARE_CORES: f64 = 1.0;
 
 impl Auto {
     fn new(max_us: u64) -> Self {
@@ -466,16 +488,16 @@ impl Auto {
         if s.mean_ms > r.mean_ms * 1.02 + 0.2 {
             return Some(format!("frame time {:.2} ms against {:.2} ms", s.mean_ms, r.mean_ms));
         }
-        if s.hitches > 0 && s.hitch_rate() > r.hitch_rate() + 0.005 {
+        if s.hitches >= AUTO_MIN_HITCHES && s.hitch_rate() > r.hitch_rate() + 0.005 {
             return Some(format!(
                 "hitches over 33 ms {} in {} frames against {} in {}",
                 s.hitches, s.frames, r.hitches, r.frames
             ));
         }
-        if s.others_ms > r.others_ms * 1.05 + 0.3 {
+        if s.idle_cores < AUTO_SPARE_CORES && s.idle_cores < r.idle_cores - 0.5 {
             return Some(format!(
-                "the other threads' processor time {:.2} ms a frame against {:.2} ms (they lose core time)",
-                s.others_ms, r.others_ms
+                "spare processors {:.1} against {:.1} (other threads would wait for a core)",
+                s.idle_cores, r.idle_cores
             ));
         }
         None
@@ -540,6 +562,19 @@ impl Auto {
     }
 }
 
+/// The idle time (µs) of all the machine's processors together.
+fn system_idle_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut idle, mut k, mut u) = (z(), z(), z());
+    // SAFETY: our own out structs.
+    if unsafe { GetSystemTimes(&mut idle, &mut k, &mut u) } == 0 {
+        return 0;
+    }
+    ((u64::from(idle.dwHighDateTime) << 32) | u64::from(idle.dwLowDateTime)) / 10
+}
+
 /// The processor time (µs) of the whole process, and of this thread.
 fn cpu_times_us() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
@@ -562,6 +597,7 @@ struct AutoRun {
     auto: Auto,
     last: Instant,
     cpu: (u64, u64),
+    idle_us: u64,
     changes: u64,
 }
 
@@ -573,14 +609,18 @@ impl AutoRun {
     fn new(max_us: u64) -> Self {
         let auto = Auto::new(max_us);
         BUDGET_US.store(auto.budget_us, Relaxed);
-        AutoRun { auto, last: Instant::now(), cpu: cpu_times_us(), changes: 0 }
+        AutoRun { auto, last: Instant::now(), cpu: cpu_times_us(), idle_us: system_idle_us(), changes: 0 }
     }
 
     fn step(&mut self) {
         if self.last.elapsed() < AUTO_EPOCH {
             return;
         }
+        let wall_us = micros(self.last.elapsed()).max(1);
         self.last = Instant::now();
+        let idle = system_idle_us();
+        let idle_cores = idle.saturating_sub(self.idle_us) as f64 / wall_us as f64;
+        self.idle_us = idle;
         let sum = FRAME_SUM_US.swap(0, Relaxed);
         let frames = FRAME_COUNT.swap(0, Relaxed);
         let hitches = FRAME_HITCHES.swap(0, Relaxed);
@@ -592,6 +632,7 @@ impl AutoRun {
             mean_ms: sum as f64 / frames.max(1) as f64 / 1000.0,
             hitches,
             others_ms: others_us as f64 / frames.max(1) as f64 / 1000.0,
+            idle_cores,
         };
         let probing = self.auto.reference.is_some_and(|(at, _)| self.auto.budget_us > at) && !self.auto.settle;
         let planted = probing && PLANT_RISE.swap(false, Relaxed);
@@ -610,9 +651,11 @@ impl AutoRun {
                 hitches_after = c.after.hitches,
                 others_cpu_ms_before = c.before.map_or(-1.0, |b| b.others_ms),
                 others_cpu_ms_after = c.after.others_ms,
+                spare_cores_before = c.before.map_or(-1.0, |b| b.idle_cores),
+                spare_cores_after = c.after.idle_cores,
                 planted,
                 "cpu-help auto budget {}: {:.0} -> {:.0} ms ({}{}); frame {:.2} ms at the reference, {:.2} ms now; \
-                 hitches >33 ms {} -> {}; other threads' processor time {:.2} -> {:.2} ms a frame",
+                 hitches >33 ms {} -> {}; other threads' processor time {:.2} -> {:.2} ms a frame; spare processors {:.1} -> {:.1}",
                 self.changes,
                 c.from_us as f64 / 1000.0,
                 c.to_us as f64 / 1000.0,
@@ -624,6 +667,8 @@ impl AutoRun {
                 c.after.hitches,
                 c.before.map_or(f64::NAN, |b| b.others_ms),
                 c.after.others_ms,
+                c.before.map_or(f64::NAN, |b| b.idle_cores),
+                c.after.idle_cores,
             );
         }
     }
@@ -634,7 +679,7 @@ impl AutoRun {
 /// probe backs off. Whether both happened.
 fn auto_plant() -> bool {
     let mut a = Auto::new(4000);
-    let s = |ms: f64| Sample { frames: 100, mean_ms: ms, hitches: 0, others_ms: 10.0 };
+    let s = |ms: f64| Sample { frames: 100, mean_ms: ms, hitches: 0, others_ms: 10.0, idle_cores: 8.0 };
     a.epoch(s(25.0)); // settle
     a.epoch(s(25.0)); // reference
     let raised = a.epoch(s(25.0)).is_some_and(|c| c.to_us > c.from_us);
@@ -749,6 +794,8 @@ fn start() {
 const IDLE_WINDOW: Duration = Duration::from_millis(50);
 const SUMMARY_EVERY: Duration = Duration::from_secs(5);
 const OVERRUN_LINES: u64 = 20;
+const WINDOW_LINE_MAX: u64 = 20;
+static WINDOW_LINES: AtomicU64 = AtomicU64::new(0);
 
 fn run(s: Switches) {
     let mut seen_tick = 0u64;
@@ -798,10 +845,7 @@ fn run(s: Switches) {
                 timed(STREAM, || stream_job(job));
             }
             let left = STREAM_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
-            if left > 0 {
-                candidate(STREAM, left);
-                outcome(STREAM, 4, left);
-            }
+            still_queued(STREAM, 4, left);
         }
     }
 }
@@ -839,7 +883,9 @@ fn close_window(budget_us: u64, presented: bool) {
             );
         }
     }
-    if counts.iter().any(|c| c[0] > 0) {
+    // The first windows' lines only: the summary carries the run's totals
+    // every 5 s (run d2-on 12-11 logged a line nearly every frame).
+    if counts.iter().any(|c| c[0] > 0) && WINDOW_LINES.fetch_add(1, Relaxed) < WINDOW_LINE_MAX {
         let parts: Vec<String> = (0..CLASSES).filter(|&c| counts[c][0] > 0).map(|c| part(c, &counts[c])).collect();
         tracing::info!(
             "cpu-help window {window}: used {:.2} of {:.0} ms{}; {}",
@@ -856,7 +902,7 @@ fn summary(keeper: &Keeper, memory: &Memory) {
     let parts: Vec<String> = (0..CLASSES).map(|c| part(c, &totals[c])).collect();
     tracing::info!(
         "cpu-help summary: budget {:.0} ms{}, windows {} ({} with a present), overruns {}, spent {:.1} ms in all; driver cache: {} views \
-         ({} MB: {}), last sweep {:.1} s ago; memory: available {} MB, low {}, reliefs {}; {}; since start: {}",
+         ({} MB: {}), last sweep {:.1} s ago; memory: available {} MB, low {}, reliefs {}; {}; queued now: pipelines {},          stream {}; since start: {}",
         budget_us() as f64 / 1000.0,
         if switches().auto { " (auto)" } else { "" },
         WINDOWS.load(Relaxed),
@@ -871,6 +917,8 @@ fn summary(keeper: &Keeper, memory: &Memory) {
         RAM_LOW.load(Relaxed),
         memory.reliefs,
         card_observer(),
+        QUEUED_NOW[PIPELINES].load(Relaxed),
+        QUEUED_NOW[STREAM].load(Relaxed),
         parts.join("; ")
     );
 }
@@ -1677,14 +1725,31 @@ struct Orig {
     discard: Discard,
     resolve_region: ResolveRegion,
 }
-static ORIG: OnceLock<Orig> = OnceLock::new();
-/// The method table hooked (`usize::MAX`: it could not be).
-static SEAL_TABLE: AtomicUsize = AtomicUsize::new(0);
+/// How many method tables can be hooked: one per list type the driver
+/// gives its own table (direct and copy lists measured as two on the 5080,
+/// run d2-on 12-11: "a host list with another method table" at 2.6 s).
+const SEAL_SLOTS: usize = 8;
+/// The method tables hooked, in slot order (0: free). Each slot's table and
+/// originals are set before that table's entries point at the hooks.
+static SEAL_TABLES: [AtomicUsize; SEAL_SLOTS] = [const { AtomicUsize::new(0) }; SEAL_SLOTS];
+static ORIGS: [OnceLock<Orig>; SEAL_SLOTS] = [const { OnceLock::new() }; SEAL_SLOTS];
+/// A table could not be hooked (no free slot, not writable, a second
+/// interface of another object): every skip stops.
+static SEAL_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SEAL_LOCK: Mutex<()> = Mutex::new(());
 
-fn orig() -> &'static Orig {
-    // Set before the table's entries point at the hooks.
-    ORIG.get().expect("cpu-help card: a hook ran before its table was saved")
+/// The slot of a hooked table, if it is one.
+fn seal_slot(table: usize) -> Option<usize> {
+    SEAL_TABLES.iter().position(|t| t.load(Relaxed) == table)
+}
+
+/// The originals of the table the calling list `this` uses.
+fn orig(this: *mut core::ffi::c_void) -> &'static Orig {
+    // SAFETY: an interface pointer points at its method table's address.
+    let table = unsafe { *(this as *const usize) };
+    seal_slot(table)
+        .and_then(|i| ORIGS[i].get())
+        .expect("cpu-help card: a hook ran for a table that was not saved")
 }
 
 unsafe extern "system" fn hook_copy_texture(
@@ -1702,13 +1767,13 @@ unsafe extern "system" fn hook_copy_texture(
         wrote(unsafe { (&raw const (*to).pResource).cast::<usize>().read() }, true);
     }
     // SAFETY: the call as it was made, to the method it was made for.
-    unsafe { (orig().copy_texture)(this, to, x, y, z, from, part) }
+    unsafe { (orig(this).copy_texture)(this, to, x, y, z, from, part) }
 }
 
 unsafe extern "system" fn hook_copy_resource(this: *mut core::ffi::c_void, to: *mut core::ffi::c_void, from: *mut core::ffi::c_void) {
     wrote(to as usize, false);
     // SAFETY: as above.
-    unsafe { (orig().copy_resource)(this, to, from) }
+    unsafe { (orig(this).copy_resource)(this, to, from) }
 }
 
 unsafe extern "system" fn hook_resolve(
@@ -1721,7 +1786,7 @@ unsafe extern "system" fn hook_resolve(
 ) {
     wrote(to as usize, false);
     // SAFETY: as above.
-    unsafe { (orig().resolve)(this, to, to_part, from, from_part, format) }
+    unsafe { (orig(this).resolve)(this, to, to_part, from, from_part, format) }
 }
 
 unsafe extern "system" fn hook_copy_tiles(
@@ -1736,7 +1801,7 @@ unsafe extern "system" fn hook_copy_tiles(
     // Either direction: counted as a write of the tiled resource.
     wrote(tiled as usize, false);
     // SAFETY: as above.
-    unsafe { (orig().copy_tiles)(this, tiled, at, size, buffer, offset, flags) }
+    unsafe { (orig(this).copy_tiles)(this, tiled, at, size, buffer, offset, flags) }
 }
 
 unsafe extern "system" fn hook_discard(
@@ -1746,7 +1811,7 @@ unsafe extern "system" fn hook_discard(
 ) {
     wrote(resource as usize, false);
     // SAFETY: as above.
-    unsafe { (orig().discard)(this, resource, region) }
+    unsafe { (orig(this).discard)(this, resource, region) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1764,13 +1829,16 @@ unsafe extern "system" fn hook_resolve_region(
 ) {
     wrote(to as usize, false);
     // SAFETY: as above.
-    unsafe { (orig().resolve_region)(this, to, to_part, x, y, from, from_part, rect, format, mode) }
+    unsafe { (orig(this).resolve_region)(this, to, to_part, x, y, from, from_part, rect, format, mode) }
 }
 
-/// A host list was made (`crate::allocators`): its method table's writing
-/// methods are hooked, once (vkd3d-proton has one table for all its lists).
-/// A list of another table means some writes are not seen: every skip stops.
-/// Nothing while the card class is off.
+/// A host list was made (`crate::allocators`, `crate::host` own pairs,
+/// card zones, frame generation): its method table's writing methods are
+/// hooked, once per table. The driver may give each list type its own table
+/// (direct and copy lists are two on the 5080), so every table is hooked in
+/// a slot of its own and each hook calls the originals of the calling list's
+/// table. A table that cannot be hooked means some writes are not seen:
+/// every skip stops. Nothing while the card class is off.
 pub(crate) fn seal_list(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) {
     use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList1, ID3D12GraphicsCommandList1_Vtbl};
     use windows::core::Interface;
@@ -1780,38 +1848,46 @@ pub(crate) fn seal_list(list: &windows::Win32::Graphics::Direct3D12::ID3D12Graph
     }
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(list.as_raw() as *const usize) };
-    if SEAL_TABLE.load(Relaxed) == table {
+    if seal_slot(table).is_some() {
         return;
     }
     let _one = SEAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let sealed = SEAL_TABLE.load(Relaxed);
-    if sealed == table {
+    if seal_slot(table).is_some() {
         return;
     }
-    if sealed != 0 {
-        lose("a host list with another method table");
+    let Some(slot) = seal_slot(0) else {
+        SEAL_FAILED.store(true, Relaxed);
+        lose("more host list method tables than the observer has slots");
         return;
-    }
+    };
     // The second interface's methods must be in the same table.
     if list.cast::<ID3D12GraphicsCommandList1>().map(|l| l.as_raw() != list.as_raw()).unwrap_or(true) {
-        SEAL_TABLE.store(usize::MAX, Relaxed);
+        SEAL_FAILED.store(true, Relaxed);
         lose("the host list's second interface is another object");
         return;
     }
     let size = size_of::<ID3D12GraphicsCommandList1_Vtbl>();
     // SAFETY: the table holds the second interface's methods (checked
-    // above); it is made writable, the originals saved, the entries
-    // replaced, and its protection put back.
+    // above); it is made writable, the originals saved in the slot, the
+    // slot published, and only then the entries replaced and its protection
+    // put back (a hook that runs at once finds its originals).
     unsafe {
+        let t = &mut *(table as *mut ID3D12GraphicsCommandList1_Vtbl);
+        // A table whose entries are already our hooks (memory shared with a
+        // hooked one) would call itself: refuse it.
+        if t.base__.CopyTextureRegion as usize == hook_copy_texture as usize {
+            SEAL_FAILED.store(true, Relaxed);
+            lose("a host list method table already points at the hooks");
+            return;
+        }
         let mut old = 0;
         if VirtualProtect(table as *const core::ffi::c_void, size, PAGE_READWRITE, &mut old) == 0 {
-            SEAL_TABLE.store(usize::MAX, Relaxed);
+            SEAL_FAILED.store(true, Relaxed);
             lose("the host list's method table cannot be written");
             return;
         }
-        let t = &mut *(table as *mut ID3D12GraphicsCommandList1_Vtbl);
-        let l0 = &mut t.base__;
-        let _ = ORIG.set(Orig {
+        let l0 = &t.base__;
+        let _ = ORIGS[slot].set(Orig {
             copy_texture: l0.CopyTextureRegion,
             copy_resource: l0.CopyResource,
             resolve: l0.ResolveSubresource,
@@ -1819,6 +1895,7 @@ pub(crate) fn seal_list(list: &windows::Win32::Graphics::Direct3D12::ID3D12Graph
             discard: l0.DiscardResource,
             resolve_region: t.ResolveSubresourceRegion,
         });
+        SEAL_TABLES[slot].store(table, Relaxed);
         let l0 = &mut t.base__;
         l0.CopyTextureRegion = hook_copy_texture;
         l0.CopyResource = hook_copy_resource;
@@ -1828,8 +1905,11 @@ pub(crate) fn seal_list(list: &windows::Win32::Graphics::Direct3D12::ID3D12Graph
         t.ResolveSubresourceRegion = hook_resolve_region;
         VirtualProtect(table as *const core::ffi::c_void, size, old, &mut old);
     }
-    SEAL_TABLE.store(table, Relaxed);
-    tracing::info!(table = format_args!("{table:#x}"), "cpu-help card: the host lists' copy, resolve, tile copy and discard methods are watched");
+    tracing::info!(
+        table = format_args!("{table:#x}"),
+        slot,
+        "cpu-help card: the host lists' copy, resolve, tile copy and discard methods are watched (one more method table)"
+    );
 }
 
 /// The last upload recorded into each host copy (by the texture's address,
@@ -1997,14 +2077,15 @@ impl Drop for CardSend {
 
 /// The observer's state for the summary line.
 fn card_observer() -> String {
-    let table = SEAL_TABLE.load(Relaxed);
+    let tables: Vec<String> =
+        SEAL_TABLES.iter().map(|t| t.load(Relaxed)).filter(|&t| t != 0).map(|t| format!("{t:#x}")).collect();
     format!(
         "card observer: {}, {} sends seen whole, {} of our copies seen, {} writes outside our sends ({} into a watched \
          texture: never left out again), {}",
-        match table {
-            0 => "no list hooked yet".to_string(),
-            usize::MAX => "NOT hooked".to_string(),
-            t => format!("table {t:#x} hooked"),
+        match (SEAL_FAILED.load(Relaxed), tables.len()) {
+            (true, _) => format!("NOT all tables hooked ({} hooked: {})", tables.len(), tables.join(" ")),
+            (false, 0) => "no list hooked yet".to_string(),
+            (false, n) => format!("{n} table(s) hooked: {}", tables.join(" ")),
         },
         SENDS_SEEN.load(Relaxed),
         OURS_SEEN.load(Relaxed),
@@ -2498,6 +2579,97 @@ mod tests {
     }
 
     #[test]
+    fn items_still_queued_count_in_the_window_not_in_the_run_totals() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = totals(STREAM);
+        let window_before = take(&WINDOW, false)[STREAM];
+        // The same 3 items wait through 5 windows.
+        for _ in 0..5 {
+            still_queued(STREAM, 4, 3);
+        }
+        assert_eq!(totals(STREAM), before, "the run's totals do not grow with a waiting item");
+        assert_eq!(QUEUED_NOW[STREAM].load(Relaxed), 3);
+        // Must fail: the window's line does count them (its own figure).
+        let window_after = take(&WINDOW, false)[STREAM];
+        assert_eq!(window_after[4] - window_before[4], 15);
+        check_accounted(&delta(&window_after, &window_before));
+        still_queued(STREAM, 4, 0);
+        assert_eq!(QUEUED_NOW[STREAM].load(Relaxed), 0);
+    }
+
+    /// On the rig's card: the driver gives each list type its own method
+    /// table (run d2-on 12-11: "a host list with another method table" 2.6 s
+    /// in, so no copy was ever left out). Every table is hooked and a write
+    /// on each list passes its hook. Must fail on the one-table observer: the
+    /// second table's write is not seen.
+    #[test]
+    fn the_observer_hooks_every_list_types_table_and_sees_a_write_on_each() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_switches_for_test(Some(on_switches(8)));
+        assert_ne!(card_mode(), CardMode::Off, "the card class is on with the master");
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice (the rig's card)");
+        let device = device.expect("device");
+        let buffer = || -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 65_536,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation.
+            unsafe {
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            }
+            .expect("CreateCommittedResource");
+            made.expect("buffer")
+        };
+        let (from, to) = (buffer(), buffer());
+        let mut tables = Vec::new();
+        for (kind, one) in [(D3D12_COMMAND_LIST_TYPE_DIRECT, false), (D3D12_COMMAND_LIST_TYPE_COPY, false), (D3D12_COMMAND_LIST_TYPE_DIRECT, true)] {
+            // SAFETY: plain object creation and recording (never executed).
+            unsafe {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).expect("allocator");
+                let list: ID3D12GraphicsCommandList = if one {
+                    let l: ID3D12GraphicsCommandList =
+                        device.cast::<ID3D12Device4>().expect("Device4").CreateCommandList1(0, kind, D3D12_COMMAND_LIST_FLAG_NONE).expect("list1");
+                    l.Reset(&allocator, None).expect("reset");
+                    l
+                } else {
+                    device.CreateCommandList(0, kind, &allocator, None).expect("list")
+                };
+                seal_list(&list);
+                let table = *(list.as_raw() as *const usize);
+                assert!(seal_slot(table).is_some(), "list type {kind:?} (CreateCommandList1 {one}): its table {table:#x} is hooked");
+                let before = OTHER_WRITES.load(Relaxed);
+                list.CopyResource(&to, &from);
+                assert_eq!(OTHER_WRITES.load(Relaxed) - before, 1, "list type {kind:?}: its copy passed the hook");
+                list.Close().expect("close");
+                tables.push(table);
+            }
+        }
+        assert!(!SEAL_FAILED.load(Relaxed), "every table was hooked");
+        eprintln!(
+            "cpu-help card test: method tables direct {:#x}, copy {:#x}, direct (CreateCommandList1) {:#x}: {}",
+            tables[0],
+            tables[1],
+            tables[2],
+            if tables[0] == tables[1] { "ONE table for both types on this driver (the two-table case NOT OBSERVED here)" } else { "two tables" }
+        );
+        set_switches_for_test(None);
+    }
+
+    #[test]
     fn the_stream_queue_takes_a_planted_item_and_accounts_for_it() {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         set_switches_for_test(Some(on_switches(8)));
@@ -2551,43 +2723,59 @@ mod tests {
         let s = switches_from(env(&[("LARP_CPU_HELP", "1"), ("LARP_CPU_HELP_MS", "auto"), ("LARP_CPU_HELP_MS_MAX", "3")]));
         assert!(s.auto && s.max_us == 3000 && s.budget_us == AUTO_START_US);
         assert!(!switches_from(env(&[("LARP_CPU_HELP", "1"), ("LARP_CPU_HELP_MS", "5")])).auto, "fixed stays fixed");
-        let at = |ms: f64, hitches: u64, others: f64| Sample { frames: 100, mean_ms: ms, hitches, others_ms: others };
+        let at = |ms: f64, hitches: u64, idle: f64| Sample { frames: 100, mean_ms: ms, hitches, others_ms: 10.0, idle_cores: idle };
         let mut a = Auto::new(3000);
-        assert_eq!(a.epoch(at(25.0, 0, 10.0)), None, "the first epoch settles");
-        assert_eq!(a.epoch(at(25.0, 0, 10.0)), None, "the reference");
-        let c = a.epoch(at(25.0, 0, 10.0)).expect("raised");
+        assert_eq!(a.epoch(at(25.0, 0, 8.0)), None, "the first epoch settles");
+        assert_eq!(a.epoch(at(25.0, 0, 8.0)), None, "the reference");
+        let c = a.epoch(at(25.0, 0, 8.0)).expect("raised");
         assert_eq!((c.from_us, c.to_us), (1000, 2000));
-        assert_eq!(a.epoch(at(25.0, 0, 10.0)), None, "settles at the probe");
-        let c = a.epoch(at(25.1, 0, 10.0)).expect("no worse: raised again");
+        assert_eq!(a.epoch(at(25.0, 0, 8.0)), None, "settles at the probe");
+        let c = a.epoch(at(25.1, 0, 8.0)).expect("no worse: raised again");
         assert_eq!((c.from_us, c.to_us), (2000, 3000));
-        assert_eq!(a.epoch(at(25.0, 0, 10.0)), None);
+        assert_eq!(a.epoch(at(25.0, 0, 8.0)), None);
         // At the ceiling: stays.
-        assert_eq!(a.epoch(at(25.0, 0, 10.0)), None);
+        assert_eq!(a.epoch(at(25.0, 0, 8.0)), None);
         assert_eq!(a.budget_us, 3000);
         // Must fail: a planted frame-time rise at a probe backs off at once.
         let mut b = Auto::new(8000);
         for _ in 0..2 {
-            b.epoch(at(25.0, 0, 10.0));
+            b.epoch(at(25.0, 0, 8.0));
         }
-        assert!(b.epoch(at(25.0, 0, 10.0)).is_some_and(|c| c.to_us == 2000));
-        b.epoch(at(25.0, 0, 10.0));
-        let c = b.epoch(at(25.0 * 1.25, 0, 10.0)).expect("backed off");
+        assert!(b.epoch(at(25.0, 0, 8.0)).is_some_and(|c| c.to_us == 2000));
+        b.epoch(at(25.0, 0, 8.0));
+        let c = b.epoch(at(25.0 * 1.25, 0, 8.0)).expect("backed off");
         assert!(c.to_us < c.from_us && c.to_us == 0, "{c:?}");
         assert_eq!(b.hold, AUTO_HOLD);
-        // Hitches, or the other threads losing core time, back off too.
-        for (s, what) in [(at(25.0, 5, 10.0), "hitches"), (at(25.0, 0, 12.0), "processor")] {
+        // Hitches, or no spare processor left, back off too.
+        for (s, what) in [(at(25.0, 5, 8.0), "hitches"), (at(25.0, 0, 0.4), "processor")] {
             let mut c = Auto::new(8000);
             for _ in 0..2 {
-                c.epoch(at(25.0, 0, 10.0));
+                c.epoch(at(25.0, 0, 8.0));
             }
-            c.epoch(at(25.0, 0, 10.0));
-            c.epoch(at(25.0, 0, 10.0));
+            c.epoch(at(25.0, 0, 8.0));
+            c.epoch(at(25.0, 0, 8.0));
             let ch = c.epoch(s).expect(what);
             assert!(ch.to_us < ch.from_us && ch.why.contains(if what == "hitches" { "hitches" } else { "processor" }));
         }
+        // Must not back off: the other threads' processor time rising with
+        // the scene (run d2-on: 289 -> 371 ms a frame) while processors stay
+        // spare; one hitch in an epoch; spare processors falling but still
+        // above the floor.
+        for (s, what) in [
+            (Sample { frames: 100, mean_ms: 25.0, hitches: 0, others_ms: 13.0, idle_cores: 8.0 }, "others up"),
+            (at(25.0, 1, 8.0), "one hitch"),
+            (at(25.0, 0, 2.0), "fewer spare, above the floor"),
+        ] {
+            let mut c = Auto::new(8000);
+            for _ in 0..4 {
+                c.epoch(at(25.0, 0, 8.0));
+            }
+            let ch = c.epoch(s).expect(what);
+            assert!(ch.to_us > ch.from_us, "{what}: {ch:?}");
+        }
         // Too few frames (a menu, a load) are not judged.
         let mut d = Auto::new(8000);
-        assert_eq!(d.epoch(Sample { frames: 5, mean_ms: 400.0, hitches: 5, others_ms: 1.0 }), None);
+        assert_eq!(d.epoch(Sample { frames: 5, mean_ms: 400.0, hitches: 5, others_ms: 1.0, idle_cores: 0.0 }), None);
         assert!(auto_plant(), "the shipping plant's run of epochs");
     }
 

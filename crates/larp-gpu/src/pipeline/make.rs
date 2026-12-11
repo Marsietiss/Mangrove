@@ -3501,10 +3501,7 @@ pub(crate) fn ahead_step() -> bool {
 /// refused for it (they stay queued for the next window).
 pub(crate) fn ahead_budget_left() {
     let left = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
-    if left > 0 {
-        crate::cpuhelp::candidate(crate::cpuhelp::PIPELINES, left);
-        crate::cpuhelp::outcome(crate::cpuhelp::PIPELINES, 6, left);
-    }
+    crate::cpuhelp::still_queued(crate::cpuhelp::PIPELINES, 6, left);
 }
 
 #[cfg(test)]
