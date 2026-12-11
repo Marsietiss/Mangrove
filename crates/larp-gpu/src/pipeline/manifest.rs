@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 28] = [
+const RUNTIME_ONLY: [&str; 31] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -88,9 +88,18 @@ const RUNTIME_ONLY: [&str; 28] = [
     // translated all ~100k pipelines and kept their translations (ram-cap,
     // ram-trim 12-11: 821 MB of our heap).
     "LARP_RAM",
+    // GPU-RECOMPILE-3: which programs the mesh split acts on (each split form
+    // is a pipeline of its own, keyed by its form) and the card-time report's
+    // row names: choosing them per run translates nothing again.
+    "LARP_MESH_REPACK_ONLY",
+    "LARP_SHADER_NAMES",
+    // RECOMPILE-REVIEW-1: whether a draw whose records are within 64/64 runs the
+    // 64/64 variant (a pipeline of its own, keyed by its form): translates nothing again.
+    "LARP_MESH_REPACK_K1",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RAM_"];
+/// `LARP_CARD_TIMES_` (`_ALL`, `_TOP`): how many card-time rows are printed.
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RAM_", "LARP_CARD_TIMES_"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
@@ -837,6 +846,58 @@ mod tests {
         }
         assert_ne!(env(Some("on")), off, "must fail: `on` changes mesh programs");
         assert_ne!(env(Some("1")), off, "must fail: `1` is `on`");
+    }
+
+    /// The per-run choices of GPU-RECOMPILE-3 (which programs the split acts
+    /// on, the card-time rows and their names) keep the manifest; must fail:
+    /// a translator switch next to them (`LARP_MESH_DECL_BOUNDS`) still
+    /// changes it, and so does `LARP_MESH_REPACK=on`.
+    #[test]
+    fn split_choice_and_card_time_rows_keep_the_manifest() {
+        let env = |extra: &[(&str, &str)]| {
+            blob_env(
+                extra
+                    .iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                    .chain([(OsString::from("LARP_MESH_REPACK"), OsString::from("split-loop"))]),
+            )
+        };
+        let base = env(&[]);
+        for (k, v) in [
+            ("LARP_MESH_REPACK_ONLY", "all"),
+            ("LARP_MESH_REPACK_ONLY", "fe660f2d,89a62261"),
+            ("LARP_CARD_TIMES_ALL", "1"),
+            ("LARP_CARD_TIMES_TOP", "80"),
+            ("LARP_SHADER_NAMES", "1"),
+            ("LARP_CARD_TIMES", "1"),
+        ] {
+            assert_eq!(env(&[(k, v)]), base, "{k}={v} changed the manifest");
+        }
+        assert_ne!(env(&[("LARP_MESH_DECL_BOUNDS", "1")]), base, "must fail: a translator switch");
+        assert_ne!(env(&[("LARP_MESH_REPACK_ONLYX", "1")]), base, "must fail: whole names only");
+    }
+
+    /// RECOMPILE-REVIEW-1: `LARP_MESH_REPACK_K1` (which draws run the 64/64 variant, a pipeline
+    /// keyed by its own form) keeps the manifest under split and off; must fail: a longer name
+    /// and a translator switch still change it.
+    #[test]
+    fn k1_choice_keeps_the_manifest() {
+        let env = |extra: &[(&str, &str)], repack: Option<&str>| {
+            blob_env(
+                extra
+                    .iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                    .chain(repack.map(|r| (OsString::from("LARP_MESH_REPACK"), OsString::from(r)))),
+            )
+        };
+        for repack in [None, Some("split"), Some("split-loop")] {
+            let base = env(&[], repack);
+            for v in ["decl64", "1", "off"] {
+                assert_eq!(env(&[("LARP_MESH_REPACK_K1", v)], repack), base, "LARP_MESH_REPACK_K1={v} changed the manifest ({repack:?})");
+            }
+            assert_ne!(env(&[("LARP_MESH_REPACK_K1X", "decl64")], repack), base, "must fail: whole names only");
+            assert_ne!(env(&[("LARP_MESH_LOOP", "1")], repack), base, "must fail: a translator switch");
+        }
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

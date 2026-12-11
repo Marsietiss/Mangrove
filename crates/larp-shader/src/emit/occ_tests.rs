@@ -2623,6 +2623,9 @@ fn occ_mesh_title_split() {
     let split_groups = if loop_only || wave { n * copies } else if shift_d > 0 { k as u32 * n * copies } else { np * copies };
     println!("split form: K {k}, padded records {np} (= K x {n}), padding runs {}", np - ns);
     let fits = |m: &TitleMeshlets| m.records.iter().filter(|r| r.refs.len() <= 64 && r.prims.len() <= 64).count();
+    // RECOMPILE-REVIEW-1: whether the split's records are the title's own bytes (K = 1 cases): then
+    // C (64/64 on split records) and K (64/64 on title records) are the same work, timed apart.
+    println!("split records byte-identical to the title's: {}", write_title(&split) == write_title(&title));
     println!(
         "title records {n} ({} fit 64/64; vertices {}, primitives {}); split runs {ns} (all fit: {}; vertices {}); copies {copies}: groups A {} / split {}",
         fits(&title), title.records.iter().map(|r| r.refs.len()).sum::<usize>(), title.records.iter().map(|r| r.prims.len()).sum::<usize>(),
@@ -2821,7 +2824,7 @@ fn occ_mesh_title_split() {
         let kit = GraphicsKit::new(&b, size, (n * copies).max(ns * copies).max(split_groups), TAP_SLOT);
         // (name, form: 0 own 128/128, 1 own 64/64, 2 split, 3 split-loop, 4 split with j dropped,
         // fed records, claimed records, mesh groups the canon reads)
-        let forms: [(&str, u8, &TitleMeshlets, &TitleMeshlets, u32); 7] = [
+        let forms: [(&str, u8, &TitleMeshlets, &TitleMeshlets, u32); 9] = [
             ("A off, title records", 0, &title, &title, n * copies),
             ("B off, split records", 0, &split, &split, ns * copies),
             ("C 64/64, split records (route 1)", 1, &split, &split, ns * copies),
@@ -2829,6 +2832,14 @@ fn occ_mesh_title_split() {
             ("S split form: AS-K + 64-thread program, padded records (route 1)", 2, &padded, &padded, split_groups),
             ("L split-loop form: S + MESH_LOOP 2 x 32 (routes 1+2)", 3, &padded, &padded, split_groups),
             ("Q split form, translation planted (sub-group j dropped)", 4, &padded, &padded, split_groups),
+            // RECOMPILE-REVIEW-1 (LARP_MESH_REPACK_K1): the 64/64 declaration on the title's records
+            // as they are, the title's groups. Exact where every record is within 64/64 (the game
+            // takes it only then); where a record is over 64 it is the must-fail twin (judged below)
+            ("K 64/64 on the title records (LARP_MESH_REPACK_K1)", 1, &title, &title, n * copies),
+            // RECOMPILE-REVIEW-1 order control: C again, timed last (after the amplification forms):
+            // where C and K are the same work (split == title), C2 tells whether K's time is the
+            // form's or its place in the run. Not judged for geometry.
+            ("2 C again, timed last (order control)", 1, &split, &split, ns * copies),
         ];
         let mut got: Vec<(Canon, Drawn, f64)> = Vec::new();
         for (name, form, fed, claimed, groups) in forms {
@@ -2976,12 +2987,46 @@ fn occ_mesh_title_split() {
         }
         let plants: &[(usize, &str)] = if raw || loop_only { &[(6, "Q (split translation planted: j dropped)")] } else { &[(3, "P (planted run index)"), (6, "Q (split translation planted: j dropped)")] };
         for &(k, name) in plants {
+            // RECOMPILE-REVIEW-1: Q drops sub-group j of a cut record; where the cut is K = 1 (every
+            // title record is one run: ns == n, e.g. df4b 250075db00, 1 record 19/18) there is no
+            // sub-group to drop, so Q is not applicable there (said, not counted as caught).
+            if k == 6 && ns == n {
+                println!("{name} vs A: NOT APPLICABLE (the cut is K = 1: {ns} runs for {n} records, no sub-group to drop)");
+                continue;
+            }
             let caught = geos[k].tris != ga.tris;
             println!("{name} vs A: {} (geometry {}, first difference at {})", if caught { "CAUGHT" } else { "NOT CAUGHT" }, if caught { "differs" } else { "equal" }, first_diff(&geos[k]));
             if !caught {
                 bad.push(format!("{name} was not caught: the comparison cannot fail"));
             }
         }
+        // RECOMPILE-REVIEW-1 (LARP_MESH_REPACK_K1): K = the 64/64 declaration on the title's own
+        // records and groups. Every record within 64/64 (the only buffers the game gives it): K
+        // must EQUAL A. A record over 64: the twin the game never runs, K must DIFFER (CAUGHT), or
+        // the comparison could not tell the declaration's cut. Not judged for the shift form
+        // (instance-packed groups: a record within 64/64 does not bound the group) nor for raw /
+        // loop-only runs (stand-in records).
+        if !(raw || loop_only || shift_d > 0 || switches.is_some()) {
+            let fit = title.records.iter().all(|r| r.refs.len() <= REPACK_MAX as usize && r.prims.len() <= REPACK_MAX as usize);
+            let gk = &geos[7];
+            let same = gk.tris == ga.tris && gk.dangling == ga.dangling;
+            println!(
+                "K vs A (LARP_MESH_REPACK_K1, records {} 64/64): GEOMETRY {} ({} vs {} covering triangles, first difference at {}); card {:.2} vs {:.2} us = {:.3}x; B -> C (same records, same groups) {:.2} -> {:.2} us = {:.3}x",
+                if fit { "within" } else { "over" },
+                if same { "EQUAL" } else { "DIFFERS" },
+                gk.tris.len(), ga.tris.len(), first_diff(gk), got[7].2, got[0].2, got[0].2 / got[7].2, got[1].2, got[2].2, got[1].2 / got[2].2
+            );
+            match (fit, same) {
+                (true, false) => bad.push("K: the 64/64 declaration on records within 64/64 is not exact".to_string()),
+                (false, true) => bad.push("K: the 64/64 declaration on a record over 64 came out equal: the must-fail twin cannot fail here".to_string()),
+                (false, false) => println!("K: must-fail twin CAUGHT (a record over 64: the 64/64 declaration differs)"),
+                (true, true) => {}
+            }
+        }
+        println!(
+            "ORDER CONTROL card us a call: C (3rd) {:.2} | K (8th) {:.2} | C again (9th) {:.2}: C again / C = {:.3}",
+            got[2].2, got[7].2, got[8].2, got[8].2 / got[2].2
+        );
         println!("TIMING card us a call: A {:.2} | C(probe 64/64 on split records) {:.2} | S split {:.2} ({:.3}x) | L split-loop {:.2} ({:.3}x)",
             got[0].2, got[2].2, got[4].2, got[0].2 / got[4].2, got[5].2, got[0].2 / got[5].2);
     }

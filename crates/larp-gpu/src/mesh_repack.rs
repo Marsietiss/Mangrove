@@ -715,6 +715,69 @@ fn split_loop() -> bool {
     larp_shader::emit::xcost::repack() == larp_shader::emit::xcost::REPACK_SPLIT_LOOP
 }
 
+/// The programs the split acts on when `LARP_MESH_REPACK_ONLY` is unset: the ones whose split form
+/// is faster on their own census records offline (GPU-RECOMPILE-3 sec. 01, MEASURED): df4b (n4
+/// Nsight 4,058 -> 1,213 us, x2 1.67x / 1.74x) and 56a8 loop-only (x1 1.19x). 89a6 / fe66 / ff2a are
+/// exact but were flat or slower on their own records (n4 0.73-1.09x, x2 0.65-0.78x) and the ON arm
+/// of larp-occsplit2 (play-occ2-on, card 98 % busy) was slower with them in; they run only when
+/// named (`LARP_MESH_REPACK_ONLY=all` or their hash) until the in-game card times say otherwise.
+const ACTS_DEFAULT: [&str; 2] = ["df4b2c7798c14c90", "56a84ca73fca9a9c"];
+
+/// `LARP_MESH_REPACK_ONLY`'s value as the programs it names: None = every program the switch can
+/// act on (`all`); unset or empty = [`ACTS_DEFAULT`]; else hash prefixes split at commas,
+/// semicolons or spaces. Read per run; no cache key follows it (the split forms are pipelines of
+/// their own, keyed by their form: P0b), so choosing other programs translates nothing again.
+fn acts_from(v: Option<&str>) -> Option<Vec<String>> {
+    match v.map(str::trim) {
+        None | Some("") => Some(ACTS_DEFAULT.iter().map(|h| (*h).to_owned()).collect()),
+        Some(x) if x.eq_ignore_ascii_case("all") => None,
+        Some(x) => Some(
+            x.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|t| !t.is_empty()).map(str::to_ascii_lowercase).collect(),
+        ),
+    }
+}
+
+/// Whether the split acts on program `hash` in this run (`LARP_MESH_REPACK_ONLY`, [`acts_from`]).
+pub(crate) fn acts_on(hash: &str) -> bool {
+    static ACTS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let acts = ACTS.get_or_init(|| acts_from(std::env::var("LARP_MESH_REPACK_ONLY").ok().as_deref()));
+    acts.as_ref().is_none_or(|list| list.iter().any(|p| hash.starts_with(p.as_str())))
+}
+
+/// `LARP_MESH_REPACK_K1=decl64` (RECOMPILE-REVIEW-1; default off = byte-identical): a draw of a
+/// [`K1_PROVEN`] program whose record buffer is already within 64/64 (the cut would be K = 1,
+/// [`S_K_ONE`]) runs the program's 64/64 variant (`translate_decl64`: the declaration lowered,
+/// nothing else) in place of its own form: no amplification stage, no record cut, no rebinding,
+/// the group count the title's. Read per run; the variant is a pipeline of its own keyed by its
+/// form (`form_digest("larp-mesh-repack-variant-decl64")`), so no cache key follows the switch.
+pub(crate) fn k1_decl64() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| k1_from(std::env::var("LARP_MESH_REPACK_K1").ok().as_deref()))
+}
+
+/// `LARP_MESH_REPACK_K1`'s value: on for `decl64`, `1`, `on` (case ignored); off otherwise.
+fn k1_from(v: Option<&str>) -> bool {
+    matches!(v.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("decl64" | "1" | "on"))
+}
+
+/// Programs whose 64/64 declaration at 128 threads is exact AND faster on records within 64/64
+/// (MEASURED, GPU-RECOMPILE-3 t1/t2 harness logs, census records cut to runs <= 64/64, same
+/// group count: form B = the program's own 128/128 form, form C = the declaration lowered; both
+/// geometry EQUAL to A, plants caught; card time B -> C a call): df4b 2.10x (4 cases), 89a6 1.36x
+/// / 1.06x (x2 each), fe66 1.47x / 1.11x, 5bd9 1.18x / 1.21x. ff2a is exact but flat (0.91-1.01x,
+/// 3 cases): left out (I_Lim, cost). CODE: harness form C lowers through the same
+/// `repack_lowers` branch of lower.rs as `with_decl64`. On such records every count is <= 64
+/// and no lane writes a vertex or primitive slot at or past 64, so the lowered declaration
+/// reserves only slots nothing writes. a6a6 / c894 are left out: their draws are instance-packed
+/// (s > 0, 2^s instances a group: a record within 64/64 does not bound the group's outputs).
+/// Admission also takes the program's user dword 13 at values its split form was proven on
+/// ([`split_ud13_admits`], s = 0 only).
+const K1_PROVEN: [&str; 4] = ["89a622617919c92a", "fe660f2d6d57de76", "df4b2c7798c14c90", "5bd95fdec765c0d6"];
+
+fn k1_proven(hash: &str) -> bool {
+    K1_PROVEN.iter().any(|h| hash.starts_with(h))
+}
+
 /// The group-mod-count family and the table entry of its records (table root [`SPLIT_ROOT`]).
 /// 9037 / adc5 read the record at entry 5 too, but their lanes write past the record's counts and
 /// the 64/64 forms change their geometry on the title's data (t2, occ_mesh_title_split): their
@@ -776,9 +839,21 @@ pub(crate) fn split_loop_only(hash: &str) -> bool {
 /// the split family (with its table entry and whether it loops), the wave family, and under
 /// `split-loop` the loop-only family.
 pub(crate) fn split_programs_line() -> String {
-    let split: Vec<String> = SPLIT_PROGRAMS.iter().map(|(h, e)| format!("{h}(entry {e}{})", if loop_for(h) { ", split-loop" } else { ", split" })).collect();
-    let loops: Vec<&str> = if split_loop() { LOOP_ONLY_PROGRAMS.to_vec() } else { Vec::new() };
-    format!("split [{}] wave [{}] loop-only [{}]", split.join(" "), WAVE_PROGRAMS.join(" "), loops.join(" "))
+    let split: Vec<String> = SPLIT_PROGRAMS
+        .iter()
+        .filter(|(h, _)| acts_on(h))
+        .map(|(h, e)| format!("{h}(entry {e}{}{})", if loop_for(h) { ", split-loop" } else { ", split" }, if SHIFT_PROVEN.contains(h) { ", shift form" } else { "" }))
+        .collect();
+    let loops: Vec<&str> = if split_loop() { LOOP_ONLY_PROGRAMS.iter().copied().filter(|h| acts_on(h)).collect() } else { Vec::new() };
+    let left: Vec<&str> = SPLIT_PROGRAMS.iter().map(|(h, _)| *h).chain(LOOP_ONLY_PROGRAMS).filter(|h| !acts_on(h)).collect();
+    format!(
+        "split [{}] wave [{}] loop-only [{}]; proven but not chosen by LARP_MESH_REPACK_ONLY [{}]; LARP_MESH_REPACK_K1 64/64 on records within 64/64 [{}]",
+        split.join(" "),
+        WAVE_PROGRAMS.join(" "),
+        loops.join(" "),
+        left.join(" "),
+        if k1_decl64() { K1_PROVEN.join(" ") } else { "off".to_owned() }
+    )
 }
 
 pub(crate) fn split_wave(hash: &str) -> bool {
@@ -897,13 +972,24 @@ const S_UD13_UNPROVEN: usize = 16;
 /// s = 0, a path that reads no instance end), or a full group over 128 vertices or primitives
 /// (the console kills it; sub-groups of 64 would draw it).
 const S_SHIFT_INEXACT: usize = 17;
-static S: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+/// Records already within 64/64 (the cut is K = 1): an amplification stage would split nothing
+/// and only add its cost (play-occ2-on: fe66 ran such a form), so the draw keeps its own form.
+const S_K_ONE: usize = 18;
+/// A program the switch can act on that `LARP_MESH_REPACK_ONLY` did not choose ([`acts_on`]).
+const S_NOT_CHOSEN: usize = 19;
+static S: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+/// The admission line is considered once every this many candidates (then at most once a minute):
+/// the per-draw path takes no lock and reads no clock (~6,500 candidates a frame in play-occ2-on).
+const REPORT_EVERY: u64 = 1 << 16;
 /// Bound split draws that are instance-packed (of `S_BOUND`).
 static S_PACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Bound split draws in the wave split (of `S_BOUND`).
 static S_WAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Bound draws in route 2 alone (loop-only family, of `S_BOUND`).
 static S_LOOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bound draws of `LARP_MESH_REPACK_K1`: the 64/64 variant on records within 64/64, no
+/// amplification stage (of `S_BOUND`).
+static S_K1: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn s_count(k: usize) {
     S[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -953,13 +1039,13 @@ fn s_report() {
     }
     *last = Some(now);
     let g = |k: usize| S[k].load(Relaxed);
-    let refused: u64 = (S_NOT_FAMILY..=S_SHIFT_INEXACT).map(g).sum();
+    let refused: u64 = (S_NOT_FAMILY..=S_NOT_CHOSEN).map(g).sum();
     tracing::info!(
         target: "larp_gpu::mesh_repack",
-        "mesh_repack split{}: candidates {} = bound split {} (of them instance-packed {}, wave split {}, loop-only {}) + not the group-mod-count family {} + instance shift not observed {} + instance-packed with several records {} + records not bound {} + not a readable piece {} + written by a program {} + records not decoded {} + a record over 4 runs {} + card budget {} MB reached {} + split compiling {} + not admitted {} + excluded by LARP_MESH_SPLIT_GROUPS {} + no list slot {} + instance-packed, shift form not proven {} + user dword 13 outside the proven values {} + instance-packed with no exact shift form (s 1, or a group over 128) {}; unaccounted {}; card bytes {}",
+        "mesh_repack split{}: candidates {} = bound split {} (of them instance-packed {}, wave split {}, loop-only {}, 64/64 without amplification (LARP_MESH_REPACK_K1) {}) + not the group-mod-count family {} + instance shift not observed {} + instance-packed with several records {} + records not bound {} + not a readable piece {} + written by a program {} + records not decoded {} + a record over 4 runs {} + card budget {} MB reached {} + split compiling {} + not admitted {} + excluded by LARP_MESH_SPLIT_GROUPS {} + no list slot {} + instance-packed, shift form not proven {} + user dword 13 outside the proven values {} + instance-packed with no exact shift form (s 1, or a group over 128) {} + records already within 64/64 (K 1) {} + not chosen by LARP_MESH_REPACK_ONLY {}; unaccounted {}; card bytes {}",
         if split_loop() { "-loop" } else { "" },
-        g(S_SEEN), g(S_BOUND), S_PACKED.load(Relaxed), S_WAVE.load(Relaxed), S_LOOP.load(Relaxed), g(S_NOT_FAMILY), g(S_SHIFTED), g(S_PACKED_MANY), g(S_NOT_BOUND), g(S_NOT_PIECE), g(S_GPU_WRITTEN), g(S_NOT_DECODED), g(S_OVER_K),
-        SPLIT_BUDGET >> 20, g(S_BUDGET), g(S_COMPILING), g(S_NOT_ADMITTED), g(S_SPLIT_GROUPS), g(S_NO_SLOT), g(S_SHIFT_UNPROVEN), g(S_UD13_UNPROVEN), g(S_SHIFT_INEXACT),
+        g(S_SEEN), g(S_BOUND), S_PACKED.load(Relaxed), S_WAVE.load(Relaxed), S_LOOP.load(Relaxed), S_K1.load(Relaxed), g(S_NOT_FAMILY), g(S_SHIFTED), g(S_PACKED_MANY), g(S_NOT_BOUND), g(S_NOT_PIECE), g(S_GPU_WRITTEN), g(S_NOT_DECODED), g(S_OVER_K),
+        SPLIT_BUDGET >> 20, g(S_BUDGET), g(S_COMPILING), g(S_NOT_ADMITTED), g(S_SPLIT_GROUPS), g(S_NO_SLOT), g(S_SHIFT_UNPROVEN), g(S_UD13_UNPROVEN), g(S_SHIFT_INEXACT), g(S_K_ONE), g(S_NOT_CHOSEN),
         g(S_SEEN) as i64 - (g(S_BOUND) + refused) as i64,
         SPLIT_BYTES.load(Relaxed),
     );
@@ -971,8 +1057,77 @@ static SPLIT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static SPLIT_BUFS: Mutex<Option<HashMap<(u64, u64, u32, u64, u64, u32), Result<Plan, usize>>>> = Mutex::new(None);
 /// The same cut bytes share one card buffer (by content).
 static SPLIT_BY_CONTENT: Mutex<Option<HashMap<[u8; 32], std::sync::Arc<SplitBuf>>>> = Mutex::new(None);
+/// `LARP_MESH_REPACK_K1` for a program the split did not choose: whether the buffer's records
+/// are within 64/64 at s = 0, by the same key as [`SPLIT_BUFS`] (no card buffer made).
+static K1_FITS: Mutex<Option<HashMap<(u64, u64, u32, u64, u64, u32), bool>>> = Mutex::new(None);
+
+/// Most entries [`K1_FITS`] holds: buffer generations come and go and none is ever given back, so
+/// past this the map is emptied and the buffers still drawn are checked again (one parse each).
+const K1_FITS_CAP: usize = 1 << 16;
+
+/// Makes room for `key` in [`K1_FITS`]: empties a full map unless `key` is already in it.
+fn k1_room<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>, key: &K) {
+    if map.len() >= K1_FITS_CAP && !map.contains_key(key) {
+        map.clear();
+    }
+}
+
+/// Whether the title's record buffer `d` decodes ([`larp_shader::emit::mesh_repack::parse_title`]:
+/// the running offsets and header totals hold) and every record has <= 64 vertices and <= 64
+/// primitives: exactly when [`split_buffer`]'s cut is K = 1 ([`S_K_ONE`]).
+fn records_fit64(d: &[u8]) -> bool {
+    use larp_shader::emit::mesh_repack::{parse_title, REPACK_MAX};
+    parse_title(d).is_ok_and(|m| m.records.iter().all(|r| r.refs.len() <= REPACK_MAX as usize && r.prims.len() <= REPACK_MAX as usize))
+}
+
+/// `LARP_MESH_REPACK_K1`: the 64/64 variant of `this`'s pipeline (stage `idx`, program `shader`,
+/// `crate::pipeline::decl64_shader`), shared with `LARP_MESH_REPACK=variant`'s ([`VARIANTS`]: the
+/// same form), once made; the bind changes no table entry (`buf` None: the title's records).
+fn k1_variant<'p>(
+    this: usize,
+    idx: usize,
+    shader: &std::sync::Arc<crate::pipeline::Shader>,
+    entry: u32,
+) -> Option<(&'p crate::pipeline::host::HostPipeline, SplitBind)> {
+    let mut g = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    let v = map.entry((this, idx)).or_insert_with(|| {
+        let base = crate::pipeline::pending(this)?;
+        let s64 = crate::pipeline::decl64_shader(shader)?;
+        tracing::info!(target: "larp_gpu::mesh_repack", hash = %shader.hash, "mesh_repack split K1: records within 64/64, the 64/64 variant queued (the program's own until made)");
+        Some(crate::pipeline::make::shared(crate::pipeline::make::Pending::spec_of(&base, idx, s64)))
+    });
+    let Some(v) = v.as_ref() else {
+        s_count(S_NOT_ADMITTED);
+        return None;
+    };
+    match crate::pipeline::make::ready(v) {
+        Some(hp) => {
+            s_count(S_BOUND);
+            S_K1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: as `select`: the pending is kept in VARIANTS for the process lifetime.
+            let hp = unsafe { std::mem::transmute::<&crate::pipeline::host::HostPipeline, &'p crate::pipeline::host::HostPipeline>(hp) };
+            Some((hp, SplitBind { root: SPLIT_ROOT, entry, buf: None }))
+        }
+        None => {
+            s_count(S_COMPILING);
+            None
+        }
+    }
+}
+
 /// The split pipeline per (pipeline object, stage, K).
 static SPLIT_VARIANTS: Mutex<Option<HashMap<(usize, usize, u32, u32), Option<std::sync::Arc<crate::pipeline::make::Pending>>>>> = Mutex::new(None);
+
+/// Whether a plan (or refusal) is kept for its buffer. Every one is (RECOMPILE-REVIEW-1 P1): a
+/// card-budget refusal was re-tried at every draw ("a later piece may find room"), but no cut
+/// buffer is ever given back (SPLIT_BUFS / SPLIT_BY_CONTENT never shrink, SPLIT_BYTES never
+/// falls), so after the budget was reached (play-occ2-on: card bytes 3.6 -> 6.6 -> 10.8 -> 14.8 MB
+/// in minutes 1-4, 64 MB at ~17 min) every family draw of a buffer not yet cut re-ran
+/// parse_title + split_padded + write_title + blake3 on the submitting thread, per draw.
+fn keeps(_plan: &Result<Plan, usize>) -> bool {
+    true
+}
 
 /// The plan for the title's records `d` at instance shift `s`.
 fn split_plan(d: &[u8], s: u32) -> Result<Plan, usize> {
@@ -997,6 +1152,9 @@ fn split_buffer(d: &[u8]) -> Result<std::sync::Arc<SplitBuf>, usize> {
     use larp_shader::emit::mesh_repack::{parse_title, split_padded, write_title, REPACK_MAX};
     let m = parse_title(d).map_err(|_| S_NOT_DECODED)?;
     let (cut, k) = split_padded(&m, REPACK_MAX as usize, REPACK_MAX as usize, 4).ok_or(S_OVER_K)?;
+    if k == 1 {
+        return Err(S_K_ONE);
+    }
     let bytes = write_title(&cut);
     let digest = *blake3::hash(&bytes).as_bytes();
     let mut by = SPLIT_BY_CONTENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1036,25 +1194,46 @@ pub(crate) fn split_select<'p>(
     shift: Option<u32>,
     resolve: impl Fn(u32, u32) -> Option<(u64, u64)>,
 ) -> Option<(&'p crate::pipeline::host::HostPipeline, SplitBind)> {
+    // The report first (it reads the counts without this draw), only every REPORT_EVERY candidates:
+    // no lock and no clock on the per-draw path.
+    if S[S_SEEN].load(std::sync::atomic::Ordering::Relaxed) % REPORT_EVERY == 0 {
+        s_report();
+    }
     s_count(S_SEEN);
-    s_report();
     if larp_shader::emit::xcost::split_groups() {
         s_count(S_SPLIT_GROUPS);
         return None;
     }
     // The wave split: no record is cut or rebound, K = 2 (a bind without a buffer changes no
     // table entry).
+    let chosen = acts_on(&shader.hash);
     if split_wave(&shader.hash) {
+        if !chosen {
+            s_count(S_NOT_CHOSEN);
+            return None;
+        }
         return split_variant(this, idx, shader, None, 2, WAVE_D);
     }
     // Route 2 alone (`split-loop` only): the program's own form looped, nothing rebound, K = 1.
     if split_loop_only(&shader.hash) {
+        if !chosen {
+            s_count(S_NOT_CHOSEN);
+            return None;
+        }
         return split_variant(this, idx, shader, None, 1, LOOP_D);
     }
     let Some(entry) = split_entry(&shader.hash) else {
         s_count(S_NOT_FAMILY);
         return None;
     };
+    // `LARP_MESH_REPACK_K1`: a proven program not chosen for the split still takes the 64/64
+    // variant on records within 64/64 (it adds no amplification stage); every other buffer of it
+    // is counted as not chosen below, before any record is cut.
+    let k1 = k1_decl64() && k1_proven(&shader.hash);
+    if !chosen && !k1 {
+        s_count(S_NOT_CHOSEN);
+        return None;
+    }
     let Some(ud13) = shift else {
         s_count(S_SHIFTED);
         return None;
@@ -1077,6 +1256,34 @@ pub(crate) fn split_select<'p>(
         return None;
     }
     let key = (piece, id, fills, va, size, s);
+    // Whether every title record of this buffer is within 64/64 (s = 0), by [`K1_FITS`]. The
+    // split's K = 1 refusal is NOT that: [`split_padded`] keeps only the vertices a record's
+    // primitives use, so a record of 65 vertices of which 12 are used is K = 1 there, while the
+    // program itself still writes all 65 (unit test: (65, 10)).
+    let k1_fits = || {
+        let mut g = K1_FITS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = g.get_or_insert_with(HashMap::new);
+        k1_room(map, &key);
+        *map.entry(key).or_insert_with(|| {
+            let ptr = crate::pieces::readable_unwritten(va, size, crate::pieces::Reader::Map);
+            match ptr {
+                Some(p) if p != va && size >= 28 => {
+                    // SAFETY: `readable_unwritten` gave the piece's system copy for [va, va+size).
+                    let d = unsafe { std::slice::from_raw_parts(p as *const u8, size as usize) };
+                    s == 0 && records_fit64(d)
+                }
+                _ => false,
+            }
+        })
+    };
+    if !chosen {
+        // k1 only (see above): the records are checked, never cut (no card buffer is made).
+        if !k1_fits() {
+            s_count(S_NOT_CHOSEN);
+            return None;
+        }
+        return k1_variant(this, idx, shader, entry);
+    }
     let got = {
         let mut g = SPLIT_BUFS.lock().unwrap_or_else(|e| e.into_inner());
         let map = g.get_or_insert_with(HashMap::new);
@@ -1092,8 +1299,7 @@ pub(crate) fn split_select<'p>(
                     }
                     _ => Err(S_NOT_DECODED),
                 };
-                // A budget refusal is not kept: a later piece may find room after none.
-                if r.as_ref().err() != Some(&S_BUDGET) {
+                if keeps(&r) {
                     map.insert(key, r.clone());
                 }
                 r
@@ -1106,6 +1312,8 @@ pub(crate) fn split_select<'p>(
             (Some(b), k, 0)
         }
         Ok(Plan::Shift(d)) => (None, 1 << d, d),
+        // `LARP_MESH_REPACK_K1`: the records are within 64/64 (s = 0: [`split_plan`] cuts only then).
+        Err(S_K_ONE) if k1 && k1_fits() => return k1_variant(this, idx, shader, entry),
         Err(why) => {
             s_count(why);
             return None;
@@ -1299,6 +1507,104 @@ mod tests {
         assert!(admitted > 10_000, "the plan admitted {admitted} cases: NOT EXERCISED");
         assert!(s1_differs, "must fail: s = 1 split at s = 0 never differed: the model cannot fail");
         assert!(d2_differs, "must fail: d = 2 never differed: the model cannot fail");
+    }
+
+    /// `LARP_MESH_REPACK_ONLY`: unset = df4b + 56a8 (the ones faster offline on their own data);
+    /// `all` = every proven program; else the hash prefixes named. Must fail: the default leaves out
+    /// 89a6 / fe66 / ff2a (exact, not faster), a list leaves out what it does not name.
+    #[test]
+    fn repack_only_chooses_the_programs_per_run() {
+        let has = |acts: &Option<Vec<String>>, h: &str| acts.as_ref().is_none_or(|l| l.iter().any(|p| h.starts_with(p.as_str())));
+        let default = acts_from(None);
+        assert_eq!(default, acts_from(Some("  ")));
+        assert!(has(&default, "df4b2c7798c14c90") && has(&default, "56a84ca73fca9a9c"));
+        for h in ["89a622617919c92a", "fe660f2d6d57de76", "ff2afa5e9a460ff0", "5bd95fdec765c0d6", "a6a6702e5c2a8ba9"] {
+            assert!(!has(&default, h), "{h}");
+        }
+        assert_eq!(acts_from(Some("ALL")), None);
+        let named = acts_from(Some("89A62261, fe660f2d;ff2afa5e"));
+        assert!(has(&named, "89a622617919c92a") && has(&named, "fe660f2d6d57de76") && has(&named, "ff2afa5e9a460ff0"));
+        assert!(!has(&named, "df4b2c7798c14c90"));
+    }
+
+    /// The K 1 fit cache is bounded (review: K1_FITS was keyed by buffer generation and never
+    /// shrank); must fail without `k1_room`: the map would hold K1_FITS_CAP + 1 entries.
+    #[test]
+    fn k1_fit_cache_stays_bounded() {
+        let mut m: HashMap<u64, bool> = HashMap::new();
+        for k in 0..(K1_FITS_CAP as u64 + 1) {
+            k1_room(&mut m, &k);
+            m.insert(k, true);
+        }
+        assert!(m.len() <= K1_FITS_CAP, "must fail without k1_room: {} entries", m.len());
+        assert_eq!(m.len(), 1, "the full map was emptied before the new key");
+        // a key already present never empties it
+        let mut f: HashMap<u64, bool> = (0..K1_FITS_CAP as u64).map(|k| (k, true)).collect();
+        k1_room(&mut f, &5);
+        assert_eq!(f.len(), K1_FITS_CAP);
+    }
+
+    /// RECOMPILE-REVIEW-1 P1: a card-budget refusal is kept like every other (nothing gives budget
+    /// back); must fail (the code before): `keeps` false for S_BUDGET.
+    #[test]
+    fn a_budget_refusal_is_kept_for_its_buffer() {
+        assert!(keeps(&Err(S_BUDGET)), "must fail before RECOMPILE-REVIEW-1: the refusal was re-tried every draw");
+        // every outcome is kept, a cut (whether a device made it or not) and each refusal
+        let r = split_plan(&title_bytes(&[(128, 128)]), 0);
+        assert!(!matches!(r, Err(S_K_ONE)), "128/128 cuts to K > 1");
+        assert!(keeps(&r) && keeps(&Err(S_K_ONE)) && keeps(&Err(S_NOT_DECODED)) && keeps(&Err(S_OVER_K)));
+    }
+
+    /// RECOMPILE-REVIEW-1 `LARP_MESH_REPACK_K1`: the switch's values (must fail: off, unset, a
+    /// longer word), the record check agrees with the split's K = 1 refusal on every fitting shape (must
+    /// fail: one vertex or one primitive over 64; a buffer that does not decode), and the proven
+    /// list is the split family's s = 0 programs that gained (must fail: a6a6 instance-packed,
+    /// ff2a flat, a program outside the family).
+    #[test]
+    fn k1_takes_the_64_64_variant_only_on_records_within_64_64() {
+        for v in ["decl64", "DECL64", " 1 ", "on"] {
+            assert!(k1_from(Some(v)), "{v}");
+        }
+        for v in [None, Some(""), Some("0"), Some("off"), Some("decl64x"), Some("split")] {
+            assert!(!k1_from(v), "must fail: {v:?}");
+        }
+        let fit = [vec![(30, 10)], vec![(64, 64)], vec![(20, 8), (64, 1), (1, 64)]];
+        let over = [vec![(65, 10)], vec![(10, 65)], vec![(64, 64), (128, 128)], vec![(30, 10), (65, 64)]];
+        for r in &fit {
+            let d = title_bytes(r);
+            assert!(records_fit64(&d), "{r:?}");
+            assert!(matches!(split_plan(&d, 0), Err(S_K_ONE)), "{r:?}: the split's K = 1 refusal must agree");
+        }
+        for r in &over {
+            assert!(!records_fit64(&title_bytes(r)), "must fail: {r:?}");
+        }
+        // The split's K = 1 is not a fit: (65, 10) uses 12 of its 65 vertices, so the cut is one
+        // run, but the program writes all 65. This is why the K1 path asks records_fit64 even
+        // after S_K_ONE (split_select: `Err(S_K_ONE) if k1 && k1_fits()`).
+        let gap = title_bytes(&[(65, 10)]);
+        assert!(matches!(split_plan(&gap, 0), Err(S_K_ONE)) && !records_fit64(&gap));
+        assert!(!records_fit64(&[7u8; 64]), "must fail: not records");
+        assert!(!records_fit64(&[]), "must fail: empty");
+        for h in K1_PROVEN {
+            assert!(split_entry(h).is_some(), "{h}: not of the split family");
+            assert!(k1_proven(h));
+        }
+        for h in ["a6a6702e5c2a8ba9", "ff2afa5e9a460ff0", "c89489afd89ee7f0", "0a2ea81ca59d6510", "56a84ca73fca9a9c"] {
+            assert!(!k1_proven(h), "must fail: {h}");
+        }
+        // s = 0 only: an instance-packed value of user dword 13 passes the split's admission only
+        // for the shift form, which the K1 path never takes (records_fit64 is asked at s = 0).
+        assert_eq!(split_ud13_admits("fe660f2d6d57de76", 3 << 29), Err(S_SHIFT_UNPROVEN));
+    }
+
+    /// A record buffer already within 64/64 cuts to K = 1: refused before any card buffer is made
+    /// (an amplification stage would split nothing); must fail: 128/128 still cuts (or meets the
+    /// budget without a device). Two records that fit one run together are K = 1 too.
+    #[test]
+    fn split_refuses_a_cut_of_one_run() {
+        assert!(matches!(split_plan(&title_bytes(&[(30, 10)]), 0), Err(S_K_ONE)));
+        assert!(matches!(split_plan(&title_bytes(&[(20, 8), (20, 8)]), 0), Err(S_K_ONE)));
+        assert!(!matches!(split_plan(&title_bytes(&[(128, 128)]), 0), Err(S_K_ONE)));
     }
 
     #[test]
