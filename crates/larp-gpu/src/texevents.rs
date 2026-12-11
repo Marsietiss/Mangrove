@@ -109,6 +109,55 @@ const BOUND: u64 = 256 << 20;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+
+/// LARP-RAM-CUT-1 (D87): `LARP_RAM_UPLOAD_BOUND_MB=<n>` lowers [`BOUND`]
+/// (16..=256 MiB): the upload bytes that wait for a submission, the largest
+/// share of the texture feed's upload heaps (the 12-11 ram-cap walk: 394 MB
+/// of the "D3D12Core mapped" row made by `upload_then`, 368 MB of upload
+/// pieces taken). Past it an event's bytes are read and detiled at the
+/// drain, as past [`BOUND`] before. Unset: [`BOUND`], the old path.
+fn bound_of(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n != 0)
+        .map_or(BOUND, |n| n.clamp(16, BOUND >> 20) << 20)
+}
+
+fn bound() -> u64 {
+    static B: OnceLock<u64> = OnceLock::new();
+    *B.get_or_init(|| bound_of(std::env::var("LARP_RAM_UPLOAD_BOUND_MB").ok().as_deref()))
+}
+
+/// The arena's size: [`ARENA`], or the upload heap's largest piece where
+/// `LARP_RAM_PC_HEAP_MB` makes it smaller (an arena is one piece; a larger
+/// one would be committed, outside the heaps that go back).
+fn arena() -> u64 {
+    ARENA.min(crate::heaps::most(crate::heaps::Kind::Upload))
+}
+
+/// LARP-RAM-CUT-1 (D87): `LARP_RAM_UPLOAD_CARD=1` makes the feed's upload
+/// memory (arenas and own buffers) in card memory the CPU maps
+/// (`Host::card_mapped_buffer_as`: `D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR,
+/// or NVAPI's), so none of it is PC RAM; where the card offers none, the
+/// upload heap as before. The copy reads it on the card. Off (unset): the
+/// upload heap, the old path.
+fn upload_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RAM_UPLOAD_CARD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Upload memory made in card memory by [`upload_card`] since the start.
+static UPLOAD_ON_CARD: AtomicU64 = AtomicU64::new(0);
+
+/// For the RAM count's line: the upload bound in force, the arena's size
+/// and the feed's upload memory made on the card since the start.
+pub(crate) fn ram_counts() -> [u64; 3] {
+    [bound(), arena(), UPLOAD_ON_CARD.load(Relaxed)]
+}
+
+/// [`OWN_UPLOAD`], never over the arena (a cut fits an arena whole).
+fn own_upload() -> u64 {
+    OWN_UPLOAD.min(arena())
+}
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -1102,7 +1151,7 @@ fn read_late(late: &Late, by_drain: bool) {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= bound(),
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
@@ -1232,13 +1281,24 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
+    // LARP_RAM_UPLOAD_CARD=1: card memory the CPU maps first (no PC RAM),
+    // the upload heap where there is none.
+    let make = |len: u64| {
+        upload_card()
+            .then(|| host.card_mapped_buffer_as(crate::hostmem::Pool::Upload, len, false))
+            .flatten()
+            .inspect(|_| {
+                UPLOAD_ON_CARD.fetch_add(1, Relaxed);
+            })
+            .or_else(|| host.upload_buffer(crate::hostmem::Pool::Upload, len))
+    };
     Some(match want {
         Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
+            let (buffer, data) = make(len)?;
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data) = make(arena())?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
@@ -1253,14 +1313,14 @@ impl Queue {
     /// (the made arena, or the one it replaced) is handed back, to be let go
     /// after the lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
+        if len > own_upload() {
             return match made {
                 Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
                 _ => Err(Want::Own(len)),
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > arena()) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),
@@ -1271,7 +1331,8 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping ([`arena`] bytes: `len` is at most
+        // [`own_upload`], which is at most that, on [`PLACEMENT`]).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -5322,5 +5383,26 @@ mod precreate_device_tests {
         assert!(h.texture(Maker::Drain).is_some());
         assert_eq!(PRECREATED_LIVE[0].load(Relaxed), live, "off path pre-creates nothing");
         larp_core::switch::set_override("LARP_MIP_PRECREATE", None);
+    }
+}
+
+#[cfg(test)]
+mod ram_cut_tests {
+    use super::{ARENA, BOUND, OWN_UPLOAD, bound_of};
+
+    /// LARP-RAM-CUT-1 (D87): the upload bound is the old one unless set;
+    /// set, clamped to 16..=256 MiB (must-fail half: a set value is used).
+    #[test]
+    fn the_upload_bound_is_off_by_default_and_clamped() {
+        assert_eq!(bound_of(None), BOUND);
+        assert_eq!(bound_of(Some("0")), BOUND);
+        assert_eq!(bound_of(Some("x")), BOUND);
+        assert_eq!(bound_of(Some("64")), 64 << 20);
+        assert_ne!(bound_of(Some("64")), BOUND);
+        assert_eq!(bound_of(Some("1")), 16 << 20);
+        assert_eq!(bound_of(Some("9999")), BOUND);
+        // With no heap switch an own buffer and the arena keep their sizes,
+        // and a cut always fits an arena.
+        assert!(OWN_UPLOAD <= ARENA);
     }
 }

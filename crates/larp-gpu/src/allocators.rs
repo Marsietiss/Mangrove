@@ -73,12 +73,99 @@ impl<T> Home<T> {
 /// Reset allocators currently held across all threads' [`Home`] pools.
 static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// LARP-RAM-CUT-1 (D87): an allocator's memory is the largest set of lists
+/// it ever held (module text: reused, not given back, at its reset); the
+/// 12-11 ram-cap walk named 238 MB of the "D3D12Core mapped" row made by
+/// `allocators::open` < `HostList::open_side`. Two launch switches, off
+/// (unset or 0) = the old path:
+/// - `LARP_RAM_ALLOC_IDLE=<frames>`: a reset allocator that waited in its
+///   thread's pool that many frames with no list opened on it is released
+///   (made again when a thread needs one more);
+/// - `LARP_RAM_ALLOC_RENEW=<frames>`: an allocator made that many frames ago
+///   is released at its reset instead of returned, so the high-water mark
+///   of one heavy frame (a world load) does not stay for the whole run.
+fn frames_of(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+fn idle_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| frames_of(std::env::var("LARP_RAM_ALLOC_IDLE").ok().as_deref()))
+}
+
+fn renew_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| frames_of(std::env::var("LARP_RAM_ALLOC_RENEW").ok().as_deref()))
+}
+
+/// Whether an allocator last used in `last` (made in `born`) goes at frame
+/// `now`: idle past `idle` frames, or older than `renew` frames (0: never).
+fn goes(now: u64, last: u64, born: u64, idle: u64, renew: u64) -> (bool, bool) {
+    (idle != 0 && now.saturating_sub(last) >= idle, renew != 0 && now.saturating_sub(born) >= renew)
+}
+
+/// Every thread's pool, for [`release_idle`] from the report (a thread that
+/// stopped recording, a world load's, frees nothing that would sweep its
+/// own pool). Registered only with `LARP_RAM_ALLOC_IDLE` set.
+static HOMES: Mutex<Vec<Weak<Home<Arc<Pooled>>>>> = Mutex::new(Vec::new());
+
+/// Releases the reset allocators of `home` unused for `idle` frames (both
+/// kinds), after the pool's lock.
+fn release_idle(home: &Home<Arc<Pooled>>, now: u64, idle: u64) {
+    let gone: Vec<Arc<Pooled>> = {
+        let mut by_kind = home.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let mut old = Vec::new();
+        for q in by_kind.iter_mut() {
+            let (out, kept): (Vec<_>, Vec<_>) = q.drain(..).partition(|p| goes(now, lock(p).frame, p.born, idle, 0).0);
+            *q = kept;
+            old.extend(out);
+        }
+        old
+    };
+    FREE_COUNT.fetch_sub(gone.len(), Relaxed);
+    RAM_GONE[0].fetch_add(gone.len() as u64, Relaxed);
+    drop(gone);
+}
+
+/// [`release_idle`] over every thread's pool (from [`log`]).
+fn release_idle_everywhere() {
+    let idle = idle_frames();
+    if idle == 0 {
+        return;
+    }
+    let now = crate::queue::presented();
+    let homes: Vec<Arc<Home<Arc<Pooled>>>> = {
+        let mut h = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+        h.retain(|w| w.strong_count() != 0);
+        h.iter().filter_map(Weak::upgrade).collect()
+    };
+    for home in homes {
+        release_idle(&home, now, idle);
+    }
+}
+
+/// Allocators released by the two switches since the start: idle, renewed.
+static RAM_GONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the RAM count's line: allocators alive, reset and free, released as
+/// idle, released as renewed (since the start).
+pub(crate) fn ram_counts() -> [u64; 4] {
+    [
+        COUNTS[ALIVE].load(Relaxed),
+        FREE_COUNT.load(Relaxed) as u64,
+        RAM_GONE[0].load(Relaxed),
+        RAM_GONE[1].load(Relaxed),
+    ]
+}
+
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     home: Weak<Home<Arc<Pooled>>>,
     state: Mutex<State>,
+    /// The frame it was made in (`LARP_RAM_ALLOC_RENEW`).
+    born: u64,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
@@ -150,6 +237,19 @@ fn free(pooled: Arc<Pooled>) {
     let Some(home) = pooled.home.upgrade() else {
         return;
     };
+    let (idle, renew) = (idle_frames(), renew_frames());
+    if idle != 0 || renew != 0 {
+        let now = crate::queue::presented();
+        // Renewed: released, not reset (no lease, no thread holds it, no
+        // list the card may run is on it, as for a reset).
+        if goes(now, now, pooled.born, 0, renew).1 {
+            RAM_GONE[1].fetch_add(1, Relaxed);
+            return;
+        }
+        if idle != 0 {
+            release_idle(&home, now, idle);
+        }
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -179,6 +279,25 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{COPY, DIRECT, Home, drain_preserving_capacity};
+
+    /// LARP-RAM-CUT-1 (D87): both switches off unless set; set, an idle or
+    /// old allocator goes and a recently used young one stays (must-fail
+    /// half).
+    #[test]
+    fn idle_and_renew_release_only_when_set() {
+        use super::{frames_of, goes};
+        assert_eq!(frames_of(None), 0);
+        assert_eq!(frames_of(Some("x")), 0);
+        assert_eq!(frames_of(Some("600")), 600);
+        // Off: nothing goes, however old.
+        assert_eq!(goes(10_000, 0, 0, 0, 0), (false, false));
+        // Idle 300: unused 300 frames goes, used last frame stays.
+        assert_eq!(goes(1000, 700, 0, 300, 0), (true, false));
+        assert_eq!(goes(1000, 999, 0, 300, 0), (false, false));
+        // Renew 600: made 600 frames ago goes, made 10 ago stays.
+        assert_eq!(goes(1000, 1000, 400, 0, 600), (false, true));
+        assert_eq!(goes(1000, 1000, 990, 0, 600), (false, false));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -286,7 +405,16 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+                    let home = taken
+                        .home
+                        .get_or_insert_with(|| {
+                            let home = Arc::new(Home::new());
+                            if idle_frames() != 0 {
+                                HOMES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&home));
+                            }
+                            home
+                        })
+                        .clone();
                     let p = take(kind, true, Some(&home))?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
@@ -340,6 +468,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
                 kind,
                 home: home.map(Arc::downgrade).unwrap_or_default(),
                 state: Mutex::default(),
+                born: crate::queue::presented(),
             })
         }
     };
@@ -412,6 +541,7 @@ pub(crate) fn skipped_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
+    release_idle_everywhere();
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE_COUNT.load(Relaxed);
     #[cfg(feature = "diagnostics")]

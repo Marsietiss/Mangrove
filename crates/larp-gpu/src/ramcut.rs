@@ -706,14 +706,29 @@ pub struct Census {
     /// Rows made by the driver / D3D12 / the compiler: resident bytes by
     /// OUR call that made them ([`Namer::caller`]).
     callers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>,
+    /// The `also` regions by the entry that named them (index into `also`),
+    /// sorted by start after the walk: the trim's figures per holder.
+    labels: Vec<(usize, usize, usize)>,
+    /// Resident bytes now per `also` entry.
+    label_resident: Vec<u64>,
 }
 
 impl Census {
+    fn label(&mut self, from: usize, to: usize, idx: usize, resident_pages: usize) {
+        self.labels.push((from, to, idx));
+        if let Some(r) = self.label_resident.get_mut(idx) {
+            *r += (resident_pages * PAGE) as u64;
+        }
+    }
+
     /// [`Census::add`] for a region `[from, to)` wholly in the row: its pages
     /// are trim candidates when the row or module is named in `also`.
     fn add_region(&mut self, row: String, module: &str, from: usize, to: usize, resident: usize) {
-        if resident != 0 && self.also.iter().any(|a| row.contains(a.as_str()) || module.contains(a.as_str())) {
-            self.extra.push((from, to));
+        if resident != 0 {
+            if let Some(idx) = self.also.iter().position(|a| row.contains(a.as_str()) || module.contains(a.as_str())) {
+                self.extra.push((from, to));
+                self.label(from, to, idx, resident);
+            }
         }
         self.add(row, module, to - from, resident);
     }
@@ -748,8 +763,14 @@ impl Census {
             return;
         }
         let exe = "larp.exe (own heap, mimalloc)";
-        if self.also.iter().any(|a| "larp.exe heap".contains(a.as_str()) || a.contains("larp.exe heap")) {
+        if let Some(idx) = self.also.iter().position(|a| "larp.exe heap".contains(a.as_str()) || a.contains("larp.exe heap")) {
             let r = std::mem::take(&mut self.heap_regions);
+            for &(a, b) in &r {
+                self.labels.push((a, b, idx));
+            }
+            if let Some(x) = self.label_resident.get_mut(idx) {
+                *x += heap.resident;
+            }
             self.extra.extend(r);
         }
         if !crate::ramheap::active() {
@@ -821,6 +842,8 @@ fn walk(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize, usiz
         heap: Bytes::default(),
         heap_regions: Vec::new(),
         callers: Default::default(),
+        labels: Vec::new(),
+        label_resident: vec![0; also.len()],
     };
     // The heap sampler's live blocks (sorted): a private region no hook saw
     // made that holds one is mimalloc's (its first arena comes before the
@@ -939,6 +962,7 @@ fn walk(resident: &Resident, title: &Title, namer: &mut Namer, own: (usize, usiz
         }
     }
     c.split_heap(namer.names());
+    c.labels.sort_unstable();
     gpu_only.extend_from_slice(&title.hosted);
     gpu_only.extend_from_slice(&c.extra);
     gpu_only.sort_unstable();
@@ -964,6 +988,9 @@ struct Trim {
     /// Ranges left alone until a time: they came back.
     hot: Vec<(usize, usize, Instant)>,
     totals: [u64; 4],
+    /// Per holder (`LARP_RAM_TRIM_ALSO` entry; the last slot = card-held
+    /// title pages): bytes trimmed and bytes that came back, since start.
+    by: Vec<[u64; 2]>,
     /// Microseconds the last walk's give-back took (its own cost on the
     /// count's thread; the title's cost is the came-back faults).
     last_us: u64,
@@ -987,6 +1014,28 @@ impl Trim {
     /// One walk's cut: what came back of the last walk's runs is counted and
     /// left alone for 60 s; the rest of the resident GPU-only pages leave,
     /// up to `cap` bytes. Returns (trimmed, came back) bytes.
+    /// [`Trim::cut`], with the trimmed and came-back bytes also counted per
+    /// holder: `labels` (sorted) name the `also` regions, `holders` their count;
+    /// a run in none is a card-held title page (the last slot).
+    fn cut_by(&mut self, pages: &[usize], gpu_only: &[(usize, usize)], cap: usize, labels: &[(usize, usize, usize)], holders: usize) -> (u64, u64) {
+        if self.by.len() != holders + 1 {
+            self.by = vec![[0; 2]; holders + 1];
+        }
+        // What came back of the last walk's runs, by holder.
+        for (a, b) in resident_runs(pages, &self.last) {
+            for (l, bytes) in split_by_holder(a, b, labels, holders) {
+                self.by[l][1] += bytes;
+            }
+        }
+        let out = self.cut(pages, gpu_only, cap);
+        for &(a, b) in &self.last {
+            for (l, bytes) in split_by_holder(a, b, labels, holders) {
+                self.by[l][0] += bytes;
+            }
+        }
+        out
+    }
+
     fn cut(&mut self, pages: &[usize], gpu_only: &[(usize, usize)], cap: usize) -> (u64, u64) {
         let now = Instant::now();
         let back = resident_runs(pages, &self.last);
@@ -1201,6 +1250,106 @@ fn line(n: u64, c: &Census, os: (u64, u64, u64), faults: u64, trim: Option<(u64,
     for (pool, bytes) in a.largest(crate::hostmem::Place::Pc) {
         let _ = write!(s, " {} {},", pool.name(), mb(bytes));
     }
+    s.push_str(&mapped_by_maker(c));
+    s
+}
+
+/// LARP-RAM-CUT-1 (D87): the "graphics kernel allocation mapped" rows
+/// (D3D12Core's mappings of the graphics kernel's allocations) by EVERY
+/// maker, our call that made them, with its resident MB (no "others" under
+/// 1 MB hidden in a count: each named), then what those makers are made of:
+/// the heaps of placed buffers by kind (`crate::heaps`) and the command
+/// allocators (`crate::allocators`), with the D87 switches' figures.
+fn mapped_by_maker(c: &Census) -> String {
+    use std::fmt::Write;
+    let mut by: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for (row, callers) in &c.callers {
+        if !row.starts_with("graphics kernel allocation mapped") {
+            continue;
+        }
+        for (who, bytes) in callers {
+            *by.entry(who.as_str()).or_default() += *bytes;
+        }
+    }
+    let mut by: Vec<(&str, u64)> = by.into_iter().collect();
+    by.sort_by(|a, b| b.1.cmp(&a.1));
+    let total: u64 = by.iter().map(|x| x.1).sum();
+    let mut s = String::new();
+    let _ = write!(s, "; D3D12Core mapped by maker ({} MB, {} makers):", mb(total), by.len());
+    for (who, bytes) in &by {
+        let _ = write!(s, " {who} {},", mb(*bytes));
+    }
+    let k = crate::heaps::by_kind();
+    let _ = write!(s, "; placed-buffer heaps (alive, MB, pieces taken MB, empty, released since start):");
+    for (name, v) in ["card", "upload", "read-back", "shared"].iter().zip(k) {
+        let _ = write!(s, " {name} {} {} {} {} {},", v[0], mb(v[1]), mb(v[2]), v[3], v[4]);
+    }
+    let _ = write!(
+        s,
+        " PC heap MB {} (LARP_RAM_PC_HEAP_MB), PC spare {}",
+        mb(crate::heaps::heap_len(crate::heaps::Kind::Upload)),
+        if std::env::var("LARP_RAM_PC_SPARE").is_ok_and(|v| v.trim() == "0") { "off" } else { "kept" }
+    );
+    let u = crate::texevents::ram_counts();
+    let _ = write!(
+        s,
+        "; texture feed uploads: bound {} MB (LARP_RAM_UPLOAD_BOUND_MB), arena {} MB, made in card memory {} (LARP_RAM_UPLOAD_CARD)",
+        mb(u[0]),
+        mb(u[1]),
+        u[2]
+    );
+    let a = crate::allocators::ram_counts();
+    let _ = write!(
+        s,
+        "; command allocators alive {} (reset and free {}), released idle {} (LARP_RAM_ALLOC_IDLE), renewed {} (LARP_RAM_ALLOC_RENEW)",
+        a[0], a[1], a[2], a[3]
+    );
+    s
+}
+
+/// The bytes of run `[a, b)` by holder: the parts inside `labels` (sorted,
+/// apart) to their holder, the rest to slot `holders` (card-held). A run of
+/// resident pages can span two regions side by side.
+fn split_by_holder(a: usize, b: usize, labels: &[(usize, usize, usize)], holders: usize) -> Vec<(usize, u64)> {
+    let mut out = Vec::new();
+    let mut at = a;
+    let mut i = labels.partition_point(|l| l.1 <= a);
+    while at < b {
+        match labels.get(i) {
+            Some(&(la, lb, l)) if la < b => {
+                if at < la {
+                    out.push((holders, (la - at) as u64));
+                    at = la;
+                }
+                let end = lb.min(b);
+                if end > at {
+                    out.push((l.min(holders), (end - at) as u64));
+                    at = end;
+                }
+                i += 1;
+            }
+            _ => {
+                out.push((holders, (b - at) as u64));
+                at = b;
+            }
+        }
+    }
+    out
+}
+
+/// The trim's measured result per holder (MAX / supervisor 18:4x: a cut or
+/// a limit per holder, not an expectation): trimmed since start, came back
+/// since start (pages the owner used again: its cost), net = what stayed
+/// out, and what is resident now.
+fn per_holder(also: &[String], by: &[[u64; 2]], resident: &[u64]) -> String {
+    use std::fmt::Write;
+    let mut s = String::from("; trim by holder (trimmed / came back / net out since start, resident now, MB):");
+    for (i, name) in also.iter().enumerate() {
+        let [t, b] = by.get(i).copied().unwrap_or([0, 0]);
+        let _ = write!(s, " [{name}] {} / {} / {}, {};", mb(t), mb(b), mb(t.saturating_sub(b)), mb(resident.get(i).copied().unwrap_or(0)));
+    }
+    let [t, b] = by.get(also.len()).copied().unwrap_or([0, 0]);
+    let _ = write!(s, " [card-held title pages] {} / {} / {}", mb(t), mb(b), mb(t.saturating_sub(b)));
     s
 }
 
@@ -1242,12 +1391,13 @@ pub fn start() {
             let census = walk(&resident, &title, &mut namer, own, if trim_on { &also } else { &[] });
             let os = os_figures();
             let cut = trim_on.then(|| {
-                let (t, b) = trim.cut(&resident.pages, &census.gpu_only, cap);
+                let (t, b) = trim.cut_by(&resident.pages, &census.gpu_only, cap, &census.labels, also.len());
                 if let Some(f) = COLLECT.get() {
                     f();
                 }
                 (t, b, trim.totals, trim.last_us)
             });
+            let holders = trim_on.then(|| per_holder(&also, &trim.by, &census.label_resident));
             let now_faults = page_faults();
             let faults = now_faults.saturating_sub(last_faults);
             last_faults = now_faults;
@@ -1258,7 +1408,7 @@ pub fn start() {
                     tracing::info!(found, "ram count control: 1 MiB planted through VirtualAlloc after the hooks: recorded with a larp call site {found}");
                 }
             }
-            tracing::info!("{} (walk {} ms)", line(n, &census, os, faults, cut), started.elapsed().as_millis());
+            tracing::info!("{} (walk {} ms)", line(n, &census, os, faults, cut).to_owned() + holders.as_deref().unwrap_or(""), started.elapsed().as_millis());
             drop(census);
             std::thread::sleep(Duration::from_secs(5).saturating_sub(started.elapsed()).max(Duration::from_millis(500)));
         }
@@ -1385,6 +1535,50 @@ mod tests {
         assert!(trim.hot.iter().any(|h| h.0 <= at && at < h.1), "and is left alone for a while");
     }
 
+    /// The trim's per-holder figures: a run inside a named holder's region
+    /// is counted to it (trimmed, then came back once read), a run in none to
+    /// the card-held slot. MUST-FAIL half: the page read again is counted as
+    /// came back to its holder, never to the card-held slot.
+    #[test]
+    fn the_trim_counts_trimmed_and_came_back_per_holder() {
+        use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 2 << 20;
+        // SAFETY: fresh allocations of ours.
+        let a = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let b = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(a != 0 && b != 0);
+        // SAFETY: LEN committed bytes each.
+        unsafe {
+            std::ptr::write_bytes(a as *mut u8, 1, LEN);
+            std::ptr::write_bytes(b as *mut u8, 2, LEN);
+        }
+        let mut labels = vec![(a, a + LEN, 0usize)];
+        labels.sort_unstable();
+        let mut ranges = vec![(a, a + LEN), (b, b + LEN)];
+        ranges.sort_unstable();
+        let mut buffer = Vec::new();
+        let mut trim = Trim::default();
+        let ws = working_set(&mut buffer).unwrap();
+        trim.cut_by(&ws.pages, &ranges, 1 << 30, &labels, 1);
+        assert_eq!(trim.by[0][0], LEN as u64, "holder 0 trimmed whole");
+        assert_eq!(trim.by[1][0], LEN as u64, "the unnamed range counts as card-held");
+        // The holder's first page is used again.
+        // SAFETY: as above.
+        let v = unsafe { std::ptr::read_volatile(a as *const u8) };
+        assert_eq!(v, 1);
+        let ws = working_set(&mut buffer).unwrap();
+        trim.cut_by(&ws.pages, &ranges, 1 << 30, &labels, 1);
+        assert!(trim.by[0][1] >= PAGE as u64, "came back counted to its holder");
+        assert_eq!(trim.by[1][1], 0, "nothing came back to the card-held slot");
+        // A run across both (adjacent allocations) splits at the boundary.
+        let parts = split_by_holder(0x1000_0000, 0x1040_0000, &[(0x1020_0000, 0x1040_0000, 0)], 1);
+        assert_eq!(parts, vec![(1, 0x20_0000), (0, 0x20_0000)]);
+        let parts = split_by_holder(0x1000_0000, 0x1040_0000, &[(0x1010_0000, 0x1020_0000, 0)], 1);
+        assert_eq!(parts, vec![(1, 0x10_0000), (0, 0x10_0000), (1, 0x20_0000)]);
+        let line = per_holder(&["holder".into()], &trim.by, &[0]);
+        assert!(line.contains("[holder]") && line.contains("[card-held title pages]"), "{line}");
+    }
+
     fn empty_census() -> Census {
         Census {
             rows: Default::default(),
@@ -1397,7 +1591,35 @@ mod tests {
             heap: Bytes::default(),
             heap_regions: Vec::new(),
             callers: Default::default(),
+            labels: Vec::new(),
+            label_resident: Vec::new(),
         }
+    }
+
+    /// D87: every maker of the mapped rows is in the line with its MB, from
+    /// every mapped row, summed; a maker of another row is not (must-fail).
+    #[test]
+    fn the_mapped_row_lists_every_maker_with_its_mb() {
+        let mut c = empty_census();
+        let mapped = |n: &str| format!("graphics kernel allocation mapped (private) from D3D12Core.dll+{n}");
+        let mut add = |row: String, who: &str, mib: u64| {
+            *c.callers.entry(row).or_default().entry(who.to_owned()).or_default() += mib << 20;
+        };
+        add(mapped("0x1"), "Host::upload_buffer < texevents::upload_then", 394);
+        add(mapped("0x2"), "Host::upload_buffer < texevents::upload_then", 6);
+        add(mapped("0x1"), "allocators::open < HostList::open_side", 238);
+        for i in 0..14 {
+            add(mapped("0x3"), &format!("small maker {i}"), 3);
+        }
+        add("allocation (private) from nvwgf2umx.dll+0x1".into(), "pipeline::host::mesh_pipeline", 900);
+        let line = mapped_by_maker(&c);
+        assert!(line.contains("D3D12Core mapped by maker (680 MB, 16 makers)"), "{line}");
+        assert!(line.contains("Host::upload_buffer < texevents::upload_then 400,"), "{line}");
+        assert!(line.contains("allocators::open < HostList::open_side 238,"), "{line}");
+        assert!(line.contains("small maker 13 3,"), "{line}");
+        assert!(!line.contains("mesh_pipeline"), "{line}");
+        assert!(line.contains("placed-buffer heaps"), "{line}");
+        assert!(line.contains("command allocators alive"), "{line}");
     }
 
     #[inline(never)]
@@ -1415,9 +1637,14 @@ mod tests {
         let (exe, size) = crate::ramheap::exe_range();
         assert!(exe != 0 && size != 0);
         let mut namer = Namer { modules: Default::default(), frames: Default::default(), names: None };
-        let at = a_caller_of_ours();
+        // A frame of ours outside the count (the count's own functions are
+        // passed over as plumbing): inside `pipeline::make::ram_counts`.
+        let at = crate::pipeline::make::ram_counts as *const () as usize + 1;
         let who = namer.caller(&[at, 0, 0, 0, 0, 0, 0, 0], 0);
-        assert!(who.contains("a_caller_of_ours") || who.starts_with("larp.exe+"), "{who}");
+        assert!(who.contains("ram_counts") || who.starts_with("larp.exe+"), "{who}");
+        let own = a_caller_of_ours();
+        let skipped = namer.caller(&[own, 0, 0, 0, 0, 0, 0, 0], 0);
+        assert!(skipped.contains("ram_counts") || skipped.starts_with("no larp.exe frame") || skipped.starts_with("larp.exe+"), "{skipped}");
         let none = namer.caller(&[0; OURS], at);
         assert!(none.starts_with("no larp.exe frame: thread from"), "{none}");
         assert!(!none.starts_with("larp_gpu"), "{none}");

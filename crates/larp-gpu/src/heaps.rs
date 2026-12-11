@@ -62,11 +62,53 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 
-/// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
-/// where it is larger than [`MOST`] (the caller commits it).
-fn piece_len(size: u64) -> Option<u64> {
+/// The piece a buffer of `size` bytes of `kind` takes (whole 64 KiB
+/// steps); `None` where it is larger than [`most`] (the caller commits it).
+fn piece_len(kind: Kind, size: u64) -> Option<u64> {
     let len = size.max(1).next_multiple_of(STEP);
-    (len <= MOST).then_some(len)
+    (len <= most(kind)).then_some(len)
+}
+
+/// LARP-RAM-CUT-1 (D87): `LARP_RAM_PC_HEAP_MB=<n>` makes the heaps of the
+/// kinds in the PC's memory (upload, read-back, shared) `n` MiB (4..=128)
+/// instead of [`HEAP`]. Each such heap is a graphics kernel allocation the
+/// runtime maps into the process (the count's "D3D12Core mapped" row); its
+/// pages stay resident while it lives, whatever its pieces use: the 12-11
+/// ram-cap walk named 128 MB rows made by the mip level read-back
+/// (`Host::read_now`) and by ray tracing's compacted sizes (a few KB used).
+/// Smaller heaps empty and go back sooner. Unset: [`HEAP`], the old path.
+fn pc_heap_of(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n != 0)
+        .map_or(HEAP, |n| n.clamp(4, HEAP >> 20) << 20)
+}
+
+fn pc_heap() -> u64 {
+    static LEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LEN.get_or_init(|| pc_heap_of(std::env::var("LARP_RAM_PC_HEAP_MB").ok().as_deref()))
+}
+
+/// A heap's size for `kind`: [`HEAP`] on the card, [`pc_heap`] in the PC.
+pub(crate) fn heap_len(kind: Kind) -> u64 {
+    if kind == Kind::Card { HEAP } else { pc_heap() }
+}
+
+/// The largest piece of a heap of `kind`: [`MOST`], or the whole heap where
+/// that is smaller.
+pub(crate) fn most(kind: Kind) -> u64 {
+    MOST.min(heap_len(kind))
+}
+
+/// LARP-RAM-CUT-1 (D87): `LARP_RAM_PC_SPARE=0`: the kinds in the PC's memory
+/// keep no spare empty heap (the card's keeps its own); an empty one goes
+/// back at once. Unset or any other value: one spare each, the old path.
+fn pc_no_spare_of(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "0")
+}
+
+fn pc_no_spare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pc_no_spare_of(std::env::var("LARP_RAM_PC_SPARE").ok().as_deref()))
 }
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -96,6 +138,8 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// Its size ([`heap_len`] when it was made).
+    size: u64,
     /// When a piece was last taken from it (or it was made): a trim on
     /// paging releases a spare only once it has stood unused
     /// [`SPARE_IDLE`] (STREAM-HELP-2).
@@ -104,7 +148,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(self.size)
     }
 }
 
@@ -233,8 +277,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let size = heap_len(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -261,9 +306,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
+    crate::made::at("heap of placed buffers", size);
     HEAPS_MADE.fetch_add(1, Ordering::Relaxed);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -272,7 +317,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
         heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
+        free: Free::first_taken(size, len),
+        size,
         taken_at: Instant::now(),
     };
     let mut pools = pools();
@@ -315,10 +361,12 @@ static HEAPS_MADE: AtomicU64 = AtomicU64::new(0);
 static SPARES_GONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Whether an emptied heap goes when its piece comes back (pure:
-/// [`put_back`]'s decision): only with another empty one of its kind, so
-/// one spare stays, paging or not.
-fn releases(empty: bool, other_empty: bool) -> bool {
-    empty && other_empty
+/// [`put_back`]'s decision): with another empty one of its kind, so one
+/// spare stays, paging or not (STREAM-HELP-2); or where the kind keeps no
+/// spare at all (`no_spare`: LARP-RAM-CUT-1's `LARP_RAM_PC_SPARE=0`, the
+/// PC's kinds only; never set by paging).
+fn releases(empty: bool, other_empty: bool, no_spare: bool) -> bool {
+    empty && (other_empty || no_spare)
 }
 
 /// Whether a trim releases a heap (pure: [`give_back_spares`]' decision):
@@ -332,10 +380,11 @@ pub(crate) fn spares_now() -> [u64; 4] {
     let pools = pools();
     let mut v = [0u64; 4];
     for (kind, pool) in pools.iter().enumerate() {
-        let n = pool.heaps.iter().flatten().filter(|h| h.empty()).count() as u64;
         let at = if kind == Kind::Card as usize { 0 } else { 2 };
-        v[at] += n;
-        v[at + 1] += n * HEAP;
+        for h in pool.heaps.iter().flatten().filter(|h| h.empty()) {
+            v[at] += 1;
+            v[at + 1] += h.size;
+        }
     }
     v
 }
@@ -361,10 +410,11 @@ pub(crate) fn give_back_spares() -> [u64; 4] {
     for (kind, h) in gone {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         let at = if kind == Kind::Card as usize { 0 } else { 2 };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
         v[at] += 1;
-        v[at + 1] += HEAP;
+        v[at + 1] += h.size;
         drop(h);
     }
     for (i, n) in v.iter().enumerate() {
@@ -386,7 +436,8 @@ pub(crate) fn spares_gone() -> [u64; 4] {
 
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back"); paging keeps the rule (STREAM-HELP-2, [`SPARE_IDLE`]).
+/// "Heaps go back"); paging keeps the rule (STREAM-HELP-2, [`SPARE_IDLE`]);
+/// `LARP_RAM_PC_SPARE=0` keeps no spare in the PC's kinds (LARP-RAM-CUT-1).
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pools = pools();
@@ -395,13 +446,25 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         h.free.give_back(at, len);
         let empty = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
         let other = empty && pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if releases(empty, other) { pool.heaps[heap].take() } else { None }
+        let no_spare = kind != Kind::Card as usize && pc_no_spare();
+        if releases(empty, other, no_spare) {
+            // (a spare: it went only because LARP_RAM_PC_SPARE=0 keeps none)
+            pool.heaps[heap].take().map(|h| (h, !other))
+        } else {
+            None
+        }
     };
     // Dropped outside the lock: the host's release of the heap.
-    if let Some(h) = released {
+    if let Some((h, spare)) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        if spare {
+            let at = if kind == Kind::Card as usize { 0 } else { 2 };
+            SPARES_GONE[at].fetch_add(1, Ordering::Relaxed);
+            SPARES_GONE[at + 1].fetch_add(h.size, Ordering::Relaxed);
+        }
         drop(h);
     }
 }
@@ -481,7 +544,7 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = piece_len(size)?;
+    let len = piece_len(kind, size)?;
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -582,12 +645,33 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > most(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+/// Heaps released since the start, by kind (the RAM count's line).
+static GONE_BY_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// LARP-RAM-CUT-1 (D87), for the RAM count's line: per kind (card, upload,
+/// read-back, shared) the heaps alive, their bytes, the bytes their pieces
+/// take, the empty heaps among them and the heaps released since the start.
+pub(crate) fn by_kind() -> [[u64; 5]; 4] {
+    let pools = pools();
+    std::array::from_fn(|k| {
+        let mut v = [0u64; 5];
+        for h in pools[k].heaps.iter().flatten() {
+            v[0] += 1;
+            v[1] += h.size;
+            v[2] += h.size - h.free.bytes;
+            v[3] += u64::from(h.empty());
+        }
+        v[4] = GONE_BY_KIND[k].load(Ordering::Relaxed);
+        v
+    })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -611,10 +695,14 @@ mod tests {
     fn the_only_empty_heap_stays_the_spare_also_while_paging_and_a_trim_takes_only_an_idle_one() {
         // put_back: the only empty heap of its kind stays (STREAM-HELP-2: no
         // hold releases it while paging); with another empty one it goes.
-        assert!(!releases(true, false));
-        assert!(releases(true, true));
+        assert!(!releases(true, false, false));
+        assert!(releases(true, true, false));
         // (F) a heap with pieces taken never goes.
-        assert!(!releases(false, true));
+        assert!(!releases(false, true, false));
+        // LARP-RAM-CUT-1: only LARP_RAM_PC_SPARE=0 (no_spare) releases the
+        // lone empty heap; even then a heap with pieces taken stays.
+        assert!(releases(true, false, true));
+        assert!(!releases(false, false, true));
         // A trim: an empty heap unused for SPARE_IDLE goes.
         assert!(idle_spare(true, SPARE_IDLE));
         assert!(idle_spare(true, Duration::from_secs(60)));
@@ -625,14 +713,37 @@ mod tests {
         assert!(!idle_spare(false, Duration::from_secs(60)));
     }
 
+    /// LARP-RAM-CUT-1 (D87): the PC heap size and the PC spare switches
+    /// are off unless set; set, the size is clamped and pieces never
+    /// outgrow the heap (must-fail half: a 32 MiB piece in a 16 MiB heap).
+    #[test]
+    fn pc_heap_size_and_spare_are_off_by_default_and_bounded() {
+        assert_eq!(pc_heap_of(None), HEAP);
+        assert_eq!(pc_heap_of(Some("0")), HEAP);
+        assert_eq!(pc_heap_of(Some("junk")), HEAP);
+        assert_eq!(pc_heap_of(Some("16")), 16 << 20);
+        assert_eq!(pc_heap_of(Some("1")), 4 << 20);
+        assert_eq!(pc_heap_of(Some("4096")), HEAP);
+        assert!(!pc_no_spare_of(None));
+        assert!(!pc_no_spare_of(Some("1")));
+        assert!(pc_no_spare_of(Some("0")));
+        // A piece fits its heap: MOST where the heap is larger, the heap
+        // where it is smaller.
+        let small = pc_heap_of(Some("16"));
+        assert!(MOST.min(small) <= small);
+        assert_ne!(MOST.min(small), MOST);
+        // The card's heap is never the switch's.
+        assert_eq!(heap_len(Kind::Card), HEAP);
+    }
+
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {
-        assert_eq!(piece_len(0), Some(STEP));
-        assert_eq!(piece_len(STEP + 1), Some(2 * STEP));
-        assert_eq!(piece_len(MOST - 1), Some(MOST));
-        assert_eq!(piece_len(MOST), Some(MOST));
+        assert_eq!(piece_len(Kind::Card, 0), Some(STEP));
+        assert_eq!(piece_len(Kind::Card, STEP + 1), Some(2 * STEP));
+        assert_eq!(piece_len(Kind::Card, MOST - 1), Some(MOST));
+        assert_eq!(piece_len(Kind::Card, MOST), Some(MOST));
         // Larger buffers are committed, not placed.
-        assert_eq!(piece_len(MOST + 1), None);
+        assert_eq!(piece_len(Kind::Card, MOST + 1), None);
     }
 
     /// A heap as large as its largest piece: that piece fills it and
