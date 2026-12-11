@@ -232,7 +232,38 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Release defaults (user 12-11 18:4x: "set the good switches as default"): the streaming and
+/// CPU-help switches judged on the user's drive play-stream4 (STREAM-HELP-2 db82533f, 12-11 18:3x:
+/// >33 ms frames 137 -> 12 a minute vs the drive before). Each is set only when the environment
+/// does not name it, so `VAR=0` (or any value) still wins. `LARP_RELEASE_DEFAULTS=0` turns all off.
+const RELEASE_DEFAULTS: &[(&str, &str)] = &[
+    ("LARP_CPU_HELP", "1"),
+    ("LARP_CPU_HELP_TEXTURES_LOW_MB", "512"),
+    ("LARP_CPU_HELP_MEM_LOW_MB", "512"),
+    ("LARP_STREAM_QUEUE", "1"),
+    ("LARP_STREAM_BACKOFF", "floor"),
+    ("LARP_STREAM_FLOOR_MB", "1024"),
+    ("LARP_STREAM_NAME", "1"),
+    ("LARP_STREAM_BOOST", "1"),
+    ("LARP_STREAM_MEM", "1"),
+    ("LARP_STREAM_TRIM", "1"),
+    ("LARP_LOG_ASYNC", "1"),
+];
+
+fn release_defaults() {
+    if std::env::var_os("LARP_RELEASE_DEFAULTS").is_some_and(|v| v == "0") {
+        return;
+    }
+    for (k, v) in RELEASE_DEFAULTS {
+        if std::env::var_os(k).is_none() {
+            // SAFETY: first thing in main, before any thread of ours exists or reads the environment.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    release_defaults();
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
