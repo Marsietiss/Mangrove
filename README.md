@@ -1,3 +1,33 @@
+# Mangrove (larpgrove): a performance fork of LarpCity
+
+[![Latest Release](https://img.shields.io/github/v/release/Marsietiss/Mangrove?label=latest%20release)](https://github.com/Marsietiss/Mangrove/releases/latest)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+**Download:** [latest release](https://github.com/Marsietiss/Mangrove/releases/latest): unzip, run `configure.cmd` once (it points the
+package at your own copy of the game), then `Play.cmd`. **This repository and its releases contain no game files.**
+
+This branch is [LarpCity](https://github.com/larpcity/larp) (upstream v1.3.1-rc.4) plus our performance work for
+NVIDIA RTX cards, tested on an RTX 5080 / Ryzen 9 9950X3D / 32 GB. Everything new sits behind a `LARP_*` switch; the
+ones judged on real play are on by default and each can be turned off in `user.env`.
+
+### What is different from upstream LarpCity
+
+| change | switch (default) | measured |
+|---|---|---|
+| Streaming help: textures the game is about to use are made ahead on a helper thread, named when the game creates them; the queue keeps them during streaming bursts; memory relief only under 1 GB free; spare heaps kept instead of made and freed every frame | `LARP_STREAM_QUEUE`, `_NAME`, `_BACKOFF=floor`, `_MEM`, `_TRIM`, `_BOOST` (on) | 17 min drive: frames over 33 ms 137 -> 12 a minute, over 100 ms 3.5 -> 0.9 a minute vs the build before |
+| CPU help: the game's texture copies made ahead; card upload copies skipped when the bytes did not change | `LARP_CPU_HELP=1`, `LARP_CPU_HELP_TEXTURES_LOW_MB=512`, `LARP_CPU_HELP_MEM_LOW_MB=512` (on) | ~15,900 textures a drive made before first use |
+| Log lines written off the game's threads | `LARP_LOG_ASYNC=1` (on) | removed a 1 s freeze under paging |
+| RAM count / cut (pipeline cap, trims) | `LARP_RAM*` (off) | work in progress, not a win yet |
+
+Turn every default above off at once with `LARP_RELEASE_DEFAULTS=0` in `user.env`; any single switch set there wins over its default.
+
+Known issues: RAM use is high (every graphics pipeline is kept for smooth play; a cap is being worked on); rare
+freezes just over 1 s while Windows is paging.
+
+Everything below is the upstream LarpCity README.
+
+---
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
