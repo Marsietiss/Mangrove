@@ -13268,12 +13268,7 @@ impl HostList {
             let (old, used, _) = c.as_ref()?;
             // SAFETY: a live buffer.
             let size = unsafe { old.GetDesc().Width };
-            if *used + room > size {
-                let size = (size * 2).max(room.next_power_of_two()).min(CARD_CONSTANTS_MAX);
-                if room > size {
-                    CARD_CONSTANTS_FULL.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
+            if let CardRoom::Grow(size) = card_room(*used, room, size, true) {
                 let Some(buffer) = host.uav_buffer(Pool::Bind, size) else {
                     CARD_CONSTANTS_FULL.fetch_add(1, Ordering::Relaxed);
                     return None;
@@ -13288,11 +13283,11 @@ impl HostList {
         let (buffer, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
         // SAFETY: a live buffer (its size: `SIZE` unless the switch above grew it).
-        if *used + room > if card_constants_grow() { unsafe { buffer.GetDesc().Width } } else { SIZE } {
+        let size = if card_constants_grow() { unsafe { buffer.GetDesc().Width } } else { SIZE };
+        let CardRoom::At(at) = card_room(*used, room, size, false) else {
             CARD_CONSTANTS_FULL.fetch_add(1, Ordering::Relaxed);
             return None;
-        }
-        let at = *used;
+        };
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes.
@@ -20891,6 +20886,66 @@ pub(crate) fn card_constants_grow() -> bool {
 
 /// The largest a list's buffer of copies on the card grows to with [`card_constants_grow`].
 pub(crate) const CARD_CONSTANTS_MAX: u64 = 256 << 20;
+
+/// Where a list's copy on the card of `room` bytes goes, in its buffer of `size` bytes of which
+/// `used` are taken (ROOT-VIEWS-FIX-1): at byte `used`; in a new buffer of the size given
+/// ([`card_constants_grow`]); or nowhere (the copy fails and its view reads zeros).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardRoom {
+    At(u64),
+    Grow(u64),
+    Full,
+}
+
+pub(crate) fn card_room(used: u64, room: u64, size: u64, grow: bool) -> CardRoom {
+    if used + room <= size {
+        return CardRoom::At(used);
+    }
+    if !grow {
+        return CardRoom::Full;
+    }
+    // (Only ever larger, up to the cap: a full buffer at the cap is never replaced by another.)
+    let grown = (size * 2).max(room.next_power_of_two()).min(CARD_CONSTANTS_MAX);
+    if room > grown || grown <= size { CardRoom::Full } else { CardRoom::Grow(grown) }
+}
+
+/// ROOT-VIEWS-FIX-1: one list's copies on the card at the 12-12 rv-warm rate (~17,000 a frame,
+/// most of 512 bytes' room) through [`card_room`] as `card_constants_in` takes them. Must fail:
+/// with the old fixed 1 MiB every copy past the 2,048th finds no room (its view reads zeros: the
+/// stretching); growing, none does, and no two copies share a byte of one buffer.
+#[test]
+fn a_list_of_many_copies_on_the_card_reads_no_zeros_when_its_buffer_grows() {
+    let take = |grow: bool| {
+        let (mut size, mut used, mut buffers, mut lost) = (1u64 << 20, 0u64, 1usize, 0usize);
+        let mut spans: Vec<(usize, u64, u64)> = Vec::new();
+        for k in 0..17_000u64 {
+            let room = if k % 7 == 0 { 256 } else { 512 };
+            if let CardRoom::Grow(s) = card_room(used, room, size, grow) {
+                (size, used, buffers) = (s, 0, buffers + 1);
+            }
+            match card_room(used, room, size, false) {
+                CardRoom::At(at) => {
+                    spans.push((buffers, at, at + room));
+                    used = at + room;
+                }
+                _ => lost += 1,
+            }
+        }
+        spans.sort_unstable();
+        let overlap = spans.windows(2).any(|w| w[0].0 == w[1].0 && w[1].1 < w[0].2);
+        (lost, overlap, size, buffers)
+    };
+    let (lost, overlap, ..) = take(false);
+    assert!(lost > 14_000, "the old 1 MiB must lose the copies past its room (else the test proves nothing): {lost}");
+    assert!(!overlap);
+    let (lost, overlap, size, buffers) = take(true);
+    assert_eq!(lost, 0, "growing, no copy may find no room");
+    assert!(!overlap, "two copies share bytes of one buffer");
+    assert!(size <= CARD_CONSTANTS_MAX && buffers <= 5, "{size} {buffers}");
+    // Past the cap: nowhere, never a buffer too small.
+    assert_eq!(card_room(0, CARD_CONSTANTS_MAX + 256, 1 << 20, true), CardRoom::Full);
+    assert_eq!(card_room(CARD_CONSTANTS_MAX - 256, 512, CARD_CONSTANTS_MAX, true), CardRoom::Full);
+}
 
 /// Copies on the card that found no room in their list's buffer since the last frame-rate line
 /// (their views read zeros), any route; and the buffers grown ([`card_constants_grow`]).
