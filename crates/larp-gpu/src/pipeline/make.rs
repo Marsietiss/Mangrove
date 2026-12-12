@@ -1109,6 +1109,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
         }
+        if p.computes() {
+            // COMPILE-SPEED-1: the next start's first set ([`is_first`]); nothing with it off.
+            note_dispatched(&p.key);
+        }
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
@@ -2493,11 +2497,73 @@ fn first_drawn() -> &'static std::collections::HashSet<String> {
 /// Whether `p` is of the first set: a compute pipeline, a graphics pipeline a
 /// draw of an earlier run asked for, or the quad mask variant of one.
 fn is_first(p: &Pending) -> bool {
-    first_of(p.computes(), &p.key, p.base.as_deref().map(Pending::key), first_drawn())
+    if p.computes() {
+        return compute_first(&p.key, first_dispatched());
+    }
+    first_of(false, &p.key, p.base.as_deref().map(Pending::key), first_drawn())
 }
 
 fn first_of(computes: bool, key: &str, base: Option<&str>, drawn: &std::collections::HashSet<String>) -> bool {
     computes || drawn.contains(key) || base.is_some_and(|b| drawn.contains(b))
+}
+
+/// A compute pipeline is of the first set if a dispatch of an earlier run asked for it,
+/// or, with no such list yet (`dispatched-computes.txt`, written with the switch on), every one.
+fn compute_first(key: &str, dispatched: &std::collections::HashSet<String>) -> bool {
+    dispatched.is_empty() || dispatched.contains(key)
+}
+
+/// The file of the compute pipelines dispatches asked for, beside the blobs: one key a line,
+/// appended at a first ask with `LARP_WARM_FIRST` on ([`note_dispatched`]).
+const DISPATCHED_FILE: &str = "dispatched-computes.txt";
+
+/// The compute pipelines dispatches of earlier runs asked for, read once.
+fn first_dispatched() -> &'static std::collections::HashSet<String> {
+    static DISPATCHED: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    DISPATCHED.get_or_init(|| {
+        super::blobs::dir()
+            .and_then(|dir| std::fs::read(dir.join(DISPATCHED_FILE)).ok())
+            .map_or_else(std::collections::HashSet::new, |bytes| dispatched_keys(&bytes))
+    })
+}
+
+/// The whole keys (32 hex digits) of a dispatched list; a torn last line is left out.
+fn dispatched_keys(bytes: &[u8]) -> std::collections::HashSet<String> {
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|l| std::str::from_utf8(l).ok())
+        .map(str::trim)
+        .filter(|l| l.len() == 32 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Compute pipelines asked for by a dispatch in this run and not written yet.
+static DISPATCHED_NEW: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A dispatch asked for compute pipeline `key` (at most once a pipeline a run, `ready`).
+fn note_dispatched(key: &str) {
+    if warm_first() != WarmFirst::Off && !first_dispatched().contains(key) {
+        DISPATCHED_NEW.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_owned());
+    }
+}
+
+/// Appends the keys [`note_dispatched`] took ([`progress`], every 250 ms).
+fn save_dispatched() {
+    let new = std::mem::take(&mut *DISPATCHED_NEW.lock().unwrap_or_else(|e| e.into_inner()));
+    if new.is_empty() {
+        return;
+    }
+    let Some(dir) = super::blobs::dir() else { return };
+    let text: String = new.iter().map(|k| format!("{k}\n")).collect();
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(DISPATCHED_FILE))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    if let Err(e) = written {
+        tracing::debug!(error = %e, "pipelines (LARP_WARM_FIRST): the dispatched list was not written");
+    }
 }
 
 /// First-set pipelines queued and not made yet.
@@ -2548,6 +2614,7 @@ fn warm_first_begin() {
     tracing::info!(
         ?mode,
         drawn_before = drawn,
+        computes_dispatched_before = first_dispatched().len(),
         "pipelines (LARP_WARM_FIRST, COMPILE-SPEED-1): the hold waits for the first set only (every compute pipeline, \
          the graphics pipelines draws of earlier runs asked for and their quad mask variants); the rest is made behind \
          the world (drawn) or at its first use (lazy); a draw or dispatch waits for any pipeline not made"
@@ -2575,7 +2642,9 @@ fn warm_first_hold_ends(mode: WarmFirst, waiting: u64) {
     let mut dropped = 0u64;
     if mode == WarmFirst::Lazy {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        for p in queue.queued.drain(..) {
+        let q = &mut *queue;
+        let later: Vec<Arc<Pending>> = q.later_compute.drain(..).chain(q.queued.drain(..)).collect();
+        for p in later {
             if p.queue_state.compare_exchange(QUEUED, NOT_QUEUED, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 WAITING.fetch_sub(1, Ordering::Relaxed);
                 dropped += 1;
@@ -2697,6 +2766,7 @@ fn progress() {
             let mode = warm_first();
             if mode != WarmFirst::Off {
                 warm_first_in_play(hold, waiting);
+                save_dispatched();
             }
             if held_left(mode, hold, waiting, FIRST_LEFT.load(Ordering::Relaxed)) == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
@@ -2924,6 +2994,9 @@ struct Queue {
     /// COMPILE-SPEED-1 (`LARP_WARM_FIRST`): graphics pipelines of the first
     /// set ([`is_first`]), ahead of [`Queue::queued`]. Empty with it off.
     first_queued: VecDeque<Arc<Pending>>,
+    /// COMPILE-SPEED-1: compute pipelines outside the first set (none dispatched them in
+    /// an earlier run), after the first set's lane. Empty with it off.
+    later_compute: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
@@ -2939,6 +3012,7 @@ impl Queue {
         Self {
             compute_queued: VecDeque::new(),
             first_queued: VecDeque::new(),
+            later_compute: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             started: BTreeSet::new(),
@@ -2962,7 +3036,11 @@ impl Queue {
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
-            self.compute_queued.push_back(p.clone());
+            if warm_first() != WarmFirst::Off && !is_first(p) {
+                self.later_compute.push_back(p.clone());
+            } else {
+                self.compute_queued.push_back(p.clone());
+            }
         } else if warm_first() != WarmFirst::Off && is_first(p) {
             self.first_queued.push_back(p.clone());
         } else {
@@ -2985,6 +3063,10 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
             .or_else(|| Self::pop_lane(&mut self.first_queued, &self.compiling))
+            .or_else(|| {
+                std::iter::from_fn(|| self.later_compute.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
             .or_else(|| self.pop_graphics())?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
@@ -5180,6 +5262,17 @@ mod warm_first_tests {
         assert_eq!(held_left_of(true, true, 105_000, 12), 12);
         assert_eq!(held_left_of(true, false, 105_000, 0), 105_000, "after the hold: the whole queue");
         assert_eq!(held_left(WarmFirst::Off, true, 9, 0), 9);
+    }
+
+    #[test]
+    fn a_compute_pipeline_is_first_if_dispatched_before_or_with_no_list() {
+        let none = HashSet::new();
+        assert!(compute_first("c1", &none), "no list yet: every compute pipeline");
+        let listed: HashSet<String> = ["c1".to_owned()].into();
+        assert!(compute_first("c1", &listed));
+        assert!(!compute_first("c2", &listed), "never dispatched: made behind the world");
+        let keys = dispatched_keys(b"0123456789abcdef0123456789abcdef\nshort\n0123456789abcdef0123456789abcdeF\n0123456789ab");
+        assert_eq!(keys.len(), 2, "whole keys only, a torn last line left out: {keys:?}");
     }
 
     #[test]
