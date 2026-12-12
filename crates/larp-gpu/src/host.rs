@@ -15629,7 +15629,8 @@ impl Meter {
             }
             // (PERF-PORT-1: with `LARP_ROOT_VIEWS=1` only, so a zero here is a count, not an
             // observer that was never armed; off, the frame line is as before.)
-            if larp_shader::emit::root_views() {
+            // (ROOT-VIEWS-FIX-1: or any direct views, `larp_shader::emit::direct_views`.)
+            if larp_shader::emit::direct_views() {
                 let d = crate::draw::DIRECT_ALIGN.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
                 tracing::info!(
                     "table constant views bound as root SRVs, per frame: {:.0}; not on 256 bytes {:.0}, not on 16 {:.0}, \
@@ -15640,6 +15641,20 @@ impl Meter {
                     d[3] as f64 / line_frames,
                     if d[0] > 0 { d[4] as f64 / d[0] as f64 } else { 0.0 },
                 );
+                // ROOT-VIEWS-FIX-1 (`LARP_DIRECT_BUFFERS_HOST=1` only, so its zeros are counts): where
+                // the table buffer views read through root views of their own took their bytes.
+                if crate::draw::direct_buffers_host() {
+                    let r = crate::draw::DIRECT_BUFFER_ROUTE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / line_frames);
+                    tracing::info!(
+                        "table buffer views bound as root views, per frame (LARP_DIRECT_BUFFERS_HOST): on their host copy {:.0}, \
+                         copied on the card from it {:.0}, no host copy (title memory, as before) {:.0}, \
+                         none readable (zeros) {:.0}",
+                        r[0],
+                        r[1],
+                        r[2],
+                        r[3],
+                    );
+                }
             }
             crate::made::log(line_frames);
             crate::allocators::log(line_frames);

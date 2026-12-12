@@ -255,6 +255,15 @@ fn root_views_line() {
                 "LARP_ROOT_VIEWS=1: table constant views read at fixed offsets go through root views of their own (PR #3458); \
                  LARP_DIRECT_CBV as root CBVs (NVIDIA only), LARP_DIRECT_BUFFERS also buffer views"
             );
+        } else if larp_shader::emit::direct_views() {
+            // ROOT-VIEWS-FIX-1 (`LARP_DIRECT_ALONE=1`): the two forms without the root views.
+            tracing::info!(
+                direct_cbv = larp_shader::emit::direct_cbv(),
+                direct_buffers = larp_shader::emit::direct_buffers(),
+                "LARP_DIRECT_ALONE=1 without LARP_ROOT_VIEWS: LARP_DIRECT_CBV reads table constant views as root CBVs \
+                 (NVIDIA only), LARP_DIRECT_BUFFERS table buffer views through root SRVs of their own; \
+                 every other view through the lists"
+            );
         } else if cbv || buffers {
             tracing::warn!(
                 cbv,

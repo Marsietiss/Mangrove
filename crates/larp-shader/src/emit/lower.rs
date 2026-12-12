@@ -121,7 +121,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     // The table constant views read as root SRVs, best first: the first `keep`.
     // PERF-PORT-1: only with `LARP_ROOT_VIEWS=1` ([`root_views`]); off, no view is a candidate,
     // so every attempt below runs as before PR #3458 (no `Direct`, no clash, no budget retry).
-    let mut candidates = if LISTS.get() || !root_views() { Vec::new() } else { direct_candidates(parts, &fixed.scalar) };
+    // ROOT-VIEWS-FIX-1: or with `LARP_DIRECT_ALONE=1`, `LARP_DIRECT_CBV` / `LARP_DIRECT_BUFFERS`
+    // without it ([`direct_views`]; with `LARP_ROOT_VIEWS=1` it is this as before).
+    let mut candidates = if LISTS.get() || !direct_views() { Vec::new() } else { direct_candidates(parts, &fixed.scalar) };
     #[cfg(test)]
     candidates.splice(0..0, FORCED_DIRECT.take());
     let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
@@ -262,11 +264,14 @@ fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> Vec<((u8, u3
             // `LARP_DIRECT_BUFFERS`: a buffer view read the same way too (not for the programs
             // whose reads past a view's end must give zero, `by_hash::BOUNDED_SCALAR_READS`).
             let buffers = direct_buffers() && !super::by_hash::current_lowering().bounded_scalar_reads;
+            // ROOT-VIEWS-FIX-1: a constant view is one with `LARP_ROOT_VIEWS` (every one, as
+            // before), or alone ([`direct_alone`]) with `LARP_DIRECT_CBV` only.
+            let constants = root_views() || direct_cbv();
             #[cfg(debug_assertions)]
             if srv {
                 SRV_PLACES.with(|s| s.borrow_mut().insert((rp.slot, dword / 8)));
             }
-            let read = (d.role == Role::Resource && matches!(d.source, Source::Loaded { .. }) && (!srv || buffers))
+            let read = (d.role == Role::Resource && matches!(d.source, Source::Loaded { .. }) && if srv { buffers } else { constants })
                 .then(|| fixed_end(d.site))
                 .flatten();
             let e = places.entry((rp.slot, dword / 8)).or_insert(Some((0, 0)));
@@ -2578,6 +2583,33 @@ pub(super) fn with_root_views<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let r = f();
     TEST_ROOT_VIEWS.set(was);
     r
+}
+
+/// `LARP_DIRECT_ALONE=1` (ROOT-VIEWS-FIX-1, launch, read once; off unless set): [`direct_cbv`]
+/// and [`direct_buffers`] act without [`root_views`], each on its own: `LARP_DIRECT_CBV` alone
+/// reads the table constant views as root CBVs (and no buffer view directly), `LARP_DIRECT_BUFFERS`
+/// alone reads the table buffer views through root SRVs of their own (and every constant view
+/// through the lists). With `LARP_ROOT_VIEWS=1` it changes nothing; off (the default), both act
+/// only with it, as before. So each of the three can be judged alone in one exe.
+pub fn direct_alone() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIRECT_ALONE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::switch_on("LARP_DIRECT_ALONE"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_DIRECT_ALONE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a translation reads any table view through a root view of its own: with
+/// [`root_views`], or with [`direct_alone`] and one of [`direct_cbv`], [`direct_buffers`]
+/// (ROOT-VIEWS-FIX-1). Off: no candidate, every lowering as before PR #3458.
+pub fn direct_views() -> bool {
+    root_views() || (direct_alone() && (direct_cbv() || direct_buffers()))
 }
 
 /// `LARP_DIRECT_BUFFERS=1` (Larp-perf, off unless set): a table's buffer view the program reads

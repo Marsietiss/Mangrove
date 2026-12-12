@@ -153,7 +153,9 @@ impl Shader {
                 // them, through the lists (`shader_replace::has`).
                 // (PERF-PORT-1: only with `LARP_ROOT_VIEWS=1`; off, every program's one translation
                 // reads them so, and no `shader-lists.dxil` entry is made.)
-                let lists = larp_shader::emit::root_views() && crate::shader_replace::has(&self.hash, self.stage);
+                // (ROOT-VIEWS-FIX-1: or any direct views, `larp_shader::emit::direct_views`; the same
+                // as before with `LARP_DIRECT_ALONE` off.)
+                let lists = larp_shader::emit::direct_views() && crate::shader_replace::has(&self.hash, self.stage);
                 let mut done = translate(&self.container, false, lists);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made

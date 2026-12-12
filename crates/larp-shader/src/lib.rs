@@ -202,7 +202,13 @@ pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::f
     // (`emit::root_views`): keyed as unset then, so setting them alone keeps every key.
     if (name.eq_ignore_ascii_case("LARP_DIRECT_CBV") || name.eq_ignore_ascii_case("LARP_DIRECT_BUFFERS"))
         && !emit::root_views()
+        && !emit::direct_alone()
     {
+        return None;
+    }
+    // ROOT-VIEWS-FIX-1: `LARP_DIRECT_ALONE` changes a translation only without `LARP_ROOT_VIEWS`
+    // and with one of the two forms on (`emit::direct_views`): keyed as unset otherwise.
+    if name.eq_ignore_ascii_case("LARP_DIRECT_ALONE") && (emit::root_views() || !emit::direct_views()) {
         return None;
     }
     if name.eq_ignore_ascii_case("LARP_MESH_REPACK") {
@@ -215,8 +221,8 @@ pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::f
 }
 
 /// PERF-PORT-1's translator switches ([`key_value`]).
-const PERF_PORT_1_SWITCHES: [&str; 5] =
-    ["LARP_ROOT_VIEWS", "LARP_DIRECT_CBV", "LARP_DIRECT_BUFFERS", "LARP_LOOP_EXIT", "LARP_JOIN_EDGES"];
+const PERF_PORT_1_SWITCHES: [&str; 6] =
+    ["LARP_ROOT_VIEWS", "LARP_DIRECT_CBV", "LARP_DIRECT_BUFFERS", "LARP_LOOP_EXIT", "LARP_JOIN_EDGES", "LARP_DIRECT_ALONE"];
 
 #[cfg(test)]
 #[test]
@@ -299,6 +305,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DIRECT_BUFFERS",
     // (PERF-PORT-1: upstream PR #3458's root views of table constant views, behind a switch.)
     "LARP_ROOT_VIEWS",
+    // (ROOT-VIEWS-FIX-1: the two forms above without it.)
+    "LARP_DIRECT_ALONE",
     // (PERF-PORT-1: ambrosia-works ca64b8f7, default off on every host; `1` asks for them on any vendor.)
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",

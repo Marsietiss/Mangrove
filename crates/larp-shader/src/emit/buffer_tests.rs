@@ -1988,6 +1988,71 @@ mod gpu {
         }
     }
 
+    /// ROOT-VIEWS-FIX-1, `LARP_DIRECT_ALONE`: without `LARP_ROOT_VIEWS`, `LARP_DIRECT_CBV` alone
+    /// reads a table's constant view as a root CBV and leaves its buffer views in the lists, and
+    /// `LARP_DIRECT_BUFFERS` alone reads its buffer views through root SRVs and leaves its
+    /// constant views in the lists (byte for byte the lists' translation). Must fail: with the
+    /// switch off each case is the lists' translation, so the on cases differ from it.
+    #[test]
+    fn direct_alone_makes_each_form_act_without_root_views() {
+        use super::super::{DirectConstant, SLOT_DIRECT_BASE};
+        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
+        body.push(vop1(0x001, 0, sgpr(17)));
+        let direct = [DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 1, end: 32 }];
+        // (alone, cbv, buffers, kind) -> the shader and its lists' translation, root views off.
+        let build = |alone: bool, cbv: bool, buffers: bool, kind: ResourceType| {
+            let prev = (
+                lower::TEST_DIRECT_ALONE.replace(Some(alone)),
+                lower::TEST_DIRECT_CBV.replace(Some(cbv)),
+                lower::TEST_DIRECT_BUFFERS.replace(Some(buffers)),
+            );
+            let cs = || build_cs_full(&body, false, [1, 1, 1], false, true, Some((8, kind)), |_| {});
+            let shader = lower::with_root_views(false, cs);
+            let lists = lower::with_root_views(false, || lower::with_lists(cs));
+            lower::TEST_DIRECT_ALONE.set(prev.0);
+            lower::TEST_DIRECT_CBV.set(prev.1);
+            lower::TEST_DIRECT_BUFFERS.set(prev.2);
+            (shader, lists)
+        };
+        // Constant view, LARP_DIRECT_CBV alone: a root CBV of its own.
+        let (cbv, lists) = build(true, true, false, ResourceType::Cbv);
+        assert_eq!(cbv.direct_constants, direct);
+        assert!(cbv.root_cbvs.contains(&SLOT_DIRECT_BASE), "{:?}", cbv.root_cbvs);
+        assert_ne!(cbv.dxil, lists.dxil, "DIRECT_CBV alone must change the constant view's program");
+        validate_dxil(&cbv.dxil, "DIRECT_ALONE: a constant view as a root CBV");
+        // Constant view, LARP_DIRECT_BUFFERS alone: stays in the lists.
+        let (c_buf, lists) = build(true, false, true, ResourceType::Cbv);
+        assert!(c_buf.direct_constants.is_empty(), "{:?}", c_buf.direct_constants);
+        assert_eq!(c_buf.dxil, lists.dxil, "DIRECT_BUFFERS alone left a constant view off the lists");
+        // Buffer view, LARP_DIRECT_BUFFERS alone: a root SRV of its own.
+        let (buf, lists) = build(true, false, true, ResourceType::Srv);
+        assert_eq!(buf.direct_constants, direct);
+        assert!(buf.root_srvs.contains(&SLOT_DIRECT_BASE), "{:?}", buf.root_srvs);
+        assert_ne!(buf.dxil, lists.dxil, "DIRECT_BUFFERS alone must change the buffer view's program");
+        validate_dxil(&buf.dxil, "DIRECT_ALONE: a buffer view as a root SRV");
+        // Buffer view, LARP_DIRECT_CBV alone: stays in the lists.
+        let (b_cbv, lists) = build(true, true, false, ResourceType::Srv);
+        assert!(b_cbv.direct_constants.is_empty(), "{:?}", b_cbv.direct_constants);
+        assert_eq!(b_cbv.dxil, lists.dxil, "DIRECT_CBV alone made a buffer view direct");
+        // Both alone: both kinds direct, each a root CBV (DIRECT_CBV names the binding of all).
+        let (both, _) = build(true, true, true, ResourceType::Srv);
+        assert_eq!(both.direct_constants, direct);
+        assert!(both.root_cbvs.contains(&SLOT_DIRECT_BASE), "{:?}", both.root_cbvs);
+        validate_dxil(&both.dxil, "DIRECT_ALONE: a buffer view as a root CBV");
+        // LARP_DIRECT_ALONE off: every case the lists' translation, as before the fix.
+        for (cbv_on, buffers_on, kind) in [(true, false, ResourceType::Cbv), (false, true, ResourceType::Srv), (true, true, ResourceType::Srv)] {
+            let (off, lists) = build(false, cbv_on, buffers_on, kind);
+            assert!(off.direct_constants.is_empty(), "alone off cbv={cbv_on} buffers={buffers_on}: {:?}", off.direct_constants);
+            assert_eq!(off.dxil, lists.dxil, "alone off cbv={cbv_on} buffers={buffers_on}: not the lists' translation");
+        }
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(host) = device(false) {
+            host.compute_pipeline(&cbv).expect("a pipeline with DIRECT_CBV alone");
+            host.compute_pipeline(&buf).expect("a pipeline with DIRECT_BUFFERS alone");
+        }
+    }
+
     /// A constant view read at an offset the code computes, read as a buffer too, or in a
     /// table the code also reads at a place it computes stays in the lists.
     #[test]
