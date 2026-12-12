@@ -1953,6 +1953,35 @@ mod gpu {
         }
     }
 
+    /// COMPILE-SPEED-1 (`LARP_CACHE_KEY_RV`): a program with a constant view read at fixed
+    /// offsets is not free of the root-view switches (its translation differs with them), whatever
+    /// they are set to now; one with no view at all is, and translates alike under every setting.
+    #[test]
+    fn rv_free_follows_the_views_a_program_could_read_directly() {
+        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
+        body.push(vop1(0x001, 0, sgpr(17)));
+        lower::rv_free_begin();
+        let (off, _) = constants_cs(&body);
+        assert_eq!(lower::rv_free_end(), Some(false), "a constant view the switches would read directly");
+        let prev = lower::TEST_DIRECT_CBV.replace(Some(true));
+        let (on, _) = constants_cs(&body);
+        lower::TEST_DIRECT_CBV.set(prev);
+        assert_ne!(off.dxil, on.dxil, "positive control: the switch reaches this program");
+
+        let plain = [vop1(0x001, 0, sgpr(17))];
+        lower::rv_free_begin();
+        let (off, _) = constants_cs(&plain);
+        assert_eq!(lower::rv_free_end(), Some(true), "no view to read directly");
+        let prev = (lower::TEST_DIRECT_CBV.replace(Some(true)), lower::TEST_ROOT_VIEWS.replace(Some(true)), lower::TEST_DIRECT_BUFFERS.replace(Some(true)));
+        let (on, _) = constants_cs(&plain);
+        lower::TEST_DIRECT_CBV.set(prev.0);
+        lower::TEST_ROOT_VIEWS.set(prev.1);
+        lower::TEST_DIRECT_BUFFERS.set(prev.2);
+        assert_eq!(off, on, "a free program translates alike under every setting");
+        assert_eq!(lower::rv_free_end(), None, "not asked: nothing said");
+    }
+
     /// `LARP_DIRECT_BUFFERS`: a table's buffer view read only by scalar loads at fixed offsets is
     /// read through a root view of its own as a constant view is (a root CBV with
     /// `LARP_DIRECT_CBV`); without the switch it stays in the lists. Each form validates, and the

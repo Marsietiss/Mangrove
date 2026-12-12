@@ -289,6 +289,12 @@ fn root_views_line() {
 /// [`build`]'s hash; `per_program`: [`build_per_program`]'s. Without it, the bytes hashed
 /// are those of the key before LARP-CACHE-KEY-1, in the same order.
 fn build_hash(per_program: bool) -> [u8; 32] {
+    build_hash_of(per_program, false)
+}
+
+/// [`build_hash`]; `rv_neutral`: without the root-view switches ([`RV_SWITCHES`]) and
+/// ending with [`RV_TAG`] (COMPILE-SPEED-1, [`rv_neutral_build`]).
+fn build_hash_of(per_program: bool, rv_neutral: bool) -> [u8; 32] {
     root_views_line();
     {
         let limit = larp_shader::emit::loop_limit();
@@ -333,6 +339,9 @@ fn build_hash(per_program: bool) -> [u8; 32] {
             if per_program && larp_shader::emit::xcost::PER_PROGRAM.contains(name) {
                 continue;
             }
+            if rv_neutral && RV_SWITCHES.contains(name) {
+                continue;
+            }
             hash.update(name.as_bytes());
             hash.update(b"=");
             // a value that leaves every program's own translation as unset is keyed as unset
@@ -347,6 +356,9 @@ fn build_hash(per_program: bool) -> [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         if per_program {
             hash.update(PER_PROGRAM_TAG);
+        }
+        if rv_neutral {
+            hash.update(RV_TAG);
         }
         *hash.finalize().as_bytes()
     }
@@ -396,6 +408,97 @@ fn program_key(container: &[u8]) -> [u8; 32] {
         .fetch_add(1, Ordering::Relaxed);
     }
     program_switches(admitted.as_ref().map(|a| &a[..]), larp_shader::switch_key_value)
+}
+
+// COMPILE-SPEED-1: `LARP_CACHE_KEY_RV` (launch, read once). Measured 12-12: rv-warm
+// translated all 24,335 programs again (1,473 of its 2,338 worker thread-s) for a new
+// setting of the root-view switches, and then found every pipeline's blob on disk: the
+// translations came out as before. A program none of whose views the root-view switches
+// could read directly (`larp_shader::emit::rv_free_end`: no candidate of any kind) is
+// translated alike under every setting of them; its translation is also kept under a
+// key without them ([`rv_neutral_build`]), and a run of another setting finds it there.
+// Unset, empty, `0`, `off`: as before. `1`, `on`: that second key. `check`: and each entry
+// found there translated again and compared (with the positive control of
+// [`checked_entry`]).
+
+/// The switches of `larp_shader::SWITCHES` that only choose which views are read
+/// directly (`emit::lower`'s `Direct` places).
+const RV_SWITCHES: [&str; 5] = ["LARP_ROOT_VIEWS", "LARP_DIRECT_CBV", "LARP_DIRECT_BUFFERS", "LARP_DIRECT_ALONE", "LARP_DIRECT_BUFFERS_SRV"];
+/// The neutral key's tag (in its identity).
+const RV_TAG: &[u8] = b"COMPILE-SPEED-1 rv-neutral key v1";
+
+/// `LARP_CACHE_KEY_RV`'s modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RvKey {
+    Off,
+    On,
+    Check,
+}
+
+fn parse_rv_key(v: Option<&str>) -> Option<RvKey> {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => Some(RvKey::Off),
+        Some("1" | "on" | "true" | "yes") => Some(RvKey::On),
+        Some("check") => Some(RvKey::Check),
+        Some(_) => None,
+    }
+}
+
+pub(crate) fn rv_key() -> RvKey {
+    static MODE: OnceLock<RvKey> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LARP_CACHE_KEY_RV").ok();
+        let mode = parse_rv_key(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(value = value.as_deref().unwrap_or(""), "LARP_CACHE_KEY_RV: not a value it takes (0, 1, check): off");
+            RvKey::Off
+        });
+        if mode != RvKey::Off {
+            tracing::info!(
+                ?mode,
+                switches = ?RV_SWITCHES,
+                "shader cache (LARP_CACHE_KEY_RV, COMPILE-SPEED-1): a program with no view the root-view switches could read \
+                 directly is also kept under a key without them"
+            );
+        }
+        mode
+    })
+}
+
+/// [`build`] (or [`build_per_program`]) without the root-view switches.
+fn rv_neutral_build(per_program: bool) -> &'static [u8; 32] {
+    static BUILD: [OnceLock<[u8; 32]>; 2] = [const { OnceLock::new() }; 2];
+    BUILD[usize::from(per_program)].get_or_init(|| build_hash_of(per_program, true))
+}
+
+/// Found under the neutral key, kept there, translated and found not free, and with
+/// `check` found and translated again, and those that differed.
+static RV_HITS: AtomicU64 = AtomicU64::new(0);
+static RV_KEPT: AtomicU64 = AtomicU64::new(0);
+static RV_NOT_FREE: AtomicU64 = AtomicU64::new(0);
+static RV_CHECKED: AtomicU64 = AtomicU64::new(0);
+static RV_DIFFERED: AtomicU64 = AtomicU64::new(0);
+
+/// The tally for the end-of-hold line; `None` with `LARP_CACHE_KEY_RV` off.
+pub(crate) fn rv_report() -> Option<String> {
+    let mode = rv_key();
+    if mode == RvKey::Off {
+        return None;
+    }
+    let mut out = format!(
+        "mode={mode:?} found under the neutral key {}, translated and kept there too (no view to read directly) {}, translated with such a view (kept under the full key only) {}",
+        RV_HITS.load(Ordering::Relaxed),
+        RV_KEPT.load(Ordering::Relaxed),
+        RV_NOT_FREE.load(Ordering::Relaxed)
+    );
+    if mode == RvKey::Check {
+        out += &format!(
+            "; check: {} translated again, {} differed, positive control fired {}",
+            RV_CHECKED.load(Ordering::Relaxed),
+            RV_DIFFERED.load(Ordering::Relaxed),
+            CONTROL_FIRED.load(Ordering::Relaxed)
+        );
+    }
+    Some(out)
 }
 
 // CACHE-KEY{ (LARP-CACHE-KEY-2: from here to the closing mark, the part of this file that
@@ -553,6 +656,10 @@ fn translation(
 ) -> Result<HostShader, String> {
     let Some(cache) = CACHE.get() else { return translate(container) };
     let mode = key_mode();
+    let rv = rv_key();
+    if rv != RvKey::Off {
+        return translation_rv(cache, mode, rv, container, id, translate);
+    }
     if mode == KeyMode::Global {
         return cached(
             cache,
@@ -579,6 +686,138 @@ fn translation(
         container,
         translate,
     )
+}
+
+/// COMPILE-SPEED-1 (`LARP_CACHE_KEY_RV`): [`translation`] looking first under the key
+/// without the root-view switches, and keeping there a translation whose programs had no
+/// view to read directly (`larp_shader::emit::rv_free_end`).
+fn translation_rv(
+    cache: &Cache,
+    mode: KeyMode,
+    rv: RvKey,
+    container: &[u8],
+    id: &'static str,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    let per = mode != KeyMode::Global;
+    let program = per.then(|| program_key(container));
+    rv_cached(
+        cache,
+        id,
+        if per { build_per_program() } else { build() },
+        rv_neutral_build(per),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &larp_shader::emit::rules_for(container),
+        program.as_ref(),
+        mode == KeyMode::Check,
+        rv,
+        container,
+        translate,
+    )
+}
+
+/// [`translation_rv`] with its key's parts: `full` the build of the key as it is
+/// ([`cached`]), `neutral` the same without the root-view switches.
+#[allow(clippy::too_many_arguments)]
+fn rv_cached(
+    cache: &Cache,
+    id: &'static str,
+    full: &[u8; 32],
+    neutral: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    program: Option<&[u8; 32]>,
+    check: bool,
+    rv: RvKey,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    let neutral_input = [
+        &neutral[..],
+        &[u8::from(wave32)],
+        &[u8::from(diagnostics)],
+        &rules[..],
+        program.map_or(&[][..], |p| &p[..]),
+        container,
+    ]
+    .concat();
+    let path = cache.path_for(&larp_pipeline::CacheKey::new(&Kept { id, bytes: Vec::new() }, &neutral_input));
+    if let Some(bytes) = std::fs::read(&path).ok().filter(|b| !b.is_empty())
+        && let Some(shader) = decode(&bytes)
+    {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        RV_HITS.fetch_add(1, Ordering::Relaxed);
+        if rv == RvKey::Check {
+            let fresh = translate(container)?;
+            RV_CHECKED.fetch_add(1, Ordering::Relaxed);
+            if !checked_entry(&encode(&fresh), &bytes, &path) {
+                RV_DIFFERED.fetch_add(1, Ordering::Relaxed);
+                return Ok(fresh);
+            }
+        }
+        return Ok(shader);
+    }
+    // 0: not translated here (found under the full key), 1: free, 2: not free.
+    let state = std::sync::atomic::AtomicU8::new(0);
+    let shader = cached(
+        cache,
+        id,
+        full,
+        wave32,
+        diagnostics,
+        rules,
+        program,
+        check,
+        container,
+        |c: &[u8]| {
+            larp_shader::emit::rv_free_begin();
+            let made = translate(c);
+            let free = larp_shader::emit::rv_free_end() == Some(true);
+            state.store(if free { 1 } else { 2 }, Ordering::Relaxed);
+            made
+        },
+    )?;
+    match state.load(Ordering::Relaxed) {
+        1 => {
+            let kept = Kept { id, bytes: encode(&shader) };
+            match cache.get_or_convert(&kept, &neutral_input) {
+                Ok(_) => RV_KEPT.fetch_add(1, Ordering::Relaxed),
+                Err(e) => {
+                    tracing::debug!(error = %e, "shader cache (LARP_CACHE_KEY_RV): the neutral entry was not written");
+                    0
+                }
+            };
+        }
+        2 => {
+            RV_NOT_FREE.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    Ok(shader)
+}
+
+/// The neutral key's converter ([`translation_rv`]): writes the encoded translation it
+/// holds. Its own version, so never an entry of [`Translate`]'s.
+struct Kept {
+    id: &'static str,
+    bytes: Vec<u8>,
+}
+
+/// The neutral key's converter version (COMPILE-SPEED-1).
+const VERSION_RV: u32 = 4;
+
+impl Converter for Kept {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn version(&self) -> u32 {
+        VERSION_RV
+    }
+    fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(self.bytes.clone())
+    }
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
@@ -1465,6 +1704,121 @@ mod stable_key_tests {
         // (c) a rebuild that changed nothing of the translator (key A again): served, no translation.
         assert_eq!(lookup(&code_identity(larp_shader::translator_digest(), &OWN_SOURCE.replace('\r', "")), 1).dxil[4], 1);
         assert_eq!(made.load(Ordering::Relaxed), 2, "an unchanged translator translated again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod rv_key_tests {
+    //! COMPILE-SPEED-1: `LARP_CACHE_KEY_RV`'s neutral key.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn shader(dxil: Vec<u8>) -> HostShader {
+        HostShader {
+            direct_constants: Vec::new(),
+            stage: HwStage::Cs,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn temp_cache(tag: &str) -> (Cache, PathBuf) {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-rv-key-{tag}-{}-{unique}", std::process::id()));
+        (Cache::open(&dir).expect("temporary cache"), dir)
+    }
+
+    /// Two settings of the root-view switches: two full builds, one neutral.
+    const SETTING_A: [u8; 32] = [1; 32];
+    const SETTING_B: [u8; 32] = [2; 32];
+    const NEUTRAL: [u8; 32] = [3; 32];
+    const RULES: [u8; 32] = [9; 32];
+
+    fn run(cache: &Cache, full: &[u8; 32], rv: RvKey, container: &[u8], free: bool, dxil: u8, made: &AtomicUsize) -> HostShader {
+        rv_cached(cache, "rv-test", full, &NEUTRAL, false, false, &RULES, None, false, rv, container, |_| {
+            made.fetch_add(1, Ordering::Relaxed);
+            larp_shader::emit::rv_note_lowered(free);
+            Ok(shader(vec![dxil]))
+        })
+        .expect("translated")
+    }
+
+    #[test]
+    fn rv_key_parses() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some(" no ")] {
+            assert_eq!(parse_rv_key(v), Some(RvKey::Off), "{v:?}");
+        }
+        assert_eq!(parse_rv_key(Some("1")), Some(RvKey::On));
+        assert_eq!(parse_rv_key(Some("on")), Some(RvKey::On));
+        assert_eq!(parse_rv_key(Some("check")), Some(RvKey::Check));
+        assert_eq!(parse_rv_key(Some("2")), None);
+    }
+
+    /// A free program translated under setting A is found by a run of setting B without
+    /// translating; a program that is not free is translated again under B (its full key).
+    #[test]
+    fn a_free_translation_is_found_by_another_setting_and_only_a_free_one() {
+        let (cache, dir) = temp_cache("free");
+        let made = AtomicUsize::new(0);
+        let a = run(&cache, &SETTING_A, RvKey::On, b"free program", true, 1, &made);
+        let b = run(&cache, &SETTING_B, RvKey::On, b"free program", true, 2, &made);
+        assert_eq!(made.load(Ordering::Relaxed), 1, "setting B found A's translation under the neutral key");
+        assert_eq!(a, b);
+
+        let made = AtomicUsize::new(0);
+        let a = run(&cache, &SETTING_A, RvKey::On, b"program with a view", false, 1, &made);
+        let b = run(&cache, &SETTING_B, RvKey::On, b"program with a view", false, 2, &made);
+        assert_eq!(made.load(Ordering::Relaxed), 2, "not free: translated again under B");
+        assert_ne!(a, b, "B's own translation, not A's");
+        // A run of setting A again: its full key.
+        let again = run(&cache, &SETTING_A, RvKey::On, b"program with a view", false, 3, &made);
+        assert_eq!(again, a);
+        assert_eq!(made.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Off: the neutral key is never written nor read (the path as before is `translation`'s
+    /// own; here the full key alone answers a second setting).
+    #[test]
+    fn the_neutral_entry_is_apart_from_the_full_key() {
+        let input = |build: &[u8; 32]| [&build[..], &[0u8], &[0u8], &RULES[..], b"c"].concat();
+        let full = larp_pipeline::CacheKey::new(
+            &Translate { id: "rv-test", translate: |_: &[u8]| Err(String::new()), ran: AtomicBool::new(false), keyed: KEYED, version: VERSION },
+            &input(&NEUTRAL),
+        );
+        let neutral = larp_pipeline::CacheKey::new(&Kept { id: "rv-test", bytes: Vec::new() }, &input(&NEUTRAL));
+        assert_ne!(full, neutral, "the converter's version keeps them apart");
+    }
+
+    /// Must fail: a stale entry planted under the neutral key (another translation) is
+    /// served with `on` (what the check is for), and caught with `check`, which returns the
+    /// fresh translation.
+    #[test]
+    fn a_stale_neutral_entry_is_caught_by_the_check() {
+        let (cache, dir) = temp_cache("stale");
+        let made = AtomicUsize::new(0);
+        run(&cache, &SETTING_A, RvKey::On, b"planted", true, 1, &made);
+        // Plant: the neutral entry now holds another translation.
+        let input = [&NEUTRAL[..], &[0u8], &[0u8], &RULES[..], b"planted"].concat();
+        let path = cache.path_for(&larp_pipeline::CacheKey::new(&Kept { id: "rv-test", bytes: Vec::new() }, &input));
+        std::fs::write(&path, encode(&shader(vec![0xEE]))).unwrap();
+        let served = run(&cache, &SETTING_B, RvKey::On, b"planted", true, 2, &made);
+        assert_eq!(served.dxil, [0xEE], "on: the stale entry is served (the case must fail without the check)");
+        let checked = run(&cache, &SETTING_B, RvKey::Check, b"planted", true, 2, &made);
+        assert_eq!(checked.dxil, [2], "check: the fresh translation, the stale entry caught");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

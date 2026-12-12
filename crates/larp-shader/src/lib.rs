@@ -131,6 +131,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/xcost_tests.rs"),
         include_str!("emit/cache_key_tests.rs"),
+        include_str!("emit/rv_key_tests.rs"),
         include_str!("emit/equiv_tests.rs"),
         include_str!("emit/occ_tests.rs"),
         include_str!("emit/native_f8425d3c_tests.rs"),

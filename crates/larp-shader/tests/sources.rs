@@ -168,6 +168,7 @@ const SWITCHED: &[&str] = &["emit/bitcode/legacy.rs", "emit/mesh_bounds.rs", "em
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
     "emit/cache_key_tests.rs",
+    "emit/rv_key_tests.rs",
     "emit/equiv_tests.rs",
     "emit/occ_tests.rs",
     "emit/native_f8425d3c_tests.rs",

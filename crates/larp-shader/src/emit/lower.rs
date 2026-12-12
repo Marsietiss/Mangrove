@@ -123,6 +123,14 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     // so every attempt below runs as before PR #3458 (no `Direct`, no clash, no budget retry).
     // ROOT-VIEWS-FIX-1: or with `LARP_DIRECT_ALONE=1`, `LARP_DIRECT_CBV` / `LARP_DIRECT_BUFFERS`
     // without it ([`direct_views`]; with `LARP_ROOT_VIEWS=1` it is this as before).
+    // COMPILE-SPEED-1 (`LARP_CACHE_KEY_RV`, asked by larp-gpu's shader cache through
+    // [`rv_free_begin`]): whether no view of any kind could be read directly, whatever
+    // the root-view switches say. Not asked: nothing runs.
+    if RV_ASKED.get() {
+        let free = LISTS.get() || direct_candidates_of(parts, &fixed.scalar, true).is_empty();
+        RV_FREE.set(RV_FREE.get() && free);
+        RV_LOWERED.set(true);
+    }
     let mut candidates = if LISTS.get() || !direct_views() { Vec::new() } else { direct_candidates(parts, &fixed.scalar) };
     #[cfg(test)]
     candidates.splice(0..0, FORCED_DIRECT.take());
@@ -210,6 +218,52 @@ impl Direct {
 /// bytes read and the count of loads, most loads first (then by place, so a translation is
 /// the same every time). [`lower`] reads the first of them through root SRVs of their own.
 fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> Vec<((u8, u32), u32, u32)> {
+    direct_candidates_of(x, scalar, false)
+}
+
+thread_local! {
+    /// COMPILE-SPEED-1: [`rv_free_begin`] asked on this thread, and whether every
+    /// program lowered since had no view of any kind to read directly.
+    static RV_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RV_FREE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static RV_LOWERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// COMPILE-SPEED-1 (`LARP_CACHE_KEY_RV`): from here on this thread's lowerings note
+/// whether their programs have any view the root-view switches (`LARP_ROOT_VIEWS`,
+/// `LARP_DIRECT_CBV`, `LARP_DIRECT_BUFFERS`, `LARP_DIRECT_ALONE`, `LARP_DIRECT_BUFFERS_SRV`)
+/// could read directly ([`direct_candidates_of`] with every kind on). With none, no
+/// attempt of [`lower`] has a `Direct` place, and the translation is the one every
+/// setting of those switches makes.
+pub fn rv_free_begin() {
+    RV_ASKED.set(true);
+    RV_FREE.set(true);
+    RV_LOWERED.set(false);
+}
+
+/// COMPILE-SPEED-1: notes a lowering as [`lower`] does, for a translation made without
+/// one (tests of the shader cache, which translate nothing).
+#[doc(hidden)]
+pub fn rv_note_lowered(free: bool) {
+    if RV_ASKED.get() {
+        RV_FREE.set(RV_FREE.get() && free);
+        RV_LOWERED.set(true);
+    }
+}
+
+/// Ends [`rv_free_begin`]: `Some(true)` when every program lowered since had no such
+/// view, `Some(false)` when one had or none was lowered (a translation made another
+/// way is never said to be free), `None` when not asked.
+pub fn rv_free_end() -> Option<bool> {
+    let asked = RV_ASKED.replace(false);
+    let free = RV_FREE.replace(true);
+    let lowered = RV_LOWERED.replace(false);
+    asked.then_some(free && lowered)
+}
+
+/// [`direct_candidates`]; `every_kind`: as if constant and buffer views were both read
+/// directly (the root-view switches all on, no program's reads bounded), counting nothing.
+fn direct_candidates_of(x: &Parts, scalar: &HashMap<Site, Address>, every_kind: bool) -> Vec<((u8, u32), u32, u32)> {
     let table = |load: &Site| {
         let a = *scalar.get(load)?;
         let rp = x.native.layout.get(a.param).filter(|p| p.root == RootType::Table)?;
@@ -263,12 +317,12 @@ fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> Vec<((u8, u3
                 .is_some_and(|u| u.kind == ResourceType::Srv);
             // `LARP_DIRECT_BUFFERS`: a buffer view read the same way too (not for the programs
             // whose reads past a view's end must give zero, `by_hash::BOUNDED_SCALAR_READS`).
-            let buffers = direct_buffers() && !super::by_hash::current_lowering().bounded_scalar_reads;
+            let buffers = every_kind || (direct_buffers() && !super::by_hash::current_lowering().bounded_scalar_reads);
             // ROOT-VIEWS-FIX-1: a constant view is one with `LARP_ROOT_VIEWS` (every one, as
             // before), or alone ([`direct_alone`]) with `LARP_DIRECT_CBV` only.
-            let constants = root_views() || direct_cbv();
+            let constants = every_kind || root_views() || direct_cbv();
             #[cfg(debug_assertions)]
-            if srv {
+            if srv && !every_kind {
                 SRV_PLACES.with(|s| s.borrow_mut().insert((rp.slot, dword / 8)));
             }
             let read = (d.role == Role::Resource && matches!(d.source, Source::Loaded { .. }) && if srv { buffers } else { constants })
@@ -285,7 +339,7 @@ fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> Vec<((u8, u3
         .collect();
     found.sort_by_key(|&(place, _, n)| (std::cmp::Reverse(n), place));
     #[cfg(debug_assertions)]
-    if std::env::var_os("LARP_DIRECT_STATS").is_some() {
+    if !every_kind && std::env::var_os("LARP_DIRECT_STATS").is_some() {
         let total = x.res.descriptors.iter().filter(|d| d.role == Role::Resource && fixed_end(d.site).is_some()).count();
         let srvs = SRV_PLACES.with(|s| std::mem::take(&mut *s.borrow_mut()));
         let list: Vec<String> = found.iter().map(|(p, end, n)| format!("{}{}:{}/{}b", if srvs.contains(p) { "S" } else { "C" }, p.0, n, end)).collect();

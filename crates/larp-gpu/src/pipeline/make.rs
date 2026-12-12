@@ -2623,6 +2623,9 @@ fn warm_first_in_play(hold: bool, waiting: u64) {
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
             "pipelines (LARP_WARM_FIRST): nothing is made behind the world any more (measure frame times from here)"
         );
+        if let Some(report) = crate::shader_cache::rv_report() {
+            tracing::info!("shader cache (LARP_CACHE_KEY_RV): {report}");
+        }
         return;
     }
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -2731,6 +2734,10 @@ fn progress() {
                     // key's tally; nothing with the key as before.
                     if let Some(report) = crate::shader_cache::key_report() {
                         tracing::info!("shader cache per-program key: {report}");
+                    }
+                    // COMPILE-SPEED-1 (`LARP_CACHE_KEY_RV`): nothing with it off.
+                    if let Some(report) = crate::shader_cache::rv_report() {
+                        tracing::info!("shader cache (LARP_CACHE_KEY_RV): {report}");
                     }
                     // GPU-RECOMPILE-1: what the exact passes did in the translations made in
                     // this run. A translation taken from the shader cache runs no pass, so 0
@@ -2977,10 +2984,7 @@ impl Queue {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| {
-                std::iter::from_fn(|| self.first_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
+            .or_else(|| Self::pop_lane(&mut self.first_queued, &self.compiling))
             .or_else(|| self.pop_graphics())?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
@@ -3005,15 +3009,20 @@ impl Queue {
     /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
     /// Only the order changes, never what is made.
     fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        Self::pop_lane(&mut self.queued, &self.compiling)
+    }
+
+    /// [`Queue::pop_graphics`] of one graphics lane (COMPILE-SPEED-1: the first set's
+    /// lane too, [`Queue::first_queued`]).
+    fn pop_lane(lane: &mut VecDeque<Arc<Pending>>, compiling: &[(usize, usize)]) -> Option<Arc<Pending>> {
         // A queued entry can have been asked for since, and claimed.
-        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
-            self.queued.pop_front();
+        while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            lane.pop_front();
         }
-        let compiling = &self.compiling;
         let at = if compiling.is_empty() {
             0
         } else {
-            self.queued
+            lane
                 .iter()
                 .take(GRAPHICS_SCAN)
                 .position(|p| {
@@ -3022,7 +3031,7 @@ impl Queue {
                 })
                 .unwrap_or(0)
         };
-        self.queued.remove(at)
+        lane.remove(at)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());

@@ -125,6 +125,9 @@ pub mod xcost;
 mod xcost_tests;
 #[cfg(test)]
 mod cache_key_tests;
+/// COMPILE-SPEED-1: the root-view switches' neutral cache key over a whole book.
+#[cfg(test)]
+mod rv_key_tests;
 #[cfg(all(test, windows))]
 mod equiv_tests;
 /// DC-NATIVE-1: the native f8425d3c03df62a0 against the translation and the console's arithmetic.
@@ -146,7 +149,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views, host_float_bits, host_nvidia, host_uses_wave32, native_fp16_enabled, root_views,
-    set_host_max_wave, set_host_native_fp16, set_host_nvidia,
+    rv_free_begin, rv_free_end, rv_note_lowered, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

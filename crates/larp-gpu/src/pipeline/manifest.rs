@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 41] = [
+const RUNTIME_ONLY: [&str; 42] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -108,6 +108,8 @@ const RUNTIME_ONLY: [&str; 41] = [
     "LARP_MESH_REPACK_K1",
     // COMPILE-SPEED-1: which pipelines the hold waits for; what each is made from is unchanged.
     "LARP_WARM_FIRST",
+    // COMPILE-SPEED-1: where the manifest is kept (one file per identity), not what it holds.
+    "LARP_WARM_MANIFEST_SETS",
 ];
 /// Nor do those with these prefixes.
 /// `LARP_CARD_TIMES_` (`_ALL`, `_TOP`): how many card-time rows are printed.
@@ -226,8 +228,24 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
+    // COMPILE-SPEED-1 (`LARP_WARM_MANIFEST_SETS`): one file per identity, so a run of a
+    // setting or build met before finds its own; off, the one file as before.
+    let sets = sets_on();
+    let path = if sets { set_path(dir, &identity) } else { dir.join(FILE) };
+    if sets {
+        prune_sets(dir, &path);
+    }
+    let read = |path: &Path| std::fs::read(path);
+    let first = read(&path);
+    // The one file of the path as before, when it is of this identity (a run before the switch).
+    let first = match first {
+        Err(e) if sets && e.kind() == io::ErrorKind::NotFound => read(&dir.join(FILE))
+            .ok()
+            .filter(|b| decode(b, &identity).is_some())
+            .ok_or(e),
+        other => other,
+    };
+    let (entries, found) = match first {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
             None => (Entries::new(), STALE),
@@ -256,6 +274,51 @@ pub(crate) fn load() {
         );
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+    }
+}
+
+/// COMPILE-SPEED-1: `LARP_WARM_MANIFEST_SETS` (launch, read once): `1`/`on` keeps one
+/// manifest file per identity (`warm-manifest-v1-<identity>.bin`, the [`SETS_KEPT`] last
+/// used), so that an A/B arm whose switches or build were met before passes over its
+/// pipelines again instead of describing all of them; off (unset, `0`): the one file.
+/// The identity, and what an entry is trusted for, are as before.
+fn sets_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sets(std::env::var("LARP_WARM_MANIFEST_SETS").ok().as_deref());
+        if on {
+            tracing::info!(kept = SETS_KEPT, "pipeline warm manifest (LARP_WARM_MANIFEST_SETS): one file per identity");
+        }
+        on
+    })
+}
+
+fn parse_sets(value: Option<&str>) -> bool {
+    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+
+/// How many manifests of other identities are kept (about 3.4 MB each at 105,000 entries).
+const SETS_KEPT: usize = 16;
+
+/// The file of the manifest of `identity` with `LARP_WARM_MANIFEST_SETS`.
+fn set_path(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
+    let hex: String = identity[..8].iter().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("warm-manifest-v1-{hex}.bin"))
+}
+
+/// Removes the per-identity manifests past the [`SETS_KEPT`] most recently written, never
+/// `own`.
+fn prune_sets(dir: &Path, own: &Path) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut sets: Vec<(std::time::SystemTime, PathBuf)> = read
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("warm-manifest-v1-") && n.ends_with(".bin")))
+        .filter(|e| e.path() != own)
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    sets.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in sets.into_iter().skip(SETS_KEPT) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -1099,5 +1162,51 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sets_tests {
+    //! COMPILE-SPEED-1: `LARP_WARM_MANIFEST_SETS`.
+    use super::*;
+
+    #[test]
+    fn sets_parse_off_unless_asked() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("2")] {
+            assert!(!parse_sets(off), "{off:?}");
+        }
+        for on in ["1", "on", " ON ", "yes", "true"] {
+            assert!(parse_sets(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn each_identity_has_its_own_file_and_the_oldest_are_pruned() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-manifest-sets-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = set_path(&dir, &[1; IDENTITY]);
+        let b = set_path(&dir, &[2; IDENTITY]);
+        assert_ne!(a, b);
+        assert_ne!(a, dir.join(FILE), "never the one file as before");
+        let mut made = Vec::new();
+        for i in 0..(SETS_KEPT as u8 + 4) {
+            let p = set_path(&dir, &[i + 10; IDENTITY]);
+            std::fs::write(&p, b"x").unwrap();
+            // Distinct times, the oldest first.
+            let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + u64::from(i));
+            File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+            made.push(p);
+        }
+        std::fs::write(dir.join(FILE), b"y").unwrap();
+        let own = made[0].clone();
+        prune_sets(&dir, &own);
+        assert!(own.exists(), "this run's own file is never pruned");
+        assert!(dir.join(FILE).exists(), "the one file as before is not a set's");
+        let left = made.iter().filter(|p| p.exists()).count();
+        assert_eq!(left, SETS_KEPT + 1, "the {SETS_KEPT} newest others and this run's own");
+        assert!(!made[1].exists(), "the oldest other is pruned");
+        assert!(made.last().unwrap().exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
