@@ -2172,6 +2172,64 @@ pub(crate) fn render_phases_hooked() {
 fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64, now_ms: u64) -> bool {
     hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
 }
+// Only the implicit D3D shader cache. Leave the driver's own cache and
+// the application PSO blobs alone. Never clear existing entries.
+static PRELOAD_CACHE: std::sync::Mutex<Option<windows::Win32::Graphics::Direct3D12::ID3D12Device9>> =
+    std::sync::Mutex::new(None);
+
+fn preload_cache_requested(value: Option<&str>, wine: bool) -> bool {
+    !wine && value.map(str::trim) == Some("1")
+}
+
+fn preload_cache_begin() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Ok(value) = std::env::var("LARP_PRELOAD_D3D_CACHE_OFF") else { return };
+    if !preload_cache_requested(Some(&value), crate::host::on_wine()) { return; }
+    let Some(h) = crate::host::host() else { return };
+    let Ok(device) = h.device.cast::<ID3D12Device9>() else {
+        tracing::warn!("pipeline cache experiment unavailable: device9 missing");
+        return;
+    };
+    let mut slot = PRELOAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() || !HOLD.load(Ordering::Acquire) { return; }
+    // SAFETY: live device, one documented cache kind and one control flag.
+    match unsafe { device.ShaderCacheControl(D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER,
+                                            D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE) } {
+        Ok(()) => {
+            *slot = Some(device);
+            tracing::info!("implicit D3D shader cache disabled during pipeline warmup");
+        }
+        Err(e) => tracing::warn!(error = %e, "implicit cache unchanged"),
+    }
+}
+
+fn preload_cache_end() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut slot = PRELOAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(device) = slot.as_ref() {
+        // SAFETY: restore only the cache this device successfully disabled.
+        match unsafe { device.ShaderCacheControl(D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER,
+                                                D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE) } {
+            Ok(()) => {
+                *slot = None;
+                tracing::info!("implicit D3D shader cache restored");
+            }
+            Err(e) => tracing::warn!(error = %e, "could not restore implicit D3D shader cache"),
+        }
+    }
+}
+
+#[test]
+fn preload_cache_is_opt_in_and_native_only() {
+    for value in [None, Some(""), Some("0"), Some("true")] {
+        assert!(!preload_cache_requested(value, false));
+    }
+    assert!(preload_cache_requested(Some("1"), false));
+    assert!(!preload_cache_requested(Some("1"), true));
+}
+
+
 
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
@@ -2192,6 +2250,7 @@ fn listed() {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
+        preload_cache_begin();
         super::manifest::load();
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
@@ -2408,6 +2467,7 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    preload_cache_end();
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
@@ -2495,7 +2555,8 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        HOLD.store(false, Ordering::Release);
+        preload_cache_end();
     }
 }
 
