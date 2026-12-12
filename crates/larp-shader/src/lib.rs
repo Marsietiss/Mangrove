@@ -1,0 +1,323 @@
+//! Xbox Series shaders to host shaders.
+//!
+//! An Xbox Series shader is a standard DXBC container ([`dxbc`]). Its `DXIL`
+//! part ([`dxil`]) may carry Xbox additions around the LLVM bitcode: an
+//! `XDAT` table before it indexing blobs after it, among them `xbop`
+//! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
+//! console-only intrinsics, so the GFX10 code is translated in general.
+
+pub mod bvh;
+pub mod dxbc;
+pub mod dxil;
+pub mod emit;
+pub mod gfx10;
+pub mod io;
+pub mod ir;
+pub mod native;
+pub mod resource;
+pub mod spill;
+pub mod structure;
+
+// LARP-CACHE-KEY-2: also compiled into `larp-gpu`'s build script (`#[path]`), which
+// hashes the code a pipeline's description follows from with it.
+mod key_text;
+pub use key_text::key_text;
+
+pub use dxbc::{Container, FourCC, Part};
+pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
+pub use native::{
+    HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
+};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ShaderError {
+    #[error("not a DXBC container")]
+    NotDxbc,
+    #[error("malformed shader: {0}")]
+    Malformed(&'static str),
+    #[error("GFX10 code at {offset:#x}: {reason}")]
+    Isa { offset: usize, reason: &'static str },
+    /// Valid code the translator cannot handle yet: an opcode name or a construct.
+    #[error("GFX10 code at {offset:#x}: {what} is not supported")]
+    Unsupported { offset: usize, what: &'static str },
+}
+
+/// Subsystem sources included per-program via [`emit::rules_for`] rather than
+/// hashing them into every shader's global key (`emit/rayquery.rs` and
+/// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
+/// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
+/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
+/// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
+/// `v_movrel*`, and `emit/counted.rs` for shaders with backward branches).
+pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
+pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
+pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
+pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
+pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
+pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
+pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
+pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
+
+/// The translator's core sources, by which translations kept on disk tell
+/// whether this translator made them (`larp-gpu` `shader_cache`): a
+/// rebuild that changed no file here keeps them (the fork larp-amd,
+/// 4436f8f1).
+///
+/// Excluded here (all verified in `tests/sources.rs`):
+/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`):
+///   keyed per program via [`emit::rules_for`].
+/// - Scoped subsystem implementations ([`scoped_sources`]): keyed per matching
+///   program inside [`emit::rules_for`].
+/// - Auxiliary/test/non-translator sources ([`aux_sources`]): never executed
+///   by [`emit::translate`] or [`emit::translate_quad_masked`].
+pub fn sources() -> &'static [&'static str] {
+    &[
+        include_str!("bvh.rs"),
+        include_str!("dxbc.rs"),
+        include_str!("dxil.rs"),
+        include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/by_hash.rs"),
+        include_str!("emit/container.rs"),
+        include_str!("emit/halves.rs"),
+        include_str!("emit/lower.rs"),
+        include_str!("emit/made.rs"),
+        include_str!("emit/mod.rs"),
+        include_str!("emit/sampler.rs"),
+        include_str!("emit/shader.rs"),
+        include_str!("emit/sites.rs"),
+        include_str!("emit/threading.rs"),
+        include_str!("emit/wave.rs"),
+        include_str!("emit/xcost.rs"),
+        include_str!("gfx10/fields.rs"),
+        include_str!("gfx10/mod.rs"),
+        include_str!("gfx10/opcodes.rs"),
+        include_str!("gfx10/sp3.rs"),
+        include_str!("io.rs"),
+        include_str!("ir.rs"),
+        include_str!("lib.rs"),
+        include_str!("native.rs"),
+        include_str!("resource.rs"),
+        include_str!("spill.rs"),
+        include_str!("key_text.rs"),
+        include_str!("structure.rs"),
+    ]
+}
+
+/// Optional translation subsystems hashed per-program in [`emit::rules_for`]
+/// rather than globally in [`sources`].
+pub fn scoped_sources() -> &'static [&'static str] {
+    &[
+        SCOPED_ALIKE,
+        SCOPED_OWN_BITS,
+        SCOPED_RAYQUERY,
+        SCOPED_SITES_PLAN,
+        SCOPED_PAIRS,
+        SCOPED_INTERSECT,
+        SCOPED_PERM,
+        SCOPED_COUNTED,
+    ]
+}
+
+/// Crate source files outside shader translation (`emit::translate` /
+/// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
+/// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, and
+/// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only). LARP-CACHE-KEY-2: the
+/// modules `emit/mod.rs` declares only for tests (`xcost_tests`, `cache_key_tests`,
+/// `equiv_tests`, `occ_tests`) are here, not in [`sources`]: an edit of a test changed
+/// every kept translation's key.
+pub fn aux_sources() -> &'static [&'static str] {
+    &[
+        include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/xcost_tests.rs"),
+        include_str!("emit/cache_key_tests.rs"),
+        include_str!("emit/equiv_tests.rs"),
+        include_str!("emit/occ_tests.rs"),
+        include_str!("emit/native_f8425d3c_tests.rs"),
+        include_str!("emit/native_dc2_tests.rs"),
+        include_str!("emit/native_vodka_tests.rs"),
+        include_str!("emit/host.rs"),
+        include_str!("emit/rect.rs"),
+        include_str!("emit/validator.rs"),
+        include_str!("ir/tests.rs"),
+    ]
+}
+
+/// LARP-CACHE-KEY-2: translator files only a switch reaches, with the switch and what says
+/// whether its code runs (the accessor the code is gated by): in [`translator_digest`]
+/// only when it does. `emit/bitcode/legacy.rs` is reached only by
+/// `bitcode::opt`'s `prove_legacy_muls()` under `emit::xcost::legacy_mul_prove()`
+/// (`LARP_LEGACY_MUL_PROVE`), and by `xcost::counts` for the end-of-load report, which
+/// makes nothing (`tests/sources.rs` holds the references to these known sites); it is
+/// in the key also when `LARP_MAXMIN_PROVE` runs (GPU-RECOMPILE-1: that pass reads its
+/// facts). `emit/bitcode/spec.rs` is reached only by `prove_maxmin_fixes()` under
+/// `maxmin_prove()` and `prove_clamps()` under `clamp_prove()`, and by `xcost::spec_counts`.
+/// `emit/bitcode/uniform.rs` is reached only by `uniform_recover()` under
+/// `xcost::uniform_recover()` (`LARP_UNIFORM`), and by `xcost::uniform_counts`.
+/// GPU-RECOMPILE-2: `emit/bitcode/remat.rs` only by `remat()` under `xcost::remat_code_runs()`
+/// (`LARP_REMAT`) and by `xcost::remat_counts`; `emit/bitcode/latency.rs` only by
+/// `load_spec()` / `loop_prefetch()` under `xcost::latency_code_runs()` (`LARP_LOAD_SPEC`,
+/// `LARP_LOOP_PREFETCH`) and by `xcost::latency_counts`; `emit/bitcode/sink.rs` only by
+/// `sink()` under `xcost::sink_code_runs()` (`LARP_SINK`) and by `xcost::sink_counts`.
+pub fn switched_sources() -> &'static [(&'static str, fn() -> bool, &'static str)] {
+    &[
+        ("LARP_LEGACY_MUL_PROVE", emit::xcost::legacy_code_runs, include_str!("emit/bitcode/legacy.rs")),
+        ("LARP_MESH_DECL_BOUNDS", emit::xcost::decl_bounds_on, include_str!("emit/mesh_bounds.rs")),
+        ("LARP_MESH_SPLIT_GROUPS", emit::xcost::split_groups_on, include_str!("emit/mesh_split.rs")),
+        // only `on` runs it in a program's own translation (`repack_changes_own`); the other
+        // forms' entries take it in their own key ([`repack_form_source`])
+        ("LARP_MESH_REPACK", emit::xcost::repack_changes_own, include_str!("emit/mesh_repack.rs")),
+        ("LARP_MAXMIN_PROVE", emit::xcost::spec_code_runs, include_str!("emit/bitcode/spec.rs")),
+        ("LARP_UNIFORM", emit::xcost::uniform_code_runs, include_str!("emit/bitcode/uniform.rs")),
+        ("LARP_REMAT", emit::xcost::remat_code_runs, include_str!("emit/bitcode/remat.rs")),
+        // both GPU-RECOMPILE-2 latency switches (`LARP_LOAD_SPEC`, `LARP_LOOP_PREFETCH`) run this file,
+        // and `LARP_SINK` runs its read helpers (`lat_read`, `lat_heap_view`, `lat_float_data`)
+        ("LARP_LOAD_SPEC", emit::xcost::latency_file_runs, include_str!("emit/bitcode/latency.rs")),
+        ("LARP_SINK", emit::xcost::sink_code_runs, include_str!("emit/bitcode/sink.rs")),
+    ]
+}
+
+/// `emit/mesh_repack.rs`, the code the 64/64 forms of `LARP_MESH_REPACK` (`variant`, `split`,
+/// `split-loop`: `translate_decl64`, `translate_split64*`) run: in the key of those forms'
+/// entries, not in the translator's digest under them (GPU-RECOMPILE-3 priority 0b).
+pub fn repack_form_source() -> &'static str {
+    include_str!("emit/mesh_repack.rs")
+}
+
+/// The value switch `name` set to `value` (`None`: unset) takes in a cache or pipeline key:
+/// `value`, except where that value leaves every program's own translation as the switch
+/// unset does, which is keyed as unset: `LARP_MESH_REPACK` at a form other than `on`
+/// ([`emit::xcost::repack_form_changes_own`]). So turning such a switch on keeps every key
+/// (no program is translated or made again), and turning it off again finds them all.
+pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    let value = value?;
+    // PERF-PORT-1: its switches (all default off) keyed as unset when set to an off word, so
+    // a launcher that lists them `=0` keeps the keys of one that leaves them out.
+    if PERF_PORT_1_SWITCHES.iter().any(|s| name.eq_ignore_ascii_case(s))
+        && value.to_str().is_some_and(|v| ["", "0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+    {
+        return None;
+    }
+    // PERF-PORT-1: vfrcp's two forms of the root views make nothing without them
+    // (`emit::root_views`): keyed as unset then, so setting them alone keeps every key.
+    if (name.eq_ignore_ascii_case("LARP_DIRECT_CBV") || name.eq_ignore_ascii_case("LARP_DIRECT_BUFFERS"))
+        && !emit::root_views()
+    {
+        return None;
+    }
+    if name.eq_ignore_ascii_case("LARP_MESH_REPACK") {
+        let form = emit::xcost::parse_repack(value.to_str());
+        if !emit::xcost::repack_form_changes_own(form) {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+/// PERF-PORT-1's translator switches ([`key_value`]).
+const PERF_PORT_1_SWITCHES: [&str; 5] =
+    ["LARP_ROOT_VIEWS", "LARP_DIRECT_CBV", "LARP_DIRECT_BUFFERS", "LARP_LOOP_EXIT", "LARP_JOIN_EDGES"];
+
+#[cfg(test)]
+#[test]
+fn perf_port_1_switches_set_off_key_as_unset_and_on_keys() {
+    use std::ffi::OsString;
+    for name in PERF_PORT_1_SWITCHES {
+        for off in ["0", "off", " 0 ", "No", ""] {
+            assert_eq!(key_value(name, Some(OsString::from(off))), None, "{name}={off:?}");
+        }
+        assert_eq!(key_value(name, None), None, "{name} unset");
+    }
+    // Must fail: an on value is keyed (a key_value that dropped every PERF-PORT-1 value would pass above).
+    assert_eq!(key_value("LARP_LOOP_EXIT", Some(OsString::from("1"))), Some(OsString::from("1")));
+    assert_eq!(key_value("LARP_JOIN_EDGES", Some(OsString::from("1"))), Some(OsString::from("1")));
+    // (and another switch's 0 is still its own key)
+    assert_eq!(key_value("LARP_FP16_FULL", Some(OsString::from("0"))), Some(OsString::from("0")));
+}
+
+/// [`key_value`] of this run's value of `name`.
+pub fn switch_key_value(name: &str) -> Option<std::ffi::OsString> {
+    key_value(name, std::env::var_os(name))
+}
+
+/// LARP-CACHE-KEY-2: the translator's identity in a kept translation's key when
+/// `LARP_CACHE_KEY_STABLE` is on (the default): the BLAKE3 of [`sources`], each
+/// [`key_text`] (carriage returns and the modules only tests compile left out), and of
+/// [`switched_sources`] each whose switch runs its code, so a build that changed none of
+/// the code a translation runs keeps every translation, whatever else it changed and
+/// whichever checkout's line endings it was built from.
+pub fn translator_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| digest_of(sources()))
+}
+
+/// The tag [`digest_with`] starts with: a change of what the digest takes changes it.
+pub const DIGEST_TAG: &[u8] = b"larp translator sources, key text v1 (LARP-CACHE-KEY-2)";
+
+/// [`translator_digest`] of the sources `texts`, with this run's [`switched_sources`].
+pub fn digest_of(texts: &[&str]) -> [u8; 32] {
+    let switched: Vec<(&str, bool, &str)> = switched_sources().iter().map(|&(name, on, text)| (name, on(), text)).collect();
+    digest_with(texts, &switched)
+}
+
+/// [`translator_digest`] of the sources `texts` and of the switched sources `switched`
+/// (name, whether its code runs, text): each one's name and whether it runs are in it,
+/// its text only when it runs.
+pub fn digest_with(texts: &[&str], switched: &[(&str, bool, &str)]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(DIGEST_TAG);
+    hash.update(&(texts.len() as u64).to_le_bytes());
+    for text in texts {
+        let text = key_text(text);
+        hash.update(&(text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
+    }
+    hash.update(&(switched.len() as u64).to_le_bytes());
+    for &(name, on, text) in switched {
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(&[u8::from(on)]);
+        if on {
+            let text = key_text(text);
+            hash.update(&(text.len() as u64).to_le_bytes());
+            hash.update(text.as_bytes());
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// The switches the translation of a shader reads (`LARP_...`): part of
+/// what a kept translation was made with.
+pub const SWITCHES: &[&str] = &[
+    "LARP_FP16_FULL",
+    // (Larp-perf v3.2: native f32 -> f16 rounding, on with LARP_FP16_FULL's native halves.)
+    "LARP_FP16_NATIVE_CVT",
+    // (Larp-perf v3.2: the cheaper legacy multiply.)
+    "LARP_LEGACY_MUL_FAST",
+    // (Larp-perf v3.2: direct constant views as root CBVs.)
+    "LARP_DIRECT_CBV",
+    "LARP_DIRECT_BUFFERS",
+    // (PERF-PORT-1: upstream PR #3458's root views of table constant views, behind a switch.)
+    "LARP_ROOT_VIEWS",
+    // (PERF-PORT-1: ambrosia-works ca64b8f7, default off on every host; `1` asks for them on any vendor.)
+    "LARP_JOIN_EDGES",
+    "LARP_LOOP_EXIT",
+    "LARP_LOOP_REPORT",
+    "LARP_MESH_EDGE_FLAGS",
+    "LARP_SHADER_LOOP_LIMIT",
+    "LARP_SHADER_OPT",
+    "LARP_F16_NATIVE",
+    "LARP_LEGACY_MUL_PROVE",
+    "LARP_XLATE_LOADS",
+    "LARP_MESH_LOOP",
+    "LARP_MESH_DECL_BOUNDS",
+    "LARP_MESH_SPLIT_GROUPS",
+    "LARP_MESH_REPACK",
+    "LARP_MAXMIN_PROVE",
+    "LARP_CLAMP_PROVE",
+    "LARP_UNIFORM",
+    "LARP_REMAT",
+    "LARP_LOAD_SPEC",
+    "LARP_LOOP_PREFETCH",
+    "LARP_SINK",
+];
