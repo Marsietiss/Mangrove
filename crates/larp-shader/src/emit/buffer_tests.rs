@@ -1988,6 +1988,91 @@ mod gpu {
         }
     }
 
+    /// ROOT-VIEWS-FIX-1, `LARP_DIRECT_BUFFERS_SRV`: with `LARP_DIRECT_CBV` and
+    /// `LARP_DIRECT_BUFFERS` on, a buffer view read at fixed offsets is a root SRV of its own (16
+    /// bytes' alignment), a constant view still a root CBV; with `LARP_DIRECT_CBV` off the switch
+    /// changes nothing (byte for byte). Must fail: without the switch the buffer view is a root
+    /// CBV (the 12-12 form whose 256-byte rule copied ~14,400 views a frame), so the two differ.
+    #[test]
+    fn a_buffer_view_stays_a_root_srv_with_direct_buffers_srv() {
+        use super::super::SLOT_DIRECT_BASE;
+        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
+        body.extend(smem(S_BUFFER_LOAD_DWORD, 20, 12, 100, NO_SOFFSET));
+        body.push(vop1(0x001, 0, sgpr(17)));
+        body.push(vop1(0x001, 1, sgpr(20)));
+        let cs = |ty: ResourceType, cbv: bool, keep_srv: bool| {
+            let p = (
+                lower::TEST_DIRECT_CBV.replace(Some(cbv)),
+                lower::TEST_DIRECT_BUFFERS.replace(Some(true)),
+                lower::TEST_DIRECT_BUFFERS_SRV.replace(Some(keep_srv)),
+            );
+            let s = lower::with_root_views(true, || build_cs_full(&body, false, [1, 1, 1], false, true, Some((8, ty)), |_| {}));
+            lower::TEST_DIRECT_CBV.set(p.0);
+            lower::TEST_DIRECT_BUFFERS.set(p.1);
+            lower::TEST_DIRECT_BUFFERS_SRV.set(p.2);
+            s
+        };
+        let before = cs(ResourceType::Srv, true, false);
+        let after = cs(ResourceType::Srv, true, true);
+        assert!(before.root_cbvs.contains(&SLOT_DIRECT_BASE), "{:?}", before.root_cbvs);
+        assert!(after.root_srvs.contains(&SLOT_DIRECT_BASE), "{:?}", after.root_srvs);
+        assert!(!after.root_cbvs.contains(&SLOT_DIRECT_BASE), "{:?}", after.root_cbvs);
+        assert_eq!(after.direct_constants, before.direct_constants);
+        assert_ne!(before.dxil, after.dxil, "the switch must change the buffer view's root view");
+        validate_dxil(&after.dxil, "a buffer view as a root SRV beside root CBVs");
+        // Constant views keep their root CBVs.
+        let constants = cs(ResourceType::Cbv, true, true);
+        assert!(constants.root_cbvs.contains(&SLOT_DIRECT_BASE), "{:?}", constants.root_cbvs);
+        assert_eq!(constants.dxil, cs(ResourceType::Cbv, true, false).dxil);
+        // `LARP_DIRECT_CBV` off: the switch is idle.
+        assert_eq!(cs(ResourceType::Srv, false, true).dxil, cs(ResourceType::Srv, false, false).dxil);
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(host) = device(false) {
+            host.compute_pipeline(&after).expect("a pipeline with the buffer view's root SRV");
+        }
+    }
+
+    /// ROOT-VIEWS-FIX-1, `LARP_DIRECT_SRV_ALIGN=4`'s ground: a root SRV of a direct view (a
+    /// constant view's, and a buffer view's with `LARP_DIRECT_BUFFERS_SRV` beside root CBVs)
+    /// bound at a dword that is not on 16 bytes reads from that dword: the dword at its byte 20
+    /// is the one stored, on the card and WARP. Must fail: a card that took the address down to
+    /// 16 bytes (as the RTX 5080 does a root CBV's to 256) reads the dword 1-3 before it, and the
+    /// planted expectation (the address taken down) is checked to differ for each place.
+    #[test]
+    fn a_root_srv_reads_its_place_at_every_dword() {
+        let body = [&smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET)[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET), &[vop1(0x001, 0, sgpr(17))]].concat();
+        let bytes: Vec<u8> = (0..4096u32).flat_map(|k| (0x5eed_0000 + k).to_le_bytes()).collect();
+        for (form, ty, cbv) in [("constant view root SRV", ResourceType::Cbv, false), ("buffer view root SRV beside CBVs", ResourceType::Srv, true)] {
+            let p = (
+                lower::TEST_DIRECT_CBV.replace(Some(cbv)),
+                lower::TEST_DIRECT_BUFFERS.replace(Some(true)),
+                lower::TEST_DIRECT_BUFFERS_SRV.replace(Some(true)),
+            );
+            let shader = lower::with_root_views(true, || build_cs_full(&body, false, [1, 1, 1], false, true, Some((8, ty)), |_| {}));
+            lower::TEST_DIRECT_CBV.set(p.0);
+            lower::TEST_DIRECT_BUFFERS.set(p.1);
+            lower::TEST_DIRECT_BUFFERS_SRV.set(p.2);
+            assert!(shader.root_srvs.contains(&super::super::SLOT_DIRECT_BASE), "{form}: {:?}", shader.root_srvs);
+            let mut ran = 0;
+            for place in [1024u64 + 4, 1024 + 8, 1024 + 12, 1024 + 16] {
+                let want = 0x5eed_0000 + (place as u32 + 20) / 4;
+                let rounded = 0x5eed_0000 + ((place & !15) as u32 + 20) / 4;
+                assert!(place % 16 == 0 || rounded != want, "the planted expectation must differ");
+                DIRECT_DATA.with(|d| *d.borrow_mut() = Some((bytes.clone(), place)));
+                let mut got = Vec::new();
+                run_cases(&shader, &[[0; 4]], |label, _, v| got.push((label.to_owned(), v)));
+                DIRECT_DATA.with(|d| *d.borrow_mut() = None);
+                for (label, v) in got {
+                    assert_eq!(v, want, "{form} {label} at {place}: read {v:#x}, the address taken down reads {rounded:#x}");
+                    ran += 1;
+                }
+            }
+            assert!(ran > 0, "{form}: no device ran the case");
+            eprintln!("{form}: a root SRV at every dword read its own place ({ran} runs)");
+        }
+    }
+
     /// ROOT-VIEWS-FIX-1, `LARP_DIRECT_ALONE`: without `LARP_ROOT_VIEWS`, `LARP_DIRECT_CBV` alone
     /// reads a table's constant view as a root CBV and leaves its buffer views in the lists, and
     /// `LARP_DIRECT_BUFFERS` alone reads its buffer views through root SRVs and leaves its

@@ -4448,7 +4448,7 @@ impl State {
                             .direct
                             .iter()
                             .find(|d| d.root_slot == slot)
-                            .and_then(|&d| self.direct_constants(list, compute, d));
+                            .and_then(|&d| self.direct_constants(list, compute, d, false));
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
@@ -4483,7 +4483,7 @@ impl State {
                             .direct
                             .iter()
                             .find(|d| d.root_slot == slot)
-                            .and_then(|&d| self.direct_constants(list, compute, d))
+                            .and_then(|&d| self.direct_constants(list, compute, d, true))
                             .filter(|gpu| {
                                 let aligned = gpu % 256 == 0;
                                 if !aligned {
@@ -4677,7 +4677,11 @@ impl State {
     /// readable, found once per host list refresh epoch ([`DirectMemo`]); none (the buffer of
     /// zeros) for no view, the null view, a view of no buffer, or no memory for
     /// the bytes (said once).
-    fn direct_constants(&mut self, list: &HostList, compute: bool, d: larp_shader::emit::DirectConstant) -> Option<u64> {
+    ///
+    /// `cbv`: the root view is a root CBV (`LARP_DIRECT_CBV`), which wants 256 bytes; else a root
+    /// SRV (ROOT-VIEWS-FIX-1: told by the bind site, since with `LARP_DIRECT_BUFFERS_SRV` a
+    /// stage has both kinds).
+    fn direct_constants(&mut self, list: &HostList, compute: bool, d: larp_shader::emit::DirectConstant, cbv: bool) -> Option<u64> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param)) else {
@@ -4703,7 +4707,7 @@ impl State {
         // route as before.
         if direct_buffers_host()
             && !matches!(view, View::Constant(..))
-            && let Some(gpu) = self.direct_buffer_view(list, d, &view)
+            && let Some(gpu) = self.direct_buffer_view(list, d, &view, cbv)
         {
             return gpu;
         }
@@ -4716,7 +4720,8 @@ impl State {
             drawstat::add(drawstat::CONSTANTS_NULL, 1);
             return None;
         }
-        let key = (address, size, d.end);
+        // (A root CBV's answer, on 256 bytes, kept apart from a root SRV's of the same bytes.)
+        let key = (address, size, d.end | if cbv { DIRECT_CBV_KEY } else { 0 });
         if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
             return gpu;
         }
@@ -4727,7 +4732,7 @@ impl State {
         // `direct_place` made) is of the bytes where the list stands: the list's shaders or
         // copies may write them before another bind.
         let mut keep = !matches!(at, Some(Constants::Copied(..)));
-        let gpu = at.and_then(|at| self.direct_place(list, d, at, address, size)).map(|(gpu, snapshot)| {
+        let gpu = at.and_then(|at| self.direct_place(list, d, at, address, size, cbv)).map(|(gpu, snapshot)| {
             keep &= !snapshot;
             gpu
         });
@@ -4758,31 +4763,31 @@ impl State {
         list: &HostList,
         d: larp_shader::emit::DirectConstant,
         view: &View,
+        cbv: bool,
     ) -> Option<Option<u64>> {
         use std::sync::atomic::Ordering::Relaxed;
         let (address, len) = crate::descriptor::host::buffer_range(view)?;
         if address == 0 || len == 0 {
             // (as `direct_bytes`' route gives a view of no bytes: zeros)
-            DIRECT_BUFFER_ROUTE[3].fetch_add(1, Relaxed);
+            DIRECT_BUFFER_ROUTE[5].fetch_add(1, Relaxed);
             return Some(None);
         }
         let end = d.end;
         let size = len.min(u64::from(end)) as u32;
         // Kept apart from the constant route's answers for the same bytes.
-        let key = (address, size, end | DIRECT_BUFFER_KEY);
+        let key = (address, size, end | DIRECT_BUFFER_KEY | if cbv { DIRECT_CBV_KEY } else { 0 });
         if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
             return Some(gpu);
         }
         let Some((copy, at, _)) = crate::descriptor::host::buffer_copy(view) else {
-            DIRECT_BUFFER_ROUTE[2].fetch_add(1, Relaxed);
+            DIRECT_BUFFER_ROUTE[4].fetch_add(1, Relaxed);
             return None;
         };
         // As the list's entry of the view: its range brought up to date (or the copy held),
         // and the copy kept alive until the list's reset.
         readable(list, ResourceType::Srv, view, None);
-        let cbv = larp_shader::emit::direct_cbv();
         let gpu = copy.gpu(at);
-        let (gpu, keep) = match direct_buffer_plan(copy.left(at), len, end, gpu, cbv) {
+        let (gpu, keep) = match direct_buffer_plan(copy.left(at), len, end, gpu, cbv, direct_srv_align()) {
             Some(DirectPlan::InPlace) => {
                 DIRECT_BUFFER_ROUTE[0].fetch_add(1, Relaxed);
                 (Some(gpu), true)
@@ -4790,11 +4795,16 @@ impl State {
             Some(DirectPlan::Padded { copy: bytes, .. }) => {
                 // A point-in-list copy of the host copy's bytes: not kept for another bind.
                 once!("table buffer view: its root view reads past the view or off its alignment, it is copied on the card");
-                DIRECT_BUFFER_ROUTE[1].fetch_add(1, Relaxed);
-                (list.card_constants_padded(&copy, at, bytes, u64::from(end)), false)
+                // Why (ROOT-VIEWS-FIX-1, 2nd part): past the view's end, else off the alignment.
+                DIRECT_BUFFER_ROUTE[if len < u64::from(end) { 1 } else { 2 }].fetch_add(1, Relaxed);
+                let copied = list.card_constants_padded(&copy, at, bytes, u64::from(end));
+                if copied.is_none() {
+                    DIRECT_BUFFER_ROUTE[3].fetch_add(1, Relaxed);
+                }
+                (copied, false)
             }
             None => {
-                DIRECT_BUFFER_ROUTE[3].fetch_add(1, Relaxed);
+                DIRECT_BUFFER_ROUTE[5].fetch_add(1, Relaxed);
                 (None, true)
             }
         };
@@ -4820,6 +4830,7 @@ impl State {
         at: Constants,
         address: u64,
         size: u32,
+        cbv: bool,
     ) -> Option<(u64, bool)> {
         let (buffer, offset, source) = match at {
             Constants::InHeap(units) => {
@@ -4845,7 +4856,7 @@ impl State {
         // SAFETY: a live buffer.
         let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
         let plan = direct_plan(source, width.saturating_sub(offset), size, d.end);
-        match aligned_direct_plan(plan, source, gpu + offset, size.min(d.end), larp_shader::emit::direct_cbv()) {
+        match aligned_direct_plan(plan, source, gpu + offset, size.min(d.end), cbv) {
             DirectPlan::InPlace => Some((gpu + offset, false)),
             // Read past what a list read: the view's bytes, then zeros up to `end`.
             DirectPlan::Padded { copy, on_card: false } => {
@@ -4864,7 +4875,12 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::DIRECT_PADDED_CARD, 1);
                 let shadow = self.memo.find(address, u64::from(size), Asker::Constants)?;
-                list.card_constants_padded(&shadow, address, copy, end).map(|gpu| (gpu, true))
+                let copied = list.card_constants_padded(&shadow, address, copy, end).map(|gpu| (gpu, true));
+                // ROOT-VIEWS-FIX-1: a copy that found no room reads zeros: counted.
+                if copied.is_none() {
+                    DIRECT_COPY_FAILED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                copied
             }
         }
     }
@@ -10745,9 +10761,29 @@ pub(crate) fn direct_buffers_host() -> bool {
 }
 
 /// [`State::direct_buffer_view`]'s answers since the last frame-rate line: in place on the host
-/// copy, copied on the card from it, no host copy (the constant route), none readable (zeros).
-pub(crate) static DIRECT_BUFFER_ROUTE: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// copy; copied on the card from it because the shader reads past the view's end, or because the
+/// place is off the root view's alignment; of those copies, the ones that found no room (zeros);
+/// no host copy (the constant route); none readable (zeros).
+pub(crate) static DIRECT_BUFFER_ROUTE: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// ROOT-VIEWS-FIX-1: root views of table constant views whose copy on the card found no room in
+/// the list's buffer of them since the last frame-rate line, read zeros instead ([`State::direct_place`]).
+/// (The buffer views' are [`DIRECT_BUFFER_ROUTE`]'s.) Zero with direct views on is a count.
+pub(crate) static DIRECT_COPY_FAILED: [std::sync::atomic::AtomicU64; 1] = [const { std::sync::atomic::AtomicU64::new(0) }; 1];
+
+/// The bit of [`DirectMemo`]'s key's `end` for a root CBV's answer (ROOT-VIEWS-FIX-1).
+const DIRECT_CBV_KEY: u32 = 1 << 30;
+
+/// `LARP_DIRECT_SRV_ALIGN=4` (ROOT-VIEWS-FIX-1, host, launch, read once): the alignment a table
+/// buffer view's host place needs to be read in place through a root SRV (`direct_buffer_plan`):
+/// 16 by default (the root SRV rule of `State::root_srv`), 4 with the switch, as the card reads a
+/// raw root SRV at any dword (`buffer_tests`' `a_root_srv_reads_its_place_at_every_dword`). Any
+/// other value: 16.
+pub(crate) fn direct_srv_align() -> u64 {
+    static ALIGN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ALIGN.get_or_init(|| if std::env::var("LARP_DIRECT_SRV_ALIGN").is_ok_and(|v| v.trim() == "4") { 4 } else { 16 })
+}
 
 /// The bit of [`DirectMemo`]'s key's `end` for a buffer view's answer on its host copy (ends are
 /// at most 64 KiB, so no constant view's key has it).
@@ -10756,16 +10792,16 @@ const DIRECT_BUFFER_KEY: u32 = 1 << 31;
 /// How a root view reads `end` bytes of a table buffer view of `len` bytes whose host copy holds
 /// `left` bytes from the view's first, at host address `gpu` (ROOT-VIEWS-FIX-1): as the console
 /// reads it, the view's bytes then zeros past its end. In place where every byte read is one of
-/// the view's and the address suits the root view (16 bytes for a root SRV's rows, 256 for a
-/// root CBV); else a copy of the view's first `min(len, end)` bytes, then zeros. None: no byte
-/// of it is readable there (the buffer of zeros).
-fn direct_buffer_plan(left: u64, len: u64, end: u32, gpu: u64, cbv: bool) -> Option<DirectPlan> {
+/// the view's and the address suits the root view (`srv_align` bytes for a root SRV, 16 or 4
+/// ([`direct_srv_align`]), 256 for a root CBV); else a copy of the view's first `min(len, end)`
+/// bytes, then zeros. None: no byte of it is readable there (the buffer of zeros).
+fn direct_buffer_plan(left: u64, len: u64, end: u32, gpu: u64, cbv: bool, srv_align: u64) -> Option<DirectPlan> {
     let end = u64::from(end);
     let copy = len.min(end);
     if copy == 0 || left < copy {
         return None;
     }
-    let aligned = gpu.is_multiple_of(if cbv { 256 } else { 16 });
+    let aligned = gpu.is_multiple_of(if cbv { 256 } else { srv_align });
     Some(if len >= end && left >= end && aligned { DirectPlan::InPlace } else { DirectPlan::Padded { copy, on_card: true } })
 }
 
@@ -10777,12 +10813,12 @@ fn direct_buffer_plan(left: u64, len: u64, end: u32, gpu: u64, cbv: bool) -> Opt
 mod direct_buffer_plan_tests {
     use super::{DirectPlan, direct_buffer_plan};
 
-    type Planner = fn(u64, u64, u32, u64, bool) -> Option<DirectPlan>;
+    type Planner = fn(u64, u64, u32, u64, bool, u64) -> Option<DirectPlan>;
 
     /// What byte `k` of the root view reads under `plan` (None: a byte past the host copy, which
     /// a root view does not bound), against the console's: the view's byte below `len`, else 0.
     /// Bytes are named by their index + 1 (0 is a zero).
-    fn wrong(plan: Option<DirectPlan>, left: u64, len: u64, end: u32, gpu: u64, cbv: bool) -> bool {
+    fn wrong(plan: Option<DirectPlan>, left: u64, len: u64, end: u32, gpu: u64, cbv: bool, srv_align: u64) -> bool {
         let console = |k: u64| if k < len { k + 1 } else { 0 };
         let read = |k: u64| -> Option<u64> {
             match plan {
@@ -10791,7 +10827,7 @@ mod direct_buffer_plan_tests {
                 Some(DirectPlan::Padded { copy, .. }) => Some(if k < copy { k + 1 } else { 0 }),
             }
         };
-        if matches!(plan, Some(DirectPlan::InPlace)) && !gpu.is_multiple_of(if cbv { 256 } else { 16 }) {
+        if matches!(plan, Some(DirectPlan::InPlace)) && !gpu.is_multiple_of(if cbv { 256 } else { srv_align }) {
             return true;
         }
         if let Some(DirectPlan::Padded { copy, .. }) = plan
@@ -10810,8 +10846,11 @@ mod direct_buffer_plan_tests {
                 for end in [4u32, 16, 32, 104, 256, 512, 4096] {
                     for gpu in [0x10000u64, 0x10004, 0x10010, 0x10100] {
                         for cbv in [false, true] {
-                            cases += 1;
-                            bad += usize::from(wrong(plan(left, len, end, gpu, cbv), left, len, end, gpu, cbv));
+                            for srv_align in [16u64, 4] {
+                                cases += 1;
+                                let p = plan(left, len, end, gpu, cbv, srv_align);
+                                bad += usize::from(wrong(p, left, len, end, gpu, cbv, srv_align));
+                            }
                         }
                     }
                 }
@@ -10823,40 +10862,49 @@ mod direct_buffer_plan_tests {
     #[test]
     fn direct_buffer_plan_reads_what_the_console_reads() {
         let (cases, bad) = sweep(direct_buffer_plan);
-        assert!(cases > 1000, "{cases}");
+        assert!(cases > 4000, "{cases}");
         assert_eq!(bad, 0, "direct_buffer_plan: {bad} of {cases} cases read other bytes");
         // Fixed points.
-        assert_eq!(direct_buffer_plan(4096, 4096, 104, 0x10000, false), Some(DirectPlan::InPlace));
-        assert_eq!(direct_buffer_plan(4096, 48, 104, 0x10000, false), Some(DirectPlan::Padded { copy: 48, on_card: true }));
-        assert_eq!(direct_buffer_plan(4096, 4096, 104, 0x10010, true), Some(DirectPlan::Padded { copy: 104, on_card: true }));
-        assert_eq!(direct_buffer_plan(4096, 0, 104, 0x10000, false), None);
+        assert_eq!(direct_buffer_plan(4096, 4096, 104, 0x10000, false, 16), Some(DirectPlan::InPlace));
+        assert_eq!(direct_buffer_plan(4096, 48, 104, 0x10000, false, 16), Some(DirectPlan::Padded { copy: 48, on_card: true }));
+        assert_eq!(direct_buffer_plan(4096, 4096, 104, 0x10010, true, 16), Some(DirectPlan::Padded { copy: 104, on_card: true }));
+        assert_eq!(direct_buffer_plan(4096, 0, 104, 0x10000, false, 16), None);
+        // LARP_DIRECT_SRV_ALIGN=4: a root SRV at a dword in place; a root CBV still on 256.
+        assert_eq!(direct_buffer_plan(4096, 4096, 104, 0x10004, false, 16), Some(DirectPlan::Padded { copy: 104, on_card: true }));
+        assert_eq!(direct_buffer_plan(4096, 4096, 104, 0x10004, false, 4), Some(DirectPlan::InPlace));
+        assert_eq!(direct_buffer_plan(4096, 4096, 104, 0x10004, true, 4), Some(DirectPlan::Padded { copy: 104, on_card: true }));
     }
 
     /// Must fail: each planted planner is caught by the sweep.
     #[test]
     fn planted_buffer_planners_are_caught() {
-        let planted: [(&str, Planner); 4] = [
+        let planted: [(&str, Planner); 6] = [
             // The constant route's room (the view rounded up to 256): reads past a short view.
-            ("rounded to 256", |left, len, end, gpu, cbv| {
+            ("rounded to 256", |left, len, end, gpu, cbv, _| {
                 let room = left.min(len.next_multiple_of(256));
                 let aligned = gpu.is_multiple_of(if cbv { 256 } else { 16 });
                 Some(if u64::from(end) <= room && aligned && len > 0 { DirectPlan::InPlace } else { DirectPlan::Padded { copy: len.min(u64::from(end)), on_card: true } })
             }),
             // No alignment check.
-            ("alignment ignored", |left, len, end, _, _| {
+            ("alignment ignored", |left, len, end, _, _, _| {
                 let copy = len.min(u64::from(end));
                 (copy > 0 && left >= copy).then_some(if len >= u64::from(end) { DirectPlan::InPlace } else { DirectPlan::Padded { copy, on_card: true } })
             }),
             // Copies `end` bytes, not the view's.
-            ("copies past the view", |left, len, end, gpu, cbv| {
-                let p = direct_buffer_plan(left, len, end, gpu, cbv)?;
+            ("copies past the view", |left, len, end, gpu, cbv, srv_align| {
+                let p = direct_buffer_plan(left, len, end, gpu, cbv, srv_align)?;
                 Some(match p {
                     DirectPlan::Padded { on_card, .. } => DirectPlan::Padded { copy: u64::from(end), on_card },
                     p => p,
                 })
             }),
             // Always in place (vfrcp's bind of a buffer view's start).
-            ("always in place", |_, _, _, _, _| Some(DirectPlan::InPlace)),
+            ("always in place", |_, _, _, _, _, _| Some(DirectPlan::InPlace)),
+            // A dword for a root SRV whatever the switch says.
+            ("srv on 4 always", |left, len, end, gpu, cbv, _| direct_buffer_plan(left, len, end, gpu, cbv, 4)),
+            // The root view's type ignored: a root CBV planned as a root SRV (the 1st fix's global
+            // `direct_cbv()`, wrong once LARP_DIRECT_BUFFERS_SRV makes a stage hold both kinds).
+            ("cbv as srv", |left, len, end, gpu, _, srv_align| direct_buffer_plan(left, len, end, gpu, false, srv_align)),
         ];
         for (what, plan) in planted {
             let (cases, bad) = sweep(plan);
@@ -10888,7 +10936,7 @@ fn a_direct_buffer_view_reads_the_host_copy_not_title_memory() {
     // After: the host copy, by the planner, for an aligned and an unaligned place.
     for gpu in [0x10000u64, 0x10004] {
         for cbv in [false, true] {
-            let after: Vec<u32> = match direct_buffer_plan(len * 4, len, end, gpu, cbv) {
+            let after: Vec<u32> = match direct_buffer_plan(len * 4, len, end, gpu, cbv, 16) {
                 Some(DirectPlan::InPlace) => (0..end as usize / 4).map(|k| host_copy[k]).collect(),
                 Some(DirectPlan::Padded { copy, .. }) => {
                     (0..end as usize / 4).map(|k| if (k as u64) * 4 < copy { host_copy[k] } else { 0 }).collect()
@@ -10904,7 +10952,8 @@ fn a_direct_buffer_view_reads_the_host_copy_not_title_memory() {
     memo.put((0x2000, 256, 104), Some(0xA000));
     assert_eq!(memo.get((7, 0), (0x2000, 256, 104)), Some(Some(0xA000)));
     assert_eq!(memo.get((7, 0), (0x2000, 256, 104 | DIRECT_BUFFER_KEY)), None);
-    const { assert!((1u32 << 16) < DIRECT_BUFFER_KEY) };
+    assert_eq!(memo.get((7, 0), (0x2000, 256, 104 | DIRECT_CBV_KEY)), None);
+    const { assert!((1u32 << 16) < DIRECT_CBV_KEY && DIRECT_CBV_KEY < DIRECT_BUFFER_KEY) };
 }
 
 fn note_direct_alignment(gpu: u64, end: u32, copied: bool) {

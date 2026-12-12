@@ -3691,6 +3691,9 @@ pub(crate) struct HostList {
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// ROOT-VIEWS-FIX-1 (`LARP_CARD_CONSTANTS_GROW`): the buffers `card_constants` outgrew in
+    /// this recording; the list's submissions still read them, so they live until its reset.
+    card_constants_old: Mutex<Vec<ID3D12Resource>>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -8181,6 +8184,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
+                card_constants_old: Mutex::default(),
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -12572,6 +12576,7 @@ impl HostList {
             // in the common state again.
             (c.1, c.2) = (0, false);
         }
+        self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
@@ -13256,9 +13261,35 @@ impl HostList {
             name(&buffer, || "list constants on the card".into());
             *c = Some((buffer, 0, false));
         }
+        if card_constants_grow() {
+            // ROOT-VIEWS-FIX-1: a full buffer is replaced by one twice its size (the old one
+            // kept until the list's reset: commands recorded before read it) rather than
+            // the view reading zeros.
+            let (old, used, _) = c.as_ref()?;
+            // SAFETY: a live buffer.
+            let size = unsafe { old.GetDesc().Width };
+            if *used + room > size {
+                let size = (size * 2).max(room.next_power_of_two()).min(CARD_CONSTANTS_MAX);
+                if room > size {
+                    CARD_CONSTANTS_FULL.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                let Some(buffer) = host.uav_buffer(Pool::Bind, size) else {
+                    CARD_CONSTANTS_FULL.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                };
+                name(&buffer, || "list constants on the card".into());
+                CARD_CONSTANTS_GROWN.fetch_add(1, Ordering::Relaxed);
+                if let Some((old, ..)) = c.replace((buffer, 0, false)) {
+                    self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).push(old);
+                }
+            }
+        }
         let (buffer, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
+        // SAFETY: a live buffer (its size: `SIZE` unless the switch above grew it).
+        if *used + room > if card_constants_grow() { unsafe { buffer.GetDesc().Width } } else { SIZE } {
+            CARD_CONSTANTS_FULL.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let at = *used;
@@ -13286,6 +13317,7 @@ impl HostList {
             }
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
+            CARD_CONSTANTS_MADE.fetch_add(1, Ordering::Relaxed);
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
@@ -15647,14 +15679,28 @@ impl Meter {
                     let r = crate::draw::DIRECT_BUFFER_ROUTE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / line_frames);
                     tracing::info!(
                         "table buffer views bound as root views, per frame (LARP_DIRECT_BUFFERS_HOST): on their host copy {:.0}, \
-                         copied on the card from it {:.0}, no host copy (title memory, as before) {:.0}, \
-                         none readable (zeros) {:.0}",
+                         copied on the card from it {:.0} (the shader reads past the view {:.0}, off the root view's alignment {:.0}; \
+                         of those, no room: zeros {:.0}), no host copy (title memory, as before) {:.0}, none readable (zeros) {:.0}",
                         r[0],
+                        r[1] + r[2],
                         r[1],
                         r[2],
                         r[3],
+                        r[4],
+                        r[5],
                     );
                 }
+                // ROOT-VIEWS-FIX-1: the copies on the card of every route (made counts the observer
+                // armed: a zero "no room" beside copies made is a count).
+                let made = CARD_CONSTANTS_MADE.swap(0, Ordering::Relaxed) as f64 / line_frames;
+                let full = CARD_CONSTANTS_FULL.swap(0, Ordering::Relaxed) as f64 / line_frames;
+                let grown = CARD_CONSTANTS_GROWN.swap(0, Ordering::Relaxed) as f64 / line_frames;
+                let failed = crate::draw::DIRECT_COPY_FAILED[0].swap(0, Ordering::Relaxed) as f64 / line_frames;
+                tracing::info!(
+                    "list copies on the card per frame: made {made:.0}, no room (their views read zeros) {full:.0} \
+                     (of them table constant views' root views {failed:.0}), buffers grown {grown:.2} (LARP_CARD_CONSTANTS_GROW {})",
+                    u8::from(card_constants_grow()),
+                );
             }
             crate::made::log(line_frames);
             crate::allocators::log(line_frames);
@@ -20240,6 +20286,7 @@ pub(crate) mod pix_test_support {
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
+            card_constants_old: Mutex::default(),
             card_reads: Mutex::default(),
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -20833,3 +20880,22 @@ mod mips_send_switch_tests {
         larp_core::switch::set_override("LARP_MIPS_WAVE", None);
     }
 }
+
+/// `LARP_CARD_CONSTANTS_GROW=1` (ROOT-VIEWS-FIX-1, host, launch, read once): a list's buffer of
+/// copies on the card (`HostList::card_constants`) grows when full, up to [`CARD_CONSTANTS_MAX`],
+/// instead of the copy failing and the root view reading zeros. Off (default): the old 1 MiB.
+pub(crate) fn card_constants_grow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CARD_CONSTANTS_GROW").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The largest a list's buffer of copies on the card grows to with [`card_constants_grow`].
+pub(crate) const CARD_CONSTANTS_MAX: u64 = 256 << 20;
+
+/// Copies on the card that found no room in their list's buffer since the last frame-rate line
+/// (their views read zeros), any route; and the buffers grown ([`card_constants_grow`]).
+/// Counted whatever the switches; printed with the direct views' line.
+pub(crate) static CARD_CONSTANTS_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static CARD_CONSTANTS_GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The copies on the card made since the last frame-rate line ([`CARD_CONSTANTS_FULL`]'s positive control).
+pub(crate) static CARD_CONSTANTS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

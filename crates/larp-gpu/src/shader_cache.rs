@@ -261,7 +261,7 @@ fn root_views_line() {
                 direct_cbv = larp_shader::emit::direct_cbv(),
                 direct_buffers = larp_shader::emit::direct_buffers(),
                 "LARP_DIRECT_ALONE=1 without LARP_ROOT_VIEWS: LARP_DIRECT_CBV reads table constant views as root CBVs \
-                 (NVIDIA only), LARP_DIRECT_BUFFERS table buffer views through root SRVs of their own; \
+                 (NVIDIA only), LARP_DIRECT_BUFFERS table buffer views through root views of their own; \
                  every other view through the lists"
             );
         } else if cbv || buffers {
@@ -269,6 +269,18 @@ fn root_views_line() {
                 cbv,
                 buffers,
                 "LARP_DIRECT_CBV / LARP_DIRECT_BUFFERS are set but LARP_ROOT_VIEWS is not: they change nothing without it"
+            );
+        }
+        // ROOT-VIEWS-FIX-1: the second part's switches, with what each does in this launch.
+        if larp_shader::emit::direct_views() {
+            tracing::info!(
+                buffers_srv = larp_shader::emit::direct_cbv() && larp_shader::emit::direct_buffers() && larp_shader::emit::direct_buffers_srv(),
+                buffers_host = crate::draw::direct_buffers_host(),
+                srv_align = crate::draw::direct_srv_align(),
+                card_constants_grow = crate::host::card_constants_grow(),
+                "ROOT-VIEWS-FIX-1: LARP_DIRECT_BUFFERS_SRV (buffer views stay root SRVs beside root CBVs), \
+                 LARP_DIRECT_BUFFERS_HOST (buffer views read their host copy), LARP_DIRECT_SRV_ALIGN (a root SRV's \
+                 place in place: 16 or 4 bytes), LARP_CARD_CONSTANTS_GROW (a list's copies on the card never run out of room)"
             );
         }
     });

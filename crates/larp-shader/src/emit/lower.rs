@@ -2605,6 +2605,27 @@ thread_local! {
     pub(super) static TEST_DIRECT_ALONE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `LARP_DIRECT_BUFFERS_SRV=1` (ROOT-VIEWS-FIX-1, launch, read once; off unless set): with
+/// [`direct_cbv`] on, a table *buffer* view read directly ([`direct_buffers`]) stays a root SRV
+/// (`t<SLOT_DIRECT_BASE + k>`, its rows read raw) instead of becoming a root CBV. A root CBV wants
+/// 256 bytes (the RTX 5080 drops the low bits, PERF-PORT-1), which the title's buffer views seldom
+/// are on, so nearly every one was bound through a copy on the card at every draw (12-12 rv-warm:
+/// ~14,400 a frame, ~100 ms on the GPU). A root SRV wants 16. Constant views keep [`direct_cbv`]'s
+/// root CBVs. Off: as before.
+pub fn direct_buffers_srv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIRECT_BUFFERS_SRV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::switch_on("LARP_DIRECT_BUFFERS_SRV"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_DIRECT_BUFFERS_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether a translation reads any table view through a root view of its own: with
 /// [`root_views`], or with [`direct_alone`] and one of [`direct_cbv`], [`direct_buffers`]
 /// (ROOT-VIEWS-FIX-1). Off: no candidate, every lowering as before PR #3458.
@@ -9450,7 +9471,10 @@ impl<'a> Lower<'a> {
                 let Some(base) = fixed.filter(|&base| base.saturating_add(4 * count) <= d.end) else {
                     return Err(self.clash(place));
                 };
-                let h = if direct_cbv() { self.s.root_cbv_handle(d.root_slot) } else { self.s.root_srv_handle(d.root_slot) };
+                // ROOT-VIEWS-FIX-1 (`LARP_DIRECT_BUFFERS_SRV`): a buffer view stays a root SRV with
+                // `LARP_DIRECT_CBV` on, which then names the constant views' binding alone.
+                let as_cbv = direct_cbv() && !direct_buffers_srv();
+                let h = if as_cbv { self.s.root_cbv_handle(d.root_slot) } else { self.s.root_srv_handle(d.root_slot) };
                 let zero = self.s.m.i32(0);
                 let mut rows: HashMap<u32, V> = HashMap::new();
                 for k in 0..count {
@@ -9465,7 +9489,7 @@ impl<'a> Lower<'a> {
                     };
                     let x = self.s.m.extract(self.cur, row, (byte >> 2) & 3);
                     // Raw SRV rows contain floats. Scalar registers hold their integer bits.
-                    let x = if direct_cbv() { x } else { self.as_int(x) };
+                    let x = if as_cbv { x } else { self.as_int(x) };
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
                 return Ok(());

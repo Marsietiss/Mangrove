@@ -211,6 +211,13 @@ pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::f
     if name.eq_ignore_ascii_case("LARP_DIRECT_ALONE") && (emit::root_views() || !emit::direct_views()) {
         return None;
     }
+    // ROOT-VIEWS-FIX-1: `LARP_DIRECT_BUFFERS_SRV` changes a translation only with direct views,
+    // `LARP_DIRECT_CBV` and `LARP_DIRECT_BUFFERS` all on: keyed as unset otherwise.
+    if name.eq_ignore_ascii_case("LARP_DIRECT_BUFFERS_SRV")
+        && !(emit::direct_views() && emit::direct_cbv() && emit::direct_buffers())
+    {
+        return None;
+    }
     if name.eq_ignore_ascii_case("LARP_MESH_REPACK") {
         let form = emit::xcost::parse_repack(value.to_str());
         if !emit::xcost::repack_form_changes_own(form) {
@@ -221,8 +228,15 @@ pub fn key_value(name: &str, value: Option<std::ffi::OsString>) -> Option<std::f
 }
 
 /// PERF-PORT-1's translator switches ([`key_value`]).
-const PERF_PORT_1_SWITCHES: [&str; 6] =
-    ["LARP_ROOT_VIEWS", "LARP_DIRECT_CBV", "LARP_DIRECT_BUFFERS", "LARP_LOOP_EXIT", "LARP_JOIN_EDGES", "LARP_DIRECT_ALONE"];
+const PERF_PORT_1_SWITCHES: [&str; 7] = [
+    "LARP_ROOT_VIEWS",
+    "LARP_DIRECT_CBV",
+    "LARP_DIRECT_BUFFERS",
+    "LARP_LOOP_EXIT",
+    "LARP_JOIN_EDGES",
+    "LARP_DIRECT_ALONE",
+    "LARP_DIRECT_BUFFERS_SRV",
+];
 
 #[cfg(test)]
 #[test]
@@ -307,6 +321,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_ROOT_VIEWS",
     // (ROOT-VIEWS-FIX-1: the two forms above without it.)
     "LARP_DIRECT_ALONE",
+    // (ROOT-VIEWS-FIX-1: buffer views as root SRVs with LARP_DIRECT_CBV.)
+    "LARP_DIRECT_BUFFERS_SRV",
     // (PERF-PORT-1: ambrosia-works ca64b8f7, default off on every host; `1` asks for them on any vendor.)
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",
