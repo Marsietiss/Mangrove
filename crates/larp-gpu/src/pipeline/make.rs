@@ -1120,13 +1120,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        // COMPILE-SPEED-1 (`LARP_WARM_FIRST`): read before the ask queues it.
+        let was_queued = warm_first() != WarmFirst::Off && p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED;
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
-            quad_variant_waits(),
+            quad_variant_waits() || warm_first_variant_waits(warm_first(), was_queued),
         ) {
             BudgetedWait::SkipQuadVariant => {
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
@@ -1887,7 +1889,7 @@ fn make_here(p: &Pending) {
     p.record_watch_stats();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -2032,6 +2034,12 @@ fn queue(p: &Arc<Pending>) {
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+        return;
+    }
+    // COMPILE-SPEED-1 (`LARP_WARM_FIRST=lazy`): after the hold, one outside the
+    // first set is made at its first use only.
+    if warm_first() == WarmFirst::Lazy && FIRST_HOLD_OVER.load(Ordering::Relaxed) && !is_first(p) {
+        LAZY_LEFT.fetch_add(1, Ordering::Relaxed);
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -2251,6 +2259,7 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         preload_cache_begin();
+        warm_first_begin();
         super::manifest::load();
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
@@ -2385,7 +2394,9 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    // COMPILE-SPEED-1 (`LARP_WARM_FIRST`): only the first set ([`is_first`]);
+    // the rest is made at its first use (a draw waits for it) or behind.
+    while held_left(warm_first(), true, WAITING.load(Ordering::Relaxed), FIRST_LEFT.load(Ordering::Relaxed)) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
@@ -2408,11 +2419,226 @@ pub fn wait_until_all_made() {
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished() {
+fn finished(p: &Pending) {
+    if warm_first() != WarmFirst::Off && is_first(p) {
+        FIRST_LEFT.fetch_sub(1, Ordering::Relaxed);
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
+}
+
+// COMPILE-SPEED-1: `LARP_WARM_FIRST` (launch, read once).
+//
+// Measured 12-12 (Larp131 logs, end-of-hold line): a first launch of a build or
+// switch set whose pipelines have no blob holds the title at its menu until
+// every listed pipeline is made: play-one5 105,493 made, 79,383 compiled by the
+// driver without a blob, `workers_making_s` 17,558 thread-s of which translation
+// 1,351: 24.4 min of hold. Draws of earlier runs asked for 5,006 graphics
+// pipelines (`drawn-pipelines.txt`); the rest are made for their blob only.
+//
+// Unset, empty, `0`, `off`: as before (the hold and the render phases wait for
+// every queued pipeline). `drawn` (also `1`, `on`): the queue makes the first
+// set first (every compute pipeline, every graphics pipeline a draw of an
+// earlier run asked for, and their quad mask variants), the hold and the render
+// phases wait for that set only, and the rest is made behind the world by the
+// same workers (below normal priority), with a log line every 15 s and none of
+// the bar over the world. `lazy`: as `drawn`, and the rest is not made at all
+// until a draw asks for it.
+//
+// The picture: a draw or dispatch whose pipeline is not made waits for it
+// (`ready`, `wait_for`, as at any first use in play), never draws without it;
+// a quad mask variant the old hold would have made is waited for too
+// ([`warm_first_variant_waits`]). Only where the draw path itself waits for
+// every pipeline (the title's watchdog heartbeat is known, [`waits_for_all`]);
+// without it the hold is as before. Off: nothing of this runs.
+
+/// What `LARP_WARM_FIRST` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmFirst {
+    Off,
+    Drawn,
+    Lazy,
+}
+
+/// The value of `LARP_WARM_FIRST`; `None`: a value it does not take.
+fn parse_warm_first(value: Option<&str>) -> Option<WarmFirst> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => Some(WarmFirst::Off),
+        Some("1" | "on" | "true" | "yes" | "drawn") => Some(WarmFirst::Drawn),
+        Some("lazy") => Some(WarmFirst::Lazy),
+        Some(_) => None,
+    }
+}
+
+pub(crate) fn warm_first() -> WarmFirst {
+    static MODE: OnceLock<WarmFirst> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_WARM_FIRST").ok();
+        parse_warm_first(raw.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(value = raw.as_deref().unwrap_or(""), "LARP_WARM_FIRST: not a value it takes (off, drawn, lazy): off");
+            WarmFirst::Off
+        })
+    })
+}
+
+/// The graphics pipelines draws of earlier runs asked for, read once for
+/// [`is_first`] (the same file as [`drawn_before`], without its guard).
+fn first_drawn() -> &'static std::collections::HashSet<String> {
+    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    DRAWN.get_or_init(super::created::drawn)
+}
+
+/// Whether `p` is of the first set: a compute pipeline, a graphics pipeline a
+/// draw of an earlier run asked for, or the quad mask variant of one.
+fn is_first(p: &Pending) -> bool {
+    first_of(p.computes(), &p.key, p.base.as_deref().map(Pending::key), first_drawn())
+}
+
+fn first_of(computes: bool, key: &str, base: Option<&str>, drawn: &std::collections::HashSet<String>) -> bool {
+    computes || drawn.contains(key) || base.is_some_and(|b| drawn.contains(b))
+}
+
+/// First-set pipelines queued and not made yet.
+static FIRST_LEFT: AtomicU64 = AtomicU64::new(0);
+/// The hold ended on the first set ([`warm_first_hold_ends`]).
+static FIRST_HOLD_OVER: AtomicBool = AtomicBool::new(false);
+/// `lazy`: pipelines taken from the queue at the hold's end, and creations
+/// left to their first use after it.
+static LAZY_DROPPED: AtomicU64 = AtomicU64::new(0);
+static LAZY_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the switch acts: on, and the draw path waits for every pipeline
+/// (the watchdog heartbeat is known, as [`waits_for_all`] reads it).
+/// Also not without a list of drawn pipelines (a new cache folder): the first set
+/// would be the compute pipelines alone, and every graphics pipeline of the
+/// world's first frames a first use (the hold is as before then).
+fn warm_first_active(mode: WarmFirst) -> bool {
+    mode != WarmFirst::Off && HEARTBEAT.load(Ordering::Relaxed) != 0 && !first_drawn().is_empty()
+}
+
+/// What a gate (the hold, `gate` while it lasts; the render phases, always)
+/// waits for: every queued pipeline, or with the switch acting the first set.
+fn held_left(mode: WarmFirst, gate: bool, waiting: u64, first_left: u64) -> u64 {
+    held_left_of(warm_first_active(mode), gate, waiting, first_left)
+}
+
+fn held_left_of(active: bool, gate: bool, waiting: u64, first_left: u64) -> u64 {
+    if active && gate { first_left } else { waiting }
+}
+
+/// Whether a draw waits for its quad mask variant under the switch: one the
+/// old hold would have made (it was queued), and with `lazy` every one.
+fn warm_first_variant_waits(mode: WarmFirst, was_queued: bool) -> bool {
+    match mode {
+        WarmFirst::Off => false,
+        WarmFirst::Drawn => was_queued,
+        WarmFirst::Lazy => true,
+    }
+}
+
+/// Says the mode at the first queueing ([`listed`]) and reads the first set.
+fn warm_first_begin() {
+    let mode = warm_first();
+    if mode == WarmFirst::Off {
+        return;
+    }
+    let drawn = first_drawn().len();
+    tracing::info!(
+        ?mode,
+        drawn_before = drawn,
+        "pipelines (LARP_WARM_FIRST, COMPILE-SPEED-1): the hold waits for the first set only (every compute pipeline, \
+         the graphics pipelines draws of earlier runs asked for and their quad mask variants); the rest is made behind \
+         the world (drawn) or at its first use (lazy); a draw or dispatch waits for any pipeline not made"
+    );
+    if async_pipelines() != AsyncPipelines::Off || pipeline_wait_budget().is_some() {
+        tracing::warn!(
+            "LARP_WARM_FIRST with LARP_ASYNC_PIPELINES or LARP_PIPELINE_WAIT_MS: those let a draw go without its pipeline \
+             (their own design); with the hold ended early that can be seen"
+        );
+    }
+}
+
+/// The hold ends on the first set: said with the counts, and with `lazy` the
+/// rest of the graphics lane taken out of the queue.
+fn warm_first_hold_ends(mode: WarmFirst, waiting: u64) {
+    if !warm_first_active(mode) {
+        tracing::warn!(
+            drawn_before = first_drawn().len(),
+            "pipelines (LARP_WARM_FIRST): the title's watchdog is not known for this build, or no draws of earlier runs are \
+             listed (drawn-pipelines.txt beside the blobs): the hold waited for every pipeline as before"
+        );
+        return;
+    }
+    FIRST_HOLD_OVER.store(true, Ordering::Relaxed);
+    let mut dropped = 0u64;
+    if mode == WarmFirst::Lazy {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        for p in queue.queued.drain(..) {
+            if p.queue_state.compare_exchange(QUEUED, NOT_QUEUED, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                WAITING.fetch_sub(1, Ordering::Relaxed);
+                dropped += 1;
+            }
+        }
+        LAZY_DROPPED.store(dropped, Ordering::Relaxed);
+    }
+    *FIRST_ENDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    tracing::info!(
+        ?mode,
+        behind = waiting.saturating_sub(dropped),
+        left_to_first_use = dropped,
+        "pipelines (LARP_WARM_FIRST): the first set is made, the hold ends (the line after this has the counts so far)"
+    );
+}
+
+/// When the hold ended on the first set.
+static FIRST_ENDED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// After the early hold: a line every 15 s while pipelines are made behind the
+/// world, and one when none are left (the old hold's end line, its counts).
+fn warm_first_in_play(hold: bool, waiting: u64) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static DONE_SAID: AtomicBool = AtomicBool::new(false);
+    if hold || !FIRST_HOLD_OVER.load(Ordering::Relaxed) || DONE_SAID.load(Ordering::Relaxed) {
+        return;
+    }
+    let since = FIRST_ENDED.lock().unwrap_or_else(|e| e.into_inner()).map_or(0.0, |t| t.elapsed().as_secs_f64());
+    let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+    if waiting == 0 {
+        DONE_SAID.store(true, Ordering::Relaxed);
+        let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
+        tracing::info!(
+            s_after_the_hold = format_args!("{since:.1}"),
+            made = FINISHED.load(Ordering::Relaxed),
+            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+            made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
+            translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
+            workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
+            shader_cache_hits,
+            shader_cache_misses,
+            left_to_first_use = LAZY_DROPPED.load(Ordering::Relaxed) + LAZY_LEFT.load(Ordering::Relaxed),
+            blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+            "pipelines (LARP_WARM_FIRST): nothing is made behind the world any more (measure frame times from here)"
+        );
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    tracing::info!(
+        s_after_the_hold = format_args!("{since:.1}"),
+        left = waiting,
+        made = FINISHED.load(Ordering::Relaxed),
+        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+        made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
+        blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+        "pipelines (LARP_WARM_FIRST): made behind the world"
+    );
 }
 
 /// Starts the thread that shows the queue's progress across the top of
@@ -2464,9 +2690,17 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
-            if waiting == 0 {
+            // COMPILE-SPEED-1 (`LARP_WARM_FIRST`): off, `waiting` as before.
+            let mode = warm_first();
+            if mode != WarmFirst::Off {
+                warm_first_in_play(hold, waiting);
+            }
+            if held_left(mode, hold, waiting, FIRST_LEFT.load(Ordering::Relaxed)) == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    if mode != WarmFirst::Off {
+                        warm_first_hold_ends(mode, waiting);
+                    }
                     preload_cache_end();
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
@@ -2546,7 +2780,9 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+            // COMPILE-SPEED-1 (`LARP_WARM_FIRST`): no bar over the world for what
+            // is made behind it (a log line every 15 s says it instead).
+            if (hold || (of >= SHOWN_FROM && mode == WarmFirst::Off)) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
             }
@@ -2678,6 +2914,9 @@ struct Queue {
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    /// COMPILE-SPEED-1 (`LARP_WARM_FIRST`): graphics pipelines of the first
+    /// set ([`is_first`]), ahead of [`Queue::queued`]. Empty with it off.
+    first_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
@@ -2692,6 +2931,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
+            first_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             started: BTreeSet::new(),
@@ -2716,6 +2956,8 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if warm_first() != WarmFirst::Off && is_first(p) {
+            self.first_queued.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -2733,6 +2975,10 @@ impl Queue {
         let p = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
+            .or_else(|| {
+                std::iter::from_fn(|| self.first_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
             .or_else(|| self.pop_graphics())?;
@@ -2800,6 +3046,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
+            if warm_first() != WarmFirst::Off && is_first(p) {
+                FIRST_LEFT.fetch_add(1, Ordering::Relaxed);
+            }
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
@@ -2993,7 +3242,7 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        finished(&p);
                     }
                 });
             if let Err(e) = spawned {
@@ -3602,7 +3851,7 @@ pub(crate) fn ahead_step() -> bool {
     p.record_watch_stats();
     // One taken from the queue was counted waiting when it was queued.
     if was != NOT_QUEUED {
-        finished();
+        finished(&p);
     }
     let made = p.made.get().is_some_and(Option::is_some);
     if made {
@@ -4887,5 +5136,76 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod warm_first_tests {
+    //! COMPILE-SPEED-1: `LARP_WARM_FIRST`.
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn warm_first_parses() {
+        for off in [None, Some(""), Some("0"), Some(" off "), Some("FALSE"), Some("no")] {
+            assert_eq!(parse_warm_first(off), Some(WarmFirst::Off), "{off:?}");
+        }
+        for drawn in ["1", "on", "drawn", "Drawn", "yes", "true"] {
+            assert_eq!(parse_warm_first(Some(drawn)), Some(WarmFirst::Drawn), "{drawn}");
+        }
+        assert_eq!(parse_warm_first(Some("lazy")), Some(WarmFirst::Lazy));
+        assert_eq!(parse_warm_first(Some("maybe")), None);
+    }
+
+    /// Off (or on without the watchdog heartbeat): every gate waits for every
+    /// queued pipeline, as before. On: the hold and the render phases wait for
+    /// the first set; after the hold the progress line follows the whole queue.
+    #[test]
+    fn the_gates_wait_for_every_pipeline_unless_the_switch_acts() {
+        for gate in [false, true] {
+            for (waiting, first) in [(0, 0), (7, 0), (7, 3), (0, 3)] {
+                assert_eq!(held_left_of(false, gate, waiting, first), waiting);
+            }
+        }
+        assert_eq!(held_left_of(true, true, 105_000, 0), 0, "the hold ends on the first set");
+        assert_eq!(held_left_of(true, true, 105_000, 12), 12);
+        assert_eq!(held_left_of(true, false, 105_000, 0), 105_000, "after the hold: the whole queue");
+        assert_eq!(held_left(WarmFirst::Off, true, 9, 0), 9);
+    }
+
+    #[test]
+    fn the_first_set_is_compute_drawn_and_variants_of_drawn() {
+        let drawn: HashSet<String> = ["a".to_owned(), "q-of-c".to_owned()].into();
+        assert!(first_of(true, "x", None, &drawn), "every compute pipeline");
+        assert!(first_of(false, "a", None, &drawn), "a drawn graphics pipeline");
+        assert!(first_of(false, "q-of-a", Some("a"), &drawn), "the quad mask variant of a drawn one");
+        assert!(first_of(false, "q-of-c", Some("c"), &drawn), "a drawn quad mask variant");
+        assert!(!first_of(false, "b", None, &drawn), "a graphics pipeline never drawn");
+        assert!(!first_of(false, "q-of-b", Some("b"), &drawn));
+    }
+
+    /// The picture: a draw whose quad mask variant the old hold would have made
+    /// (it was queued) waits for it under the switch, never draws whole with its
+    /// base; one the old hold would not have made is as before.
+    fn picture_exact(variant_waits: impl Fn(WarmFirst, bool) -> bool) {
+        for mode in [WarmFirst::Drawn, WarmFirst::Lazy] {
+            assert!(variant_waits(mode, true), "{mode:?}: a variant the old hold made must be waited for");
+        }
+        assert!(!variant_waits(WarmFirst::Off, true), "off: as before");
+        assert!(!variant_waits(WarmFirst::Off, false), "off: as before");
+    }
+
+    #[test]
+    fn a_variant_the_old_hold_made_is_waited_for() {
+        picture_exact(warm_first_variant_waits);
+        assert!(warm_first_variant_waits(WarmFirst::Lazy, false), "lazy: every variant");
+    }
+
+    /// Must fail: a planted rule that lets a variant draw whole with its base
+    /// while the old hold would have had it made is caught.
+    #[test]
+    #[should_panic(expected = "must be waited for")]
+    fn a_planted_variant_skip_is_caught() {
+        picture_exact(|_, _| false);
     }
 }

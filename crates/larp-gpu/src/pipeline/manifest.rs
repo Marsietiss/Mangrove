@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 40] = [
+const RUNTIME_ONLY: [&str; 41] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -106,6 +106,8 @@ const RUNTIME_ONLY: [&str; 40] = [
     // RECOMPILE-REVIEW-1: whether a draw whose records are within 64/64 runs the
     // 64/64 variant (a pipeline of its own, keyed by its form): translates nothing again.
     "LARP_MESH_REPACK_K1",
+    // COMPILE-SPEED-1: which pipelines the hold waits for; what each is made from is unchanged.
+    "LARP_WARM_FIRST",
 ];
 /// Nor do those with these prefixes.
 /// `LARP_CARD_TIMES_` (`_ALL`, `_TOP`): how many card-time rows are printed.
